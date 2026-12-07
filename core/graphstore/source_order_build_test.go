@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/tarp"
 )
@@ -70,7 +71,11 @@ func TestEnsureSourceOrderChecksWidthBeforeDATA(t *testing.T) {
 			}
 			restore := corruptDATAValue(t, dir, invalid)
 			before := db.raw.Stats().ValueCache
-			if err := rows.EnsureSourceOrder(ctx, db); !errors.Is(err, ErrInvalidRow) {
+			build := rows.BuildSourceOrder
+			if marked {
+				build = rows.EnsureSourceOrder
+			}
+			if err := build(ctx, db); !errors.Is(err, ErrInvalidRow) {
 				t.Fatalf("wrong width reached DATA: %v", err)
 			}
 			if marked {
@@ -96,7 +101,7 @@ func TestEnsureSourceOrderChecksWidthBeforeDATA(t *testing.T) {
 			if err := db.raw.Put(target, repaired); err != nil {
 				t.Fatal(err)
 			}
-			if err := rows.EnsureSourceOrder(ctx, db); err != nil {
+			if err := build(ctx, db); err != nil {
 				t.Fatal(err)
 			}
 			checkMarker(old, marked)
@@ -111,6 +116,66 @@ func TestEnsureSourceOrderChecksWidthBeforeDATA(t *testing.T) {
 				return nil
 			}); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSourceOrderBuildDerivesOnlyValidatedKeys(t *testing.T) {
+	const generation = 9
+	prefix, err := rowcodec.FamilyPrefix(generation, rowcodec.SourceFamily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := hlc.Timestamp{WallNs: -5, Logical: 2, NodeID: hlc.NodeID{3}}
+	for _, tc := range []struct {
+		name    string
+		legacy  bool
+		corrupt func(tarp.Entry)
+	}{
+		{name: "escaped scoped key"},
+		{name: "unscoped key", legacy: true},
+		{name: "bad escape", corrupt: func(row tarp.Entry) { row.Key[len(prefix)+1] = 1 }},
+		{name: "zero scope", corrupt: func(row tarp.Entry) {
+			idAt := len(row.Key) - rowcodec.SourceIdentitySize
+			clear(row.Key[idAt-8 : idAt])
+		}},
+		{name: "zero explicit ID", corrupt: func(row tarp.Entry) { clear(row.Key[len(row.Key)-24:]) }},
+		{name: "bad metadata", corrupt: func(row tarp.Entry) { row.Value[0] = 2 }},
+		{name: "aggregate on explicit Add", corrupt: func(row tarp.Entry) { row.Value[len(row.Value)-1] = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tuple := physicalSourceTuple{rowcodec.ScopedSourceTuple{
+				Edge: rowcodec.EdgeTuple{
+					Header: rowcodec.Header{Domain: rowcodec.GraphDomain, Generation: generation, Family: rowcodec.SourceFamily},
+					Tail:   "\x00tail", Head: "head\x00",
+				},
+				Incarnation: 256, Kind: rowcodec.ExplicitSource, Identity: [24]byte{3},
+			}}
+			if tc.legacy {
+				tuple.Incarnation = 0
+			}
+			primary, err := tuple.PrimaryKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := tarp.Entry{Key: bytes.Clone(primary), Value: encodeSource(Source{HLC: stamp, Weight: 3})}
+			if tc.corrupt != nil {
+				tc.corrupt(row)
+			}
+			got, err := expectedSourceOrderKey(row, len(prefix), true)
+			if tc.corrupt != nil {
+				if !errors.Is(err, ErrInvalidRow) {
+					t.Fatalf("corrupt Source yielded an order key: %x/%v", got, err)
+				}
+				return
+			}
+			want, canonicalErr := tuple.OrderKey(stamp)
+			if canonicalErr != nil || err != nil || !bytes.Equal(got, want) || !bytes.Equal(row.Key, primary) {
+				t.Fatalf("order or primary changed: got %x/%v, want %x/%v", got, err, want, canonicalErr)
+			}
+			if !tc.legacy && cap(got) != len(got) {
+				t.Fatalf("scoped order grew to capacity %d for %d bytes", cap(got), len(got))
 			}
 		})
 	}

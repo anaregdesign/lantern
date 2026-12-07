@@ -5213,7 +5213,7 @@ func TestPeerPump_SeededVertexD4SnapshotWithReservedNativeTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := &observedSeededSnapshotTarget{LanternService: receiver, result: make(chan error, 1)}
-	installer := replication.NewStoredGraphOnlySnapshotInstaller(receiver, fixture.data[1].GraphCache(), target, graphSnapshotSpoolConfig(t))
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(target, graphSnapshotSpoolConfig(t), fixture.data[1].GraphStore().VolumeBudget())
 	pump := replication.NewPump(replication.Config{
 		NodeID: fixture.data[1].NodeID(), NamespaceFormat: namespace, Peers: []string{fixture.servers[0].URL},
 		PeerTransport: transport, BackoffMin: 5 * time.Millisecond, BackoffMax: 20 * time.Millisecond,
@@ -6079,7 +6079,7 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		sender = graphv1connect.NewLanternServiceClient(h2cClient(), newConnectTestServer(t, f.primary[0], nil).url)
 		spool := graphSnapshotSpoolConfig(t)
 		spool.MaxFrameBytes = frameCap
-		installer = replication.NewStoredGraphOnlySnapshotInstaller(f.primary[1], f.data[1].GraphCache(), f.primary[1], spool)
+		installer = replication.NewCertifiedGraphOnlySnapshotInstaller(f.primary[1], spool, f.data[1].GraphStore().VolumeBudget())
 	}
 	vertexExpiry := timestamppb.New(now.Add(30 * time.Minute))
 	for _, key := range []string{tail, head} {

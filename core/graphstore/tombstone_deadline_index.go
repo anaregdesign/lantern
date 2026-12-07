@@ -195,22 +195,27 @@ func (i tombstoneDeadlineIndex) checkCompanion(ctx context.Context, snap *tarp.S
 // The primary key determines the logical identity. In particular, a
 // Contribution floor requires the explicit Source variant and a nonzero ID.
 func (i tombstoneDeadlineIndex) checkIdentity(key []byte) error {
-	switch i.kind {
-	case VertexTombstone:
-		_, err := rowcodec.VertexTupleCodec.Decode(key)
-		return err
-	case EdgeTombstone:
-		_, err := rowcodec.EdgeTupleCodec.Decode(key)
-		return err
-	}
-	row, err := rowcodec.SourceTupleCodec.Decode(key)
-	if err != nil {
-		return err
-	}
-	if row.Kind != rowcodec.ExplicitSource || row.Identity == ([24]byte{}) {
+	const headerBytes = 1 + 8 + 1
+	if len(key) < headerBytes {
 		return ErrInvalidRow
 	}
-	return nil
+	// The scan or reconstruction already fixes the domain, generation and family.
+	fields := key[headerBytes:]
+	switch i.kind {
+	case VertexTombstone:
+		return rowcodec.ValidateVertexKeyField(fields)
+	case EdgeTombstone:
+		return rowcodec.ValidateEdgeKeyFields(fields)
+	}
+	suffixAt := len(fields) - rowcodec.SourceIdentitySize
+	if suffixAt < 0 {
+		return ErrInvalidRow
+	}
+	suffix := fields[suffixAt:]
+	if suffix[0] != rowcodec.ExplicitSource || [24]byte(suffix[1:]) == ([24]byte{}) {
+		return ErrInvalidRow
+	}
+	return rowcodec.ValidateEdgeKeyFields(fields[:suffixAt])
 }
 
 func (i tombstoneDeadlineIndex) readPinnedPrimary(ctx context.Context, snap *tarp.Snapshot, gen uint64, projected tarp.Entry) (tarp.Entry, time.Time, error) {

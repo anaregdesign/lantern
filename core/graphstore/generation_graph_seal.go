@@ -34,7 +34,11 @@ func (r *Rows[K, V]) sealStagedGraph(ctx context.Context, target *Generation, at
 	if r == nil || target == nil || at.IsZero() {
 		return fmt.Errorf("%w: staged Graph verification requires a generation and application time", ErrInvalidRow)
 	}
-	return target.sealGraph(ctx, func(cut GenerationRows) error {
+	var normalizedAt time.Time
+	if normalized {
+		normalizedAt = at
+	}
+	return target.sealGraph(ctx, normalizedAt, func(cut GenerationRows) error {
 		return r.Recovery(cut).verifyGraph(ctx, at, normalized)
 	})
 }
@@ -101,7 +105,11 @@ func (g *Generation) pinSelectedSealedGraphLocked() (*ReadView, error) {
 		db.head.revision != g.baseRevision+1 {
 		return nil, ErrGenerationChanged
 	}
-	return db.Read()
+	view, err := db.Read()
+	if err == nil {
+		view.graphNormalizedAt = g.graphNormalizedAt
+	}
+	return view, err
 }
 
 // MatchesSelectedRead verifies the immutable sealed Graph cut bound by this
@@ -116,7 +124,13 @@ func (g *Generation) MatchesSelectedRead(view *ReadView) bool {
 	return g.graphSeal == generationGraphVerified
 }
 
-func (g *Generation) sealGraph(ctx context.Context, verify func(GenerationRows) error) error {
+// SelectedGraphNormalizedAt reports whether this generation's selection pin
+// carries a successful normalized seal at the same application sample.
+func (g *Generation) SelectedGraphNormalizedAt(view *ReadView, at time.Time) bool {
+	return view != nil && view.graphNormalizedAt != nil && view.graphNormalizedAt.Equal(at) && g.MatchesSelectedRead(view)
+}
+
+func (g *Generation) sealGraph(ctx context.Context, normalizedAt time.Time, verify func(GenerationRows) error) error {
 	if err := g.buildSourceCensus(ctx); err != nil {
 		return err
 	}
@@ -142,6 +156,11 @@ func (g *Generation) sealGraph(ctx context.Context, verify func(GenerationRows) 
 	}
 	if err := g.checkBaseLocked(); err != nil {
 		return err
+	}
+	if !normalizedAt.IsZero() {
+		// Stored expirations compare wall time, not a monotonic reading.
+		at := normalizedAt.Round(0)
+		g.graphNormalizedAt = &at
 	}
 	g.graphSeal = generationGraphVerified
 	return nil
@@ -185,23 +204,24 @@ func (r RecoveryRows[K, V]) verifyGraph(ctx context.Context, at time.Time, norma
 			return fmt.Errorf("%w: normalized staged Graph contains an elapsed Source", ErrInvalidRow)
 		}
 	}
-	for kind := EdgeBarrier; kind <= ContributionTombstone; kind++ {
-		for floor, err := range r.FloorsOfKind(ctx, kind) {
-			if err != nil {
-				return err
-			}
-			if normalized && !cache.IsLiveAt(floor.Floor.Expiration, at) {
-				return fmt.Errorf("%w: normalized staged Graph contains an elapsed floor", ErrInvalidRow)
-			}
+	// The seal verifies both streams without joining their identities.
+	for floor, err := range r.Floors(ctx) {
+		if err != nil {
+			return err
+		}
+		if normalized && !cache.IsLiveAt(floor.Floor.Expiration, at) {
+			return fmt.Errorf("%w: normalized staged Graph contains an elapsed floor", ErrInvalidRow)
 		}
 	}
-	vertex := func(entry VertexEntry[K, V], _ bool) error {
+	for entry, err := range r.Vertices(ctx) {
+		if err != nil {
+			return err
+		}
 		if normalized && !cache.IsLiveAt(entry.Vertex.Expiration, at) {
 			return fmt.Errorf("%w: normalized staged Graph contains an elapsed Vertex", ErrInvalidRow)
 		}
-		return nil
 	}
-	if err := r.VisitVerticesWithBarriers(ctx, vertex, func(FloorEntry[K]) error { return nil }); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	_, err := r.cut.VerifyTopology(ctx)

@@ -17,8 +17,8 @@ type GenerationBatch struct {
 	err               error
 }
 
-// NewBatch bounds each write by row count and encoded row cost. A single legal
-// row larger than maxBytes occupies its own batch and is never split.
+// NewBatch bounds each write by row count and encoded row cost. Put or Delete
+// immediately applies a legal row larger than maxBytes in its own batch.
 func (g *Generation) NewBatch(ctx context.Context, maxRows, maxBytes int) *GenerationBatch {
 	return newGenerationBatch(ctx, g.id, maxRows, maxBytes, func(writer *generationWriter) error {
 		return g.applyBatch(ctx, writer)
@@ -73,7 +73,13 @@ func (b *GenerationBatch) stage(key, value []byte, del bool) error {
 	} else {
 		b.rows.Put(key, value)
 	}
-	return b.rows.err
+	if b.rows.err != nil || cost <= uint64(b.maxBytes) {
+		return b.rows.err
+	}
+	err = b.Flush()
+	// Drop the singleton's arena even on failure, before the producer advances.
+	b.rows = generationWriter{id: b.ID()}
+	return err
 }
 
 // Flush persists the pending rows without changing the active generation.
@@ -85,13 +91,7 @@ func (b *GenerationBatch) Flush() error {
 		b.Check(err)
 		return err
 	}
-	// Reset retains Tarp's backing arena. Drop a single oversized row's
-	// arena before accepting the rest of the stream.
-	if b.rows.bytes > uint64(b.maxBytes) {
-		b.rows.batch = tarp.WriteBatch{}
-	} else {
-		b.rows.batch.Reset()
-	}
+	b.rows.batch.Reset()
 	b.rows.bytes = 0
 	b.rows.graph = false
 	b.rows.sources = false

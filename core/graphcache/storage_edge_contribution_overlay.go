@@ -2,6 +2,7 @@ package graphcache
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -43,7 +44,7 @@ type ordinaryContributionFold struct {
 }
 
 func (c *GraphCache[S, T]) planOrdinaryContributionFoldsLocked(
-	ctx context.Context, view *graphstore.ReadView, owner *AppliedContributionDeletes[S, T], now time.Time, allowRetainedTerminal bool,
+	ctx context.Context, view *graphstore.ReadView, owner *AppliedContributionDeletes[S, T], now time.Time, preimage contributionDeletePreimage,
 ) (map[EdgeKey[S]]ordinaryContributionFold, error) {
 	if len(c.storage.pendingExistingEdgeAppends) == 0 {
 		return nil, nil
@@ -55,7 +56,7 @@ func (c *GraphCache[S, T]) planOrdinaryContributionFoldsLocked(
 		if bucket == nil {
 			continue
 		}
-		fold, err := c.planOrdinaryContributionFoldLocked(ctx, view, key, owner.edgeBefore[key], bucket, targets, now, allowRetainedTerminal)
+		fold, err := c.planOrdinaryContributionFoldLocked(ctx, view, key, owner.edgeBefore[key], bucket, targets, now, preimage)
 		if err != nil {
 			return nil, err
 		}
@@ -71,12 +72,21 @@ func (c *GraphCache[S, T]) planOrdinaryContributionFoldsLocked(
 
 func (c *GraphCache[S, T]) planOrdinaryContributionFoldLocked(
 	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], before edgeCausalPreimage, bucket *weight,
-	targets map[graphstore.SourceID]appliedContributionSource, now time.Time, allowRetainedTerminal bool,
+	targets map[graphstore.SourceID]appliedContributionSource, now time.Time, preimage contributionDeletePreimage,
 ) (ordinaryContributionFold, error) {
 	bucket.mu.Lock()
 	defer bucket.mu.Unlock()
-	reader, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
 	pending, tracked := c.storage.pendingExistingEdgeAppends[key]
+	if preimage == contributionDeletePendingSharedAbsences {
+		if !tracked || pending.original.lineage != view.Lineage() || pending.retired != nil || pending.terminal != nil ||
+			!before.present || !before.equal(pending.original.before) || !before.equal(pending.original.after) ||
+			!bucket.cold || bucket.reader != nil || bucket.changes != nil ||
+			before.header != (graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}) {
+			return ordinaryContributionFold{}, errStoredEdgeAddNeedsOwner
+		}
+		return c.planCleanAppendContributionFold(ctx, view, key, before.header, bucket, targets, now)
+	}
+	reader, ok := bucket.reader.(*pendingStoredEdgeReader[S, T])
 	if !ok || !bucket.cold || reader.ordinaryEdit == nil || !tracked || pending.original.lineage != view.Lineage() ||
 		!matchesEdgeTopology(pending.original.after, graphstore.Edge{HLC: bucket.lastHLC, LastOrdinal: bucket.lastOrdinal}, true) {
 		return ordinaryContributionFold{}, nil
@@ -119,7 +129,7 @@ func (c *GraphCache[S, T]) planOrdinaryContributionFoldLocked(
 			if allTargeted {
 				terminal.cut = before.retireBucket()
 			} else {
-				if !allowRetainedTerminal {
+				if preimage != contributionDeleteStored {
 					return ordinaryContributionFold{}, nil
 				}
 				entry := graphstore.EdgeEntry[S]{Key: physical, Edge: before.header}
@@ -135,6 +145,41 @@ func (c *GraphCache[S, T]) planOrdinaryContributionFoldLocked(
 		result.terminal = &terminal
 	}
 	return result, nil
+}
+
+// A Source-clean Append has no applied journal to edit. Keep its exact
+// bucket and replace only the summary after proving a live selected survivor.
+func (c *GraphCache[S, T]) planCleanAppendContributionFold(
+	ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], header graphstore.Edge, bucket *weight,
+	targets map[graphstore.SourceID]appliedContributionSource, now time.Time,
+) (ordinaryContributionFold, error) {
+	rows, physical := c.storage.rows, graphstore.EdgeKey[S](key)
+	if err := checkStoredEdgeTopology(ctx, rows, view, physical, true); err != nil {
+		return ordinaryContributionFold{}, err
+	}
+	for _, source := range targets {
+		if !source.found || !cache.IsLiveAt(source.source.Expiration, now) {
+			return ordinaryContributionFold{}, errStoredEdgeAddNeedsOwner
+		}
+	}
+	matched := 0
+	summary, err := rows.SummarizeEdgeSources(ctx, view.Snapshot, view.Generation, physical, header, now, func(id graphstore.SourceID, source graphstore.Source) bool {
+		before, deleting := targets[id]
+		if deleting && before.source.Equal(source) {
+			matched++
+		}
+		return !deleting
+	})
+	if err != nil {
+		return ordinaryContributionFold{}, err
+	}
+	if matched != len(targets) {
+		return ordinaryContributionFold{}, fmt.Errorf("%w: contribution Delete target differs from the selected Source order", graphstore.ErrInvalidRow)
+	}
+	if summary.Count == 0 {
+		return ordinaryContributionFold{}, errStoredEdgeAddNeedsOwner
+	}
+	return ordinaryContributionFold{bucket: bucket, fold: summary.Retained}, nil
 }
 
 func exactTerminalContributionTargets[S comparable, T any](
@@ -214,6 +259,14 @@ func (c *GraphCache[S, T]) applyTerminalContributionFoldLocked(
 func (p ordinaryContributionFold) undo() func() {
 	p.bucket.mu.Lock()
 	defer p.bucket.mu.Unlock()
+	before, invalid := p.bucket.fold, p.bucket.storedSummaryInvalid
+	if p.edit == nil {
+		return func() {
+			p.bucket.mu.Lock()
+			defer p.bucket.mu.Unlock()
+			p.bucket.fold, p.bucket.storedSummaryInvalid = before, invalid
+		}
+	}
 	changes := make(sourceChanges, len(p.removed))
 	for id := range p.removed {
 		if original, present := p.edit.changes[id]; present {
@@ -230,7 +283,6 @@ func (p ordinaryContributionFold) undo() func() {
 			}
 		}
 	}
-	before, invalid := p.bucket.fold, p.bucket.storedSummaryInvalid
 	return func() {
 		p.bucket.mu.Lock()
 		defer p.bucket.mu.Unlock()
@@ -254,15 +306,17 @@ func (p ordinaryContributionFold) undo() func() {
 func (p ordinaryContributionFold) apply() {
 	p.bucket.mu.Lock()
 	defer p.bucket.mu.Unlock()
-	for id, change := range p.removed {
-		p.edit.changes[id] = change
-	}
-	if p.edit.cutoff.Before(p.cutoff) {
-		p.edit.cutoff = p.cutoff
-		for id, change := range p.edit.changes {
-			if !cache.IsLiveAt(change.source.Expiration, p.cutoff) {
-				change.deleted = true
-				p.edit.changes[id] = change
+	if p.edit != nil {
+		for id, change := range p.removed {
+			p.edit.changes[id] = change
+		}
+		if p.edit.cutoff.Before(p.cutoff) {
+			p.edit.cutoff = p.cutoff
+			for id, change := range p.edit.changes {
+				if !cache.IsLiveAt(change.source.Expiration, p.cutoff) {
+					change.deleted = true
+					p.edit.changes[id] = change
+				}
 			}
 		}
 	}

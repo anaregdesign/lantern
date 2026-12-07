@@ -199,7 +199,7 @@ func (c *GraphCache[S, T]) deleteEdgeContributionsHLC(
 	var folds map[EdgeKey[S]]ordinaryContributionFold
 	if capture {
 		var err error
-		storage, folds, err = c.captureAppliedContributionDeletes(context.Background(), accepted, ts, expiration, now, false, nil)
+		storage, folds, err = c.captureAppliedContributionDeletes(context.Background(), accepted, ts, expiration, now, contributionDeleteCache, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -285,6 +285,7 @@ const (
 	contributionDeleteStored
 	contributionDeleteAbsentEdges
 	contributionDeletePreserveTopology
+	contributionDeletePendingSharedAbsences
 )
 
 func (p contributionDeletePreimage) preservesTopology() bool {
@@ -358,15 +359,20 @@ func (c *GraphCache[S, T]) tryPrepareStoredContributionDelete(
 // PrepareStoredEdgeContributionDeleteOverPending borrows the original ordinary
 // Append owners under the Graph gate. A nil transaction leaves the caller's
 // established path available. The transaction changes only the requested Sources
-// and preserves the outstanding Append's own relay outcome.
+// and preserves the outstanding Append's own relay outcome. With sharedAbsences,
+// non-owned pairs must be absent and owned pairs must keep their selected topology.
 func (c *GraphCache[S, T]) PrepareStoredEdgeContributionDeleteOverPending(
 	ctx context.Context, keys []EdgeContributionKey[S], ts hlc.Timestamp, expiration time.Time, local bool,
-	owners map[EdgeKey[S]]AppliedEdgeRemovals[S],
+	owners map[EdgeKey[S]]AppliedEdgeRemovals[S], sharedAbsences bool,
 ) (*EdgeContributionDeleteTransaction[S, T], error) {
 	if len(owners) == 0 {
 		return nil, nil
 	}
-	tx, err := c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, local, contributionDeleteStored, owners)
+	preimage := contributionDeleteStored
+	if sharedAbsences {
+		preimage = contributionDeletePendingSharedAbsences
+	}
+	tx, err := c.prepareEdgeContributionDelete(ctx, keys, ts, expiration, local, preimage, owners)
 	if errors.Is(err, errStoredEdgeAddNeedsOwner) || errors.Is(err, ErrStoredContributionDeletePreimage) {
 		return nil, nil
 	}

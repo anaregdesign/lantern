@@ -92,7 +92,7 @@ func (s *stagedEdgeContributionDelete[S, T]) planPendingStoredLocked(
 	if len(accepted) == 0 {
 		return errStoredEdgeAddNeedsOwner
 	}
-	point, folds, err := c.captureAppliedContributionDeletes(ctx, accepted, s.base.ts, s.base.expireAt, s.now, true, settled)
+	point, folds, err := c.captureAppliedContributionDeletes(ctx, accepted, s.base.ts, s.base.expireAt, s.now, s.preimage, settled)
 	if err != nil {
 		return err
 	}
@@ -128,7 +128,7 @@ func (s *stagedEdgeContributionDelete[S, T]) planPendingStoredLocked(
 		edge := EdgeKey[S]{Tail: key.Tail, Head: key.Head}
 		id := graphstore.SourceID{ContribID: key.ContribID}
 		_, removed := folds[edge].removed[id]
-		if _, ok := point.settled[edge]; ok {
+		if _, ok := point.settled[edge]; ok || point.preserveTopology {
 			before := point.buckets[graphstore.EdgeKey[S](edge)][id]
 			removed = before.found && cache.IsLiveAt(before.source.Expiration, s.now)
 		}
@@ -453,6 +453,7 @@ type AppliedContributionDeletes[S comparable, T any] struct {
 	edgeFloorsPending           bool
 	ordinaryFolds               bool
 	floorOnly                   bool
+	preserveTopology            bool
 	terminalAppends             map[EdgeKey[S]]*terminalAppendDelete
 	retirements                 map[EdgeKey[S]]edgeCausalOverlay // last complete writer attempt
 }
@@ -481,7 +482,7 @@ type appliedContributionSource struct {
 
 func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 	ctx context.Context, keys []EdgeContributionKey[S], stamp hlc.Timestamp, expiration, applicationTime time.Time,
-	allowRetainedTerminal bool, settled map[EdgeKey[S]]bool,
+	preimage contributionDeletePreimage, settled map[EdgeKey[S]]bool,
 ) (*AppliedContributionDeletes[S, T], map[EdgeKey[S]]ordinaryContributionFold, error) {
 	if c.storage == nil {
 		return nil, nil, errors.New("graphcache: applied contribution Delete requires bound storage")
@@ -492,7 +493,7 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 	plan := &AppliedContributionDeletes[S, T]{
 		storage: c.storage, stamp: stamp, expiration: expiration, applicationTime: applicationTime,
 		buckets: make(map[graphstore.EdgeKey[S]]map[graphstore.SourceID]appliedContributionSource),
-		settled: settled,
+		settled: settled, preserveTopology: preimage == contributionDeletePendingSharedAbsences,
 	}
 	if len(keys) == 0 {
 		return plan, nil, nil
@@ -513,7 +514,7 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 		plan.lineage = view.Lineage()
 		if c.appliedEdgeTombstoneWitness().Certified() {
 			plan.edgeBefore = make(map[EdgeKey[S]]edgeCausalPreimage)
-			plan.floorOnly = c.usesSettledUnprojectedEdgeHeadersLocked() && len(settled) == 0 && !allowRetainedTerminal
+			plan.floorOnly = c.usesSettledUnprojectedEdgeHeadersLocked() && len(settled) == 0 && preimage == contributionDeleteCache
 		} else if c.storage.settledEdgeHeaderLineage != 0 {
 			return graphstore.ErrGenerationChanged
 		}
@@ -536,6 +537,9 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 						}
 						if !matchesEdgeTopology(before, header, present) {
 							return fmt.Errorf("%w: settled C2 header differs from its causal cut", graphstore.ErrInvalidRow)
+						}
+						if plan.preserveTopology && present {
+							return errStoredEdgeAddNeedsOwner
 						}
 					} else {
 						absent, err := c.checkAppliedContributionHeaderLocked(ctx, view, edge, before)
@@ -562,17 +566,18 @@ func (c *GraphCache[S, T]) captureAppliedContributionDeletes(
 				return err
 			}
 			var err error
-			folds, err = c.planOrdinaryContributionFoldsLocked(ctx, view, plan, applicationTime, allowRetainedTerminal)
+			folds, err = c.planOrdinaryContributionFoldsLocked(ctx, view, plan, applicationTime, preimage)
 			if err != nil {
 				return err
 			}
 			for edge := range plan.buckets {
 				key := EdgeKey[S](edge)
-				if c.storage.pendingEdgeTopology.edits[key].owner != nil && folds[key].terminal == nil {
+				fold := folds[key]
+				if c.storage.pendingEdgeTopology.edits[key].owner != nil && fold.terminal == nil {
 					return errStoredEdgeAddNeedsOwner
 				}
+				plan.ordinaryFolds = plan.ordinaryFolds || fold.edit != nil
 			}
-			plan.ordinaryFolds = len(folds) != 0
 		}
 		return nil
 	})
@@ -890,7 +895,7 @@ func (p *AppliedContributionDeletes[S, T]) storeRows(
 			terminal := p.terminalAppends[key]
 			retained := terminal != nil && terminal.cut.after.present
 			wantRetired, settled := p.settled[key]
-			checkExact := exactPreimage || retained || settled
+			checkExact := exactPreimage || retained || settled || p.preserveTopology
 			if checkExact {
 				before, err := readStoredEdgeCausalPreimage(ctx, rows, view, edge)
 				if err != nil {
@@ -899,7 +904,7 @@ func (p *AppliedContributionDeletes[S, T]) storeRows(
 				if !before.equal(p.edgeBefore[key]) {
 					return fmt.Errorf("%w: scoped contribution Delete Edge preimage changed", graphstore.ErrInvalidRow)
 				}
-				if settled {
+				if settled || p.preserveTopology {
 					if err := checkStoredEdgeTopology(ctx, rows, view, edge, before.present); err != nil {
 						return err
 					}
@@ -981,6 +986,9 @@ func (p *AppliedContributionDeletes[S, T]) storeBucket(
 			return fmt.Errorf("%w: contribution Delete found a Source without an Edge", graphstore.ErrInvalidRow)
 		}
 		return rows.TouchEdgeSourceRevision(ctx, batch, generation, edge, header)
+	}
+	if p.preserveTopology {
+		return ErrStoredContributionDeletePreimage
 	}
 	preimage, err := readStoredEdgeCausalPreimage(ctx, rows, view, edge)
 	if err != nil {

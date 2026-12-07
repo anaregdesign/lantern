@@ -1,6 +1,7 @@
 package graphstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	"github.com/anaregdesign/tarp"
 )
 
 // RecoveryRows reads graph recovery inputs from one selected generation. It
@@ -35,40 +37,55 @@ func (r RecoveryRows[K, V]) Vertices(ctx context.Context) iter.Seq2[VertexEntry[
 // the Vertex visitor learns whether the same key has a floor. The streams
 // share one cut and retain only the current records.
 func (r RecoveryRows[K, V]) VisitVerticesWithBarriers(ctx context.Context, visitVertex func(VertexEntry[K, V], bool) error, visitBarrier func(FloorEntry[K]) error) error {
-	next, stop := iter.Pull2(r.FloorsOfKind(ctx, VertexBarrier))
+	_, identity := any(r.rows.keys).(tarp.StringCodec)
+	next, stop := iter.Pull2(r.vertexBarriers(ctx, identity))
 	defer stop()
-	var barrier FloorEntry[K]
-	var barrierKey string
+	var barrier recoveryVertexBarrier[K]
 	var more bool
 	advance := func() error {
 		var err error
 		barrier, err, more = next()
-		if err != nil || !more {
-			return err
-		}
-		barrierKey, err = r.rows.encodeKey(barrier.Key.Key)
 		return err
+	}
+	emitBarrier := func() error {
+		entry := barrier.entry
+		if identity {
+			key, err := r.rows.decodeFloorKey(VertexBarrier, barrier.raw)
+			if err != nil {
+				return fmt.Errorf("%w: decode causal key: %w", ErrInvalidRow, err)
+			}
+			entry.Key = key
+		}
+		return visitBarrier(entry)
 	}
 	if err := advance(); err != nil {
 		return err
 	}
-	for vertex, err := range r.Vertices(ctx) {
+	for vertex, err := range r.rows.verifiedVertexRecords(ctx, r.cut.snapshot, r.cut.generation) {
 		if err != nil {
 			return err
 		}
 		matched := false
 		if more {
-			vertexKey, err := r.rows.encodeKey(vertex.Key)
-			if err != nil {
-				return err
+			var vertexKey string
+			if !identity {
+				vertexKey, err = r.rows.encodeKey(vertex.entry.Key)
+				if err != nil {
+					return err
+				}
 			}
 			for more && !matched {
-				cmp := strings.Compare(barrierKey, vertexKey)
+				var cmp int
+				if identity {
+					cmp = bytes.Compare(barrier.raw[graphImageFamilyOffset+1:], vertex.ordered)
+				} else {
+					cmp = strings.Compare(barrier.key, vertexKey)
+				}
 				if cmp > 0 {
 					break
 				}
 				matched = cmp == 0
-				if err := visitBarrier(barrier); err != nil {
+				if err := emitBarrier(); err != nil {
 					return err
 				}
 				if err := advance(); err != nil {
@@ -76,12 +93,12 @@ func (r RecoveryRows[K, V]) VisitVerticesWithBarriers(ctx context.Context, visit
 				}
 			}
 		}
-		if err := visitVertex(vertex, matched); err != nil {
+		if err := visitVertex(vertex.entry, matched); err != nil {
 			return err
 		}
 	}
 	for more {
-		if err := visitBarrier(barrier); err != nil {
+		if err := emitBarrier(); err != nil {
 			return err
 		}
 		if err := advance(); err != nil {
@@ -89,6 +106,56 @@ func (r RecoveryRows[K, V]) VisitVerticesWithBarriers(ctx context.Context, visit
 		}
 	}
 	return ctx.Err()
+}
+
+type recoveryVertexBarrier[K comparable] struct {
+	entry FloorEntry[K]
+	raw   []byte
+	key   string
+}
+
+func (r RecoveryRows[K, V]) vertexBarriers(ctx context.Context, identity bool) iter.Seq2[recoveryVertexBarrier[K], error] {
+	return func(yield func(recoveryVertexBarrier[K], error) bool) {
+		var zero recoveryVertexBarrier[K]
+		if !identity {
+			for entry, err := range r.FloorsOfKind(ctx, VertexBarrier) {
+				if err != nil {
+					yield(zero, err)
+					return
+				}
+				key, err := r.rows.encodeKey(entry.Key.Key)
+				if !yield(recoveryVertexBarrier[K]{entry: entry, key: key}, err) || err != nil {
+					return
+				}
+			}
+			return
+		}
+		prefix, err := rowcodec.FamilyPrefix(r.cut.generation, byte(VertexBarrier))
+		if err != nil {
+			yield(zero, err)
+			return
+		}
+		for row, err := range scanFloorRows(ctx, r.cut.snapshot, prefix) {
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			// Canonical ordered fields preserve logical string order, so the
+			// lookahead need not decode its key until the visitor consumes it.
+			if err := rowcodec.ValidateVertexKeyField(row.Key[len(prefix):]); err != nil {
+				yield(zero, fmt.Errorf("decode causal key: %w", err))
+				return
+			}
+			floor, err := decodeFloor(VertexBarrier, row.Value)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(recoveryVertexBarrier[K]{entry: FloorEntry[K]{Floor: floor}, raw: row.Key}, nil) {
+				return
+			}
+		}
+	}
 }
 
 // HasSourceOrder reports whether this cut supports ordered recovery.

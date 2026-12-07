@@ -437,17 +437,38 @@ func verifyGraphFamilyBounds(ctx context.Context, snap *tarp.Snapshot, gen uint6
 // decoded once before rebuilding the serving indexes.
 func (r *Rows[K, V]) VerifiedVertices(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[VertexEntry[K, V], error] {
 	return func(yield func(VertexEntry[K, V], error) bool) {
-		for row, err := range r.VerifiedVertexBytes(ctx, snap, gen) {
-			if err != nil {
-				yield(VertexEntry[K, V]{}, err)
+		for row, err := range r.verifiedVertexRecords(ctx, snap, gen) {
+			if !yield(row.entry, err) || err != nil {
 				return
 			}
-			v, err := r.DecodeVertexBytes(row.Key, row.Vertex)
+		}
+	}
+}
+
+type verifiedVertexRecord[K comparable, V any] struct {
+	entry   VertexEntry[K, V]
+	ordered []byte
+}
+
+func (r *Rows[K, V]) verifiedVertexRecords(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[verifiedVertexRecord[K, V], error] {
+	return func(yield func(verifiedVertexRecord[K, V], error) bool) {
+		var zero verifiedVertexRecord[K, V]
+		for pair, err := range r.vertexPairsInBounds(ctx, snap, gen, false, nil, verifiedVertexBounds(ctx, snap, gen), nil) {
 			if err != nil {
-				yield(VertexEntry[K, V]{}, err)
+				yield(zero, err)
 				return
 			}
-			if !yield(VertexEntry[K, V]{row.Key, v}, nil) {
+			raw, err := pair.read(ctx, snap)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			v, err := r.DecodeVertexBytes(pair.key, raw)
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			if !yield(verifiedVertexRecord[K, V]{VertexEntry[K, V]{pair.key, v}, pair.encodedKey()}, nil) {
 				return
 			}
 		}

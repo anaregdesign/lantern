@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"iter"
 	"syscall"
@@ -20,6 +21,25 @@ import (
 // If a volume budget is bound, it accounts for the encoded destination image
 // during Tarp's copy. Verification workspace and later retention are separate.
 func (db *DB) Backup(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error) (tarp.BackupInfo, error) {
+	return db.backup(ctx, destination, bind, nil)
+}
+
+// BackupWithDestinationLease is Backup with caller-owned destination admission.
+// Tarp calls acquire before writing each inner candidate. Its completion
+// callback signals the end of that attempt, not confirmed destination cleanup.
+// The caller owns the reservation beyond this call when it still owns the image.
+func (db *DB) BackupWithDestinationLease(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
+) (tarp.BackupInfo, error) {
+	if acquire == nil {
+		return tarp.BackupInfo{}, errors.New("graphstore: backup destination admission callback is required")
+	}
+	return db.backup(ctx, destination, bind, acquire)
+}
+
+func (db *DB) backup(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error,
+	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
+) (tarp.BackupInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return tarp.BackupInfo{}, err
 	}
@@ -45,17 +65,20 @@ func (db *DB) Backup(ctx context.Context, destination string, bind func(generati
 		sequence = s.Sequence()
 		return bind(head.active, head.revision, s)
 	}
-	var err error
-	if volume == nil {
-		err = db.raw.BackupWithSnapshot(ctx, destination, inspect)
-	} else {
-		err = db.raw.BackupWithDestinationLease(ctx, destination, inspect, func(ctx context.Context, directory syscall.RawConn, bytes uint64) (func(), error) {
+	if acquire == nil && volume != nil {
+		acquire = func(ctx context.Context, directory syscall.RawConn, bytes uint64) (func(), error) {
 			lease, err := volume.ReserveConnection(ctx, directory, bytes, 0)
 			if err != nil {
 				return nil, err
 			}
 			return lease.Release, nil
-		})
+		}
+	}
+	var err error
+	if acquire != nil {
+		err = db.raw.BackupWithDestinationLease(ctx, destination, inspect, acquire)
+	} else {
+		err = db.raw.BackupWithSnapshot(ctx, destination, inspect)
 	}
 	if err != nil {
 		return tarp.BackupInfo{}, err

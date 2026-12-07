@@ -2,6 +2,7 @@ package backup
 
 import (
 	"iter"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,73 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestStageNativeReceiptEdgeAppliesWideRowsBeforeNextSourcePart(t *testing.T) {
+	ctx := t.Context()
+	node := hlc.NodeID{1}
+	db, err := graphstore.Open(ctx, t.TempDir(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	target, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Abort()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(500, 0)
+	stamp := &pb.HLCTimestamp{WallNs: now.Add(-time.Minute).UnixNano(), NodeId: node[:]}
+	const pageBytes = 4 << 20
+	tail := "data:" + strings.Repeat("w", pageBytes)
+	part := &pb.SnapshotEdge{Tail: tail, Head: "data:head", Hlc: stamp, NoEndpointCreation: true,
+		SourcePart: 1, Contributions: []*pb.SnapshotEdgeContribution{{Weight: 1, Hlc: stamp}},
+	}
+	var advances int
+	next := func() (*pb.SnapshotResponse, error, bool) {
+		advances++
+		err := target.Inspect(ctx, func(active, staged graphstore.GenerationRows) error {
+			if empty, err := active.EmptyGraph(ctx); err != nil || !empty {
+				t.Fatalf("partial native stage reached the selected graph: empty=%t, err=%v", empty, err)
+			}
+			var wideRows int
+			for row, err := range staged.Records(ctx) {
+				if err != nil {
+					return err
+				}
+				if len(row.Key) <= pageBytes {
+					t.Fatalf("unexpected staged row of width %d before the second Source part", len(row.Key))
+				}
+				wideRows++
+			}
+			if wideRows != 2 {
+				t.Fatalf("before the next native Source part: %d wide rows, want the primary and its order row", wideRows)
+			}
+			return nil
+		})
+		id := [24]byte{1}
+		add := &pb.SnapshotEdgeContribution{Weight: 2, ContribId: id[:],
+			Hlc: &pb.HLCTimestamp{WallNs: stamp.GetWallNs() + 1, NodeId: node[:]},
+		}
+		last := &pb.SnapshotEdge{Tail: tail, Head: part.GetHead(), Hlc: stamp, NoEndpointCreation: true,
+			SourcePart: 2, LastSourcePart: true, Contributions: []*pb.SnapshotEdgeContribution{add},
+		}
+		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Edge{Edge: last}}, err, true
+	}
+	batch := target.NewBatch(ctx, 512, pageBytes)
+	if err := stageNativeReceiptEdge(rows, batch, part, next, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if advances != 1 {
+		t.Fatalf("read %d continuation parts, want 1", advances)
+	}
+}
 
 func TestStageNativeReceiptEdgeKeepsZeroResetOnlyForLiveLaterPart(t *testing.T) {
 	for _, test := range []struct {

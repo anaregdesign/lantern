@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -118,6 +119,238 @@ func TestVerifiedPeerStatusCallersUseOwnedClientAndScope(t *testing.T) {
 	}
 }
 
+func legacyPeerStatusRows(count int) []*pb.OriginState {
+	rows := make([]*pb.OriginState, 0, count)
+	for i := range count {
+		origin := binary.BigEndian.AppendUint64(make([]byte, 8), uint64(i+1))
+		rows = append(rows, &pb.OriginState{Origin: origin, LastSeq: 1, LastHlc: &pb.HLCTimestamp{
+			WallNs: 1_800_000_000_000_000_000, NodeId: origin,
+		}})
+	}
+	return rows
+}
+
+type peerStatusErrors struct {
+	nopAntiEntropyMetrics
+	reason string
+}
+
+func (m *peerStatusErrors) OnAntiEntropyError(_, reason string) { m.reason = reason }
+
+func TestVerifiedPeerStatusRejectsOversizeBeforeFollowup(t *testing.T) {
+	peer := &installerTestPeer{
+		namespaceFormat: keyspace.Version,
+		requiredFormat:  pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		selfOrigin:      hlc.NodeID{0x46},
+		originSeq:       1,
+		extraOrigins:    legacyPeerStatusRows(400),
+	}
+	server, transport := startTailMetadataPeer(t, peer)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	installer := &scriptedSnapshotInstaller{required: peer.requiredFormat}
+	pump := NewPump(Config{PeerTransport: transport, NamespaceFormat: keyspace.Version, NodeID: hlc.NodeID{0x45}}, nil, installer)
+	metrics := &peerStatusErrors{}
+	anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NamespaceFormat: keyspace.Version, Metrics: metrics}, fixedLocalState{}, nil, installer)
+	if err := pump.session(ctx, server.URL); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Errorf("Pump accepted oversized status: %v", err)
+	}
+	anti.tickPeer(ctx, server.URL)
+	if metrics.reason != "peerstatus_failed" {
+		t.Errorf("AntiEntropy did not refuse PeerStatus: %q", metrics.reason)
+	}
+	if subscriptions, snapshots := peer.requests(); len(subscriptions) != 0 || len(snapshots) != 0 {
+		t.Errorf("oversized status opened Subscribe/Snapshot: %d/%d", len(subscriptions), len(snapshots))
+	}
+}
+
+type peerStatusLag struct {
+	StaticSource
+	cleared bool
+}
+
+func (s *peerStatusLag) ObservePeer(string) PeerObservation {
+	return func(origin string, gap uint64, record func()) {
+		if origin != "" && gap == 0 {
+			s.cleared = true
+		}
+		record()
+	}
+}
+
+func TestVerifiedPeerStatusPreservesScopedAndLegacyReplies(t *testing.T) {
+	localID, peerID := hlc.NodeID{0x45}, hlc.NodeID{0x46}
+	duplicate := &pb.OriginState{Origin: localID[:], LastSeq: 1}
+	for _, tc := range []struct {
+		name          string
+		rows          []*pb.OriginState
+		unknownCursor bool
+		sameID        bool
+		pumpError     string
+		absent        bool
+	}{
+		{name: "legacy nonmatching vector", rows: legacyPeerStatusRows(400)},
+		{name: "point absence", absent: true},
+		{name: "duplicate local origin", rows: []*pb.OriginState{duplicate, duplicate}, pumpError: "duplicate local-origin watermarks"},
+		{name: "unknown cursor ignores duplicate local origin", rows: []*pb.OriginState{duplicate, duplicate}, unknownCursor: true},
+		{name: "same NodeID refuses even with unknown cursor", unknownCursor: true, sameID: true, pumpError: "peer and local replica share a NodeID"},
+		{name: "first responder row has zero sequence", rows: []*pb.OriginState{{Origin: peerID[:]}, {Origin: peerID[:], LastSeq: 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := &installerTestPeer{namespaceFormat: keyspace.Version, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				selfOrigin: peerID, extraOrigins: tc.rows}
+			if tc.sameID {
+				peer.selfOrigin = localID
+			}
+			server, signed := startTailMetadataPeer(t, peer)
+			transport, err := NewVerifiedPeerTransportWithMutationLimit(signed.client, signed.approvedOrigin, 32<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			installer := &scriptedSnapshotInstaller{required: peer.requiredFormat}
+			state := &cursorTestState{cursor: map[string]uint64{}}
+			if tc.unknownCursor {
+				state.cursor = nil
+			}
+			pump := NewPump(Config{PeerTransport: transport, NamespaceFormat: keyspace.Version, NodeID: localID}, state, installer)
+			err = pump.session(ctx, server.URL)
+			subscriptions, snapshots := peer.requests()
+			if tc.pumpError != "" {
+				if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), tc.pumpError) ||
+					len(subscriptions) != 0 || len(snapshots) != 0 {
+					t.Fatalf("Pump status = %v; want %q before Subscribe/Snapshot (%d/%d)", err, tc.pumpError, len(subscriptions), len(snapshots))
+				}
+			} else if err != nil || len(subscriptions) != 1 || len(snapshots) != 0 {
+				t.Fatalf("valid status did not continue with the same responder: %v; Subscribe/Snapshot=%d/%d", err, len(subscriptions), len(snapshots))
+			}
+			source := &peerStatusLag{}
+			anti := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NamespaceFormat: keyspace.Version, NodeID: localID, Source: source}, fixedLocalState{}, nil, installer)
+			anti.tickPeer(ctx, server.URL)
+			if source.cleared != tc.absent {
+				t.Fatalf("AntiEntropy cleared lag = %t, want %t", source.cleared, tc.absent)
+			}
+			if subs, snaps := peer.requests(); len(subs) != len(subscriptions) || len(snaps) != len(snapshots) {
+				t.Fatalf("AntiEntropy opened an unexpected follow-up: Subscribe/Snapshot=%d/%d before, %d/%d after",
+					len(subscriptions), len(snapshots), len(subs), len(snaps))
+			}
+		})
+	}
+}
+
+func TestPeerStatusProjectionOwnsSelectedValues(t *testing.T) {
+	local, responder := hlc.NodeID{0x45}, hlc.NodeID{0x46}
+	fingerprint := strings.Repeat("ab", 32)
+	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+	msg := &pb.PeerStatusResponse{
+		SelfOrigin: responder[:], NamespaceFormat: keyspace.Version, SearchConfigFingerprint: fingerprint, RequiredSnapshotFormat: format,
+		Origins: append(legacyPeerStatusRows(127), &pb.OriginState{
+			Origin: local[:], LastSeq: 7, LastHlc: &pb.HLCTimestamp{NodeId: local[:], WallNs: 1_800_000_000_000_000_000},
+		}),
+		NativeResume: &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 512},
+	}
+	wire, err := proto.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded pb.PeerStatusResponse
+	if err := proto.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	status := projectPeerStatus(&decoded, peerStatusScope{origin: local})
+	clear(wire)
+	clear(decoded.GetSelfOrigin())
+	rows := decoded.GetOrigins()
+	rows[len(rows)-1].Reset()
+	clear(rows)
+	decoded.GetNativeResume().Reset()
+	decoded.Reset()
+	want := peerStatusObservation{
+		selfOrigin: responder, hasSelfOrigin: true, namespace: keyspace.Version, searchFingerprint: fingerprint, snapshotFormat: format,
+		scopedFound: true, scopedSeq: 7, resume: nativeResumeCapability{present: true, maxFrameBytes: 128, maxOrigins: 512},
+	}
+	if status != want {
+		t.Fatalf("projected status after releasing decode inputs = %+v, want %+v", status, want)
+	}
+}
+
+func TestVerifiedPeerStatusBoundsUnaryBody(t *testing.T) {
+	const limit = 32 << 10
+	for _, tc := range []struct {
+		name     string
+		size     int
+		gzip     bool
+		keepOpen bool
+		cancel   bool
+		want     connect.Code
+	}{
+		{name: "exact limit reaches decoder", size: limit, want: connect.CodeInvalidArgument},
+		{name: "gzip checked before decode", size: limit + 1, gzip: true, want: connect.CodeResourceExhausted},
+		{name: "open oversized body is not drained", size: limit + 1, keepOpen: true, want: connect.CodeResourceExhausted},
+		{name: "cancellation closes response", size: 1, keepOpen: true, cancel: true, want: connect.CodeCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Repeat([]byte{0x80}, tc.size)
+			if tc.gzip {
+				var encoded bytes.Buffer
+				z := gzip.NewWriter(&encoded)
+				if _, err := z.Write(data); err != nil {
+					t.Fatal(err)
+				}
+				if err := z.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data = encoded.Bytes()
+			}
+			sent, closed := make(chan struct{}), make(chan struct{})
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				defer close(closed)
+				w.Header().Set("Content-Type", "application/proto")
+				if tc.gzip {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				_, _ = w.Write(data)
+				w.(http.Flusher).Flush()
+				close(sent)
+				if tc.keepOpen {
+					<-req.Context().Done()
+				}
+			}))
+			t.Cleanup(server.Close)
+			transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(addr string) bool { return addr == server.URL }, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline, stop := context.WithTimeout(t.Context(), 2*time.Second)
+			defer stop()
+			ctx, cancel := context.WithCancel(deadline)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				_, _, err := transport.peerStatus(ctx, server.URL, nil, keyspace.Version, peerStatusScope{responderOnly: true})
+				result <- err
+			}()
+			if tc.cancel {
+				select {
+				case <-sent:
+					cancel()
+				case <-deadline.Done():
+					t.Fatal("response did not start")
+				}
+			}
+			if err := <-result; connect.CodeOf(err) != tc.want {
+				t.Fatalf("PeerStatus = %v, want %v", err, tc.want)
+			}
+			select {
+			case <-closed:
+			case <-deadline.Done():
+				t.Fatal("PeerStatus did not release response")
+			}
+		})
+	}
+}
+
 type mutationLimitPeer struct {
 	graphv1connect.UnimplementedLanternReplicationServiceHandler
 	frame *pb.SubscribeResponse
@@ -210,7 +443,7 @@ func TestPeerMutationSubscribeUsesCertifiedResponseLimit(t *testing.T) {
 							case "live tail":
 								err = pump.subscribeWithTail(ctx, server.URL, pump.beginPeerAttempt(server.URL), nil, 1, false, "reservation")
 							case "anti-entropy":
-								_, err = anti.catchUp(ctx, server.URL, server.URL, origin, 1, 1, nil)
+								_, err = anti.catchUp(ctx, server.URL, server.URL, origin, 1, 1, nativeResumeCapability{})
 							case "finite tail":
 								err = anti.catchUpSnapshotTail(ctx, server.URL, 1, "reservation")
 							case "missing finite token":

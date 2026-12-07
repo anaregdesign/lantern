@@ -152,12 +152,10 @@ func (s *Executor) installReceiptBaseline(
 		if err != nil {
 			return err
 		}
+		spool := prepared.capture.RetiredSpool
+		var cleanupErr error
 		err = func() error {
-			defer func() {
-				if err := prepared.capture.RetiredSpool.close(); err != nil {
-					slog.Default().Warn("remove retired receipt baseline spool", "error", err)
-				}
-			}()
+			defer func() { cleanupErr = spool.close() }()
 			digest, size, err := receiptRuntime.baselineCodec.DigestCombinedReceiptBaseline(ctx, prepared.capture)
 			if err != nil {
 				return fmt.Errorf("service: identify combined receipt baseline: %w", err)
@@ -168,11 +166,18 @@ func (s *Executor) installReceiptBaseline(
 			}
 			defer stage.projection.target.Abort()
 			defer stage.origins.closeRecovery()
+			// Only the retired witness is needed for the final cut.
+			if err := spool.close(); err != nil {
+				return fmt.Errorf("service: close retired Receipt spool: %w", err)
+			}
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
 			}
 			return s.commitReceiptBaselineAttempt(ctx, receiptRuntime, policyStore.PolicyFingerprint(), observed, prepared, size, digest, stage)
 		}()
+		if cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("service: close retired Receipt spool: %w", cleanupErr))
+		}
 		if err == nil {
 			return nil
 		}
@@ -290,9 +295,9 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	if err != nil {
 		return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{}, err
 	}
-	next, stop := iter.Pull2(receiptBaselineActiveRows(ctx, incomingReceipts, incoming.ActiveSource))
+	dominance, stop := newReceiptBaselineDominance(incomingReceipts.ClockHighWaterMillis,
+		receiptBaselineActiveRows(ctx, incomingReceipts, incoming.ActiveSource))
 	defer stop()
-	dominance := receiptBaselineDominance{highWater: incomingReceipts.ClockHighWaterMillis, next: next}
 	// Validate and compare against the same pin selected under the publication
 	// cut. Replaying the sealed file does not require that lock.
 	if err := table.scanCertified(ctx, func(policy tarpReceiptPolicy, row mutationreceipt.Receipt) error {
@@ -354,7 +359,7 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		Version: 1, ClockHighWaterMillis: effectiveHighWater, Epochs: []mutationreceipt.RetiredEpochSnapshot{},
 	}
 	if observed.hasRetired || incoming.RetiredSource != nil || len(incoming.Retired.Epochs) != 0 {
-		retiredSpool, err = spoolRetiredBaselineUnion(ctx, receiptRuntime.retiredSpoolPath, receiptRuntime.policy, effectiveHighWater, incoming.Retired, incoming.RetiredSource, table)
+		retiredSpool, err = spoolRetiredBaselineUnion(ctx, s.runtime.tarp.db, receiptRuntime.policy, effectiveHighWater, incoming.Retired, incoming.RetiredSource, table)
 	} else {
 		err = validateTarpRetiredReceiptState(receiptRuntime.policy, incoming.Retired)
 	}
@@ -385,36 +390,54 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 
 type receiptBaselineDominance struct {
 	highWater int64
-	next      func() (mutationreceipt.Receipt, error, bool)
+	next      func() (struct{}, error, bool)
 	row       mutationreceipt.Receipt
-	present   bool
 	missing   bool
 }
 
-// retain compares the selected and incoming rows in canonical ID order. The
-// selected row is borrowed for this comparison and released by the scanner.
+func newReceiptBaselineDominance(highWater int64, rows iter.Seq2[mutationreceipt.Receipt, error]) (*receiptBaselineDominance, func()) {
+	d := &receiptBaselineDominance{highWater: highWater}
+	// Pull only a signal: Pull2 retains its last yield while the next row decodes.
+	next, stop := iter.Pull2(func(yield func(struct{}, error) bool) {
+		for row, err := range rows {
+			d.row = row
+			if !yield(struct{}{}, err) || err != nil {
+				return
+			}
+		}
+	})
+	d.next = next
+	return d, stop
+}
+
+func (d *receiptBaselineDominance) take() (mutationreceipt.Receipt, error, bool) {
+	_, err, ok := d.next()
+	row := d.row
+	d.row = mutationreceipt.Receipt{}
+	return row, err, ok
+}
+
+// The selected scan visits strictly increasing IDs. Once a row matches, no
+// later comparison can use it; a missing or different row ends comparisons.
 func (d *receiptBaselineDominance) retain(receipt mutationreceipt.Receipt) error {
 	if d.missing || receipt.DeadlineMillis <= d.highWater {
 		return nil
 	}
-	for !d.present || bytes.Compare(d.row.ID[:], receipt.ID[:]) < 0 {
-		var err error
-		d.row, err, d.present = d.next()
+	for {
+		row, err, ok := d.take()
 		if err != nil {
 			return err
 		}
-		if !d.present {
-			d.missing = true
+		if !ok || bytes.Compare(row.ID[:], receipt.ID[:]) >= 0 {
+			d.missing = !ok || !sameReceiptWALDecision(row, receipt)
 			return nil
 		}
 	}
-	d.missing = !sameReceiptWALDecision(d.row, receipt)
-	return nil
 }
 
 func (d *receiptBaselineDominance) finish() error {
 	for {
-		if _, err, ok := d.next(); !ok || err != nil {
+		if _, err, ok := d.take(); !ok || err != nil {
 			return err
 		}
 	}

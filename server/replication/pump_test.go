@@ -28,6 +28,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 )
 
@@ -2599,6 +2600,74 @@ func TestPumpSnapshotTailMetadata(t *testing.T) {
 			resume := peer.subscribeRequests[1]
 			if resume.GetFromLocalSeq() != 21 || len(resume.GetFromSeqPerOrigin()) != 0 || installer.installCount() != 1 {
 				t.Fatalf("reserved tail resume=%v installs=%d", resume, installer.installCount())
+			}
+		})
+	}
+}
+
+func TestPumpSnapshotTailKeepsScopedLegacyStatus(t *testing.T) {
+	own, responder := hlc.NodeID{0x64}, hlc.NodeID{0x65}
+	key := hex.EncodeToString(own[:])
+	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+	token := strings.Repeat("ab", 32)
+	const remoteSeq = 7
+	for _, tc := range []struct {
+		name     string
+		localSeq uint64
+	}{
+		{"covered", remoteSeq},
+		{"still behind", remoteSeq - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := &installerTestPeer{
+				namespaceFormat:   keyspace.Version,
+				requiredFormat:    format,
+				selfOrigin:        responder,
+				gapFirstSubscribe: true,
+				extraOrigins: append(legacyPeerStatusRows(126), &pb.OriginState{
+					Origin: own[:], LastSeq: remoteSeq, LastHlc: &pb.HLCTimestamp{NodeId: own[:], WallNs: 1_800_000_000_000_000_000},
+				}),
+				header: &pb.SnapshotHeader{Format: format, NamespaceFormat: keyspace.Version,
+					CutoffSeqPerOrigin: map[string]uint64{key: tc.localSeq}, CutoffLocalSeq: 20},
+				snapshotTailValues: []string{token},
+			}
+			server, transport := startTailMetadataPeer(t, peer)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			baseURL, status, err := transport.peerStatus(ctx, server.URL, nil, keyspace.Version, peerStatusScope{origin: own})
+			if err != nil || baseURL != server.URL || !status.hasSelfOrigin || status.selfOrigin != responder ||
+				!status.scopedFound || status.scopedSeq != remoteSeq || status.scopedDuplicate || status.originsEmpty {
+				t.Fatalf("signed legacy status = %q %+v, %v", baseURL, status, err)
+			}
+			state := &cursorTestState{fixedLocalState: fixedLocalState{seq: tc.localSeq}, cursor: map[string]uint64{key: tc.localSeq + 1}}
+			installer := &scriptedSnapshotInstaller{required: format}
+			pump := NewPump(Config{NodeID: own, PeerTransport: transport, NamespaceFormat: keyspace.Version}, state, installer)
+			err = pump.session(ctx, server.URL)
+			probes := peer.statusRequests()
+			if len(probes) != 2 || !bytes.Equal(probes[1].GetOrigin(), own[:]) {
+				t.Fatalf("Pump must use one scoped probe across Snapshot and tail: %v", probes)
+			}
+			peer.mu.Lock()
+			defer peer.mu.Unlock()
+			if installer.installCount() != 1 || len(peer.snapshotTailMetadata) != 1 ||
+				!slices.Equal(peer.snapshotTailMetadata[0], []string{"reserve"}) {
+				t.Fatalf("Snapshot request metadata=%v installs=%d", peer.snapshotTailMetadata, installer.installCount())
+			}
+			if tc.localSeq < remoteSeq {
+				if connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+					!strings.Contains(err.Error(), "Snapshot did not cover peer's committed local-origin history") ||
+					len(peer.subscribeRequests) != 0 {
+					t.Fatalf("uncovered legacy status = %v; Subscribe=%d", err, len(peer.subscribeRequests))
+				}
+				return
+			}
+			if err != nil || len(peer.subscribeRequests) != 2 || len(peer.subscribeTailMetadata[0]) != 0 ||
+				!slices.Equal(peer.subscribeTailMetadata[1], []string{token}) {
+				t.Fatalf("covered legacy status = %v; Subscribe metadata=%v", err, peer.subscribeTailMetadata)
+			}
+			first, tail := peer.subscribeRequests[0], peer.subscribeRequests[1]
+			if first.GetFromSeqPerOrigin()[key] != remoteSeq+1 || tail.GetFromLocalSeq() != 21 || len(tail.GetFromSeqPerOrigin()) != 0 {
+				t.Fatalf("initial and reserved tail cursors = %v / %v", first, tail)
 			}
 		})
 	}

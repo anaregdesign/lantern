@@ -11,9 +11,11 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestOriginRecoveryScratchReservesBeforeBuildAndRefundsAfterCleanup(t *testing.T) {
@@ -153,6 +155,185 @@ func TestFreshNativeOriginRotationRefusesVolumeBeforeAcceptance(t *testing.T) {
 		requireCommittedOriginSequence(t, executor, peer) != 1 {
 		t.Fatalf("retry did not settle once and release the overlap: %+v", got)
 	}
+}
+
+func TestNativeOriginRotationKeepsUnbudgetedRetirement(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	rt, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	const key = "one-vertex"
+	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	state, db := &rt.tarp.recoveryOrigins, rt.GraphStore()
+	base := state.base
+	const slots = tarpOriginChunkRows
+	if db.VolumeBudget() != nil || base.witness.count != 1 || len(state.delta) != 0 || cap(state.delta) != slots {
+		t.Fatal("expected the default delta and a nonempty certified base without volume admission")
+	}
+	wall := rt.clock.Now().WallNs
+	mutation := func(i, tick int) *pb.Mutation {
+		origin := hlc.NodeID{2, byte(i >> 8), byte(i)}
+		return &pb.Mutation{Origin: origin[:], Seq: 1, Hlc: newHLC(wall+int64(tick), origin), NamespaceFormat: keyspace.Version,
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+				Key: keyspace.DataPrefix + key, Value: &pb.Vertex_Int64{Int64: int64(i)},
+			}}}},
+		}
+	}
+	fill := func(first int) {
+		t.Helper()
+		for i := first; i < first+slots; i++ {
+			if err := executor.ApplyMutation(ctx, mutation(i, i)); err != nil {
+				t.Fatalf("peer Origin %d: %v", i, err)
+			}
+		}
+		if len(state.delta) != slots || rt.graph.VertexCount() != 1 || rt.log.Len() != 16 {
+			t.Fatalf("expected full delta and stable Graph/Relay counts: %d/%d/%d", len(state.delta), rt.graph.VertexCount(), rt.log.Len())
+		}
+	}
+	fill(1)
+	old, err := executor.pinPublishedOrigins(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.close()
+	last := mutation(slots, slots)
+	lastID, lastStamp := hlc.NodeID(last.GetOrigin()), hlcFromProto(last.GetHlc())
+	original := mutation(slots+1, 2*slots+2)
+	id, stamp := hlc.NodeID(original.GetOrigin()), hlcFromProto(original.GetHlc())
+
+	// Simulate an unremovable name on the already certified image. Close
+	// still closes the actual image file and calls os.Remove in production.
+	blocked := t.TempDir()
+	child := filepath.Join(blocked, "child")
+	if err := os.WriteFile(child, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := base.path
+	base.path = blocked
+	defer func() {
+		base.path = path
+		if err := base.close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	prior := old.acknowledged
+	retained := base.scratchBytes + prior.count*originRecoveryRecordBytes
+	err = executor.ApplyMutation(ctx, original)
+	equivalent := state.base
+	tip, _ := rt.log.LastSeq()
+	t.Logf("rotation with blocked name: delta=%d/%d base=%d->%d rows reserved=%d retained=%t revision=%d->%d relay=%d->%d err=%v",
+		len(state.delta), cap(state.delta), base.witness.count, equivalent.witness.count, state.scratch.reserved.Load(),
+		state.rotationCleanup.image == base, old.view.Revision, db.CommittedRevision(), old.relayTip, tip, err)
+	if equivalent == base || equivalent.witness != prior.tarpOriginWitness || !base.fileClosed {
+		t.Fatal("the attempted rotation did not build an equivalent image and close its predecessor")
+	}
+	if row, err := equivalent.point(ctx, prior.tarpOriginWitness, lastID); err != nil ||
+		row != (OriginState{Origin: lastID, LastSeq: 1, LastHLC: lastStamp}) {
+		t.Fatalf("equivalent independent Origin = %+v/%v", row, err)
+	}
+	if row, err := equivalent.point(ctx, prior.tarpOriginWitness, id); err != nil || row != (OriginState{}) {
+		t.Fatalf("new Origin appeared in the equivalent image: %+v/%v", row, err)
+	}
+	checkRefusal := func(err error, witness *tarpAcknowledgedOrigins, revision uint64) {
+		t.Helper()
+		pending := executor.pendingMutations[id][1]
+		tip, _ := rt.log.LastSeq()
+		if connect.CodeOf(err) != connect.CodeUnavailable || executor.publicationFaultCount != 0 ||
+			pending == nil || pending.applied || pending.faulted || !proto.Equal(pending.mutation, original) ||
+			rt.tarp.acknowledgedOrigins.Load() != witness || db.CommittedRevision() != revision || tip != witness.tip ||
+			state.base != equivalent || state.rotationCleanup.image != base || state.rotationCleanup.lease != nil ||
+			base.path != blocked || !base.fileClosed || state.scratch.reserved.Load() != retained {
+			t.Fatalf("named retirement did not keep the exact prior cut, unapplied delivery and cleanup: %v", err)
+		}
+	}
+	checkRefusal(err, prior, old.view.Revision)
+	if len(state.delta) != 0 {
+		t.Fatal("rotation did not fold the acknowledged delta before retiring the predecessor")
+	}
+	fill(slots + 2)
+	before, revision := rt.tarp.acknowledgedOrigins.Load(), db.CommittedRevision()
+	checkRefusal(executor.ApplyMutation(ctx, original), before, revision)
+	t.Logf("second full delta: rows=%d/%d, only first overlap retained (%d bytes)", len(state.delta), cap(state.delta), retained)
+
+	if path != "" {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(child); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := executor.ApplyMutation(ctx, original); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after := rt.tarp.acknowledgedOrigins.Load()
+	if _, err := os.Stat(blocked); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovered retry did not remove the retired name: %v", err)
+	}
+	if state.rotationCleanup.image != nil || state.scratch.reserved.Load() != before.count*originRecoveryRecordBytes ||
+		state.base.witness != before.tarpOriginWitness || len(state.delta) != 1 ||
+		after.count != before.count+1 || after.tip != before.tip+1 || db.CommittedRevision() != revision+1 {
+		t.Fatal("recovered retry did not select once with a single base and delta point")
+	}
+	t.Logf("removed the retired name: revision=%d->%d relay=%d->%d base=%d rows/%d bytes delta=%d/%d",
+		revision, db.CommittedRevision(), before.tip, after.tip, state.base.witness.count, state.scratch.reserved.Load(),
+		len(state.delta), cap(state.delta))
+	want := OriginState{Origin: id, LastSeq: 1, LastHLC: stamp}
+	checked := 0
+	if err := rt.log.VisitRetained(func(entry mutationlog.Entry) error {
+		if entry.Seq == after.tip {
+			m, ok := graphMutationFromLog(entry.Op)
+			if !ok || hlc.NodeID(m.GetOrigin()) != id || m.GetSeq() != want.LastSeq || hlcFromProto(m.GetHlc()) != stamp {
+				t.Fatalf("selected Relay entry differs from the exact delivery: %v", m)
+			}
+			checked++
+		}
+		return nil
+	}); err != nil || checked != 1 {
+		t.Fatalf("selected Relay entry visits = %d/%v", checked, err)
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, found, err := rows.GetVertex(old.view.Snapshot, old.view.Generation, keyspace.DataPrefix+key)
+	if err != nil || !found || row.Value.GetInt64() != slots {
+		t.Fatalf("independent old Graph pin = %v/%t/%v", row.Value, found, err)
+	}
+	if row, err := old.origin(ctx, id); err != nil || row != (originRow{}) {
+		t.Fatalf("old pin acquired the new Origin: %+v/%v", row, err)
+	}
+	old.close()
+	if err := rt.Close(); err != nil || state.scratch.reserved.Load() != 0 {
+		t.Fatalf("close left Origin scratch: %d/%v", state.scratch.reserved.Load(), err)
+	}
+	rt, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	state = &rt.tarp.recoveryOrigins
+	if state.base.witness != after.tarpOriginWitness || len(state.delta) != 0 ||
+		state.scratch.reserved.Load() != after.count*originRecoveryRecordBytes {
+		t.Fatal("reopen did not certify the exact selected Origin base")
+	}
+	if row, err := state.base.point(ctx, after.tarpOriginWitness, id); err != nil || row != want {
+		t.Fatalf("reopened independent Origin = %+v/%v", row, err)
+	}
+	if err := executor.ApplyMutation(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	tip, _ = rt.log.LastSeq()
+	got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+	if err != nil || got.GetVertex().GetInt64() != slots+1 || tip != after.tip ||
+		rt.GraphStore().CommittedRevision() != revision+1 {
+		t.Fatalf("reopened duplicate changed Graph/Relay: %v, tip=%d, err=%v", got, tip, err)
+	}
+	t.Logf("recovered relay=%d, Full reopen base=%d rows/%d bytes, delta=%d/%d",
+		tip, state.base.witness.count, state.scratch.reserved.Load(), len(state.delta), cap(state.delta))
 }
 
 func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testing.T) {

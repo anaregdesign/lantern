@@ -1,13 +1,18 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +26,7 @@ import (
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -117,12 +123,197 @@ func TestSnapshotInstallerSelectionMatchesRuntime(t *testing.T) {
 	}
 }
 
+type snapshotSeedCheckContext struct {
+	context.Context
+	check func()
+}
+
+func (c snapshotSeedCheckContext) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
+	ctx := t.Context()
+	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
+	donorID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
+	donor := openCountedPumpTestNode(t, t.TempDir(), donorID, false, true, limits)
+	targetPath := t.TempDir()
+	target := openCountedPumpTestNode(t, targetPath, targetID, false, true, limits)
+	putEdge := func(node countedPumpTestNode, edge *pb.Edge, want pb.PutOutcome) {
+		t.Helper()
+		resp, err := node.primary.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge})
+		if err != nil || resp.GetOutcome() != want {
+			t.Fatalf("PutEdge %v = %v/%v, want %v", edge, resp, err, want)
+		}
+	}
+	putEdge(target, &pb.Edge{Tail: "keep", Head: "edge", Weight: 3.5}, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE)
+	putEdge(donor, &pb.Edge{Tail: "floor", Head: "only", Weight: 5, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
+		pb.PutOutcome_PUT_OUTCOME_EXPIRED)
+	target.close()
+	target = openCountedPumpTestNode(t, targetPath, targetID, false, false, limits)
+	if !target.data.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("receiver did not reopen with certified settled Edge headers")
+	}
+	db := target.data.GraphStore()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	pins := db.StorageObservation().GraphReadViews
+	prior, err := target.data.TarpBackupWitness(old.Snapshot, old.Generation)
+	if err != nil || prior.LocalSeq != 1 {
+		t.Fatalf("old Relay tip = %d/%v", prior.LocalSeq, err)
+	}
+
+	source := new(providerReceiptSnapshotStream)
+	if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, source); err != nil {
+		t.Fatal(err)
+	}
+	if len(source.frames) != 3 || source.frames[1].GetEdgeCausalBarrier() == nil {
+		t.Fatalf("donor did not produce a floor-only image: %v", source.frames)
+	}
+	source.frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+	floor := source.frames[1].GetEdgeCausalBarrier()
+	key := graphstore.EdgeKey[string]{Tail: floor.GetTail(), Head: floor.GetHead()}
+	stamp := hlc.Timestamp{WallNs: floor.GetHlc().GetWallNs(), Logical: floor.GetHlc().GetLogical(), NodeID: donorID}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var history bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&history, nil))
+	target.primary.WithLogger(logger)
+	selection, err := NewSnapshotInstallerSelection(target.config.Receipts,
+		GraphSnapshotSpoolConfig{Directory: dir, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}, PeerPlaneConfig{},
+		target.config.Cache, target.config.Search, target.data, target.primary, logger, target.certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkScratch := func() {
+		t.Helper()
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 || files[0].Name() != ".lantern-snapshot-owner" {
+			t.Fatalf("unexpected Snapshot scratch after return: %v/%v", files, err)
+		}
+	}
+	badFooter := proto.CloneOf(source.frames[2])
+	badFooter.GetFooter().EdgeCausalBarrierCount++
+	if _, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{
+		frames: []*pb.SnapshotResponse{source.frames[0], source.frames[1], badFooter},
+	}); err == nil || !strings.Contains(err.Error(), "footer count mismatch") || history.Len() != 0 ||
+		db.CommittedRevision() != old.Revision || target.primary.SnapshotRepairRequired() {
+		t.Fatalf("invalid sealed input reached live admission: %v; %s", err, history.String())
+	}
+	checkScratch()
+
+	var advanced uint64
+	installCtx := snapshotSeedCheckContext{Context: ctx, check: func() {
+		if advanced == 0 && db.StorageObservation().GraphReadViews > pins {
+			// Invalidate the preliminary seed with a real public publication.
+			resp, err := target.primary.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "advance"}})
+			if err != nil || resp.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("independent publication: %v/%v", resp, err)
+			}
+			advanced = db.CommittedRevision()
+		}
+	}}
+	result, err := selection.selected().Install(installCtx, source)
+	if err != nil || result.Graph.EdgeCausalBarriers != 1 || advanced != old.Revision+1 ||
+		db.CommittedRevision() != advanced+1 || target.primary.SnapshotRepairRequired() ||
+		strings.Count(history.String(), "result=verified_clear") != 1 || strings.Contains(history.String(), "graph_descriptors_reused=") {
+		t.Fatalf("live floor replay did not select once: result=%+v/%v, old=%d drift=%d current=%d; %s",
+			result, err, old.Revision, advanced, db.CommittedRevision(), history.String())
+	}
+	checkScratch()
+	if got, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), key); err != nil || got != (graphstore.EdgeCausalFloors{}) {
+		t.Fatalf("prior pin observed the new floor: %+v/%v", got, err)
+	}
+	if got, err := target.data.TarpBackupWitness(old.Snapshot, old.Generation); err != nil || got != prior ||
+		db.StorageObservation().GraphReadViews != pins {
+		t.Fatalf("old Relay or pin ownership changed: %+v/%v", got, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(node countedPumpTestNode) dataruntime.TarpBackupWitness {
+		t.Helper()
+		for origin, want := range map[hlc.NodeID]uint64{donorID: 1, targetID: 2} {
+			if seq, err := node.primary.CommittedOriginSequence(ctx, origin); err != nil || seq != want {
+				t.Fatalf("selected Origin %x = %d/%v, want %d", origin, seq, err, want)
+			}
+		}
+		if got, err := node.primary.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "keep", Head: "edge"}); err != nil || got.GetEdge().GetWeight() != 3.5 {
+			t.Fatalf("retained Edge: %v/%v", got, err)
+		}
+		if _, err := node.primary.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "advance"}); err != nil {
+			t.Fatalf("independent publication lost: %v", err)
+		}
+		var witness dataruntime.TarpBackupWitness
+		if err := node.data.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			got, err := rows.ReadEdgeCausalFloors(ctx, view.Rows(), key)
+			if err != nil || got != (graphstore.EdgeCausalFloors{Barrier: stamp}) || view.Generation == old.Generation {
+				return fmt.Errorf("wrong generation or selected floor: %d %+v/%v", view.Generation, got, err)
+			}
+			witness, err = node.data.TarpBackupWitness(view.Snapshot, view.Generation)
+			return err
+		}); err != nil || witness.LocalSeq != 3 {
+			t.Fatalf("selected Relay tip = %d/%v, want 3", witness.LocalSeq, err)
+		}
+		return witness
+	}
+	selected := check(target)
+	target.close()
+	if got := check(openCountedPumpTestNode(t, targetPath, targetID, false, false, limits)); got != selected {
+		t.Fatal("Full reopen changed the selected Relay witness")
+	}
+	t.Logf("preflight rejected before custody; live floor selected at %d after seed drift %d -> %d; donor/local Origin=1/2, Relay tip=%d, old pin and Full reopen exact",
+		advanced+1, old.Revision, advanced, selected.LocalSeq)
+}
+
+func openReceiptSnapshotInstallerTestNode(t *testing.T, config *Config, storage CacheConfig, id hlc.NodeID, mode ReceiptMode) countedPumpTestNode {
+	t.Helper()
+	receipts, replication := config.Receipts, config.Replication
+	receipts.Mode, replication.NodeID = mode, id
+	runtime, cleanup, err := NewServingRuntime(
+		receipts, storage, config.Search, config.MutationLog, replication, config.Backup, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeRuntime := sync.OnceFunc(cleanup)
+	t.Cleanup(closeRuntime)
+	primary, replica := runtime.Executor().WithTombstoneTTL(time.Hour), runtime.Replication()
+	certified, err := NewRuntimeCertified(runtime, primary, replica, NetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.CertifyReceiptBackup(primary, replica); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.ActivatePublicReceipts(primary, replica); err != nil {
+		t.Fatal(err)
+	}
+	return countedPumpTestNode{data: runtime, primary: primary, certified: certified, close: closeRuntime}
+}
+
 func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T) {
 	ctx := t.Context()
 	const capacity = receiptSnapshotInstallerMaxCanonicalSpoolBytes + 32<<20
+	directory := t.TempDir()
 	config, err := NewConfig([]string{
 		"LANTERN_STRICT_CONFIG=true",
-		"LANTERN_DATA_DIR=" + t.TempDir(),
+		"LANTERN_DATA_DIR=" + directory,
 		"LANTERN_NODE_ID=61000000000000000000000000000000",
 		"LANTERN_RECEIPT_MODE=fresh",
 		"LANTERN_RECEIPT_EPOCH=42000000000000000000000000000000",
@@ -139,28 +330,24 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	if cache.StorageVolumeBudgetBytes != capacity {
 		t.Fatalf("loaded cap = %d, want %d", cache.StorageVolumeBudgetBytes, capacity)
 	}
-	runtime, closeRuntime, err := NewServingRuntime(
-		config.Receipts, cache, config.Search, config.MutationLog, config.Replication, config.Backup, nil,
-	)
-	if err != nil {
-		t.Fatal(err)
+	open := func(dir string, id hlc.NodeID, mode ReceiptMode) countedPumpTestNode {
+		t.Helper()
+		storage := cache
+		storage.DataDir = dir
+		return openReceiptSnapshotInstallerTestNode(t, config, storage, id, mode)
 	}
-	t.Cleanup(closeRuntime)
-	owner := runtime.GraphStore().VolumeBudget()
-	if owner == nil {
+	target := open(directory, config.Replication.NodeID, ReceiptModeFresh)
+	db := target.data.GraphStore()
+	owner := db.VolumeBudget()
+	if owner == nil || owner.Observe().AccountedBytes != 0 {
 		t.Fatal("runtime did not bind a storage volume owner")
 	}
-	primary := runtime.Executor().WithTombstoneTTL(time.Hour)
-	certified, err := NewRuntimeCertified(runtime, primary, runtime.Replication(), NetConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
 	selection, err := NewSnapshotInstallerSelection(config.Receipts, config.GraphSnapshotSpool, config.PeerPlane,
-		cache, config.Search, runtime, primary, nil, certified)
+		cache, config.Search, target.data, target.primary, nil, target.certified)
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := os.Open(t.TempDir())
+	other, err := os.Open(directory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +365,652 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	if _, err := selection.selected().Install(ctx, stream); err == nil || errors.Is(err, scratch.ErrVolumeBudget) {
 		t.Fatalf("selected Snapshot could not acquire the released reservation: %v", err)
 	}
+
+	charge := func(files uint64) uint64 {
+		t.Helper()
+		probe := scratch.NewVolumeBudget(capacity)
+		lease, err := probe.Reserve(ctx, other, receiptSnapshotInstallerMaxCanonicalSpoolBytes, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		return probe.Observe().AccountedBytes
+	}
+	one, two := charge(1), charge(2)
+	block := func() *scratch.VolumeLease {
+		t.Helper()
+		lease, err := owner.Reserve(ctx, other, capacity-two, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(lease.Release)
+		if left := capacity - owner.Observe().AccountedBytes; left < one || left >= two {
+			t.Fatalf("invalid headroom %d: one file costs %d, two cost %d", left, one, two)
+		}
+		return lease
+	}
+	names := func() []string {
+		t.Helper()
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, entry := range entries {
+			if name := entry.Name(); strings.HasPrefix(name, ".lantern-receipt-snapshot-") ||
+				strings.HasPrefix(name, "lantern-snapshot-origins-") {
+				got = append(got, name)
+			}
+		}
+		return got
+	}
+	assertReleased := func() {
+		t.Helper()
+		if sample, remaining := owner.Observe(), names(); sample.AccountedBytes != 0 || len(remaining) != 0 {
+			t.Fatalf("receiver retained scratch after return: %+v, names=%v", sample, remaining)
+		}
+	}
+
+	donorID := hlc.NodeID{0x62}
+	donor := open(t.TempDir(), donorID, ReceiptModeFresh)
+	put := func(value string, receipt *pb.MutationReceiptContext) {
+		t.Helper()
+		resp, err := donor.primary.Public().PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "vertex", Value: &pb.Vertex_String_{String_: value}}, ReceiptContext: receipt,
+		})
+		if err != nil || resp.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("donor Put: %v/%v", resp, err)
+		}
+	}
+	snapshot := func(counted bool) *providerReceiptSnapshotStream {
+		t.Helper()
+		s := new(providerReceiptSnapshotStream)
+		if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+			ReceiptOriginSection: counted,
+		}, s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	put("prior", nil)
+	inline := snapshot(false)
+	inlineBlocker := block()
+	held := owner.Observe().AccountedBytes
+	inline.beforeReceive = func(received int) {
+		if received == len(inline.frames) {
+			if live, visible := owner.Observe().AccountedBytes-held, names(); live != one || len(visible) != 0 {
+				t.Fatalf("inline credit=%d, want %d; names=%v", live, one, visible)
+			}
+			inlineBlocker.Release()
+		}
+	}
+	result, err := selection.selected().Install(ctx, inline)
+	if err != nil || result.Graph.Vertices != 1 || result.Header.GetCutoffLocalSeq() != 1 {
+		t.Fatalf("inline selection = %+v/%v", result, err)
+	}
+	assertReleased()
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	capability, err := donor.primary.Public().GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !capability.GetEnabled() {
+		t.Fatalf("donor Receipt capability = %v/%v", capability, err)
+	}
+	id, err := mutationreceipt.NewID(config.Receipts.Epoch, time.UnixMilli(int64(capability.GetServerNowUnixMs())), [24]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := [16]byte{1}
+	put("selected", &pb.MutationReceiptContext{
+		Endpoint: capability.GetEndpoint(), OperationIds: [][]byte{id.Bytes()}, LogicalCallId: group[:],
+	})
+	counted := snapshot(true).frames
+	if len(counted) < 3 || counted[0].GetHeader().GetReceiptMetadata().GetOriginSection().GetCount() != 1 ||
+		counted[1].GetOriginChunk() == nil {
+		t.Fatal("donor did not produce a counted native Origin section")
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	canceled := &providerReceiptSnapshotStream{frames: counted, beforeReceive: func(received int) {
+		if received == 2 {
+			live, visible := owner.Observe().AccountedBytes, names()
+			t.Logf("after Origin DATA: accounted=%d (one=%d, two=%d), names=%v", live, one, two, visible)
+			if live != two || len(visible) != 0 {
+				t.Errorf("counted Origin DATA had credit=%d, want %d; names=%v", live, two, visible)
+			}
+			cancel()
+		}
+	}}
+	if _, err := selection.selected().Install(cancelCtx, canceled); !errors.Is(err, context.Canceled) || db.CommittedRevision() != old.Revision {
+		t.Fatalf("canceled install changed the selected cut: revision %d → %d, %v", old.Revision, db.CommittedRevision(), err)
+	}
+	assertReleased()
+
+	countedBlocker := block()
+	before := owner.Observe()
+	t.Logf("cap=%d, competing charge=%d, headroom=%d, one=%d, two=%d", capacity, before.AccountedBytes, capacity-before.AccountedBytes, one, two)
+	tight := &providerReceiptSnapshotStream{frames: counted, beforeReceive: func(received int) {
+		if received == 1 {
+			// A missed header refusal should reach actual selection, not a
+			// subsequent volume refusal from the independent Origin image.
+			t.Logf("unexpected advance to Origin DATA: credit=%d, names=%v", owner.Observe().AccountedBytes-before.AccountedBytes, names())
+			countedBlocker.Release()
+		}
+	}}
+	result, err = selection.selected().Install(ctx, tight)
+	after := owner.Observe()
+	if !errors.Is(err, scratch.ErrVolumeBudget) || tight.index != 1 || db.CommittedRevision() != old.Revision ||
+		after.AccountedBytes != before.AccountedBytes || after.Refusals != before.Refusals+1 {
+		t.Fatalf("counted refusal = %+v/%v after %d receives; revision %d → %d, volume %+v → %+v",
+			result, err, tight.index, old.Revision, db.CommittedRevision(), before, after)
+	}
+	t.Logf("refused after header at revision %d; only competing charge remains: %+v", old.Revision, after)
+	countedBlocker.Release()
+	assertReleased()
+	result, err = selection.selected().Install(ctx, &providerReceiptSnapshotStream{frames: counted})
+	if err != nil || result.Graph.Vertices != 1 || !proto.Equal(result.Header, counted[0].GetHeader()) ||
+		db.CommittedRevision() <= old.Revision {
+		t.Fatalf("exact counted retry = %+v/%v, revision %d → %d", result, err, old.Revision, db.CommittedRevision())
+	}
+	assertReleased()
+	revision := db.CommittedRevision()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+"vertex"); err != nil || !found || v.Value.GetString_() != "prior" {
+		t.Fatalf("prior pin changed: %+v/%t/%v", v, found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	statusReq := &pb.GetReceiptStatusRequest{OperationId: id.Bytes()}
+	wantReceipt, err := donor.primary.Public().GetReceiptStatus(ctx, statusReq)
+	if err != nil || wantReceipt.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+		t.Fatalf("source Receipt = %v/%v", wantReceipt, err)
+	}
+	peerStatusReq := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
+	donorStatus, err := donor.data.Replication().PeerStatus(ctx, peerStatusReq)
+	if err != nil || len(donorStatus.GetOrigins()) != 1 {
+		t.Fatalf("source Origin frontier = %v/%v", donorStatus, err)
+	}
+	vertexReq := &pb.GetVertexRequest{Key: "vertex"}
+	wantVertex, err := donor.primary.Public().GetVertex(ctx, vertexReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(node countedPumpTestNode) {
+		t.Helper()
+		v, err := node.primary.Public().GetVertex(ctx, vertexReq)
+		if err != nil || !proto.Equal(v.GetVertex(), wantVertex.GetVertex()) {
+			t.Fatalf("selected Vertex = %v/%v, want %v", v, err, wantVertex)
+		}
+		receipt, err := node.primary.Public().GetReceiptStatus(ctx, statusReq)
+		if err != nil || !proto.Equal(receipt.GetStatus(), wantReceipt.GetStatus()) {
+			t.Fatalf("selected Receipt = %v/%v, want %v", receipt, err, wantReceipt)
+		}
+		peerStatus, err := node.data.Replication().PeerStatus(ctx, peerStatusReq)
+		if err != nil || len(peerStatus.GetOrigins()) != 1 || !proto.Equal(peerStatus.GetOrigins()[0], donorStatus.GetOrigins()[0]) {
+			t.Fatalf("selected Origin = %v/%v, want %v", peerStatus, err, donorStatus.GetOrigins())
+		}
+	}
+	check(target)
+	target.close()
+	check(open(directory, config.Replication.NodeID, ReceiptModeRestart))
+	t.Logf("same counted cut selected at revision %d; old pin, reopened Vertex/Receipt/Origin and released scratch verified", revision)
+}
+
+func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {
+	ctx := t.Context()
+	const canonical = receiptSnapshotInstallerMaxCanonicalSpoolBytes
+	const margin = 16 << 20
+	const capacity = canonical + margin
+	dir := t.TempDir()
+	config, err := NewConfig([]string{
+		"LANTERN_DATA_DIR=" + dir,
+		"LANTERN_NODE_ID=61000000000000000000000000000000",
+		"LANTERN_RECEIPT_MODE=fresh",
+		"LANTERN_RECEIPT_EPOCH=42000000000000000000000000000000",
+		"LANTERN_RECEIPT_RETENTION=1h",
+		"LANTERN_RECEIPT_MAX_ENTRIES=16",
+		"LANTERN_RECEIPT_MAX_BYTES=8388608",
+		fmt.Sprintf("LANTERN_STORAGE_VOLUME_BUDGET_BYTES=%d", capacity),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Search.Enabled = false
+	cache := NewCacheConfig(config)
+	target := openReceiptSnapshotInstallerTestNode(t, config, cache, config.Replication.NodeID, ReceiptModeFresh)
+	donorCache := cache
+	donorCache.DataDir = t.TempDir()
+	donor := openReceiptSnapshotInstallerTestNode(t, config, donorCache, hlc.NodeID{0x62}, ReceiptModeFresh)
+	retiredConfig := *config
+	retiredConfig.Receipts.Epoch = mutationreceipt.Epoch{0x11}
+	donorCache.DataDir = t.TempDir()
+	original := openReceiptSnapshotInstallerTestNode(t, &retiredConfig, donorCache, hlc.NodeID{0x63}, ReceiptModeFresh)
+	policy := config.Receipts.receiptConfig(time.Time{})
+	retiredPolicy := retiredConfig.Receipts.receiptConfig(time.Time{})
+
+	receiptContext := func(node countedPumpTestNode, epoch mutationreceipt.Epoch, group byte, count int) *pb.MutationReceiptContext {
+		t.Helper()
+		capability, err := node.primary.Public().GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+		if err != nil || !capability.GetEnabled() {
+			t.Fatalf("Receipt capability = %v/%v", capability, err)
+		}
+		groupID := mutationreceipt.GroupID{group}
+		request := &pb.MutationReceiptContext{Endpoint: capability.GetEndpoint(), LogicalCallId: groupID[:]}
+		for i := range count {
+			id, err := mutationreceipt.NewID(epoch, time.UnixMilli(int64(capability.GetServerNowUnixMs())), [24]byte{group, byte(i + 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.OperationIds = append(request.OperationIds, id.Bytes())
+		}
+		return request
+	}
+	capture := func(node countedPumpTestNode, p mutationreceipt.Config) dataruntime.ReceiptWholeStateCapture {
+		t.Helper()
+		stream := new(providerReceiptSnapshotStream)
+		if err := node.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+		}, stream); err != nil {
+			t.Fatal(err)
+		}
+		cut, err := dataruntime.DecodeReceiptSnapshotFrames(stream.frames, p, mutationreceipt.RetiredCatalogConfig{
+			ActiveEpoch: p.Epoch, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cut
+	}
+	keys := []string{"shared", strings.Repeat("w", 4<<20), "target-only"}
+	deleted, err := original.primary.Public().DeleteVertices(ctx, &pb.DeleteVerticesRequest{
+		Keys: keys, ReceiptContext: receiptContext(original, retiredPolicy.Epoch, 0x22, len(keys)),
+	})
+	if err != nil || !reflect.DeepEqual(deleted.GetExisted(), []bool{false, false, false}) {
+		t.Fatalf("original plural Delete = %v/%v", deleted, err)
+	}
+	retired := capture(original, retiredPolicy).Receipts
+	if len(retired.Receipts) != 3 || retired.Receipts[1].Resource.Key != keys[1] {
+		t.Fatal("wide retired Original missing from the donor cut")
+	}
+	withRetired := func(cut dataruntime.ReceiptWholeStateCapture, rows []mutationreceipt.Receipt) dataruntime.ReceiptWholeStateCapture {
+		member := mutationreceipt.RetiredEpochSnapshot{
+			Policy: mutationreceipt.RetiredEpochPolicy{
+				Epoch: retiredPolicy.Epoch, Retention: retiredPolicy.Retention,
+				MaxEntries: retiredPolicy.MaxEntries, MaxBytes: retiredPolicy.MaxBytes,
+			},
+			State: retired,
+		}
+		member.State.ClockHighWaterMillis = cut.Receipts.ClockHighWaterMillis
+		member.State.Receipts = rows
+		cut.Retired = mutationreceipt.RetiredCatalogSnapshot{
+			Version: 1, ClockHighWaterMillis: cut.Receipts.ClockHighWaterMillis, Epochs: []mutationreceipt.RetiredEpochSnapshot{member},
+		}
+		return cut
+	}
+	snapshot := func(cut dataruntime.ReceiptWholeStateCapture) []*pb.SnapshotResponse {
+		t.Helper()
+		frames, err := dataruntime.PrepareReceiptSnapshotFrames(cut, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frames
+	}
+	put := func(value string, group byte) dataruntime.ReceiptWholeStateCapture {
+		t.Helper()
+		response, err := donor.primary.Public().PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex:         &pb.Vertex{Key: "visible", Value: &pb.Vertex_String_{String_: value}},
+			ReceiptContext: receiptContext(donor, policy.Epoch, group, 1),
+		})
+		if err != nil || response.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("donor Put = %v/%v", response, err)
+		}
+		return capture(donor, policy)
+	}
+	seed := snapshot(withRetired(put("prior", 1), []mutationreceipt.Receipt{retired.Receipts[0], retired.Receipts[2]}))
+	donorCut := put("selected", 2)
+	incoming := snapshot(withRetired(donorCut, retired.Receipts[:2]))
+	want := withRetired(donorCut, retired.Receipts)
+	wantDigest, _, err := (backup.ReceiptBaselineCodec{}).DigestCombinedReceiptBaseline(ctx, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection, err := NewSnapshotInstallerSelection(config.Receipts, config.GraphSnapshotSpool, config.PeerPlane,
+		cache, config.Search, target.data, target.primary, nil, target.certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{frames: seed}); err != nil {
+		t.Fatalf("select prior cut: %v", err)
+	}
+	db := target.data.GraphStore()
+	budget := db.VolumeBudget()
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pin.Close() }()
+	readWitness := func(node countedPumpTestNode, view *graphstore.ReadView) dataruntime.TarpBackupWitness {
+		t.Helper()
+		w, err := node.data.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	current := func(node countedPumpTestNode) dataruntime.TarpBackupWitness {
+		t.Helper()
+		view, err := node.data.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = view.Close() }()
+		return readWitness(node, view)
+	}
+	old := readWitness(target, pin)
+	anchor, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = anchor.Close() }()
+	lease, err := budget.Reserve(ctx, anchor, canonical, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receive := budget.Observe().AccountedBytes
+	lease.Release()
+	blocker, err := budget.Reserve(ctx, anchor, margin-(1<<20), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Release()
+	before := budget.Observe()
+	if available := capacity - before.AccountedBytes; available < receive || available-receive >= 4<<20 {
+		t.Fatalf("budget fixture does not fit receive alone: receive=%d available=%d", receive, available)
+	}
+	tight := &providerReceiptSnapshotStream{frames: incoming, beforeReceive: func(n int) {
+		if n == len(incoming) && budget.Observe().AccountedBytes != before.AccountedBytes+receive {
+			t.Fatalf("canonical receive lease not held at EOF: %+v", budget.Observe())
+		}
+	}}
+	result, err := selection.selected().Install(ctx, tight)
+	after := budget.Observe()
+	if !errors.Is(err, scratch.ErrVolumeBudget) || result.Header != nil || tight.index != len(incoming)+1 ||
+		current(target) != old || after.AccountedBytes != before.AccountedBytes || after.Refusals != before.Refusals+1 {
+		t.Fatalf("retired union refusal after %d receives: %+v/%v, volume %+v -> %+v", tight.index, result, err, before, after)
+	}
+	blocker.Release()
+	if result, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{frames: incoming}); err != nil ||
+		result.Graph.Vertices != 1 || budget.Observe().AccountedBytes != 0 {
+		t.Fatalf("retired union retry = %+v/%v; volume %+v", result, err, budget.Observe())
+	}
+	next := current(target)
+	if next.Generation != old.Generation+1 || next.LocalSeq != old.LocalSeq+1 ||
+		next.ReceiptBaselineDigest != wantDigest || readWitness(target, pin) != old {
+		t.Fatalf("retry selected a different combined cut: prior=%+v next=%+v want digest=%x", old, next, wantDigest)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := rows.GetVertex(pin.Snapshot, pin.Generation, keyspace.DataPrefix+"visible"); err != nil ||
+		!ok || row.Value.GetString_() != "prior" {
+		t.Fatalf("independent old Graph pin = %v/%t/%v", row, ok, err)
+	}
+	if err := pin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target.close()
+	reopened := openReceiptSnapshotInstallerTestNode(t, config, cache, config.Replication.NodeID, ReceiptModeRestart)
+	recovered := current(reopened)
+	if recovered.ReceiptHighWaterMillis < next.ReceiptHighWaterMillis {
+		t.Fatalf("startup clock regressed: %d -> %d", next.ReceiptHighWaterMillis, recovered.ReceiptHighWaterMillis)
+	}
+	// Startup persists its new clock sample; the selected witness is otherwise exact.
+	next.ReceiptHighWaterMillis = recovered.ReceiptHighWaterMillis
+	if recovered != next {
+		t.Fatalf("Full reopen changed the committed witness: selected=%+v reopened=%+v", next, recovered)
+	}
+	got := capture(reopened, policy)
+	v, err := reopened.primary.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "visible"})
+	// Export can advance the live clock without changing any Original.
+	want.Retired.Epochs[0].State.ClockHighWaterMillis = got.Receipts.ClockHighWaterMillis
+	if err != nil || v.GetVertex().GetString_() != "selected" ||
+		!reflect.DeepEqual(got.Receipts.Receipts, want.Receipts.Receipts) ||
+		!reflect.DeepEqual(got.Retired.Epochs, want.Retired.Epochs) || !reflect.DeepEqual(got.Origins, want.Origins) {
+		t.Fatalf("Full reopen differs from the selected Graph/Receipt/Origin: Vertex=%v/%v", v, err)
+	}
+}
+
+func TestSnapshotInstallerSelectionChargesSpilledReceiptRelationships(t *testing.T) {
+	ctx := t.Context()
+	const bulk = 4096 // Alongside the first Receipt this requires more than one relationship run.
+	const margin = 16 << 20
+	const proofHeadroom = 128 << 10
+	const capacity = receiptSnapshotInstallerMaxCanonicalSpoolBytes + margin
+	dir := t.TempDir()
+	config, err := NewConfig([]string{
+		"LANTERN_DATA_DIR=" + dir,
+		"LANTERN_NODE_ID=61000000000000000000000000000000",
+		"LANTERN_RECEIPT_MODE=fresh",
+		"LANTERN_RECEIPT_EPOCH=42000000000000000000000000000000",
+		"LANTERN_RECEIPT_RETENTION=1h",
+		fmt.Sprintf("LANTERN_RECEIPT_MAX_ENTRIES=%d", bulk+1),
+		"LANTERN_RECEIPT_MAX_BYTES=8388608",
+		fmt.Sprintf("LANTERN_STORAGE_VOLUME_BUDGET_BYTES=%d", capacity),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewCacheConfig(config)
+	target := openReceiptSnapshotInstallerTestNode(t, config, cache, config.Replication.NodeID, ReceiptModeFresh)
+	donorCache := cache
+	donorCache.DataDir = t.TempDir()
+	donor := openReceiptSnapshotInstallerTestNode(t, config, donorCache, hlc.NodeID{0x62}, ReceiptModeFresh)
+	db := target.data.GraphStore()
+	owner := db.VolumeBudget()
+	if owner == nil {
+		t.Fatal("runtime did not bind the shared volume budget")
+	}
+	selection, err := NewSnapshotInstallerSelection(config.Receipts, config.GraphSnapshotSpool, config.PeerPlane,
+		cache, config.Search, target.data, target.primary, nil, target.certified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := donor.primary.Public()
+	capability, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !capability.GetEnabled() {
+		t.Fatalf("donor Receipt capability = %v/%v", capability, err)
+	}
+	receiptContext := func(start, count int) *pb.MutationReceiptContext {
+		t.Helper()
+		group := [16]byte{byte(start)}
+		req := &pb.MutationReceiptContext{
+			Endpoint: capability.GetEndpoint(), LogicalCallId: group[:], OperationIds: make([][]byte, count),
+		}
+		for i := range count {
+			var nonce [24]byte
+			binary.BigEndian.PutUint64(nonce[:], uint64(start+i))
+			id, err := mutationreceipt.NewID(config.Receipts.Epoch, time.UnixMilli(int64(capability.GetServerNowUnixMs())), nonce)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.OperationIds[i] = id.Bytes()
+		}
+		return req
+	}
+	snapshot := func(count int) []*pb.SnapshotResponse {
+		t.Helper()
+		stream := new(providerReceiptSnapshotStream)
+		if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+		}, stream); err != nil {
+			t.Fatal(err)
+		}
+		if got := stream.frames[len(stream.frames)-1].GetFooter().GetActiveReceiptCount(); got != uint64(count) ||
+			stream.frames[0].GetHeader().GetNamespaceFormat() != keyspace.Version {
+			t.Fatalf("donor Snapshot has %d Receipts, want %d on a namespaced cut", got, count)
+		}
+		return stream.frames
+	}
+	prior := &pb.Vertex{Key: "prior", Value: &pb.Vertex_String_{String_: "resident"}}
+	if got, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: prior, ReceiptContext: receiptContext(1, 1)}); err != nil ||
+		got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("resident donor Put = %v/%v", got, err)
+	}
+	resident := snapshot(1)
+	selected := &pb.Vertex{Key: "selected", Value: &pb.Vertex_String_{String_: "spilled"}}
+	request := &pb.PutVerticesRequest{IfAbsent: true, ReceiptContext: receiptContext(2, bulk), Vertices: make([]*pb.Vertex, bulk)}
+	for i := range request.Vertices {
+		request.Vertices[i] = selected
+	}
+	got, err := public.PutVertices(ctx, request)
+	if err != nil || len(got.GetOutcomes()) != bulk ||
+		got.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE ||
+		got.GetOutcomes()[bulk-1] != pb.PutOutcome_PUT_OUTCOME_CONDITION_NOT_MET {
+		t.Fatalf("donor bulk Put produced %d outcomes, want %d with an applied first and refused condition last: %v", len(got.GetOutcomes()), bulk, err)
+	}
+	spilled := snapshot(bulk + 1)
+
+	volume, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = volume.Close() }()
+	spool, err := owner.Reserve(ctx, volume, receiptSnapshotInstallerMaxCanonicalSpoolBytes, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoolCharge := owner.Observe().AccountedBytes
+	spool.Release()
+	blocker, err := owner.Reserve(ctx, volume, margin-proofHeadroom, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Release()
+	held := owner.Observe()
+	if available := capacity - held.AccountedBytes; available < spoolCharge || available-spoolCharge >= proofHeadroom {
+		t.Fatalf("invalid quota fixture: available=%d spool=%d", available, spoolCharge)
+	}
+	assertSpoolAtEOF := func(frames []*pb.SnapshotResponse) *providerReceiptSnapshotStream {
+		t.Helper()
+		return &providerReceiptSnapshotStream{frames: frames, beforeReceive: func(n int) {
+			if n == len(frames) && owner.Observe().AccountedBytes != held.AccountedBytes+spoolCharge {
+				t.Fatalf("received %d frames without the accounted spool: %+v", n, owner.Observe())
+			}
+		}}
+	}
+	if result, err := selection.selected().Install(ctx, assertSpoolAtEOF(resident)); err != nil || result.Graph.Vertices != 1 ||
+		owner.Observe() != held {
+		t.Fatalf("resident proof at the same quota = %+v/%v, volume %+v → %+v", result, err, held, owner.Observe())
+	}
+	old, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	witness := func(node countedPumpTestNode, view *graphstore.ReadView) dataruntime.TarpBackupWitness {
+		t.Helper()
+		w, err := node.data.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	currentWitness := func(node countedPumpTestNode) dataruntime.TarpBackupWitness {
+		t.Helper()
+		view, err := node.data.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = view.Close() }()
+		return witness(node, view)
+	}
+	before := witness(target, old)
+	stream := assertSpoolAtEOF(spilled)
+	result, err := selection.selected().Install(ctx, stream)
+	after := owner.Observe()
+	if !errors.Is(err, scratch.ErrVolumeBudget) || stream.index != len(spilled)+1 || currentWitness(target) != before ||
+		after.AccountedBytes != held.AccountedBytes || after.Refusals != held.Refusals+1 {
+		t.Fatalf("spill refusal after %d/%d receives = %+v/%v; revision %d → %d, volume %+v → %+v",
+			stream.index, len(spilled)+1, result, err, old.Revision, db.CommittedRevision(), held, after)
+	}
+	t.Logf("quota %d: competing charge %d + receive %d, leaving %d for the proof; refused on generation %d: %+v",
+		capacity, held.AccountedBytes, spoolCharge, capacity-held.AccountedBytes-spoolCharge, before.Generation, after)
+	blocker.Release()
+	if result, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{frames: spilled}); err != nil ||
+		result.Graph.Vertices != 2 || !proto.Equal(result.Header, spilled[0].GetHeader()) ||
+		db.CommittedRevision() <= old.Revision || owner.Observe().AccountedBytes != 0 {
+		t.Fatalf("same Snapshot retry = %+v/%v, revision %d → %d, volume %+v",
+			result, err, old.Revision, db.CommittedRevision(), owner.Observe())
+	}
+	selectedRevision := db.CommittedRevision()
+	if w := witness(target, old); w != before {
+		t.Fatalf("old pinned witness changed: %+v → %+v", before, w)
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+prior.GetKey()); err != nil ||
+		!found || row.Value.GetString_() != prior.GetString_() {
+		t.Fatalf("old pin lost the prior Vertex: %+v/%t/%v", row, found, err)
+	}
+	if _, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+selected.GetKey()); err != nil || found {
+		t.Fatalf("old pin observed the new Vertex: found=%t, err=%v", found, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	status := &pb.GetReceiptStatusRequest{OperationId: request.ReceiptContext.OperationIds[bulk-1]}
+	wantReceipt, err := public.GetReceiptStatus(ctx, status)
+	if err != nil || wantReceipt.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+		t.Fatalf("donor original Receipt = %v/%v", wantReceipt, err)
+	}
+	peer := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
+	wantPeer, err := donor.data.Replication().PeerStatus(ctx, peer)
+	if err != nil || len(wantPeer.GetOrigins()) != 1 {
+		t.Fatalf("donor Origin = %v/%v", wantPeer, err)
+	}
+	check := func(node countedPumpTestNode) dataruntime.TarpBackupWitness {
+		t.Helper()
+		for _, want := range []*pb.Vertex{prior, selected} {
+			got, err := node.primary.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: want.GetKey()})
+			if err != nil || !proto.Equal(got.GetVertex(), want) {
+				t.Fatalf("selected Vertex = %v/%v, want %v", got, err, want)
+			}
+		}
+		receipt, err := node.primary.Public().GetReceiptStatus(ctx, status)
+		if err != nil || !proto.Equal(receipt.GetStatus(), wantReceipt.GetStatus()) {
+			t.Fatalf("selected Receipt = %v/%v, want %v", receipt, err, wantReceipt)
+		}
+		gotPeer, err := node.data.Replication().PeerStatus(ctx, peer)
+		if err != nil || len(gotPeer.GetOrigins()) != 1 || !proto.Equal(gotPeer.GetOrigins()[0], wantPeer.GetOrigins()[0]) {
+			t.Fatalf("selected Origin = %v/%v, want %v", gotPeer, err, wantPeer.GetOrigins())
+		}
+		return currentWitness(node)
+	}
+	chosen := check(target)
+	source := currentWitness(donor)
+	if chosen.Generation != before.Generation+1 || chosen.LocalSeq != before.LocalSeq+1 ||
+		chosen.ReceiptCount != bulk+1 || chosen.ReceiptDigest != source.ReceiptDigest {
+		t.Fatalf("selected cut = %+v, prior cut %+v, donor active Receipt digest %x", chosen, before, source.ReceiptDigest)
+	}
+	target.close()
+	reopen := check(openReceiptSnapshotInstallerTestNode(t, config, cache, config.Replication.NodeID, ReceiptModeRestart))
+	if reopen.LocalSeq != chosen.LocalSeq || reopen.Digest != chosen.Digest ||
+		reopen.ReceiptCount != chosen.ReceiptCount || reopen.ReceiptDigest != chosen.ReceiptDigest {
+		t.Fatalf("Full reopen changed Relay/Receipt witness: %+v → %+v", chosen, reopen)
+	}
+	t.Logf("selected once at %d, Relay %d → %d; %d Receipts and old pin/Full reopen exact",
+		selectedRevision, before.LocalSeq, chosen.LocalSeq, chosen.ReceiptCount)
 }
 
 func TestSnapshotInstallerSelectionRejectsRuntimeModeMismatch(t *testing.T) {
@@ -279,8 +1112,9 @@ func TestSnapshotInstallerSelectionRequiresConfiguredGraphHASpool(t *testing.T) 
 }
 
 type providerReceiptSnapshotStream struct {
-	frames []*pb.SnapshotResponse
-	index  int
+	frames        []*pb.SnapshotResponse
+	index         int
+	beforeReceive func(int)
 }
 
 func (s *providerReceiptSnapshotStream) Send(frame *pb.SnapshotResponse) error {
@@ -289,6 +1123,9 @@ func (s *providerReceiptSnapshotStream) Send(frame *pb.SnapshotResponse) error {
 }
 
 func (s *providerReceiptSnapshotStream) Receive() bool {
+	if s.beforeReceive != nil {
+		s.beforeReceive(s.index)
+	}
 	s.index++
 	return s.index <= len(s.frames)
 }

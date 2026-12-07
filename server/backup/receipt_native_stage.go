@@ -28,12 +28,11 @@ func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, 
 // causal checks. Replay it into one hidden generation using one application
 // time. Its derived projections are built only after all rows are verified.
 func stageNativeReceiptRows(ctx context.Context, source *sealedReceiptGraph, rows *graphstore.Rows[string, *pb.Vertex], target *graphstore.Generation, now time.Time, allowImplicitEndpoints bool) error {
-	nextBarrier, stopBarriers := iter.Pull2(source.Floors(ctx, graphstore.VertexBarrier))
-	nextTombstone, stopTombstones := iter.Pull2(source.Floors(ctx, graphstore.VertexTombstone))
+	var barriers, tombstones archiveVertexFloorStream
+	stopBarriers := barriers.start(source.Floors(ctx, graphstore.VertexBarrier))
+	stopTombstones := tombstones.start(source.Floors(ctx, graphstore.VertexTombstone))
 	defer stopBarriers()
 	defer stopTombstones()
-	barriers := archiveVertexFloorStream{next: nextBarrier}
-	tombstones := archiveVertexFloorStream{next: nextTombstone}
 	nextBody, stopBody := iter.Pull2(source.Body(ctx))
 	defer stopBody()
 	batch := target.NewBatch(ctx, 512, 4<<20)
@@ -271,5 +270,6 @@ func stageNativeReceiptEdge(
 	if !liveSource {
 		return nil
 	}
-	return rows.PutEdge(batch, gen, key, header)
+	batch.Check(rows.PutEdge(batch, gen, key, header))
+	return batch.Err()
 }

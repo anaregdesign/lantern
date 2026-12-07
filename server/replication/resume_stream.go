@@ -21,6 +21,12 @@ type resumeFrontierCapture interface {
 	CaptureSubscribeResumeFrontier(context.Context, uint64) (*snapshotorigin.Spool, error)
 }
 
+type nativeResumeCapability struct {
+	present       bool
+	maxFrameBytes uint32
+	maxOrigins    uint64
+}
+
 type nativeResumeTransport struct {
 	client               *http.Client
 	maxBytes             uint64
@@ -36,13 +42,13 @@ type capturedResume struct {
 	release    func()
 }
 
-func (t *nativeResumeTransport) capture(ctx context.Context, owner any, caps *pb.NativeResumeLimits) (*capturedResume, error) {
-	if caps == nil || t == nil {
+func (t *nativeResumeTransport) capture(ctx context.Context, owner any, caps nativeResumeCapability) (*capturedResume, error) {
+	if !caps.present || t == nil {
 		return nil, nil
 	}
-	frameBytes := int(min(uint32(maxResumeFrameBytes), caps.GetMaxFrameBytes()))
-	capBytes, ok := snapshotorigin.GraphStorageBytes(caps.GetMaxOrigins())
-	if !ok || caps.GetMaxOrigins() == 0 || frameBytes < resumeChunkSize(0, snapshotorigin.GraphRowBytes) {
+	frameBytes := int(min(uint32(maxResumeFrameBytes), caps.maxFrameBytes))
+	capBytes, ok := snapshotorigin.GraphStorageBytes(caps.maxOrigins)
+	if !ok || caps.maxOrigins == 0 || frameBytes < resumeChunkSize(0, snapshotorigin.GraphRowBytes) {
 		return nil, connect.NewError(connect.CodeDataLoss, errors.New("invalid peer native Resume limits"))
 	}
 	source, ok := owner.(resumeFrontierCapture)

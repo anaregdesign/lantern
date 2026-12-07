@@ -355,15 +355,6 @@ func (image *originRecoveryImage) mergeRecords(ctx context.Context, count uint64
 	return nil
 }
 
-func (image *originRecoveryImage) rotate(ctx context.Context, dir string, before, after tarpOriginWitness, ordered []OriginState) (*originRecoveryImage, error) {
-	if image.witness != before || image.scratch == nil {
-		return nil, errInvalidTarpOriginProof
-	}
-	return image.scratch.build(ctx, dir, after, func(emit func(OriginState) error) error {
-		return image.visitMerged(ctx, ordered, emit)
-	})
-}
-
 // tarpOriginRecovery holds the latest independently readable base and a
 // bounded sorted union of acknowledged point changes. Certified serving
 // requires an exact witness match. Only the separate in-process profile has
@@ -382,8 +373,8 @@ type tarpOriginRecovery struct {
 	closed          bool
 }
 
-// originOverlapCleanup holds the extra volume charge until the candidate or
-// the replaced file has closed and any private name has been removed.
+// originOverlapCleanup owns the candidate or replaced file, and any extra
+// volume charge, until the file has closed and its private name is gone.
 type originOverlapCleanup struct {
 	image *originRecoveryImage
 	lease *scratch.VolumeLease
@@ -542,33 +533,20 @@ func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior 
 	if err := state.base.check(state.base.witness); err != nil {
 		return err
 	}
-	var cleanupErr error
-	if volume != nil {
-		cleanupErr = state.rotationCleanup.close()
-	}
+	cleanupErr := state.rotationCleanup.close()
 	index := state.deltaIndex(id)
 	if len(state.delta) < cap(state.delta) || index < len(state.delta) && state.delta[index].Origin == id {
 		return nil
 	}
-	if volume != nil {
-		if cleanupErr != nil {
-			return cleanupErr
-		}
-		return state.rotateFresh(ctx, dir, volume)
+	if cleanupErr != nil {
+		return cleanupErr
 	}
-	next, err := state.base.rotate(ctx, dir, state.base.witness, state.acknowledged, state.delta)
-	if err != nil {
-		return err
-	}
-	_ = state.base.close()
-	state.base = next
-	state.delta = state.delta[:0]
-	return nil
+	return state.rotate(ctx, dir, volume)
 }
 
-// rotateFresh runs under the recovery owner lock. Only additional physical
-// scratch for a new local admission shares the optional volume budget.
-func (state *tarpOriginRecovery) rotateFresh(ctx context.Context, dir string, volume *scratch.VolumeBudget) (result error) {
+// rotate runs under the recovery owner lock. Only fresh admission supplies
+// the optional volume budget; both paths retain unresolved cleanup.
+func (state *tarpOriginRecovery) rotate(ctx context.Context, dir string, volume *scratch.VolumeBudget) (result error) {
 	builder, err := state.scratch.newBuilder(ctx, dir, state.acknowledged)
 	if err != nil {
 		return err
@@ -580,9 +558,11 @@ func (state *tarpOriginRecovery) rotateFresh(ctx context.Context, dir string, vo
 			result = errors.Join(result, err)
 		}
 	}()
-	cleanup.lease, err = volume.Reserve(ctx, cleanup.image.file, cleanup.image.scratchBytes, 1)
-	if err != nil {
-		return err
+	if volume != nil {
+		cleanup.lease, err = volume.Reserve(ctx, cleanup.image.file, cleanup.image.scratchBytes, 1)
+		if err != nil {
+			return err
+		}
 	}
 	if err := state.base.visitMerged(ctx, state.delta, func(row OriginState) error {
 		return builder.add(ctx, row)

@@ -46,12 +46,18 @@ func newVertexTransactionTestCache() *GraphCache[string, string] {
 type corruptVertexRowWriter struct {
 	graphstore.Writer
 	corruptAt, puts int
+	sameWidth       bool
 }
 
 func (w *corruptVertexRowWriter) Put(key, value []byte) {
 	w.puts++
 	if w.puts == w.corruptAt { // PutVertex writes primary bytes followed by metadata.
-		value = nil
+		if w.sameWidth {
+			value = bytes.Clone(value)
+			value[len(value)-1] ^= 1
+		} else {
+			value = nil
+		}
 	}
 	w.Writer.Put(key, value)
 }

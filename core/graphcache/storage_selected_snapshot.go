@@ -469,7 +469,7 @@ func (s *SelectedStorageRebuild[S, T]) rebuildSelected(
 	rows := c.storage.rows
 	recovery := rows.Recovery(view.Rows())
 	useDurableVertexBarriers := c.storage.tracksVertexBarrierEdits()
-	if useDurableVertexBarriers {
+	if useDurableVertexBarriers && !s.target.SelectedGraphNormalizedAt(view, s.at) {
 		// An elapsed Vertex can synthesize a D3 absent from the selected
 		// Graph. Only keep D3 wholly durable when this sealed cut needs no
 		// such normalization at the rebuild's application time.

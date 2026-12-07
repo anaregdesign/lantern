@@ -446,6 +446,7 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 	for _, test := range []struct {
 		name                string
 		normalize           bool
+		normalizedSeal      bool
 		wireOrder           bool
 		receipt             bool
 		missingContribution bool
@@ -456,6 +457,8 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 		{name: "wire_order_payload", wireOrder: true},
 		{name: "receipt_sealed_retained_sources", receipt: true, wireOrder: true, vertexBarriers: 256},
 		{name: "receipt_materialized_normalization", receipt: true, normalize: true, vertexBarriers: 2},
+		{name: "receipt_normalized_at_rebuild", receipt: true, normalizedSeal: true, vertexBarriers: 2},
+		{name: "receipt_normalized_before_vertex_expiry", receipt: true, normalizedSeal: true, normalize: true, vertexBarriers: 2},
 		{name: "receipt_refuses_incomplete_predecessor_witness", receipt: true, missingContribution: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -661,7 +664,14 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 			if err := target.BuildTombstoneDeadlines(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err := rows.SealStagedGraph(ctx, target, at); err != nil {
+			seal, sealAt := rows.SealStagedGraph, at
+			if test.normalizedSeal {
+				seal = rows.SealNormalizedStagedGraph
+				if test.normalize {
+					sealAt = at.Add(-time.Second)
+				}
+			}
+			if err := seal(ctx, target, sealAt); err != nil {
 				t.Fatal(err)
 			}
 			beginSelected := func() (*SelectedStorageRebuild[string, string], error) {

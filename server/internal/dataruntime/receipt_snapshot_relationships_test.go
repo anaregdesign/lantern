@@ -45,7 +45,7 @@ func TestVerifyReceiptSnapshotRelationshipsAcrossRuns(t *testing.T) {
 			if test.want == mutationreceipt.ErrInvalidRetiredCatalogSnapshot {
 				initial.Epoch = retired
 			}
-			err := verifyReceiptSnapshotRelationships(t.Context(), t.TempDir(), receipts+2, active,
+			err := verifyReceiptSnapshotRelationships(t.Context(), t.TempDir(), receipts+2, active, nil,
 				func(record func(mutationreceipt.SnapshotRelationship) error) error {
 					if err := record(initial); err != nil {
 						return err

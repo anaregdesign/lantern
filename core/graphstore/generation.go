@@ -41,6 +41,7 @@ type Generation struct {
 	db                                      *DB
 	id, baseRevision                        uint64
 	graphSeal                               generationGraphSeal // guarded by db.mu
+	graphNormalizedAt                       *time.Time          // guarded by db.mu; immutable once set
 	sourceCensusReady, sourceCensusBuilding bool                // guarded by db.mu
 	frozenService                           serviceFamilySet    // guarded by db.mu
 	verifiedService                         serviceFamilySet    // guarded by db.mu

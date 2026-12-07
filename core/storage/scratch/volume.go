@@ -111,18 +111,22 @@ func (b *VolumeBudget) ReserveConnection(ctx context.Context, raw syscall.RawCon
 	return &VolumeLease{owner: b, volume: volume, bytes: bytes}, nil
 }
 
-func identifyVolume(file *os.File) (volumeIdentity, uint64, error) {
-	raw, err := file.SyscallConn()
-	if err != nil {
-		return volumeIdentity{}, 0, err
-	}
-	return identifyVolumeConnection(raw)
-}
-
 // CheckFile ensures that another file charged to this lease belongs to the
 // same filesystem. The caller must check before growing that file.
 func (l *VolumeLease) CheckFile(file *os.File) error {
-	volume, _, err := identifyVolume(file)
+	raw, err := file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return l.CheckConnection(raw)
+}
+
+// CheckConnection checks a borrowed handle without taking ownership of it.
+func (l *VolumeLease) CheckConnection(raw syscall.RawConn) error {
+	if raw == nil {
+		return errors.New("scratch: volume verification requires an open handle")
+	}
+	volume, _, err := identifyVolumeConnection(raw)
 	if err == nil && volume != l.volume {
 		err = errors.New("scratch: file belongs to a different filesystem from its lease")
 	}

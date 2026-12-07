@@ -4,6 +4,8 @@ package backup
 
 import "os"
 
+func backupDirectoryUnlinked(os.FileInfo) bool { return false }
+
 func renameReceiptBackupExclusive(oldPath, newPath string) (bool, error) {
 	// A same-directory hard link is the portable atomic no-replace operation.
 	// Removing the staging name then completes the rename without a race.

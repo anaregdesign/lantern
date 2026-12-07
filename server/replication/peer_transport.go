@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -76,17 +77,99 @@ type peerStatusScope struct {
 	responderOnly bool
 }
 
+// peerStatusObservation keeps the scoped frontier and metadata, not the
+// decoded protobuf or any backing from its Origin vector.
+type peerStatusObservation struct {
+	namespace         string
+	searchFingerprint string
+	snapshotFormat    pb.SnapshotFormat
+	selfOrigin        hlc.NodeID
+	hasSelfOrigin     bool
+	scopedSeq         uint64
+	scopedFound       bool
+	scopedDuplicate   bool
+	originsEmpty      bool
+	resume            nativeResumeCapability
+}
+
+func projectPeerStatus(msg *pb.PeerStatusResponse, scope peerStatusScope) peerStatusObservation {
+	rows := msg.GetOrigins()
+	status := peerStatusObservation{
+		namespace:         msg.GetNamespaceFormat(),
+		searchFingerprint: msg.GetSearchConfigFingerprint(),
+		snapshotFormat:    msg.GetRequiredSnapshotFormat(),
+		originsEmpty:      len(rows) == 0,
+	}
+	if limits := msg.GetNativeResume(); limits != nil {
+		status.resume = nativeResumeCapability{
+			present: true, maxFrameBytes: limits.GetMaxFrameBytes(), maxOrigins: limits.GetMaxOrigins(),
+		}
+	}
+	self := msg.GetSelfOrigin()
+	if len(self) != len(status.selfOrigin) {
+		return status
+	}
+	status.selfOrigin, status.hasSelfOrigin = hlc.NodeID(self), true
+	origin := scope.origin
+	if scope.responderOnly {
+		origin = status.selfOrigin
+	}
+	if origin == (hlc.NodeID{}) {
+		return status
+	}
+	for _, row := range rows {
+		if !bytes.Equal(row.GetOrigin(), origin[:]) {
+			continue
+		}
+		if status.scopedFound {
+			status.scopedDuplicate = true
+			break
+		}
+		status.scopedSeq, status.scopedFound = row.GetLastSeq(), true
+		// Anti-entropy historically uses the first responder row. Pump
+		// checks for a duplicate but decides when that is a refusal.
+		if scope.responderOnly {
+			break
+		}
+	}
+	return status
+}
+
+// Fits the durable inline diagnostic vector (128 rows of at most 68 bytes)
+// and its status metadata, independently of the configured mutation limit.
+const peerStatusInlineResponseLimit = 16 << 10
+
+type peerStatusClient struct {
+	client *http.Client
+	limit  int
+}
+
+func (c peerStatusClient) Do(request *http.Request) (*http.Response, error) {
+	response, err := c.client.Do(request)
+	if err == nil {
+		// Connect can drain past its message limit to find EOF. Bound that
+		// read as well, without taking Close away from the workload body.
+		response.Body = http.MaxBytesReader(nil, response.Body, int64(c.limit))
+	}
+	return response, err
+}
+
 // peerStatus probes the same origin the workflow can use for follow-up. The
 // owned workload client retains the original TLS admission through the unary
 // response. Only an unsigned peer uses the standalone client and URL policy.
-func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone *http.Client, namespace string, scope peerStatusScope) (string, *pb.PeerStatusResponse, error) {
+func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone *http.Client, namespace string, scope peerStatusScope) (string, peerStatusObservation, error) {
 	baseURL, err := peerURL(addr, t)
 	if err != nil {
-		return "", nil, err
+		return "", peerStatusObservation{}, err
 	}
-	client := standalone
+	var client connect.HTTPClient = standalone
+	var options []connect.ClientOption
 	if t != nil {
-		client = t.client
+		// Older responders can ignore the point scope and send their full
+		// vector. Allow it within the certified message envelope.
+		limit := max(peerStatusInlineResponseLimit, t.maxMutationResponseBytes)
+		client = peerStatusClient{client: t.client, limit: limit}
+		options = append(options, connect.WithReadMaxBytes(limit))
 	}
 	request := &pb.PeerStatusRequest{NamespaceFormat: namespace}
 	switch {
@@ -95,11 +178,11 @@ func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone 
 	case scope.origin != (hlc.NodeID{}):
 		request.OriginScope = &pb.PeerStatusRequest_Origin{Origin: scope.origin[:]}
 	}
-	response, err := graphv1connect.NewLanternReplicationServiceClient(client, baseURL).PeerStatus(ctx, connect.NewRequest(request))
+	response, err := graphv1connect.NewLanternReplicationServiceClient(client, baseURL, options...).PeerStatus(ctx, connect.NewRequest(request))
 	if err != nil {
-		return "", nil, err
+		return "", peerStatusObservation{}, err
 	}
-	return baseURL, response.Msg, nil
+	return baseURL, projectPeerStatus(response.Msg, scope), nil
 }
 
 type peerSubscribeRequest struct {

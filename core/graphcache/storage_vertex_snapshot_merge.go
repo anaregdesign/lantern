@@ -420,6 +420,9 @@ func (s *VertexGraphSnapshot[S, T]) seedEdges(recovery graphstore.RecoveryRows[S
 			return err
 		}
 		s.batch.Check(s.rows.PutEdge(s.batch, gen, edge.Key, edge.Edge))
+		if err := s.batch.Err(); err != nil {
+			return err
+		}
 		for source, err := range recovery.Sources(s.ctx, edge.Key) {
 			if err != nil {
 				return err

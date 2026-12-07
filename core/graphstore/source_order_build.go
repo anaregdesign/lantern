@@ -2,6 +2,7 @@ package graphstore
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -40,12 +41,13 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 	if ready && !verifyReady {
 		return nil
 	}
+	fromPrimary := !verifyReady
 	if !ready {
 		db.interruptKeyOrder()
 		builder := newGenerationBatch(ctx, gen, 512, 1<<20, func(writer *generationWriter) error {
 			return db.apply(&writer.batch)
 		})
-		count, err := walkExpectedSourceOrder(ctx, snap, gen, func(key []byte) error {
+		count, err := walkExpectedSourceOrder(ctx, snap, gen, fromPrimary, func(key []byte) error {
 			return builder.stage(key, nil, false)
 		})
 		if err != nil {
@@ -66,7 +68,7 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 		}
 		defer snap.Close()
 	}
-	if err := verifySourceOrder(ctx, snap, gen); err != nil || ready {
+	if err := verifySourceOrder(ctx, snap, gen, fromPrimary); err != nil || ready {
 		return err
 	}
 	var batch tarp.WriteBatch
@@ -81,9 +83,9 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 
 // Canonical Source identities are unique. If each expected key is present,
 // the projection is exact when its key count agrees.
-func verifySourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64) error {
+func verifySourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, fromPrimary bool) error {
 	checkWidth := rowcodec.RequireValueWidth(0, "Source order key")
-	want, err := walkExpectedSourceOrder(ctx, snap, gen, func(key []byte) error {
+	want, err := walkExpectedSourceOrder(ctx, snap, gen, fromPrimary, func(key []byte) error {
 		_, err := snap.GetDataWithAdmission(ctx, key, checkWidth)
 		if errors.Is(err, tarp.ErrNotFound) {
 			return fmt.Errorf("%w: missing Source order key", ErrInvalidRow)
@@ -113,7 +115,7 @@ func verifySourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64) err
 	return ctx.Err()
 }
 
-func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, visit func([]byte) error) (uint64, error) {
+func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, fromPrimary bool, visit func([]byte) error) (uint64, error) {
 	prefix, err := rowcodec.FamilyPrefix(gen, rowcodec.SourceFamily)
 	if err != nil {
 		return 0, err
@@ -125,11 +127,7 @@ func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		if err != nil {
 			return 0, err
 		}
-		tuple, entry, err := decodeSourceRow(row)
-		if err != nil {
-			return 0, err
-		}
-		key, err := tuple.OrderKey(entry.Source.HLC)
+		key, err := expectedSourceOrderKey(row, len(prefix), fromPrimary)
 		if err != nil {
 			return 0, err
 		}
@@ -139,4 +137,32 @@ func walkExpectedSourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint6
 		count++
 	}
 	return count, nil
+}
+
+func expectedSourceOrderKey(row tarp.Entry, headerBytes int, fromPrimary bool) ([]byte, error) {
+	if fromPrimary {
+		idAt := len(row.Key) - rowcodec.SourceIdentitySize
+		scopeAt := idAt - 8
+		// Two complete fields identify the scoped shape unambiguously.
+		// The caller's range already fixes the generation and row family.
+		if scopeAt >= headerBytes && rowcodec.ValidateEdgeKeyFields(row.Key[headerBytes:scopeAt]) == nil {
+			if binary.BigEndian.Uint64(row.Key[scopeAt:idAt]) == 0 {
+				return nil, fmt.Errorf("%w: zero scoped Source incarnation", ErrInvalidRow)
+			}
+			id, err := sourceIdentity(row.Key[idAt], [24]byte(row.Key[idAt+1:]))
+			if err != nil {
+				return nil, err
+			}
+			source, err := id.decode(row.Value)
+			if err != nil {
+				return nil, err
+			}
+			return rowcodec.SourceOrderKeyFromPrimary(row.Key, source.HLC), nil
+		}
+	}
+	tuple, entry, err := decodeSourceRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return tuple.OrderKey(entry.Source.HLC)
 }

@@ -1073,15 +1073,20 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	if _, err := base.point(ctx, after, mid); !errors.Is(err, errInvalidTarpOriginProof) {
 		t.Fatalf("old image admitted a newer acknowledgment: %v", err)
 	}
+	rotate := func(delta []OriginState) (*originRecoveryImage, error) {
+		return scratch.build(ctx, imageDir, after, func(emit func(OriginState) error) error {
+			return base.visitMerged(ctx, delta, emit)
+		})
+	}
 	forged := updatedLow
 	forged.LastHLC.Logical++
-	if bad, err := base.rotate(ctx, imageDir, before, after, []OriginState{forged, addedMid}); bad != nil || !errors.Is(err, errInvalidTarpOriginProof) {
+	if bad, err := rotate([]OriginState{forged, addedMid}); bad != nil || !errors.Is(err, errInvalidTarpOriginProof) {
 		t.Fatalf("rotation admitted an incorrect update: %v", err)
 	}
 	if reserved := scratch.reserved.Load(); reserved != before.count*originRecoveryRecordBytes {
 		t.Fatalf("invalid successor retained scratch: %d bytes", reserved)
 	}
-	next, err := base.rotate(ctx, imageDir, before, after, []OriginState{updatedLow, addedMid})
+	next, err := rotate([]OriginState{updatedLow, addedMid})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -54,7 +54,7 @@ type storedEdgeEndpointBefore struct {
 	retainOmission  bool // The checked endpoint needs no promotion.
 	promotionDegree *graphstore.TopologyDegree
 	receiptHeader   *graphstore.VertexHeader
-	receiptOmitted  *storedVertexBefore
+	omittedBefore   *storedVertexBefore
 }
 
 func (b storedEdgeEndpointBefore) matches(meta graphstore.VertexMetadata, found bool) bool {
@@ -336,13 +336,39 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 			bucket.identities[id] = struct{}{}
 		}
 	}
+	captureEndpointOnly := ownsCut && s.canWriteDormantEndpoints && c.releasesFiniteConnectedVerticesLocked() &&
+		(!c.storage.receiptVertexHeaders || s.canComposeDormantEndpoints)
+	var sharedEndpoints map[S]struct{}
+	if captureEndpointOnly && len(buckets) > 1 {
+		captureEndpointOnly = s.canComposeDormantEndpoints
+		if captureEndpointOnly {
+			sharedEndpoints, captureEndpointOnly = storedAppendSharedEndpoints(buckets, endpoints, endpointPreimages)
+		}
+	}
+	writeDormantEndpoints := false
+	if captureEndpointOnly {
+		// Prove the elapsed rows before planning any new incidence that
+		// shares them. Request order still decides their final expiration.
+		for _, bucket := range buckets {
+			if bucket.writesRows() || !bucket.present || bucket.plan.before != nil || bucket.edgeOnly {
+				continue
+			}
+			checked, err := c.captureBornExpiredAppendEndpoints(ctx, view, bucket.plan.key, endpoints, endpointPreimages)
+			if errors.Is(err, ErrStoredVertexPutPreimage) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			writeDormantEndpoints = writeDormantEndpoints || checked
+		}
+	}
 	writeBuckets := buckets[:0]
 	var endpointPromotions map[S]storedEdgeEndpointBefore
 	var unprojectedEndpoints map[S]storedEdgeEndpointBefore
-	writeDormantEndpoints := false
 	for _, bucket := range buckets {
 		bucket.initialWeight = bucket.summary.Weight
-		if len(bucket.sources) == 0 && !bucket.pruneExpired && !bucket.create {
+		if !bucket.writesRows() {
 			continue
 		}
 		if key := bucket.plan.key; bucket.present && bucket.plan.before == nil && !bucket.edgeOnly {
@@ -387,7 +413,12 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 					if endpointPreimages == nil {
 						endpointPreimages = make(map[S]storedEdgeEndpointBefore)
 					}
-					endpointPreimages[endpoint] = before
+					// The endpoint-only pass may already own the exact physical row.
+					preimage := before
+					if checked := endpointPreimages[endpoint].omittedBefore; checked != nil {
+						preimage.omittedBefore = checked
+					}
+					endpointPreimages[endpoint] = preimage
 					writeDormantEndpoints = true
 				}
 				if unprojectedEndpoints == nil {
@@ -437,13 +468,32 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 				if !live && !before.present {
 					continue
 				}
-				// Certified durable headers can own a permanent endpoint's
-				// incidence independently of the dangling-history policy.
-				// The writer must still prove the original selected degree.
 				settledTopology := c.usesSettledUnprojectedEdgeHeadersLocked()
-				if c.storage.topologyRequired && kind == appliedVertexMissing &&
+				if _, shared := sharedEndpoints[endpoint]; shared {
+					if !live {
+						if prior := before.omittedBefore; prior == nil || prior.connected == nil {
+							return nil
+						}
+						// The Vertex writer already owns the row and selected
+						// degree. The new header needs no second promotion.
+						continue
+					}
+					prior, _, err := c.readStoredAppendVertexPreimageLocked(ctx, view, endpoint, before.meta, before.present)
+					if errors.Is(err, ErrStoredVertexPutPreimage) {
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					if prior.connected == nil {
+						return nil
+					}
+					before = storedEdgeEndpointBefore{meta: prior.meta, present: true, retainOmission: true, omittedBefore: &prior}
+				} else if c.storage.topologyRequired && kind == appliedVertexMissing &&
 					before.present && before.meta.Expiration.IsZero() &&
 					(settledTopology || c.retainDanglingEdgeHistory && !c.isolatedVertexLocked(endpoint)) {
+					// Certified durable headers can own a permanent endpoint's
+					// incidence independently of the dangling-history policy.
 					prior := storedVertexBefore{meta: before.meta, present: true}
 					if _, err := c.readOmittedEndpointPreimageLocked(ctx, view, endpoint, &prior, true, nil, false); err != nil {
 						return err
@@ -496,6 +546,98 @@ func (s *stagedEdgeAdd[S, T]) planStoredEdgeAppend(ctx context.Context, items []
 	}
 	s.results = results
 	return nil
+}
+
+func (b *storedEdgeAppendBucket[S]) writesRows() bool {
+	return len(b.sources) != 0 || b.pruneExpired || b.create
+}
+
+// A new header can share a live endpoint without changing it, or use an
+// elapsed row that the endpoint-only stage proves and replaces.
+func storedAppendSharedEndpoints[S comparable](buckets []*storedEdgeAppendBucket[S], live map[S]bool,
+	preimages map[S]storedEdgeEndpointBefore,
+) (map[S]struct{}, bool) {
+	var endpointOnly map[S]bool
+	for _, b := range buckets {
+		if b.writesRows() || !b.present || b.plan.before != nil || b.edgeOnly {
+			continue
+		}
+		if endpointOnly == nil {
+			endpointOnly = make(map[S]bool)
+		}
+		key := b.plan.key
+		dormant := preimages[key.Tail].present && !live[key.Tail] || preimages[key.Head].present && !live[key.Head]
+		endpointOnly[key.Tail] = endpointOnly[key.Tail] || dormant
+		endpointOnly[key.Head] = endpointOnly[key.Head] || dormant
+	}
+	if len(endpointOnly) == 0 {
+		return nil, true
+	}
+	var shared map[S]struct{}
+	for _, b := range buckets {
+		if !b.create {
+			continue
+		}
+		for _, endpoint := range [...]S{b.plan.key.Tail, b.plan.key.Head} {
+			dormant, overlaps := endpointOnly[endpoint]
+			if !overlaps {
+				continue
+			}
+			before := preimages[endpoint]
+			if !dormant || b.edgeOnly || len(b.sources) == 0 || !before.present {
+				return nil, false
+			}
+			if expiry := before.meta.Expiration; live[endpoint] && !expiry.IsZero() {
+				for _, row := range b.sources {
+					if until := row.Source.Expiration; until.IsZero() || until.After(expiry) {
+						return nil, false
+					}
+				}
+			}
+			if shared == nil {
+				shared = make(map[S]struct{})
+			}
+			shared[endpoint] = struct{}{}
+		}
+	}
+	return shared, true
+}
+
+// A born-expired Source may still replace an elapsed endpoint's physical
+// row. The Vertex stage owns that preimage even when no Source is written.
+func (c *GraphCache[S, T]) captureBornExpiredAppendEndpoints(ctx context.Context, view *graphstore.ReadView, edge EdgeKey[S],
+	live map[S]bool, preimages map[S]storedEdgeEndpointBefore,
+) (bool, error) {
+	endpoints := [...]S{edge.Tail, edge.Head}
+	for _, key := range endpoints {
+		if !live[key] && (!preimages[key].present || c.appliedVertexSlotLocked(key).kind != appliedVertexMissing) {
+			return false, nil
+		}
+	}
+	checked := false
+	for _, key := range endpoints {
+		before := preimages[key]
+		if live[key] || before.omittedBefore != nil {
+			continue
+		}
+		prior, _, err := c.readStoredAppendVertexPreimageLocked(ctx, view, key, before.meta, true)
+		if err != nil {
+			return false, err
+		}
+		if prior.connected == nil {
+			return false, ErrStoredVertexPutPreimage
+		}
+		if c.storage.receiptVertexHeaders {
+			if before.receiptHeader == nil {
+				return false, ErrStoredVertexPutPreimage
+			}
+			prior.receiptHeader = before.receiptHeader
+		}
+		before.omittedBefore = &prior
+		preimages[key] = before
+		checked = true
+	}
+	return checked, nil
 }
 
 func (b *storedEdgeAppendBucket[S]) hasPendingSource(id graphstore.SourceID) bool {
@@ -741,6 +883,18 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointPreimages(
 		}
 		before := s.storedAppend.endpointPreimages[key]
 		if before.receiptHeader != nil {
+			if prior := before.omittedBefore; prior != nil && prior.receiptHeader != nil {
+				// The Vertex stage already matched this exact header, floors and
+				// degree on the same writer cut. Check the actual attachment, too.
+				_, found, err := rows.GetVertexBytesWithReadCharge(ctx, snap, gen, key, nil)
+				if err != nil {
+					return errors.Join(ErrStoredVertexWriterPreimage, err)
+				}
+				if !found {
+					return errors.Join(ErrStoredVertexWriterPreimage, graphstore.ErrInvalidRow)
+				}
+				continue
+			}
 			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
 				return s.cache.storage.fence(err)
 			}
@@ -879,8 +1033,8 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 			if _, err := readVertexHeaderMatching(ctx, rows, snap, gen, key, before); err != nil {
 				return store.fence(err)
 			}
-			if before.receiptOmitted != nil {
-				if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, before.receiptOmitted); err != nil {
+			if before.omittedBefore != nil {
+				if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, before.omittedBefore); err != nil {
 					return err
 				}
 				if err := checkStoredEndpointDegree(rows, snap, gen, key, *before.promotionDegree); err != nil {
@@ -911,8 +1065,26 @@ func (s *stagedEdgeAdd[S, T]) checkStoredAppendEndpointRows(ctx context.Context,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if before.receiptOmitted != nil {
-			if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, before.receiptOmitted); err != nil {
+		if prior := before.omittedBefore; prior != nil {
+			if prior.connected != nil {
+				if err := s.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
+					return err
+				}
+				got, _, err := store.physicalVertexRow(view, key)
+				if err != nil {
+					return errors.Join(ErrStoredVertexWriterPreimage, err)
+				}
+				want := storedVertexPhysicalRow{preimage: prior.physicalOnly(), payload: prior.connected.payload}
+				if got != want {
+					return errors.Join(ErrStoredVertexWriterPreimage, graphstore.ErrInvalidRow)
+				}
+				// The new incidence is staged in memory, not on the selected cut.
+				if err := checkStoredEndpointDegree(rows, snap, gen, key, prior.connected.degree); err != nil {
+					return errors.Join(ErrStoredVertexWriterPreimage, err)
+				}
+				continue
+			}
+			if err := s.checkStoredReceiptAppendEndpoint(ctx, view, key, prior); err != nil {
 				return err
 			}
 		}

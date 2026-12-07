@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -130,7 +131,45 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 	if capture.Graph.edgesOnlyFloors() {
 		ctx = context.WithValue(ctx, snapshotEdgeFloorsOnlyKey{}, true)
 	}
+	if i.liveTarget != nil {
+		return i.installCheckedLiveGraphSnapshot(ctx, stage, capture)
+	}
 	return i.replaySnapshot(ctx, stage, true, nil, nil, diagnostic)
+}
+
+func (i *graphOnlySnapshotInstaller) installCheckedLiveGraphSnapshot(
+	ctx context.Context, stage *graphSnapshotStage, capture SnapshotInstallResult,
+) (SnapshotInstallResult, error) {
+	// Keep the first digest check ahead of the live publication fence.
+	if !stage.Receive() {
+		if err := stage.Err(); err != nil {
+			return SnapshotInstallResult{}, err
+		}
+		return SnapshotInstallResult{}, snapshotProtocolError("missing sealed GraphOnly Snapshot header")
+	}
+	stage.diagnostic.liveFramesRead++
+	if err := checkSnapshotContext(ctx); err != nil {
+		return SnapshotInstallResult{}, err
+	}
+	if !proto.Equal(stage.Msg().GetHeader(), capture.Header) {
+		return SnapshotInstallResult{}, snapshotProtocolError("sealed GraphOnly Snapshot header changed")
+	}
+	stage.current = nil
+	var effects atomic.Bool
+	ctx = context.WithValue(ctx, snapshotReplayKey{}, &effects)
+	source := &InitialGraphSnapshotSource{
+		stage: stage, header: capture.Header, graph: capture.Graph, liveEffects: &effects,
+	}
+	defer func() { source.stage = nil }()
+	searchErr, err := i.liveTarget.InstallLiveGraphSnapshot(ctx, source)
+	if err != nil {
+		return SnapshotInstallResult{}, err
+	}
+	if !source.complete || stage.origins != nil && !stage.origins.released {
+		return SnapshotInstallResult{}, snapshotProtocolError("live graph target did not complete sealed replay and cleanup")
+	}
+	capture.searchIndexErr = searchErr
+	return capture, nil
 }
 
 // graphSnapshotStage retains no dataset-sized frame slice. Each frame is

@@ -1,8 +1,11 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,6 +27,43 @@ func TestBackupperUsesExactExecutorIdentity(t *testing.T) {
 	foreign := dataruntime.NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](time.Hour))
 	if owner.UsesExecutor(foreign) || NewGraphStore(nil, nil, Config{}, nil, nil).UsesExecutor(primary) {
 		t.Fatal("foreign backup service certified as the mounted executor")
+	}
+}
+
+type cancelPeriodicBackupAudit struct {
+	bytes.Buffer
+	cancel context.CancelFunc
+	starts int
+}
+
+func (a *cancelPeriodicBackupAudit) Write(record []byte) (int, error) {
+	if bytes.Contains(record, []byte(`"msg":"backup: private graph storage backup started"`)) {
+		a.starts++
+		a.cancel()
+	}
+	return a.Buffer.Write(record)
+}
+
+func TestBackupperRunWritesShutdownPointAfterPeriodicCancel(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.Interval = 10 * time.Millisecond
+	b := testBackupper(t, cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	audit := &cancelPeriodicBackupAudit{cancel: cancel}
+	b.logger = slog.New(slog.NewJSONHandler(audit, nil))
+	if err := b.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if audit.starts != 1 || !bytes.Contains(audit.Bytes(), []byte(`"msg":"backup: wrote private graph storage recovery point","source":"shutdown"`)) {
+		t.Fatalf("periodic cancellation did not leave a shutdown witness:\n%s", audit.String())
+	}
+	points, err := b.graphPoints(t.Context())
+	if err != nil || len(points) != 1 {
+		t.Fatalf("expected one shutdown point: %v, %v", points, err)
+	}
+	if _, _, _, err := loadGraphPoint(t.Context(), filepath.Join(cfg.Dir, points[0].name), cfg.InstanceID, points[0].id, cfg.NamespaceFormat); err != nil {
+		t.Fatalf("shutdown point cannot be verified: %v", err)
 	}
 }
 

@@ -160,11 +160,13 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		stage, ordinaryRecovery, err = s.preparePendingGraphOnlyEdgeAppend(ctx, graph, items, ts, admission, endpoints, disjoint, rollbackRefusal)
 	case overPending && !rollbackRefusal:
 		stage, err = graph.TryStoredEdgeAppendWithScopedRepair(ctx, items, ts, admission)
-	default:
-		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
-		if err == nil && stage == nil && overPending && receiptTopology && rollbackRefusal && admission == nil {
+	case overPending:
+		stage, err = graph.TryStoredEdgeAppendBesidePending(ctx, items, ts, admission)
+		if err == nil && stage == nil && receiptTopology && admission == nil {
 			stage, err = graph.TryStoredEdgeAppendOnNewBuckets(ctx, items, ts)
 		}
+	default:
+		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
 	}
 	if err != nil {
 		if overPending && receiptTopology && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) ||
@@ -265,7 +267,7 @@ func (s *Executor) preparePendingGraphOnlyEdgeAppend(
 	}
 	if items[0].NoEndpointCreation {
 		if disjoint {
-			stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+			stage, err = graph.TryStoredEdgeAppendBesidePending(ctx, items, ts, admission)
 		}
 		return stage, false, err
 	}
@@ -292,7 +294,7 @@ func (s *Executor) preparePendingGraphOnlyEdgeAppend(
 	// Repair planners can decline settled duplicates or a new bucket with
 	// an elapsed endpoint. A proved selected cut can stage either without
 	// retaining its effects on a definite refusal.
-	stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
+	stage, err = graph.TryStoredEdgeAppendBesidePending(ctx, items, ts, admission)
 	return stage, false, err
 }
 
@@ -1437,19 +1439,8 @@ func replicatedEdgePutItems(op *pb.MutationOp) (string, []graphcache.EdgeItem[st
 
 func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[string]) {
 	op := m.GetOp()
-	var name string
-	var edges []*pb.Edge
-	var ids [][]byte
-	switch arm := op.GetOp().(type) {
-	case *pb.MutationOp_AddEdge:
-		edge := arm.AddEdge.GetEdge()
-		if edge == nil {
-			return "", nil
-		}
-		name, edges, ids = "AddEdge", []*pb.Edge{edge}, [][]byte{arm.AddEdge.GetContribId()}
-	case *pb.MutationOp_AddEdges:
-		name, edges, ids = "AddEdges", arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
-	default:
+	name, edges, ids := graphOnlyAddWireSlots(op)
+	if name == "" {
 		return "", nil
 	}
 	items := make([]graphcache.EdgeItem[string], 0, len(edges))
@@ -1457,21 +1448,35 @@ func replicatedEdgeAddItems(m *pb.Mutation) (string, []graphcache.EdgeItem[strin
 		if edge == nil {
 			continue
 		}
-		var id graphcache.ContribID
-		if index < len(ids) {
-			id = graphcache.ContribIDFromBytes(ids[index])
-		}
-		if id.IsZero() {
-			// Use the original wire index even when nil slots were skipped.
-			id = contribIDFor(m.GetOrigin(), m.GetSeq(), uint16(index))
-		}
 		items = append(items, graphcache.EdgeItem[string]{
 			NoEndpointCreation: op.GetNoEndpointCreation(),
 			Tail:               edge.GetTail(), Head: edge.GetHead(), Weight: edge.GetWeight(),
-			Expiration: prototime.Expiration(edge.GetExpiration()), ContribID: id,
+			Expiration: prototime.Expiration(edge.GetExpiration()), ContribID: graphOnlyAddSlotID(m, ids, index),
 		})
 	}
 	return name, items
+}
+
+func graphOnlyAddWireSlots(op *pb.MutationOp) (string, []*pb.Edge, [][]byte) {
+	switch arm := op.GetOp().(type) {
+	case *pb.MutationOp_AddEdge:
+		if edge := arm.AddEdge.GetEdge(); edge != nil {
+			return "AddEdge", []*pb.Edge{edge}, [][]byte{arm.AddEdge.GetContribId()}
+		}
+	case *pb.MutationOp_AddEdges:
+		return "AddEdges", arm.AddEdges.GetEdges(), arm.AddEdges.GetContribIds()
+	}
+	return "", nil, nil
+}
+
+func graphOnlyAddSlotID(m *pb.Mutation, ids [][]byte, index int) graphcache.ContribID {
+	if index < len(ids) {
+		if id := graphcache.ContribIDFromBytes(ids[index]); !id.IsZero() {
+			return id
+		}
+	}
+	// Use the original wire index even when nil slots were skipped.
+	return contribIDFor(m.GetOrigin(), m.GetSeq(), uint16(index))
 }
 
 func edgeEffectMayCreateEndpoints(op *pb.MutationOp) bool {

@@ -147,6 +147,37 @@ After admission, a refused stage does not publish Graph effects, Origin or
 Relay. An already applied renewal keeps its original expiry cut and row
 digest, and repair verifies the selected rows and preserves Source order and
 deadlines.
+
+On a certified GraphOnly cut, a born-expired implicit Append to an
+unprojected Edge can replace an elapsed, omitted finite endpoint without
+writing a Source or changing incidence. A clean batch can combine these
+endpoint edits with Source appends on other selected Edges in one typed
+transaction. A new header can join with disjoint endpoints or share an
+unchanged, live omitted endpoint with certified selected incidence. For a
+finite shared endpoint, every new Source on the new header must expire no
+later than the endpoint. The stage retains one exact predecessor for that
+shared endpoint, leaves its Vertex row unchanged, and rechecks the original
+degree before the new incidence is selected. A new header with a live
+implicit Source can also share an elapsed endpoint when the endpoint-only
+stage already proves its selected row and degree. The Vertex stage owns
+one replacement for that key in request order. The new incidence does not
+prove the old degree or require another promotion. Absence and first-incidence
+proofs still use the same cut. This composition does not admit a missing
+predecessor or borrow from a pending Original.
+The Vertex stage checks the predecessor's payload, deadline,
+HLC, floors and selected degree on one pin, once per shared endpoint, then
+rechecks them before writing. Only the payload identity is retained across
+those checks. The clean namespaced Receipt profile uses the same stage
+and carries the exact Vertex header, including the attachment digest and
+length, rather than loading the payload in the planner. Its writer rechecks
+the header, floors and degree, then verifies one raw attachment at a time
+against the header before writing any Graph rows; no predecessor payload
+is decoded or retained in the plan. A definite refusal leaves the peer
+delivery unapplied, not an applied Original for later repair. Only the
+separate Receipt clock may advance. Full reopen can reclaim the elapsed
+endpoint while preserving its HLC in the Vertex barrier; a shared endpoint
+revived by a live Source keeps its new lifetime and the predecessor HLC.
+
 For a staged ordinary Add, cancellation before the WAL attempt releases the
 stage without selecting Graph, Origin or relay. It does not discard an
 already-applied Original, or undo the separate Receipt peer clock write.
@@ -173,6 +204,15 @@ retirement. It does not acquire a second repair owner. The Append can repair
 before or after the Delete's next successful attempt, with its Original
 unchanged in either order.
 
+On a certified namespaced GraphOnly cut, the same stage can delete selected
+Sources from one pending Append's unchanged cold bucket and write a floor
+on one absent pair sharing an endpoint. It excludes the Append's accepted
+Source IDs. One pin proves the exact Source preimages, a live selected
+survivor and the other pair's applied and OUT/IN/Source absence. Only the
+scalar fold changes in memory; the Append keeps its bucket and Original.
+The writer rechecks the row preimages and refuses retirement. A journaled
+bucket, another live pair or a terminal edit does not qualify.
+
 A GraphOnly Contribution Delete can stage a floor-only edit alongside exact
 applied Vertex Puts or a pending protected Add that owns an unpublished
 header on a different pair. Admission proves the accepted pairs absent from
@@ -181,6 +221,14 @@ writer rechecks physical absence before selecting the floors, Origin and
 Relay without borrowing endpoint rows or degree. A definite refusal leaves
 the earlier Originals unchanged. A present bucket alongside an applied
 Vertex Put does not qualify for this path.
+
+The floor-only path also serves ordinary local and peer Contribution Deletes
+beside an ordinary Append awaiting WAL repair on a different pair with a
+shared endpoint. The complete owner census compares the Append's accepted
+Edge pairs, not its endpoint set. Both cuts must prove the requested pair
+absent; the staged writer rechecks OUT, IN and Source absence. The fresh
+floor no longer uses graph-first capture. The earlier Append keeps its
+Original, and a present or overlapping pair does not gain this proof.
 
 A GraphOnly ordinary Add that creates a different Edge can use the staged
 writer when a pending protected Add shares its endpoint. The plan verifies
@@ -364,6 +412,14 @@ Snapshot-read latch -> checked publication gate. Recheck original authority and
 context after waiting. Completion belongs to one admitted attempt; rejected or
 unverified finish never clears its fault.
 
+The certified GraphOnly receiver gives the data runtime a one-use cursor over
+its sealed spool, not a writable graph. Replication owns the wire checks,
+scratch and tail; the Executor owns hidden selection or checked live replay.
+An ineligible image or a decline before hidden replay can pass the same spool
+to the live attempt. That attempt owns Graph effects, Search recovery, Origin
+watermarks and verified finish together. Explicit embedded installers retain
+the writable-applier compatibility path.
+
 GraphOnly Snapshot stages its origin union by merging the incoming cutoffs
 with ordered origin rows from the reserved active Tarp cut. Two fixed-size
 row buffers bound its row workspace, and only actual frontier advances retain
@@ -463,10 +519,13 @@ D3 on disk when its selected Graph and floor witness agree. This includes
 ordered snapshots that supersede an exact accepted Add with elapsed Sources.
 Unqualified detached images use the materialized compatibility projection.
 An equivalent repair check streams the ordered Sources for settled buckets.
-A signed replay containing only Edge D3 and D4 can use an entirely
-durable-only base. It keeps one attempt-owned base pin through refusal,
-streams untouched headers into the replacement and checks changed Source
-bytes against their accepted owner before selecting it.
+A sealed live replay containing only Edge D3 and D4 can use an entirely
+durable-only base. Its checked admission owns that base; replay does not
+open a separate Vertex pin. It keeps the attempt-owned base pin through
+refusal, streams untouched headers into the replacement and checks changed
+Source bytes against their accepted owner before selecting it. Checked
+mutable replay that includes Vertex effects still uses its typed Vertex pin
+when the backend supplies one.
 
 An exact pending Vertex absence is applied before a bounded Edge prefix scan
 selects its candidates. The original prefix Delete owns its accepted Edge keys
@@ -547,6 +606,33 @@ Signed PeerStatus requests use two concurrent slots per member within the
 cohort limit. The owner acquires its slot before decoding and releases it
 when the HTTP handler exits. The decoded request is limited to 1 KiB or the
 configured smaller read limit. The transport also bounds the unread body.
+
+The [signed caller](../server/replication/peer_transport.go) independently
+limits each unary response to `B = max(16 KiB, local certified mutation frame
+limit)` before protobuf decoding. The inline floor covers the 128-row
+diagnostic vector (at most 68 encoded bytes per row) plus status metadata.
+Older responders may ignore point scope and return a full vector within `B`;
+larger vectors require a point-capable peer or a sufficient local limit.
+Nonmatching legacy rows do not prove point absence. Unsigned/embedded callers
+retain their existing transport behavior.
+
+The response body allows at most `B+1` bytes through the workload read boundary,
+including Connect's oversize probe, and Connect limits the decompressed
+payload to `B`. Count the encoded and (for gzip) decompressed buffers
+separately, including growth slack. Even empty Origin rows require two
+bytes each, so the protobuf can allocate up to `floor(B/2)` row objects,
+not merely one. The decoded fields can coexist with both buffers during
+decode. This is a backing limit; Connect can still discard excess
+decompressed output from the already bounded compressed body. There is no
+new shared credit or change to the workload's cancellation or body-close
+checks. Count this workspace apart from mutation and Snapshot budgets.
+
+After decoding, the shared transport selects the requested Origin once and
+returns a value containing the responder ID, the scoped sequence and decision
+flags, two status strings, the Snapshot format, and Resume capability values.
+Neither the protobuf nor its Origin slice, rows, or unknown fields survive in
+the observation. A Pump Snapshot and same-responder tail retain only this
+observation from the probe; the decode backing is not a follow-up owner.
 
 An ordinary peer mutation received ahead of its predecessor charges the
 encoded frame and a separate 32 MiB shared logical allowance for retained

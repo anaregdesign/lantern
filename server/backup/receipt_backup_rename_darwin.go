@@ -2,7 +2,13 @@
 
 package backup
 
-import "golang.org/x/sys/unix"
+import (
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+func backupDirectoryUnlinked(os.FileInfo) bool { return false }
 
 func renameReceiptBackupExclusive(oldPath, newPath string) (bool, error) {
 	if err := unix.RenameatxNp(

@@ -3,6 +3,7 @@ package graphstore
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
@@ -22,7 +23,8 @@ func TestTopologyBuildCertifiesExistingCutAndClearsPartialRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const a, b, c = "", "a\x00", "東"
+	const a, b, prefix = "", "a\x00", "a"
+	c := "東" + strings.Repeat("w", 1<<20)
 	if err := db.Update(func(gen uint64, _ *tarp.Snapshot, w *tarp.WriteBatch) error {
 		stale, err := topology.Key(gen, "stale")
 		if err != nil {
@@ -31,6 +33,7 @@ func TestTopologyBuildCertifiesExistingCutAndClearsPartialRows(t *testing.T) {
 		w.Put(stale, topology.EncodeCounts(2, 4))
 		return errors.Join(
 			rows.PutEdge(w, gen, EdgeKey[string]{Tail: a, Head: b}, Edge{}),
+			rows.PutEdge(w, gen, EdgeKey[string]{Tail: b, Head: prefix}, Edge{}),
 			rows.PutEdge(w, gen, EdgeKey[string]{Tail: c, Head: c}, Edge{}),
 			rows.PutEdge(w, gen, EdgeKey[string]{Tail: c, Head: b}, Edge{}),
 			rows.MarkIncomingEdgeIndex(w, gen),
@@ -44,9 +47,41 @@ func TestTopologyBuildCertifiesExistingCutAndClearsPartialRows(t *testing.T) {
 	}
 	defer before.Close()
 	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	if err := db.EnsureTopologyStats(cancelled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled build returned %v", err)
+	defer cancel()
+	var wideApplied bool
+	err = func() error {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		return buildTopologyStats(cancelled, before.Snapshot, before.Generation, func(w *generationWriter) error {
+			if err := db.apply(&w.batch); err != nil {
+				return err
+			}
+			if w.bytes > 1<<20 {
+				wideApplied = w.batch.Len() == 1
+				cancel()
+			}
+			return nil
+		})
+	}()
+	if !errors.Is(err, context.Canceled) || !wideApplied {
+		t.Fatalf("interrupted build after the wide row: applied=%t, err=%v", wideApplied, err)
+	}
+	if err := db.WithReadView(func(partial *ReadView) error {
+		if partial.Generation != before.Generation || partial.Revision != before.Revision {
+			t.Fatal("partial projection changed the application cut")
+		}
+		if ready, err := rows.HasTopologyStats(partial.Snapshot, partial.Generation); ready || err != nil {
+			t.Fatalf("partial projection certification = %t, %v", ready, err)
+		}
+		if partial.Snapshot.Sequence() <= before.Snapshot.Sequence() {
+			t.Fatal("interruption did not leave a physically newer working cut")
+		}
+		if degree, err := rows.GetTopologyDegree(partial.Snapshot, partial.Generation, c); err != nil || degree != (TopologyDegree{In: 1, Out: 2}) {
+			t.Fatalf("wide working degree after interruption = %+v, err=%v", degree, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	if err := db.EnsureTopologyStats(ctx); err != nil {
 		t.Fatal(err)
@@ -62,12 +97,17 @@ func TestTopologyBuildCertifiesExistingCutAndClearsPartialRows(t *testing.T) {
 	if ready, err := rows.HasTopologyStats(before.Snapshot, before.Generation); ready || err != nil {
 		t.Fatalf("previous cut certification = %t, %v", ready, err)
 	}
-	if stats, ready, err := rows.GetTopologyStats(after.Snapshot, after.Generation); !ready || err != nil || stats != (TopologyStats{NonemptyTails: 2, Edges: 3}) {
-		t.Fatalf("stats = %+v, ready=%t, err=%v", stats, ready, err)
+	for key, expected := range map[string]TopologyDegree{c: {}, "stale": {In: 2, Out: 4}} {
+		if actual, err := rows.GetTopologyDegree(before.Snapshot, before.Generation, key); err != nil || actual != expected {
+			t.Fatalf("old pinned degree of %q (key width %d) = %+v, err=%v; want %+v", key[:min(len(key), 8)], len(key), actual, err, expected)
+		}
 	}
-	for key, expected := range map[string]TopologyDegree{a: {Out: 1}, b: {In: 2}, c: {In: 1, Out: 2}, "stale": {}} {
+	if stats, err := after.Rows().VerifyTopology(ctx); err != nil || stats != (TopologyStats{NonemptyTails: 3, Edges: 4}) {
+		t.Fatalf("verified stats = %+v, err=%v", stats, err)
+	}
+	for key, expected := range map[string]TopologyDegree{a: {Out: 1}, prefix: {In: 1}, b: {In: 2, Out: 1}, c: {In: 1, Out: 2}, "stale": {}} {
 		if actual, err := rows.GetTopologyDegree(after.Snapshot, after.Generation, key); err != nil || actual != expected {
-			t.Fatalf("degree %q = %+v, err=%v; want %+v", key, actual, err, expected)
+			t.Fatalf("degree of %q (key width %d) = %+v, err=%v; want %+v", key[:min(len(key), 8)], len(key), actual, err, expected)
 		}
 	}
 	if err := db.EnsureTopologyStats(ctx); err != nil {

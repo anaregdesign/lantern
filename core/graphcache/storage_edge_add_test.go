@@ -1865,6 +1865,184 @@ func BenchmarkStoredSingleAdd(b *testing.B) {
 	}
 }
 
+func TestStoredBornExpiredAppendRejectsEndpointPayloadDrift(t *testing.T) {
+	existing := graphstore.EdgeKey[string]{Tail: "a", Head: "c"}
+	newOnSharedHead := graphstore.EdgeKey[string]{Tail: "b", Head: "d"}
+	for _, tc := range []struct {
+		name                                   string
+		second                                 graphstore.EdgeKey[string]
+		liveFirst, receipt, declinesSharedHead bool
+		sharedHeadTTL                          time.Duration
+	}{
+		{name: "one bucket"},
+		{name: "endpoint only first", second: existing},
+		{name: "live append first", second: existing, liveFirst: true},
+		{name: "Receipt attachment only drift after live append", second: existing, liveFirst: true, receipt: true},
+		{name: "new Edge uses permanent head", second: newOnSharedHead},
+		{name: "Receipt new Edge first uses permanent head", second: newOnSharedHead, liveFirst: true, receipt: true},
+		{name: "new Edge uses live finite head", second: newOnSharedHead, sharedHeadTTL: 2 * time.Minute},
+		{name: "Receipt new Edge first uses live finite head", second: newOnSharedHead, liveFirst: true, receipt: true, sharedHeadTTL: 2 * time.Minute},
+		{name: "new Source outlives finite head", second: newOnSharedHead, sharedHeadTTL: time.Second, declinesSharedHead: true},
+		{name: "new Edge revives elapsed head", second: newOnSharedHead, sharedHeadTTL: -time.Second},
+		{name: "Receipt new Edge first revives elapsed head", second: newOnSharedHead, liveFirst: true, receipt: true, sharedHeadTTL: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkStoredBornExpiredAppendPayloadDrift(t, tc.second, tc.liveFirst, tc.receipt, tc.sharedHeadTTL, tc.declinesSharedHead)
+		})
+	}
+}
+
+func checkStoredBornExpiredAppendPayloadDrift(t *testing.T, second graphstore.EdgeKey[string], liveFirst, receipt bool,
+	sharedHeadTTL time.Duration, declinesSharedHead bool,
+) {
+	t.Helper()
+	ctx := t.Context()
+	now := time.Now().UTC()
+	deadline := now.Add(time.Hour)
+	before := graphstore.Vertex[string]{Value: "original", HLC: hlc.Timestamp{WallNs: 1}, Expiration: deadline}
+	shared := second != (graphstore.EdgeKey[string]{})
+	newHeader := second.Tail == "b"
+	headBefore := graphstore.Vertex[string]{Value: "retained", HLC: before.HLC}
+	if sharedHeadTTL != 0 {
+		headBefore.Expiration = deadline.Add(sharedHeadTTL)
+	}
+	_, db, rows := newStoredEdgeReadTestGraph(t, deadline, func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
+		if err := rows.PutVertex(w, gen, key.Tail, before); err != nil || !shared {
+			return err
+		}
+		if newHeader {
+			return rows.PutVertex(w, gen, key.Head, headBefore)
+		}
+		return errors.Join(rows.PutVertex(w, gen, second.Head, graphstore.Vertex[string]{}),
+			putTestResetEdge(rows, w, gen, second, graphstore.Edge{HLC: before.HLC}, graphstore.Source{HLC: before.HLC, Weight: 2}))
+	})
+	graph := NewGraphCacheWithStaging[string, string](0)
+	graph.RetainDanglingEdgeHistory()
+	graph.applicationClock = func() time.Time { return now }
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	restore := graph.RestoreGraphOnlyStorageWithConnectedOmission
+	if receipt {
+		restore = graph.RestoreReceiptStorageWithConnectedOmission
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error { return restore(ctx, rows, view) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx),
+		graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if !graph.UsesSettledUnprojectedEdgeHeaders() {
+		t.Fatal("fixture did not certify the omitted topology")
+	}
+	now = deadline
+	item := EdgeItem[string]{Tail: "a", Head: "b", ContribID: ContribID{1}, Weight: 1, Expiration: deadline}
+	items := []EdgeItem[string]{item}
+	keys := StorageKeys[string]{Edges: []EdgeKey[string]{{Tail: item.Tail, Head: item.Head}}}
+	stamp := hlc.Timestamp{WallNs: 2}
+	if shared {
+		items = append(items, EdgeItem[string]{Tail: second.Tail, Head: second.Head, ContribID: ContribID{2}, Weight: 3, Expiration: deadline.Add(time.Minute)})
+		keys.Edges = append(keys.Edges, EdgeKey[string](second))
+		if liveFirst {
+			items[0], items[1] = items[1], items[0]
+		}
+		if !receipt {
+			if tx, err := graph.TryStoredEdgeAppendBesidePending(ctx, items, stamp, nil); err != nil || tx != nil {
+				if tx != nil {
+					tx.Abort()
+				}
+				t.Fatalf("scoped cut borrowed clean batch admission: %v/%v", tx, err)
+			}
+		}
+	}
+	if declinesSharedHead {
+		for range 2 {
+			if tx, err := graph.TryStoredEdgeAppend(ctx, items, stamp, nil); err != nil || tx != nil {
+				if tx != nil {
+					tx.Abort()
+				}
+				t.Fatalf("new incidence borrowed a finite endpoint that cannot remain unchanged: %v/%v", tx, err)
+			}
+			slices.Reverse(items)
+		}
+		return
+	}
+	tx, err := graph.TryStoredEdgeAppend(ctx, items, stamp, nil)
+	if err != nil || tx == nil {
+		t.Fatalf("stage born-expired Source: %v/%v", tx, err)
+	}
+	defer tx.Abort()
+	checkWriter := func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+		return tx.StoreRows(ctx, rows, snap, w, gen, keys)
+	}
+	changeKey, changeBefore := item.Tail, before
+	if newHeader {
+		changeKey, changeBefore = item.Head, headBefore
+	}
+	readHeader := func() graphstore.VertexHeader {
+		t.Helper()
+		var result graphstore.VertexHeader
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			header, present, err := rows.GetVertexHeader(ctx, view.Snapshot, view.Generation, changeKey)
+			if err != nil || !present {
+				t.Fatalf("selected endpoint header = %+v/%t/%v", header, present, err)
+			}
+			result = header
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	var header graphstore.VertexHeader
+	if receipt {
+		header = readHeader()
+	}
+	if receipt || newHeader {
+		want := EdgeAddOutcomes{{Accepted: true, Effective: 1 << 24}, {Accepted: true, Effective: 5}}
+		if newHeader {
+			want[1].Effective = 3
+		}
+		if liveFirst {
+			slices.Reverse(want)
+		}
+		if got := tx.Result(); !slices.Equal(got, want) {
+			t.Fatalf("mixed outcomes = %+v, want %+v", got, want)
+		}
+		withheld := errors.New("withhold validated batch")
+		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := checkWriter(gen, snap, w); err != nil {
+				return err
+			}
+			return withheld
+		}); !errors.Is(err, withheld) {
+			t.Fatalf("valid shared endpoint did not reach the end of the row writer: %v", err)
+		}
+	}
+	changed := changeBefore
+	changed.Value = "modified"
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if receipt {
+			return rows.PutVertex(&corruptVertexRowWriter{Writer: w, corruptAt: 1, sameWidth: true}, gen, changeKey, changeBefore)
+		}
+		return rows.PutVertex(w, gen, changeKey, changed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if receipt && readHeader() != header {
+		t.Fatal("attachment-only drift changed its header")
+	}
+	revision := db.CommittedRevision()
+	err = db.UpdateRows(ctx, checkWriter)
+	if !errors.Is(err, ErrStoredVertexWriterPreimage) || !errors.Is(err, graphstore.ErrInvalidRow) || db.CommittedRevision() != revision {
+		t.Fatalf("payload-only drift authorized endpoint replacement: %v", err)
+	}
+}
+
 func TestStoredEdgeAppendUsesSelectedImplicitEndpointPreimages(t *testing.T) {
 	for _, mode := range []string{"revival", "no-create", "dirty", "changed-before-WAL"} {
 		t.Run(mode, func(t *testing.T) {

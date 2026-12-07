@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -353,13 +355,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := source.Check(); err != nil {
 		return false, nil, err
 	}
-	stamp := hlcFromProto(header.GetCutoffHlc())
-	if initial.originSource != nil {
-		err = s.ApplySnapshotOriginWatermarks(ctx, initial.originSource, stamp)
-	} else {
-		err = s.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), stamp)
-	}
-	if err != nil {
+	if err := s.applyGraphSnapshotWatermarks(ctx, header, initial.originSource); err != nil {
 		return false, nil, err
 	}
 	complete := finish
@@ -368,4 +364,142 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		return false, nil, err
 	}
 	return true, initial.searchIndexErr, nil
+}
+
+// InstallLiveGraphSnapshot owns checked replay and selection for a certified
+// GraphOnly receiver. The transport lends only its sealed, one-use source.
+func (s *Executor) InstallLiveGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (searchIndexErr, err error) {
+	if s.runtime == nil || s.runtime.tarp == nil || s.runtime.ReceiptsEnabled() {
+		return nil, errors.New("live GraphOnly Snapshot requires a native GraphOnly serving runtime")
+	}
+	finish, err := s.beginSnapshotInstallChecked(ctx, func() error { return source.CheckLive(ctx) }, nil)
+	if err != nil {
+		return nil, err
+	}
+	graph := s.runtime.graph
+	var vertexReplay *graphcache.StoredSnapshotVertexReplay[string, *pb.Vertex]
+	defer func() {
+		if vertexReplay != nil {
+			if closeErr := vertexReplay.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}
+		if finish != nil {
+			_ = finish(false)
+		}
+	}()
+	if !replication.SnapshotReplayEdgeFloorsOnly(ctx) {
+		vertexReplay, err = graph.BeginStoredSnapshotVertexReplay(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if vertexReplay == nil {
+			return nil, graphstore.ErrGenerationChanged
+		}
+	}
+	source.RecordLivePhase(replication.LiveGraphSnapshotReplay)
+	graph.BeginSearchIndexRecovery()
+	if err := replayLiveGraphSnapshot(source, graph, vertexReplay); err != nil {
+		return nil, err
+	}
+	if vertexReplay != nil {
+		closeErr := vertexReplay.Close()
+		vertexReplay = nil
+		if closeErr != nil {
+			return nil, closeErr
+		}
+	}
+	source.RecordLivePhase(replication.LiveGraphSnapshotSearchRebuild)
+	searchIndexErr = graph.CompleteSearchIndexRecovery()
+	if err := source.Check(); err != nil {
+		return nil, err
+	}
+	source.RecordLivePhase(replication.LiveGraphSnapshotWatermarks)
+	if err := s.applyGraphSnapshotWatermarks(ctx, source.Header(), source.Origins()); err != nil {
+		return nil, err
+	}
+	if err := source.Check(); err != nil {
+		return nil, err
+	}
+	source.RecordLivePhase(replication.LiveGraphSnapshotFinish)
+	complete := finish
+	finish = nil
+	if err := complete(true); err != nil {
+		return nil, err
+	}
+	return searchIndexErr, nil
+}
+
+func (s *Executor) applyGraphSnapshotWatermarks(ctx context.Context, header *pb.SnapshotHeader, origins *replication.GraphSnapshotOriginSource) error {
+	stamp := hlcFromProto(header.GetCutoffHlc())
+	if origins != nil {
+		return s.ApplySnapshotOriginWatermarks(ctx, origins, stamp)
+	}
+	return s.ApplySnapshotWatermarks(header.GetCutoffSeqPerOrigin(), stamp)
+}
+
+func replayLiveGraphSnapshot(
+	source *replication.InitialGraphSnapshotSource,
+	graph *graphcache.GraphCache[string, *pb.Vertex],
+	vertexReplay *graphcache.StoredSnapshotVertexReplay[string, *pb.Vertex],
+) error {
+	return source.Replay(
+		func(row graphcache.SnapshotVertexCausalBarrier[string]) error {
+			if vertexReplay == nil {
+				return graphstore.ErrGenerationChanged
+			}
+			return vertexReplay.ApplyBarrier(row.Key, row.HLC)
+		},
+		func(row graphcache.SnapshotEdgeCausalBarrier[string]) error {
+			graph.ApplyEdgeCausalBarrierHLC(row.Tail, row.Head, row.HLC)
+			return nil
+		},
+		func(row graphcache.SnapshotVertexTombstone[string]) error {
+			if vertexReplay == nil {
+				return graphstore.ErrGenerationChanged
+			}
+			return vertexReplay.ApplyTombstone(row.Key, row.HLC, row.Expiration)
+		},
+		func(row graphcache.SnapshotEdgeTombstone[string]) error {
+			graph.ApplySnapshotEdgeTombstoneHLC(row.Tail, row.Head, row.HLC, row.Expiration)
+			return nil
+		},
+		func(row graphcache.SnapshotEdgeContributionTombstone[string]) error {
+			if err := graph.ApplySnapshotEdgeContributionTombstoneHLC(row.EdgeContributionKey, row.HLC, row.Expiration); err != nil {
+				return connect.NewError(connect.CodeInternal, fmt.Errorf("snapshot: apply edge contribution tombstone: %w", err))
+			}
+			return nil
+		},
+		func(row graphcache.SnapshotVertex[string, *pb.Vertex]) error {
+			if vertexReplay == nil {
+				return graphstore.ErrGenerationChanged
+			}
+			return vertexReplay.Put(row.Key, row.Value, row.Expiration, row.HLC)
+		},
+		func(key graphcache.EdgeKey[string], protected bool, visit func(func(graphcache.SnapshotContribution) error) error) error {
+			return visit(func(row graphcache.SnapshotContribution) error {
+				applyLiveSnapshotEdgeSource(graph, key, protected, row)
+				return nil
+			})
+		},
+	)
+}
+
+func applyLiveSnapshotEdgeSource(graph *graphcache.GraphCache[string, *pb.Vertex], key graphcache.EdgeKey[string], protected bool, row graphcache.SnapshotContribution) {
+	switch {
+	case protected:
+		items := []graphcache.EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: row.Weight,
+			Expiration: row.Expiration, ContribID: row.ContribID, DerivedAggregate: row.DerivedAggregate, NoEndpointCreation: true}}
+		if row.ContribID.IsZero() {
+			graph.PutEdgesWithExpirationHLCOutcomes(items, row.HLC)
+		} else {
+			graph.AddEdgesWithExpirationContribHLC(items, row.HLC)
+		}
+	case row.DerivedAggregate:
+		graph.PutEdgeDerivedAggregateWithExpirationHLC(key.Tail, key.Head, row.Weight, row.Expiration, row.HLC)
+	case row.ContribID.IsZero():
+		graph.PutEdgeWithExpirationHLC(key.Tail, key.Head, row.Weight, row.Expiration, row.HLC)
+	default:
+		graph.AddEdgeWithExpirationContribHLC(key.Tail, key.Head, row.Weight, row.Expiration, row.ContribID, row.HLC)
+	}
 }

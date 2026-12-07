@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -102,4 +103,21 @@ func TestLanternModuleBoundaries(t *testing.T) {
 			}
 		})
 	}
+	t.Run("certified GraphOnly Snapshot publisher", func(t *testing.T) {
+		const source = "../../server/provider/snapshot_installer.go"
+		files := token.NewFileSet()
+		file, err := parser.ParseFile(files, source, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			if selector, ok := node.(*ast.SelectorExpr); ok {
+				switch selector.Sel.Name {
+				case "GraphCache", "NewGraphOnlySnapshotInstaller", "NewStoredGraphOnlySnapshotInstaller", "NewStoredGraphOnlySnapshotInstallerWithVolumeBudget":
+					t.Errorf("%s uses %s instead of the certified Snapshot publisher", files.Position(selector.Pos()), selector.Sel.Name)
+				}
+			}
+			return true
+		})
+	})
 }

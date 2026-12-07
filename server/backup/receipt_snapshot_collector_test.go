@@ -1232,22 +1232,35 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 		limits.MaxFrameBytes = max(limits.MaxFrameBytes, size)
 		limits.MaxTransportBytes += size
 	}
-	scratch, ok := snapshotorigin.StorageBytes(uint64(len(rows)))
+	originBytes, ok := snapshotorigin.StorageBytes(uint64(len(rows)))
 	if !ok {
 		t.Fatal("invalid fixture Origin scratch size")
 	}
-	limits.MaxCanonicalSpoolBytes = limits.MaxTransportBytes + 4*uint64(len(valid)) + scratch
+	limits.MaxCanonicalSpoolBytes = limits.MaxTransportBytes + 4*uint64(len(valid)) + originBytes
 
 	t.Run("checked sections and custody at exact limits", func(t *testing.T) {
 		dir := t.TempDir()
 		collector := newReceiptSnapshotTestCollector(t, dir, policy, limits)
+		budget := scratch.NewVolumeBudget(8 << 20)
+		collector.config.CanonicalSpoolVolumeBudget = budget
+		directory, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = directory.Close() }()
+		probe, err := budget.Reserve(t.Context(), directory, limits.MaxCanonicalSpoolBytes, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantCharge := budget.Observe().AccountedBytes
+		probe.Release()
 		candidate, err := collector.collect(t.Context(), &receiptSnapshotTestStream{frames: valid, current: -1}, true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = candidate.Close() })
 		meta := candidate.Metadata()
-		if meta.SpoolBytes+scratch != limits.MaxCanonicalSpoolBytes ||
+		if meta.SpoolBytes+originBytes != limits.MaxCanonicalSpoolBytes ||
 			!proto.Equal(meta.Header.GetReceiptMetadata().GetOriginSection(), metadata.GetOriginSection()) {
 			t.Fatalf("wrong canonical spool size or wire Origin descriptor: %d", meta.SpoolBytes)
 		}
@@ -1281,8 +1294,14 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 		}) {
 			t.Fatalf("malformed graph body: %v", graph)
 		}
+		if got := budget.Observe().AccountedBytes; got != wantCharge {
+			t.Fatalf("open candidate charge = %d, want %d", got, wantCharge)
+		}
 		if err := candidate.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if got := budget.Observe().AccountedBytes; got != 0 {
+			t.Fatalf("closed candidate retained %d bytes of charge", got)
 		}
 		assertReceiptSnapshotTempDirEmpty(t, dir)
 		var readErr error
