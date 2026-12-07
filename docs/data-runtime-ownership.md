@@ -962,11 +962,13 @@ the rank, graph or streamed solver transfers its charge without a copy.
 The certified Source fold admits its pair-derived seeks before construction
 and reuses the allowance for one endpoint, header or Source row at a time.
 Cumulative row and byte limits remain independent. Scoped adjacency uses
-a fixed key-decode allowance before pair filtering, so a denied pair's
-width cannot change that materialization quote; denied pairs are never
-folded. Scratch ends with the read, while the HTTP request keeps its
-high-water through encoding. Illuminate reduces the detached result after
-releasing the cut.
+a fixed key-decode allowance before pair filtering. If retained work grows
+beyond what that allowance covered, the scan renews it after releasing the
+current row and before advancing, even if there is no next key. A denied
+pair's width cannot change the quote, and denied pairs are never folded.
+Scratch ends with the read, while the HTTP request keeps its high-water
+through encoding. Illuminate reduces the detached result after releasing
+the cut.
 On a durable runtime, Server status reads the retained Edge total from the
 certified topology projection under its committed view.
 

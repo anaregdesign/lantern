@@ -253,6 +253,7 @@ func readTraversalKeys[K any](ctx context.Context, w *traversalWorkspace, seek u
 			yield(zero, err)
 			return
 		}
+		coveredRetained := w.retained
 		scratch, keyBytes := w.scratch, w.keyBytes
 		defer func() { w.scratch, w.keyBytes = scratch, keyBytes }()
 		base := scratch + keyBytes + seek
@@ -279,6 +280,15 @@ func readTraversalKeys[K any](ctx context.Context, w *traversalWorkspace, seek u
 				return
 			}
 			w.scratch, w.keyBytes = base, 0
+			if scoped && w.retained > coveredRetained {
+				// Renew after releasing the previous row, before the iterator
+				// can tell a denied next key from the end of the range.
+				if err := w.read(ctx, fixed); err != nil {
+					yield(zero, err)
+					return
+				}
+				coveredRetained = w.retained
+			}
 		}
 	}
 }

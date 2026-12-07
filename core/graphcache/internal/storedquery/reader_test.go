@@ -146,6 +146,123 @@ func TestStoredTraversalAdmitsAdjacencyBeforeDecodingAndChargesOnce(t *testing.T
 	}
 }
 
+func TestStoredTraversalRenewsScopedAllowanceAfterRetainedGrowth(t *testing.T) {
+	const full, bare, allowed, denied = "full", "bare", "a-visible", "z-hidden"
+	db, err := graphstore.Open(t.Context(), t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		for _, key := range []string{full, bare, allowed, denied} {
+			if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[string]{Value: "live"}); err != nil {
+				return err
+			}
+		}
+		for _, pair := range []graphstore.EdgeKey[string]{
+			{Tail: full, Head: allowed}, {Tail: full, Head: denied}, {Tail: bare, Head: allowed},
+		} {
+			if err := putTestResetEdge(rows, writer, gen, pair, graphstore.Edge{}, graphstore.Source{Weight: 1}); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(writer, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+	all := []queryscope.KeyRange{{}}
+	scope, err := queryscope.NewViewWithEdgeFilters(all, all, []queryscope.EdgeRangeFilter{{
+		Endpoints: all,
+		Excluded:  []queryscope.KeyPairRange{{Head: queryscope.KeyRange{Lower: denied, Upper: denied + "\x00"}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const held, growth uint64 = 32 << 10, 128
+	refused := errors.New("scoped read allowance refused")
+	type attempt struct {
+		quotes []uint64
+		rows   int
+		err    error
+	}
+	run := func(t *testing.T, tail string, limit uint64, afterGrowth func(context.CancelFunc) bool) attempt {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		reader := NewTraversal(rows, view, time.Time{}, scope, traversal.PPRWorkBudget{})
+		var got attempt
+		reader.WithWorkspace(func(peak, _ uint64) error {
+			got.quotes = append(got.quotes, peak)
+			if peak > limit {
+				return refused
+			}
+			return nil
+		}, nil)
+		if err := reader.reserveWork(held, held); err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for edge, err := range reader.outgoing(ctx, tail, "") {
+			if err != nil {
+				got.err = err
+				break
+			}
+			if seen || edge.Key.Head != allowed {
+				t.Fatalf("unexpected visible Edge: %v", edge.Key)
+			}
+			seen = true
+			// Retain the decoded head and a selection slot, as BFS does.
+			if err := reader.workspace.admitKey(held+growth, held+growth); err != nil {
+				t.Fatalf("visible selection should fit before advancing: %v", err)
+			}
+			if afterGrowth != nil && !afterGrowth(cancel) {
+				break
+			}
+		}
+		if !seen || reader.workspace.retained != held+growth || reader.workspace.scratch != 0 || reader.workspace.keyBytes != 0 {
+			t.Fatalf("scan lost the admitted selection or kept read scratch: visible=%t, err=%v", seen, got.err)
+		}
+		got.rows = reader.storageRows
+		return got
+	}
+	stop := func(context.CancelFunc) bool { return false }
+	stopped := run(t, full, ^uint64(0), stop)
+	limit := slices.Max(stopped.quotes) + growth
+	if stopped.err != nil || run(t, full, limit-1, stop).err != nil {
+		t.Fatal("consumer stop should not reserve an unread row")
+	}
+	for _, tail := range []string{bare, full} {
+		t.Run(tail, func(t *testing.T) {
+			short := run(t, tail, limit-1, nil)
+			if !errors.Is(short.err, refused) || short.rows != stopped.rows {
+				t.Errorf("advanced without the renewed allowance: rows=%d (before advance %d), err=%v", short.rows, stopped.rows, short.err)
+			}
+			exact := run(t, tail, limit, nil)
+			wantRows := stopped.rows
+			if tail == full {
+				wantRows++ // The denied key consumes logical work but is never folded.
+			}
+			if exact.err != nil || exact.rows != wantRows || slices.Max(exact.quotes) != limit {
+				t.Errorf("exact allowance should cover just one next decode: rows=%d (want %d), peak=%d (want %d), err=%v",
+					exact.rows, wantRows, slices.Max(exact.quotes), limit, exact.err)
+			}
+		})
+	}
+	cancelled := run(t, full, limit-1, func(cancel context.CancelFunc) bool { cancel(); return true })
+	if !errors.Is(cancelled.err, context.Canceled) || cancelled.rows != stopped.rows {
+		t.Fatalf("cancellation after selection lost priority: rows=%d, err=%v", cancelled.rows, cancelled.err)
+	}
+}
+
 type edgeKeyFixture [][]byte
 
 func (f *edgeKeyFixture) Put(key, _ []byte) { *f = append(*f, key) }
