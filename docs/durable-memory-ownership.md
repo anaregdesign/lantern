@@ -232,12 +232,16 @@ the WAL decoder. Count any separate typed decoder allocations apart from
 the raw value; recovered Log entries keep only references. These checks cover
 the application reread, not Tarp Full's earlier physical validation.
 
-A native cut claiming one Origin verifies the entire retained Relay interval
-in position order without sort runs. It keeps one terminal Origin, requires
-one identity and contiguous Origin sequences, and matches the terminal
-against the primary scan that authenticates the exact count and root. An
-empty retained interval still authenticates the frontier. Multiple Origins
-retain the fixed-width external sort.
+A native cut claiming at most 256 Origins verifies the entire retained Relay
+interval in position order without sort runs, including rows outside a smaller
+replay ring. It keeps one temporary terminal per observed Origin, rejects
+distinct IDs beyond the claimed count, requires contiguous sequences per
+Origin, and matches every terminal against the pinned primary scan that
+authenticates the exact count, forks and root. Origins absent from the Relay
+interval still participate in that proof, including when the interval is
+empty. The terminal map can coexist with the bounded recovery delta during
+verification; only the delta survives startup. Larger native frontiers retain
+the fixed-width external sort.
 
 Fresh and Full namespaced startup with at most 256 certified Origins
 transfers the ordered rows from the pinned proof into the existing delta

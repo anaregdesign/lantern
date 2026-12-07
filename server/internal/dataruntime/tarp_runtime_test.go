@@ -383,22 +383,33 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 		substitute     bool
 		relayFault     string
 		wrongRoot      bool
+		interleaved    bool
 	}{
-		{name: "missing terminal Origin", mismatch: "terminal origin is missing"},
+		{name: "missing terminal Origin", mismatch: "more origins than its manifest"},
 		{name: "different terminal Origin with the same count", substitute: true, mismatch: "terminal origin is missing"},
 		{name: "Origin before retained suffix", seq: 1, mismatch: "terminal sequence differs"},
 		{name: "Origin after retained suffix", seq: 3, mismatch: "terminal sequence differs"},
 		{name: "different HLC at the same sequence", seq: 2, mismatch: "terminal HLC differs"},
 		{name: "wrong root with a matching terminal", wrongRoot: true, mismatch: "invalid Tarp Origin proof"},
 		{name: "duplicate sequence before recovered ring", relayFault: "duplicate", mismatch: "noncontiguous origin sequence"},
-		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "multiple origins for a single-origin cut"},
+		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "more origins than its manifest"},
+		{name: "extra interleaved Origin before recovered ring", interleaved: true, relayFault: "other", mismatch: "more origins than its manifest"},
+		{name: "interleaved sequence gap before recovered ring", interleaved: true, relayFault: "gap", mismatch: "noncontiguous origin sequence"},
+		{name: "interleaved terminal HLC before recovered ring", interleaved: true, relayFault: "stamp", mismatch: "terminal HLC differs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			rt, s := openNamespacedStoredPrefixRuntime(t, dir)
-			for _, key := range []string{"trimmed", "retained"} {
+			for i, key := range []string{"trimmed", "retained"} {
 				if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
 					t.Fatal(err)
+				}
+				if tc.interleaved {
+					peer := testStartupPeerOrigin(1, rt.clock.Now().WallNs, "peer")
+					peer.Seq = uint64(i + 1)
+					if err := s.ApplyMutation(ctx, peer); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			node, relay := rt.NodeID(), rt.tarp
@@ -410,35 +421,41 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 				key := tarpOriginKey(gen, node)
 				switch {
 				case tc.relayFault != "":
-					firstKey, secondKey := tarpEntryKey(gen, 1), tarpEntryKey(gen, 2)
-					first, err := snap.Get(firstKey)
+					pos, id, seq, logical := uint64(1), node, uint64(2), "trimmed"
+					switch tc.relayFault {
+					case "other":
+						id, seq = hlc.NodeID{2}, 1
+					case "gap":
+						pos, seq, logical = 3, 3, "retained"
+					case "stamp":
+						pos, logical = 3, "retained"
+					}
+					replacement, err := encodeRelayRecord(&pb.Mutation{
+						NamespaceFormat: relay.namespace, Origin: id[:], Seq: seq, Hlc: newHLC(1, id),
+						Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+							Vertex: &pb.Vertex{Key: keyspace.DataPrefix + logical},
+						}}},
+					}, 0)
 					if err != nil {
 						return err
 					}
-					second, err := snap.Get(secondKey)
-					if err != nil {
-						return err
-					}
-					wal := second[sha256.Size:]
-					if tc.relayFault == "other" {
-						other := hlc.NodeID{2}
-						wal, err = encodeRelayRecord(&pb.Mutation{
-							NamespaceFormat: relay.namespace, Origin: other[:], Seq: 1, Hlc: newHLC(1, other),
-							Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
-								Vertex: &pb.Vertex{Key: keyspace.DataPrefix + "trimmed"},
-							}}},
-						}, 0)
+					// Keep the WAL shape, chain and primary proof intact while
+					// substituting one row that the smaller ring will not load.
+					var predecessor [32]byte
+					for i := pos; i <= cut.last; i++ {
+						entryKey := tarpEntryKey(gen, i)
+						raw, err := snap.Get(entryKey)
 						if err != nil {
 							return err
 						}
+						wal := raw[sha256.Size:]
+						if i == pos {
+							predecessor, wal = [32]byte(raw[:sha256.Size]), replacement
+						}
+						batch.Put(entryKey, append(predecessor[:], wal...))
+						predecessor = tarpEntryDigest(predecessor, i, wal)
 					}
-					// Keep both WAL records well shaped, and the same valid
-					// terminal primary, with only the first retained row wrong.
-					predecessor := tarpEntryDigest([sha256.Size]byte(first[:sha256.Size]), 1, wal)
-					batch.Put(firstKey, append(first[:sha256.Size:sha256.Size], wal...))
-					copy(second[:sha256.Size], predecessor[:])
-					batch.Put(secondKey, second)
-					cut.digest = tarpEntryDigest(predecessor, 2, second[sha256.Size:])
+					cut.digest = predecessor
 				case tc.wrongRoot:
 					cut.originProof.digest[0] ^= 1
 				case tc.substitute:
@@ -917,8 +934,9 @@ func TestTarpRemoteGapAndDuplicateAcrossRestart(t *testing.T) {
 func TestNamespacedTarpReopensCertifiedOriginsWithoutResidentProjection(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	runtime, executor := openNamespacedStoredPrefixRuntime(t, dir)
-	first, other := hlc.NodeID{0x31}, hlc.NodeID{0x32}
+	opts := mutationlog.Options{Capacity: 3}
+	runtime, executor := openByteBoundRelayGraph(t, dir, opts)
+	first, other := hlc.NodeID{0x32}, hlc.NodeID{0x33}
 	put := func(id hlc.NodeID, seq uint64) {
 		t.Helper()
 		stamp := runtime.clock.Now().WallNs
@@ -939,9 +957,19 @@ func TestNamespacedTarpReopensCertifiedOriginsWithoutResidentProjection(t *testi
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runtime, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	opts.Capacity = 1
+	runtime, _ = openByteBoundRelayGraph(t, dir, opts)
+	trimmed := readTestRelayRetention(t, runtime)
+	if trimmed.cut.first != 3 || trimmed.cut.last != 3 || trimmed.physicalFirst != 1 {
+		t.Fatalf("reopened cut did not retire the peer's only Relay row: %+v", trimmed)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, executor = openByteBoundRelayGraph(t, dir, opts)
 	got := requireTarpPeerOriginFrontier(t, runtime)
-	if !slices.EqualFunc(got, want, func(a, b *pb.OriginState) bool { return proto.Equal(a, b) }) || executor.origins.m != nil {
+	if readTestRelayRetention(t, runtime) != trimmed ||
+		!slices.EqualFunc(got, want, func(a, b *pb.OriginState) bool { return proto.Equal(a, b) }) || executor.origins.m != nil {
 		t.Fatalf("reopened namespaced frontier = %v, resident=%v", got, executor.origins.m)
 	}
 	seq, err := executor.CommittedOriginSequence(ctx, first)
