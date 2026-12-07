@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -17,6 +18,9 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -27,6 +31,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 )
 
 func startPeerPlaneRequest(t *testing.T, handler http.Handler, configure ...func(*PeerPlaneServer)) (context.CancelFunc, <-chan error, <-chan struct{}) {
@@ -534,4 +539,219 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	for _, stop := range stopLive[1:] {
 		stop()
 	}
+}
+
+func TestPrivateSubscribeResumesLargeOriginFrontier(t *testing.T) {
+	const capacity, buffer = 386, 4
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	config, _, _ := generatedPeerIdentityFixture(t, 1)
+	peer, closePeer, err := NewPeerIdentityRuntime(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closePeer)
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+	rt, err := dataruntime.OpenGraphDatabase(ctx, t.TempDir(), hlc.NodeID{1}, graph,
+		mutationlog.Options{Capacity: capacity, SubscriberBuffer: buffer}, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	owner, replica := rt.Executor(), rt.Replication()
+	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
+	certified, err := NewRuntimeCertified(rt, owner, replica, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plane, cleanup, err := NewPeerPlaneServer(PeerPlaneConfig{ListenAddress: "127.0.0.1:0"}, peer, replica, limits,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), certified, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	returned := make(chan struct{}, 1)
+	handler := plane.server.Handler
+	plane.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { returned <- struct{}{} }()
+		if req.ProtoMajor != 2 || req.TLS == nil || len(req.TLS.VerifiedChains) == 0 {
+			t.Error("expected signed binary Connect over mutual TLS and HTTP/2")
+		}
+		handler.ServeHTTP(w, req)
+	})
+	stopped := make(chan error, 1)
+	go func() { stopped <- plane.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		defer cleanup()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	})
+	digest := peer.store.Domain().Digest()
+	wire := &nativeResumeWireFixture{peer: peer, now: config.Now, url: "https://" + plane.listener.Addr().String(), domain: hex.EncodeToString(digest[:])}
+	client := graphv1connect.NewLanternReplicationServiceClient(wire.httpClient(t, true), wire.url)
+
+	var committed []*pb.Mutation
+	origin := func(index int) hlc.NodeID {
+		// Donor Origin order is different from retained local order.
+		n := capacity - index
+		return hlc.NodeID{2, byte(n >> 8), byte(n)}
+	}
+	key := func(index int, seq uint64) string { return fmt.Sprintf("resume/%d/%d", index, seq) }
+	apply := func(index int, seq uint64) {
+		t.Helper()
+		id, now := origin(index), time.Now()
+		m := &pb.Mutation{NamespaceFormat: keyspace.Version, Origin: id[:], Seq: seq,
+			Hlc: &pb.HLCTimestamp{WallNs: now.UnixNano(), NodeId: id[:]},
+			Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{
+				Key: keyspace.DataPrefix + key(index, seq), Value: &pb.Vertex_Uint64{Uint64: seq},
+				Expiration: timestamppb.New(now.Add(time.Hour)),
+			}}}},
+		}
+		if err := owner.ApplyMutation(ctx, m); err != nil {
+			t.Fatalf("commit Origin %d seq %d: %v", index, seq, err)
+		}
+		committed = append(committed, m)
+	}
+	check := func(rows map[string]uint64, want []*pb.Mutation, wantGap bool) {
+		t.Helper()
+		for _, projection := range []pb.SubscribeProjection{
+			pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
+			pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
+		} {
+			req := connect.NewRequest(&pb.SubscribeRequest{
+				NamespaceFormat: keyspace.Version, Projection: projection, FromSeqPerOrigin: rows,
+			})
+			if width := proto.Size(req.Msg); width >= peerSubscribeMaxRequestBytes {
+				t.Fatalf("fixture vector width %d does not fit the ordinary server input limit", width)
+			}
+			req.Header().Set(peerauth.DomainHeader, wire.domain)
+			call, stop := context.WithCancel(ctx)
+			defer stop()
+			stream, err := client.Subscribe(call, req)
+			status := "ok"
+			if err == nil {
+				defer func() { _ = stream.Close() }()
+				if wantGap {
+					if stream.Receive() {
+						t.Fatalf("%v history gap emitted a frame", projection)
+					}
+					err = stream.Err()
+				}
+			}
+			if wantGap {
+				transient, detailErr := replicationstatus.IsTransientGap(err)
+				if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "gapped: origin") ||
+					transient || detailErr != nil {
+					t.Fatalf("%v history gap = %v, want FailedPrecondition", projection, err)
+				}
+				status = connect.CodeFailedPrecondition.String()
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, expected := range want {
+					if !stream.Receive() {
+						t.Fatalf("%v stopped at retained frame %d: %v", projection, i, stream.Err())
+					}
+					frame := stream.Msg()
+					if projection == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION {
+						if !proto.Equal(frame.GetMutation(), expected) {
+							t.Fatalf("full retained frame %d = %v, want %v", i, frame, expected)
+						}
+						continue
+					}
+					chunk := frame.GetIdentityChunk()
+					keys := chunk.GetVertexKeys()
+					if !bytes.Equal(chunk.GetOrigin(), expected.GetOrigin()) || chunk.GetSeq() != expected.GetSeq() ||
+						!proto.Equal(chunk.GetHlc(), expected.GetHlc()) || chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_PUT_VERTEX ||
+						!chunk.GetIsLast() || chunk.GetChunkIndex() != 0 || chunk.GetFirstItemIndex() != 0 ||
+						len(keys) != 1 || keys[0] != expected.GetOp().GetPutVertex().GetVertex().GetKey() {
+						t.Fatalf("identity retained frame %d = %v, want %x/%d", i, frame, expected.GetOrigin(), expected.GetSeq())
+					}
+				}
+			}
+			stop()
+			select {
+			case <-returned:
+			case <-ctx.Done():
+				t.Fatal("subscription did not return after cancellation", ctx.Err())
+			}
+			if pins := rt.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+				t.Fatalf("%v retained %d Graph pins after returning", projection, pins)
+			}
+			t.Logf("SUBSCRIBE projection=%v cursor_rows=%d request_bytes=%d replayed=%d status=%s",
+				projection, len(rows), proto.Size(req.Msg), len(want), status)
+		}
+	}
+
+	first, other := origin(0), origin(1)
+	cursor := map[string]uint64{hex.EncodeToString(first[:]): 2, strings.Repeat("f", 32): 7}
+	apply(0, 1)
+	apply(1, 1)
+	apply(0, 2)
+	i := 2
+	for _, size := range []int{16, 129, 384} {
+		for ; i < size; i++ {
+			apply(i, 1)
+		}
+		count, capLog, evicted := rt.MutationLogStats()
+		if count != size+1 || capLog != capacity || evicted != 0 {
+			t.Fatalf("unexpected retained window at %d Origins: %d/%d, evicted %d", size, count, capLog, evicted)
+		}
+		t.Logf("FRONTIER selected=%d retained=%d relay_capacity=%d cursor_rows=%d concurrency=1", size, count, capLog, len(cursor))
+		check(cursor, committed[1:], false)
+	}
+	// An explicit vector above the sender's inline policy still fits the
+	// server's existing protobuf input limit, including omitted Origins.
+	for i := 1; i < 129; i++ {
+		id := origin(i)
+		cursor[hex.EncodeToString(id[:])] = 1
+	}
+	check(cursor, committed[1:], false)
+
+	// Evict one covered row and then the first needed row. The latter's
+	// Origin remains selected even though its only retained row is gone.
+	for seq := uint64(3); seq <= 5; seq++ {
+		apply(0, seq)
+	}
+	if count, capLog, evicted := rt.MutationLogStats(); count != capacity || capLog != capacity || evicted != 2 {
+		t.Fatalf("wrong gap fixture: %d/%d retained, %d evicted", count, capLog, evicted)
+	}
+	type selected struct {
+		witness           dataruntime.TarpBackupWitness
+		revision, lineage uint64
+	}
+	selection := func() selected {
+		t.Helper()
+		db := rt.GraphStore()
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = view.Close() }()
+		witness, err := rt.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || witness.LocalSeq != uint64(len(committed)) {
+			t.Fatalf("selected Relay witness = %+v, %v", witness, err)
+		}
+		if seq, err := owner.CommittedOriginSequence(ctx, other); err != nil || seq != 1 {
+			t.Fatalf("expired Relay row changed selected Origin: %d/%v", seq, err)
+		}
+		vertex, err := owner.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key(1, 1)})
+		want := proto.CloneOf(committed[1].GetOp().GetPutVertex().GetVertex())
+		want.Key = key(1, 1)
+		if err != nil || !proto.Equal(vertex.GetVertex(), want) {
+			t.Fatalf("retired Relay row changed selected Graph value or TTL: %v/%v", vertex, err)
+		}
+		return selected{witness: witness, revision: view.Revision, lineage: view.Lineage()}
+	}
+	selectedBefore := selection()
+	delete(cursor, hex.EncodeToString(other[:])) // An omitted position needs seq 1.
+	check(cursor, nil, true)
+	cursor[hex.EncodeToString(other[:])] = 2
+	check(cursor, committed[2:], false)
+	if selection() != selectedBefore {
+		t.Fatal("refusal or retry changed the selected Graph/Origin/Relay cut")
+	}
+	t.Log("CUT gap and retry kept the selected Graph/Origin/Relay witness unchanged")
 }

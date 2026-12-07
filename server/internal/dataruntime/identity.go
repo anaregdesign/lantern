@@ -1,6 +1,7 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -120,7 +121,7 @@ func (p *retainedPrefix) add(seq uint64) {
 
 func (p retainedPrefix) check(origin hlc.NodeID, last, want uint64) error {
 	if last == math.MaxUint64 {
-		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %x", origin[:]))
+		return retainedResumeExhausted(origin)
 	}
 	if want > last {
 		return nil
@@ -134,10 +135,79 @@ func (p retainedPrefix) check(origin hlc.NodeID, last, want uint64) error {
 	return nil
 }
 
+func retainedResumeExhausted(origin hlc.NodeID) error {
+	return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %x", origin[:]))
+}
+
+type nativeRetainedResumeProof struct {
+	available, needed uint64
+	exhausted         hlc.NodeID
+}
+
+// resume joins the ordered, certified frontier to the native relay ring
+// under the caller's publication cut.
+// Each retained (Origin, seq) is unique and at or below its selected terminal:
+// WAL publication advances that Origin by one, restart verifies the retained
+// sequences and terminals, and Snapshot publication clears the previous ring.
+// Thus the qualifying references are a subset of the requested positions;
+// equality of their counts proves coverage without storing any Origin prefix.
+func (p *nativeRetainedResumeProof) resume(ctx context.Context, cursor map[string]uint64, retained iter.Seq[mutationlog.Entry], liveStart uint64, visitFrontier func(func(OriginState) error) error) (uint64, error) {
+	start, err := scanRetainedResume(ctx, cursor, retained, liveStart, func(hlc.NodeID, uint64, uint64) { p.available++ })
+	if err != nil {
+		return 0, err
+	}
+	// At most the ring's int-sized length can qualify. One more than the
+	// available count is enough to prove a gap without overflowing the sum.
+	limit := p.available + 1
+	if err := visitFrontier(func(state OriginState) error {
+		if p.needed == limit || p.exhausted != (hlc.NodeID{}) {
+			return nil // Still certify the rest of the selected frontier.
+		}
+		if state.LastSeq == math.MaxUint64 {
+			p.exhausted = state.Origin
+		} else if want := retainedCursorNext(cursor, state.Origin); want <= state.LastSeq {
+			p.needed += min(state.LastSeq-want+1, limit-p.needed)
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	if p.exhausted != (hlc.NodeID{}) && p.needed != 0 {
+		// A gap in an earlier Origin still takes precedence over exhaustion.
+		// Only this exceptional case needs another pass over the bounded ring.
+		p.available = 0
+		if _, err := scanRetainedResume(ctx, cursor, retained, liveStart, func(id hlc.NodeID, _, _ uint64) {
+			if bytes.Compare(id[:], p.exhausted[:]) < 0 {
+				p.available++
+			}
+		}); err != nil {
+			return 0, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, rpcwire.ContextError(err)
+	}
+	switch {
+	case p.needed > p.available:
+		return 0, connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: origin history is not fully retained"))
+	case p.exhausted != (hlc.NodeID{}):
+		return 0, retainedResumeExhausted(p.exhausted)
+	case p.needed < p.available:
+		return 0, connect.NewError(connect.CodeDataLoss, errors.New("retained references exceed the certified Origin frontier"))
+	default:
+		return start, nil
+	}
+}
+
 func (s *Replication) retainedResumeStartAtCut(ctx context.Context, cursor map[string]uint64, liveStart uint64) (uint64, error) {
-	return retainedResumeStart(ctx, cursor, retainedResumeEntries(s.log, s.runtime), liveStart, func(visit func(OriginState) error) error {
+	visitFrontier := func(visit func(OriginState) error) error {
 		return visitOriginsAtCut(ctx, s.origins, visit)
-	})
+	}
+	if relay := s.signedSubscriptionRelay(ctx); relay != nil && relay.requiresOriginRecovery() {
+		var proof nativeRetainedResumeProof
+		return proof.resume(ctx, cursor, s.log.RetainedReferences(), liveStart, visitFrontier)
+	}
+	return retainedResumeStart(ctx, cursor, retainedResumeEntries(s.log, s.runtime), liveStart, visitFrontier)
 }
 
 func retainedResumeEntries(log *mutationlog.Log, runtime *ServingRuntime) iter.Seq[mutationlog.Entry] {

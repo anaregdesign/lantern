@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -494,6 +495,138 @@ func TestRetainedResumeStart(t *testing.T) {
 	if _, err := parseOriginCursor(map[string]uint64{origin: 0}); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("zero cursor accepted: %v", err)
 	}
+}
+
+func TestNativeRetainedResumeProof(t *testing.T) {
+	ref := func(local uint64, id hlc.NodeID, seq uint64) mutationlog.Entry {
+		return mutationlog.Entry{Seq: local, Op: relayOrigin{Origin: id, Seq: seq, bytes: 1}}
+	}
+	t.Run("FixedBacking", func(t *testing.T) {
+		const capacity = 386
+		id := func(i int) hlc.NodeID { return hlc.NodeID{1, byte(i >> 8), byte(i)} }
+		cursor := map[string]uint64{strings.Repeat("f", 32): 2} // Ahead of an absent Origin.
+		// A fixed binary representation also rules out map, slice or pointer backing.
+		size := binary.Size(nativeRetainedResumeProof{})
+		if size < 0 || size > 32 {
+			t.Fatalf("proof retained more than two counters and one Origin: fixed bytes=%d", size)
+		}
+		for _, count := range []int{16, 129, 384} {
+			refs := func(yield func(mutationlog.Entry) bool) {
+				for i := range count {
+					if !yield(ref(uint64(capacity-count+i+1), id(count-i), 1)) {
+						return
+					}
+				}
+			}
+			frontier := func(visit func(OriginState) error) error {
+				for i := 1; i <= count; i++ {
+					if err := visit(OriginState{Origin: id(i), LastSeq: 1}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			var proof nativeRetainedResumeProof
+			start, err := proof.resume(t.Context(), cursor, refs, capacity+1, frontier)
+			if err != nil || start != uint64(capacity-count+1) || proof.needed != uint64(count) || proof.available != uint64(count) {
+				t.Fatalf("%d Origins: wrong retained start or coverage: %d / %+v / %v", count, start, proof, err)
+			}
+			t.Logf("PROOF relay_capacity=%d qualifying_origins=%d fixed_bytes=%d earliest_local=%d", capacity, count, size, start)
+		}
+	})
+	t.Run("ExhaustionOrder", func(t *testing.T) {
+		a, b, c := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
+		refs := slices.Values([]mutationlog.Entry{ref(41, a, 2), ref(42, b, math.MaxUint64), ref(43, c, 3), ref(44, a, 3)})
+		visit := func(accept func(OriginState) error) error {
+			for _, row := range []OriginState{{Origin: a, LastSeq: 3}, {Origin: b, LastSeq: math.MaxUint64}, {Origin: c, LastSeq: 3}} {
+				if err := accept(row); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		for _, tc := range []struct {
+			next uint64
+			code connect.Code
+		}{{1, connect.CodeFailedPrecondition}, {2, connect.CodeResourceExhausted}} {
+			cursor := map[string]uint64{hex.EncodeToString(a[:]): tc.next}
+			var proof nativeRetainedResumeProof
+			start, err := proof.resume(t.Context(), cursor, refs, 45, visit)
+			if start != 0 || connect.CodeOf(err) != tc.code {
+				t.Fatalf("cursor next %d: start=%d / %v, want %v", tc.next, start, err, tc.code)
+			}
+		}
+	})
+	t.Run("DemandDoesNotWrap", func(t *testing.T) {
+		// Together the two floors need 2^64 + 1 positions; a wrapping sum
+		// would equate that demand with the one available reference.
+		a, b := hlc.NodeID{1}, hlc.NodeID{2}
+		var proof nativeRetainedResumeProof
+		start, err := proof.resume(t.Context(), nil, slices.Values([]mutationlog.Entry{ref(44, b, 3)}), 45, func(visit func(OriginState) error) error {
+			if err := visit(OriginState{Origin: a, LastSeq: math.MaxUint64 - 1}); err != nil {
+				return err
+			}
+			return visit(OriginState{Origin: b, LastSeq: 3})
+		})
+		if start != 0 || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			t.Fatalf("overflowing history demand: start=%d err=%v", start, err)
+		}
+	})
+	t.Run("CertifiedDataBeforeDeficit", func(t *testing.T) {
+		rt, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+		replica := rt.Replication()
+		if err := rt.CertifyInstallation(executor, replica); err != nil {
+			t.Fatal(err)
+		}
+		gapped, later := hlc.NodeID{2}, hlc.NodeID{3}
+		commitResumeTarget(t, executor, gapped, 1)
+		for i := 1; i <= rt.log.Cap(); i++ {
+			commitResumeTarget(t, executor, later, uint64(i))
+		}
+		auth := newSnapshotTailAdmissionFixture(t, 1)
+		refuse := func(want connect.Code) {
+			t.Helper()
+			for _, projection := range []pb.SubscribeProjection{
+				pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
+				pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
+			} {
+				ctx, cancel := auth.context(t, 0, 5*time.Second)
+				sender := &countingIdentitySender{}
+				err := replica.Subscribe(ctx, &pb.SubscribeRequest{
+					NamespaceFormat: keyspace.Version, Projection: projection,
+					FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(later[:]): uint64(rt.log.Cap()) + 1},
+				}, sender)
+				cancel()
+				if pins := rt.GraphStore().StorageObservation().GraphReadViews; connect.CodeOf(err) != want || sender.sent != 0 || pins != 0 {
+					t.Fatalf("%v: refusal=%v frames=%d pins=%d, want %s without frames or pins", projection, err, sender.sent, pins, want)
+				}
+				t.Logf("PROOF projection=%v refusal=%v frames=0 graph_pins=0", projection, err)
+			}
+		}
+		refuse(connect.CodeFailedPrecondition)
+		if err := rt.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			batch.Delete(tarpOriginKey(gen, later))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		refuse(connect.CodeDataLoss)
+	})
+	t.Run("CanceledAtSettlement", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var proof nativeRetainedResumeProof
+		_, err := proof.resume(ctx, nil, slices.Values([]mutationlog.Entry(nil)), 45, func(visit func(OriginState) error) error {
+			if err := visit(OriginState{Origin: hlc.NodeID{1}, LastSeq: 1}); err != nil {
+				return err
+			}
+			cancel()
+			return nil
+		})
+		if connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("pending deficit masked cancellation: %v", err)
+		}
+	})
 }
 
 type identityTestOrigins struct{ states []OriginState }
