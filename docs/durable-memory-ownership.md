@@ -607,6 +607,27 @@ publication or recovery.
 
 Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
 
+**Startup Edge census on a certified cut.** The causal merge holds one raw
+header, D3 and D4 key when all three cursors have a row. A nonmatching floor is
+lookahead for a later Edge. A consumed row can coexist with its replacement
+until the cursor advances. The separate Source fold holds the decoded Edge
+identity and an order locator; after the last matching Source, the next
+locator belongs to the next bucket and must survive the join. The census
+compares the two decoded identities and headers and exhausts the Source
+stream for coverage; it does not retain a per-Edge inventory.
+
+While folding a bucket, [ordered Edge recovery](../core/graphstore/folded_edges.go)
+derives one primary key from the verified encoded header key. Its capacity
+is the header key width plus the optional 8-byte incarnation and the 25-byte
+Source identity. The order comparison borrows that scope after the family
+header; it needs no second encoded bucket or growth to append the identity.
+On namespaced GraphOnly Full reopen with adjacent 1 MiB logical heads and
+an escaped zero, the primary used 1,048,635 B at Source lookup. The prior fold
+also held a distinct 1,318,912 B order-bucket backing at the same point.
+Causal cursors and decoded strings, the independent scanner's raw keys,
+unescape scratch, other recovery passes and Tarp internals are separate.
+This is a backing observation and a scope bound, not a heap or RSS bound.
+
 **Startup Source-order backfill.** When Full reopen finds no completion
 marker, [the build and its verification](../core/graphstore/source_order_build.go)
 derive scoped order keys from validated primary bytes. For a primary key
