@@ -278,6 +278,19 @@ a leader. Grouped by concern:
   `dense` lanes. The charge spans protobuf decode through Apply and excludes
   Connect transport buffers. `lantern_peer_mutation_receive_refused_total`
   counts admission denials by that budget.
+- **OFF public work.** A single unlabeled scrape sample reports
+  `lantern_off_public_work_active_http_owners`,
+  `lantern_off_public_work_reserved_logical_bytes` and
+  `lantern_off_public_work_capacity_refusals_total` from the listener's shared
+  API/browser Data and WatchChanges pool. Logical bytes cover admitted input,
+  response workspace and detached output through encoding and handler cleanup,
+  plus live Watch queue credit until the queue owner releases it. Watch queue
+  release is independent of the HTTP owner count. The counter counts failed
+  shared-pool reservations, not all `ResourceExhausted` replies. Independent
+  message or validation limits, authority failures, cancellation and closed
+  owners do not contribute. These metrics are separate from protected
+  CurrentOutput, export work, transport buffers, Tarp storage, and measured
+  heap or RSS.
 - **Active Server export work.** `lantern_export_work_active_owners{kind}`
   counts admitted owners with fixed kinds `logical_backup` (public logical
   BackupSnapshot) and `native_snapshot` (private native Snapshot).

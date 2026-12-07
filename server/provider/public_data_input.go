@@ -170,6 +170,7 @@ func (b *publicDataInput) Write(raw []byte) (int, error) {
 	a.mu.Lock()
 	growth := max(charge, r.input) - r.input
 	if growth > a.maxBytes-a.bytes {
+		r.noteCapacityRefusalLocked(r.request.Context())
 		a.mu.Unlock()
 		return 0, connect.NewError(connect.CodeResourceExhausted, errors.New("public Data request capacity is saturated"))
 	}

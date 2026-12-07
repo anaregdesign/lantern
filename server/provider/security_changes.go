@@ -113,6 +113,7 @@ func (r *publicDataRequest) reserveChangeQueue(bytes uint64) (func(), error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if r.released || a.bytes > a.maxBytes || bytes > a.maxBytes-a.bytes {
+		r.noteCapacityRefusalLocked(r.request.Context())
 		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("public change queue capacity exhausted"))
 	}
 	a.bytes += bytes

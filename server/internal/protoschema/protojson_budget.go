@@ -1,21 +1,27 @@
 package protoschema
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
+var errUnsupportedProtoJSONShape = errors.New("message shape is unsupported by the bounded JSON encoder")
+
 // ProtoJSONSizeBound measures a conservative upper bound without building
-// encoded output. A false result means the message exceeds maxBytes or uses
-// a schema outside the bounded public codec.
-func ProtoJSONSizeBound(message protoreflect.Message, maxBytes int) (int, bool) {
+// encoded output. ErrResponseEncodingLimit means sizing exceeded maxBytes;
+// an unsupported shape has a separate error.
+func ProtoJSONSizeBound(message protoreflect.Message, maxBytes int) (int, error) {
 	budget := protoJSONBudget{remaining: maxBytes}
 	if !budget.message(message, 0) {
-		return 0, false
+		if budget.remaining < 0 {
+			return 0, ErrResponseEncodingLimit
+		}
+		return 0, errUnsupportedProtoJSONShape
 	}
-	return maxBytes - budget.remaining, true
+	return maxBytes - budget.remaining, nil
 }
 
 // This traversal allocates no output-sized buffer. It bounds the actual JSON
@@ -112,7 +118,11 @@ func (b *protoJSONBudget) scalar(f protoreflect.FieldDescriptor, v protoreflect.
 		return b.quoted(v.String())
 	case protoreflect.BytesKind:
 		n := len(v.Bytes())
-		return n <= b.remaining && b.take(2+4*((n+2)/3))
+		if n > b.remaining {
+			b.remaining = -1
+			return false
+		}
+		return b.take(2 + 4*((n+2)/3))
 	case protoreflect.BoolKind:
 		return b.take(5)
 	case protoreflect.EnumKind:

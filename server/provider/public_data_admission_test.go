@@ -35,6 +35,7 @@ import (
 	"github.com/anaregdesign/lantern/server/service"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -691,6 +692,9 @@ func TestPublicDataWorkspaceRefundPreservesOtherRequests(t *testing.T) {
 	if err := first.finishWorkspace(14); err != nil {
 		t.Fatal(err)
 	}
+	if active, bytes, refusals := admission.sample(); active != 2 || bytes != 22 || refusals != 1 {
+		t.Fatalf("settled workspace: %d owners, %d bytes, %d refusals", active, bytes, refusals)
+	}
 	if err := second.reserveWorkspace(79); connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("refund returned the first request's retained bytes: %v", err)
 	}
@@ -702,9 +706,99 @@ func TestPublicDataWorkspaceRefundPreservesOtherRequests(t *testing.T) {
 	if err := second.finishWorkspace(0); err != nil {
 		t.Fatal(err)
 	}
-	if admission.active != 0 || admission.bytes != 0 {
-		t.Fatalf("request completion retained credit: %d requests, %d bytes", admission.active, admission.bytes)
+	if active, bytes, refusals := admission.sample(); active != 0 || bytes != 0 || refusals != 2 {
+		t.Fatalf("completed workspace: %d owners, %d bytes, %d refusals", active, bytes, refusals)
 	}
+}
+
+func TestPublicDataWorkCountsOnlySharedCapacity(t *testing.T) {
+	t.Run("InputAndQueue", func(t *testing.T) {
+		a := newPublicDataAdmission(32)
+		base := a.inputCharge(1)
+		a.maxBytes = base
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/rpc", nil)
+		r := a.reserve(req, base, 0)
+		if r == nil {
+			t.Fatal("initial input reservation refused")
+		}
+		capture := publicDataInput{request: r}
+		if n, err := capture.Write([]byte("ab")); n != 0 || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "capacity") {
+			t.Fatalf("capture did not refuse shared growth: %d, %v", n, err)
+		}
+		if n, err := capture.Write(make([]byte, a.readBytes+1)); n != 0 || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "message limit") {
+			t.Fatalf("capture did not enforce its independent limit: %d, %v", n, err)
+		}
+		if release, err := r.reserveChangeQueue(1); release != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("queue spent an exhausted pool: %v", err)
+		}
+		if request := a.reserve(req, 1, 0); request != nil {
+			t.Fatal("additional HTTP owner spent an exhausted pool")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if request := a.reserve(req.WithContext(ctx), 1, 0); request != nil {
+			t.Fatal("exhausted pool admitted canceled HTTP owner")
+		}
+		if active, reserved, refusals := a.sample(); active != 1 || reserved != base || refusals != 3 {
+			t.Fatalf("exhausted pool: %d owners, %d bytes, %d refusals", active, reserved, refusals)
+		}
+		r.release()
+		r = a.reserve(req, 1, 0)
+		if r == nil {
+			t.Fatal("input credit was not returned")
+		}
+		releaseQueue, err := r.reserveChangeQueue(base - 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.release()
+		if release, err := r.reserveChangeQueue(1); release != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("closed HTTP owner borrowed another queue: %v", err)
+		}
+		if active, reserved, refusals := a.sample(); active != 0 || reserved != base-1 || refusals != 3 {
+			t.Fatalf("queue only: %d owners, %d bytes, %d refusals", active, reserved, refusals)
+		}
+		releaseQueue()
+		if active, reserved, refusals := a.sample(); active != 0 || reserved != 0 || refusals != 3 {
+			t.Fatalf("drained pool: %d owners, %d bytes, %d refusals", active, reserved, refusals)
+		}
+	})
+	t.Run("Encoding", func(t *testing.T) {
+		a := &publicDataAdmission{maxBytes: 1 + publicDataEncodingScratch + 64*publicDataEncodingMultiplier}
+		r := a.reserve(httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/rpc", nil), 1, 0)
+		wide := &pb.Vertex{Value: &pb.Vertex_Bytes{Bytes: make([]byte, 128)}}
+		for _, binary := range []bool{true, false} {
+			if err := r.reserveEncoding(t.Context(), wide, binary, true); connect.CodeOf(err) != connect.CodeResourceExhausted {
+				t.Fatalf("oversized encoding, binary=%t: %v", binary, err)
+			}
+		}
+		if err := r.reserveEncoding(t.Context(), &structpb.Struct{}, false, true); connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("unsupported JSON shape changed its rejection: %v", err)
+		}
+		out := &pb.Vertex{Key: "fit"}
+		r.response = out.ProtoReflect().Descriptor()
+		if err := r.reserveEncoding(t.Context(), out, true, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.beforeMarshal(out, true); err != nil {
+			t.Fatal(err)
+		}
+		if active, reserved, refusals := a.sample(); active != 1 || reserved != 1+publicDataEncodingScratch+publicDataEncodingMultiplier*uint64(proto.Size(out)) || refusals != 2 {
+			t.Fatalf("codec handoff: %d owners, %d bytes, %d refusals", active, reserved, refusals)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := r.reserveEncoding(ctx, wide, true, false); connect.CodeOf(err) != connect.CodeCanceled {
+			t.Fatalf("canceled encoding changed its rejection: %v", err)
+		}
+		r.release()
+		if err := r.reserveEncoding(t.Context(), wide, true, false); connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("closed encoding owner changed its rejection: %v", err)
+		}
+		if active, reserved, refusals := a.sample(); active != 0 || reserved != 0 || refusals != 2 {
+			t.Fatalf("drained encoding: %d owners, %d bytes, %d refusals", active, reserved, refusals)
+		}
+	})
 }
 
 func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) {
@@ -1264,9 +1358,9 @@ func TestPublicDataStoredSearchMaterializationSharesHTTPReservation(t *testing.T
 	}
 	want := ranked.Msg.GetHits()[1]
 	terminal := &pb.SearchVerticesResponse{Hits: []*pb.SearchHit{want}, EffectiveLimit: 1}
-	encoded, ok := protoschema.ProtoJSONSizeBound(terminal.ProtoReflect(), 1<<20)
-	if !ok {
-		t.Fatal("terminal Search response exceeds the fixture's JSON bound")
+	encoded, err := protoschema.ProtoJSONSizeBound(terminal.ProtoReflect(), 1<<20)
+	if err != nil {
+		t.Fatal("terminal Search response exceeds the fixture's JSON bound", err)
 	}
 	for _, projection := range []pb.SearchProjection{
 		pb.SearchProjection_SEARCH_PROJECTION_UNSPECIFIED, pb.SearchProjection_SEARCH_PROJECTION_KEY_SCORE,

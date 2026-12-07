@@ -217,7 +217,7 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 		return nil, nil, err
 	}
 	metricsServer, err := provider.NewServingMetricsServer(
-		observabilityConfig, registry, gate, logger, runtimeCertified, publicSecurityCertified,
+		observabilityConfig, registry, gate, logger, runtimeCertified, lanternListener,
 	)
 	if err != nil {
 		return nil, nil, err
