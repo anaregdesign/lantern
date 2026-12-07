@@ -1087,6 +1087,12 @@ func openDurableD3SnapshotTestRuntime(t *testing.T, dir string, node byte) *Serv
 	if err != nil {
 		t.Fatal(err)
 	}
+	return restoreDurableD3SnapshotTestRuntime(t, db)
+}
+
+func restoreDurableD3SnapshotTestRuntime(t *testing.T, db *graphstore.DB) *ServingRuntime {
+	t.Helper()
+	ctx := t.Context()
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
 	graph.RetainDanglingEdgeHistory()
 	graphcache.EnableStorageKeyPrefixIndex(graph)

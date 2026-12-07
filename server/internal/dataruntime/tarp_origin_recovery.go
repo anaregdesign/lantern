@@ -8,21 +8,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
-	"io"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
@@ -31,50 +26,13 @@ import (
 // Only the GraphStore witness authorizes a new independently read frontier.
 var errOriginRecoveryUnavailable = errors.New("acknowledged Origin recovery image unavailable")
 
-const originRecoveryScratchPrefix = ".lantern-origin-recovery-"
+const originRecoveryScratchPrefix = ".lantern-origin-recovery-" // counted transfer spools only
+const originScratchWorkPrefix = ".lantern-origin-work-"
 const originRecoveryBodyBytes = len(hlc.NodeID{}) + 36
 const originRecoveryRecordBytes = uint64(originRecoveryBodyBytes + sha256.Size)
 
-// Remove named scratch from older attempts while GraphStore owns its
-// exclusive directory lease. Most hosts unlink the open file immediately.
-func reclaimOriginRecoveryScratch(ctx context.Context, directory string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	dir, err := os.Open(directory)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		entries, err := dir.ReadDir(64)
-		for _, entry := range entries {
-			suffix, ownName := strings.CutPrefix(entry.Name(), originRecoveryScratchPrefix)
-			var random [16]byte
-			if !ownName || len(suffix) != hex.EncodedLen(len(random)) || !entry.Type().IsRegular() {
-				continue
-			}
-			if _, decodeErr := hex.Decode(random[:], []byte(suffix)); decodeErr == nil {
-				if removeErr := os.Remove(filepath.Join(directory, entry.Name())); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-					return removeErr
-				}
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
-}
-
 type originRecoveryImage struct {
 	file         *os.File
-	path         string
 	witness      tarpOriginWitness
 	key          [32]byte
 	scratch      *originRecoveryScratch
@@ -89,6 +47,22 @@ type originRecoveryImage struct {
 // admission, where every later rotation and repair can be covered.
 type originRecoveryScratch struct {
 	reserved atomic.Uint64
+	files    originScratchFiles
+}
+
+type originScratchFiles struct {
+	mu       sync.Mutex
+	pending  *originScratchWorkspace
+	closeErr error
+	closed   bool
+
+	openAnonymous func(*os.File) (*os.File, error)
+	unlink        func(*os.File, string) error
+}
+
+type originScratchWorkspace struct {
+	parent, dir, file *os.File
+	name              string
 }
 
 func (scratch *originRecoveryScratch) reserve(ctx context.Context, count uint64) (uint64, error) {
@@ -126,21 +100,17 @@ func (scratch *originRecoveryScratch) newBuilder(ctx context.Context, dir string
 	if err != nil {
 		return nil, err
 	}
-	file, err := privatefile.CreateTemp(dir, originRecoveryScratchPrefix)
+	image := &originRecoveryImage{witness: witness, scratch: scratch, scratchBytes: bytes}
+	if _, err := rand.Read(image.key[:]); err != nil {
+		scratch.release(bytes)
+		return nil, err
+	}
+	file, err := scratch.files.open(ctx, dir)
 	if err != nil {
 		scratch.release(bytes)
 		return nil, err
 	}
-	image := &originRecoveryImage{file: file, witness: witness, scratch: scratch, scratchBytes: bytes}
-	// The file has no durable authority. Unlink where supported so a crash
-	// cannot leave scratch for later Opens to discover or reuse.
-	if err := os.Remove(file.Name()); err != nil {
-		image.path = file.Name()
-	}
-	if _, err := rand.Read(image.key[:]); err != nil {
-		_ = image.close()
-		return nil, err
-	}
+	image.file = file
 	return &originRecoveryImageBuilder{image: image, out: bufio.NewWriter(file)}, nil
 }
 
@@ -207,17 +177,11 @@ func (image *originRecoveryImage) close() error {
 			image.fileCloseErr = nil
 		}
 	}
-	err := image.fileCloseErr
-	if image.path != "" {
-		if removeErr := os.Remove(image.path); !errors.Is(removeErr, os.ErrNotExist) {
-			err = errors.Join(err, removeErr)
-		}
-	}
-	if err == nil {
+	if image.fileCloseErr == nil {
 		image.scratch.release(image.scratchBytes)
 		image.scratch = nil
 	}
-	return err
+	return image.fileCloseErr
 }
 
 // The image key is scoped to one verified immutable file. Binding the MAC
@@ -373,7 +337,7 @@ type tarpOriginRecovery struct {
 }
 
 // originOverlapCleanup owns a candidate base or replaced file, and any extra
-// volume charge, until the file has closed and its private name is gone.
+// volume charge, until the already anonymous file has closed.
 type originOverlapCleanup struct {
 	image *originRecoveryImage
 	lease *scratch.VolumeLease
@@ -604,7 +568,7 @@ func (state *tarpOriginRecovery) rotate(ctx context.Context, dir string, volume 
 		return err
 	}
 	// The equivalent verified image becomes the base. The overlap remains
-	// charged until the prior image's file and any name have been released.
+	// charged until the prior image's descriptor has closed.
 	cleanup.image = state.base
 	state.base = next
 	state.delta = state.delta[:0]
@@ -664,6 +628,7 @@ func (state *tarpOriginRecovery) close() error {
 	if !state.snapshotActive {
 		cleanupErr = errors.Join(cleanupErr, state.snapshotCleanup.close())
 	}
+	cleanupErr = errors.Join(cleanupErr, state.scratch.files.close())
 	if state.base == nil {
 		return cleanupErr
 	}

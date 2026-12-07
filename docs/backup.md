@@ -207,6 +207,16 @@ node must retain its assigned identity and join the configured native cluster
 through Lantern's authenticated replication path. See the
 [HA runbook](ha-runbook.md) and [replication contract](replication.md).
 
+File-backed independent Origin recovery uses unnamed storage inside the
+Graph volume on Linux when the filesystem supports it. Otherwise, including
+on macOS, the database needs a writable, protected parent directory on the
+same filesystem for an empty private sibling workspace. Mount the volume at
+the parent and put the Graph database in a child directory if unnamed
+creation is unavailable. The Server never puts named recovery files in the
+Tarp inventory or falls back to another volume. It will not adopt an
+abandoned `.lantern-origin-work-*` sibling or delete an old in-engine file;
+investigate those names offline before retrying.
+
 ## Compacting the node database
 
 Tarp cleans obsolete DATA records and repacks small segments while the node

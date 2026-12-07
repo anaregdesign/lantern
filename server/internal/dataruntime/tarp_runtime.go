@@ -58,7 +58,7 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	return r, nil
 }
 
-func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte) (*ServingRuntime, error) {
+func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte) (_ *ServingRuntime, result error) {
 	if db == nil || graph == nil || !graph.StorageBoundTo(db) || stage == nil || opts.WAL != nil || opts.Retained != nil {
 		return nil, errors.New("Tarp graph runtime requires an owned graph, database and graph stager")
 	}
@@ -80,9 +80,6 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	if err != nil {
 		return nil, err
 	}
-	if err := reclaimOriginRecoveryScratch(ctx, db.Directory()); err != nil {
-		return nil, fmt.Errorf("reclaim interrupted Origin recovery scratch: %w", err)
-	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace,
 		capacity: uint64(capacity), retainedByteLimit: opts.RetainedStorageByteLimit,
@@ -96,7 +93,10 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	var resumed tarpRelayStartup
 	defer func() {
 		if resumed.recovery != nil {
-			_ = resumed.recovery.close()
+			result = errors.Join(result, resumed.recovery.close())
+		}
+		if result != nil {
+			result = errors.Join(result, relay.recoveryOrigins.scratch.files.close())
 		}
 	}()
 	log, err := mutationlog.ResumeRetainedFrom(opts, func(visit func(mutationlog.Entry) error) (uint64, error) {
@@ -135,8 +135,8 @@ type tarpGraphOwner struct {
 }
 
 func (o *tarpGraphOwner) Close() error {
-	// On platforms that keep the scratch name live while open, release it
-	// before another process can acquire the GraphStore directory lease.
+	// Retire recovery descriptors and any owned empty fallback before
+	// releasing the GraphStore directory lease.
 	return errors.Join(o.log.Close(), o.origins.close(), o.db.Close())
 }
 
