@@ -406,9 +406,11 @@ func (state *tarpOriginRecovery) beginSnapshotImage(ctx context.Context, dir str
 		return nil, err
 	}
 	state.snapshotCleanup.image = builder.image
-	state.snapshotCleanup.lease, err = volume.Reserve(ctx, builder.image.file, builder.image.scratchBytes, 1)
-	if err != nil {
-		return nil, errors.Join(err, state.snapshotCleanup.close())
+	if volume != nil {
+		state.snapshotCleanup.lease, err = volume.Reserve(ctx, builder.image.file, builder.image.scratchBytes, 1)
+		if err != nil {
+			return nil, errors.Join(err, state.snapshotCleanup.close())
+		}
 	}
 	state.snapshotActive = true
 	return builder, nil

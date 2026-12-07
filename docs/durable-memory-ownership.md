@@ -220,6 +220,14 @@ replaced independent Origin file.
 
 A Snapshot with the same authenticated Origin count and root can reuse the certified independent image if the selected prior cut still matches at publication. The owner retains the image and its existing bounded delta through the selector and old-reader pins. A different frontier follows the independent image build path.
 
+Native GraphOnly and Receipt Snapshot replacement uses one cleanup slot for
+the candidate before selection and for the retired image afterward. A failed
+close or name removal keeps that image and its logical charge, plus any
+volume reservation, until cleanup succeeds. This also applies without a
+volume budget and during accepted Add repair, which does not reserve fresh
+volume. Another replacement must reclaim the same image before opening a
+new one. Retirement failure does not undo a selected cut or its witness.
+
 The fixed 155-byte Relay manifest is admitted against the indexed width on
 startup, writer, Snapshot selection and pinned Origin cuts before reading
 DATA. The optional retirement cursor admits exactly eight bytes. The Full

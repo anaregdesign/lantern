@@ -465,7 +465,7 @@ func (s *tarpSealedOrigins) verifyRecovery(ctx context.Context, active *graphsto
 	var scratchErr error
 	if build {
 		owner := &relay.recoveryOrigins
-		if s.volume != nil {
+		if relay.requiresOriginRecovery() {
 			builder, scratchErr = owner.beginSnapshotImage(ctx, active.Database().Directory(), cut.originWitness(), s.volume)
 			if scratchErr != nil {
 				return fmt.Errorf("admit selected Origin recovery image: %w", originRecoveryReadError(scratchErr))
