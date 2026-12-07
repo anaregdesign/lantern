@@ -30,15 +30,22 @@ func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, directi
 	}
 	ranker := ranking.NewDegreeRanker(k, weighted, func(key string) string { return key })
 	var retainedKeys, retainedBytes uint64
-	for interval := range r.scope.Ranges(prefix, false, false) {
-		for tail, err := range r.rows.VertexKeysRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false) {
+	for interval, err := range r.ranges(ctx, prefix, false) {
+		if err != nil {
+			return nil, err
+		}
+		seek := projectedSeekWork("", interval.Lower, interval.Upper)
+		keys := readTraversalKeys(ctx, &r.workspace, seek, false, nil, func(admit func(int) error) iter.Seq2[string, error] {
+			return r.rows.VertexKeysRangeWithReadAdmission(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false, admit)
+		}, func(key string) (uint64, uint64) { return uint64(len(key)), uint64(len(key)) })
+		for tail, err := range keys {
 			if err == nil {
 				err = r.chargeStorageRow(len(tail))
 			}
 			if err != nil {
 				return nil, err
 			}
-			present, err := r.rows.HasVertexAtWithReadCharge(r.cut.Rows(), tail, r.now, r.chargeStorageRow)
+			present, err := r.liveDegreeCandidate(ctx, tail)
 			if err != nil {
 				return nil, err
 			}
@@ -78,7 +85,7 @@ func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, directi
 				}
 				keys -= uint64(len(evicted.Key))
 				retained := keys + uint64(newSlots)*degreeRankSlotBytes
-				if err := chargeWorkspace(ctx, r.reserveWork, peak, retained); err != nil {
+				if err := chargeWorkspace(ctx, r.workspace.admitKey, peak, retained); err != nil {
 					return err
 				}
 				retainedKeys, retainedBytes = keys, retained
@@ -94,4 +101,21 @@ func (r *Traversal[V]) Degree(ctx context.Context, prefix string, k int, directi
 		r.retainWorkResult(retainedBytes)
 	}
 	return ranked, err
+}
+
+func (r *Traversal[V]) liveDegreeCandidate(ctx context.Context, key string) (bool, error) {
+	charge := r.chargeStorageRow
+	if r.reserveWork != nil {
+		point := pointKeyWork(key)
+		if err := r.workspace.read(ctx, point); err != nil {
+			return false, err
+		}
+		charge = func(bytes int) error {
+			if err := r.chargeStorageRow(bytes); err != nil {
+				return err
+			}
+			return r.workspace.read(ctx, point+uint64(bytes))
+		}
+	}
+	return r.rows.HasVertexAtWithReadCharge(r.cut.Rows(), key, r.now, charge)
 }

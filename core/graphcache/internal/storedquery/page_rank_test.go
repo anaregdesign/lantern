@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graph/traversal"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -163,7 +164,7 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 		if workspace.rowBytes != size {
 			t.Fatalf("uncached iterator retained %d bytes, want %d", workspace.rowBytes, size)
 		}
-		if err := workspace.admitSolver(40, 20); err != nil {
+		if err := workspace.admitSolver(40, 20, false); err != nil {
 			t.Fatal(err)
 		}
 		base := workspace.cache.retainedBytes() + size
@@ -231,13 +232,49 @@ func TestStoredPageRankRowReuse(t *testing.T) {
 			t.Fatalf("hydration = %v, peak %d, retained %d, want final %d", hydration, peak, resultBytes, want)
 		}
 	})
+	t.Run("streamed state takes the decoded key once", func(t *testing.T) {
+		reader := NewTraversal(rows, cut, time.Now(), nil, traversal.PPRWorkBudget{})
+		var previous, refusedAt uint64
+		refused := errors.New("streamed solver growth refused")
+		seen := false
+		run := func(reject bool) (*graph.Graph[string, string], error) {
+			reader.WithWorkspace(func(peak, retained uint64) error {
+				w := &reader.workspace
+				if w.keyBytes != 0 && retained > previous && retained-previous == storedPPRStateBytes+w.keyBytes {
+					seen = true
+					if peak != retained+w.scratch {
+						t.Fatalf("state should overlap the active seek and raw key without recharging the decoded Head: %d/%d", peak, retained)
+					}
+					if reject && peak > refusedAt {
+						return refused
+					}
+					refusedAt = peak - 1
+				}
+				previous = retained
+				return nil
+			}, nil)
+			got, err := reader.PageRank(ctx, "long", "", 1, traversal.DefaultPPRAlpha, traversal.DefaultPPREpsilon)
+			if reader.workspace.scratch != 0 || reader.workspace.keyBytes != 0 {
+				t.Fatal("PageRank did not unwind its streamed row")
+			}
+			return got, err
+		}
+		if got, err := run(false); err != nil || !seen || len(got.Vertices) != 2 || got.Edges["long"][heads["long"][0]] <= 0 {
+			t.Fatalf("streamed PageRank changed its result or did not reach solver growth: %v, visited=%t", err, seen)
+		}
+		reader = NewTraversal(rows, cut, time.Now(), nil, traversal.PPRWorkBudget{})
+		previous = 0
+		if got, err := run(true); got != nil || !errors.Is(err, refused) {
+			t.Fatalf("streamed solver refusal returned partial mass or the wrong error: %v", err)
+		}
+	})
 }
 
 func TestStoredPushWorkspaceChargesOldAndNewFIFO(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var got [][2]uint64
-	work := storedPushWorkspace(ctx, func(peak, retained uint64) error {
+	work := storedPushWorkspace(ctx, func(peak, retained uint64, _ bool) error {
 		got = append(got, [2]uint64{peak, retained})
 		return nil
 	})

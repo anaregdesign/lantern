@@ -135,10 +135,11 @@ func PushPageRankWithWorkspace[S comparable](ctx context.Context, seed S, alpha,
 	}
 	p := make(map[S]float64)
 	type state struct {
+		key      S // Canonical backing shared by the queue, residual state and mass.
 		residual float64
 		queued   bool
 	}
-	states := map[S]state{seed: {residual: 1, queued: true}}
+	states := map[S]state{seed: {key: seed, residual: 1, queued: true}}
 	pushes, touchedEdges := 0, 0
 	budgetError := func() *PPRWorkBudgetExceededError {
 		return &PPRWorkBudgetExceededError{Budget: budget, Pushes: pushes, TouchedEdges: touchedEdges}
@@ -177,7 +178,7 @@ func PushPageRankWithWorkspace[S comparable](ctx context.Context, seed S, alpha,
 		if pushes >= budget.MaxPushes {
 			return nil, budgetError()
 		}
-		states[tail] = state{}
+		states[tail] = state{key: tail}
 		p[tail] += alpha * mass
 		if row.Weight > 0 {
 			spread := (1 - alpha) * mass
@@ -196,7 +197,9 @@ func PushPageRankWithWorkspace[S comparable](ctx context.Context, seed S, alpha,
 							return nil, err
 						}
 					}
+					next.key = head
 				}
+				head = next.key
 				next.residual += spread * (edge.Weight / row.Weight)
 				if !next.queued {
 					if err := queue.push(head, workspace.ResizeQueue); err != nil {

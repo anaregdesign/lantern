@@ -53,13 +53,13 @@ func (r *Traversal[V]) Neighbor(ctx context.Context, seed, headPrefix string, st
 			if err := ctx.Err(); err != nil {
 				return nil, nil, err
 			}
-			for edge, err := range r.scoredOutgoing(tail, 0, r.outgoing(ctx, tail, headPrefix)) {
+			for edge, err := range r.scoredOutgoing(ctx, tail, 0, r.outgoing(ctx, tail, headPrefix)) {
 				if err != nil {
 					return nil, nil, err
 				}
 				candidate := neighborCandidate{head: edge.Key.Head, expiration: edge.Detail.Expiration}
 				if err := selected.AddAdmitted(candidate, edge.Detail.Weight, func(evicted neighborCandidate, _ bool, oldSlots, newSlots int) error {
-					return workspace.selectEdge(candidate, evicted, oldSlots, newSlots)
+					return workspace.selectEdge(candidate, evicted, oldSlots, newSlots, r.workspace.admitKey)
 				}); err != nil {
 					return nil, nil, err
 				}
@@ -162,7 +162,7 @@ func (w *neighborWorkspace) appendFrontier(frontier []string, key string) ([]str
 	return append(frontier, key), nil
 }
 
-func (w *neighborWorkspace) selectEdge(candidate, evicted neighborCandidate, oldSlots, newSlots int) error {
+func (w *neighborWorkspace) selectEdge(candidate, evicted neighborCandidate, oldSlots, newSlots int, admitKey func(uint64, uint64) error) error {
 	added, removed := uint64(len(candidate.head)), uint64(len(evicted.head))
 	newHeapBytes := uint64(newSlots) * neighborSelectionSlotBytes
 	peak := w.bytes() + added
@@ -170,7 +170,7 @@ func (w *neighborWorkspace) selectEdge(candidate, evicted neighborCandidate, old
 		peak += newHeapBytes
 	}
 	retained := w.frontiers + w.result + newHeapBytes + w.heapKeys + added - removed
-	if err := w.charge(peak, retained); err != nil {
+	if err := chargeWorkspace(w.ctx, admitKey, peak, retained); err != nil {
 		return err
 	}
 	w.heap, w.heapKeys = newHeapBytes, w.heapKeys+added-removed

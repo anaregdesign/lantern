@@ -34,6 +34,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/service"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1322,6 +1323,177 @@ func TestPublicDataStoredDegreeMaterializationSharesHTTPReservation(t *testing.T
 	if len(entries) != 2 || entries[0].GetKey() != "n:a" || entries[1].GetKey() != "n:b" {
 		t.Fatalf("Degree wire ties changed: %v", entries)
 	}
+}
+
+func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	config, err := NewConfig([]string{
+		"LANTERN_STRICT_CONFIG=true", "LANTERN_DATA_DIR=" + t.TempDir(),
+		"LANTERN_MAX_KEY_LEN=524288", "LANTERN_SEARCH_ENABLED=false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, closeRuntime, err := NewServingRuntime(config.Receipts, config.Cache, config.Search,
+		config.MutationLog, config.Replication, config.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRuntime)
+	primary := rt.Executor()
+	if _, err := NewRuntimeCertified(rt, primary, rt.Replication(), config.Net); err != nil {
+		t.Fatal(err)
+	}
+	const narrow, wide, winner = "rank:narrow", "rank:wide", "route:a"
+	const pivot = "pivot:a"
+	neighbor := "route:z:" + strings.Repeat("x", 288<<10)
+	losingPivot := "pivot:z:" + strings.Repeat("x", 416<<10)
+	deadline := timestamppb.New(time.Now().Add(time.Hour).Truncate(time.Second))
+	if _, err := primary.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: narrow}, {Key: wide}, {Key: winner}, {Key: neighbor}, {Key: pivot}, {Key: losingPivot},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: narrow, Head: winner, Weight: 5, Expiration: deadline}, {Tail: winner, Head: narrow, Weight: 3, Expiration: deadline},
+		{Tail: wide, Head: winner, Weight: 5, Expiration: deadline}, {Tail: wide, Head: neighbor, Weight: 2, Expiration: deadline},
+		{Tail: neighbor, Head: wide, Weight: 4, Expiration: deadline},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	revision := db.CommittedRevision()
+	security, closeSecurity, err := NewSecurityRuntime(ctx, config.Security, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeSecurity)
+	admission := newPublicDataAdmission(16 << 10)
+	_, handler, err := security.dataHTTPHandler(primary, admission, false,
+		connect.WithInterceptors(NewValidationInterceptor(config.Validation).ConnectInterceptor()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan int, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- req.ProtoMajor }()
+		handler.ServeHTTP(w, req)
+	}))
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	server.Config.Protocols = protocols
+	server.Start()
+	defer server.Close()
+	httpClient := &http.Client{Transport: &http.Transport{Protocols: protocols}}
+	defer httpClient.CloseIdleConnections()
+	client := graphv1connect.NewLanternServiceClient(httpClient, server.URL,
+		connect.WithProtoJSON(), connect.WithSendGzip(), connect.WithCompressMinBytes(1))
+	call := func(t *testing.T, budget uint64, run func() (proto.Message, error)) (proto.Message, error) {
+		t.Helper()
+		admission.mu.Lock()
+		admission.maxBytes = admission.decodeCharge + budget
+		admission.mu.Unlock()
+		msg, err := run()
+		select {
+		case version := <-finished:
+			if version != 2 {
+				t.Fatalf("adjacency request negotiated HTTP/%d", version)
+			}
+		case <-ctx.Done():
+			t.Fatal("adjacency request did not return", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if views := db.StorageObservation().GraphReadViews; admission.active != 0 || admission.bytes != 0 || views != 0 || db.CommittedRevision() != revision {
+			t.Fatalf("adjacency request retained %d owners/%d bytes/%d views or changed the cut", admission.active, admission.bytes, views)
+		}
+		return msg, err
+	}
+	check := func(t *testing.T, run func(bool) (proto.Message, error)) {
+		t.Helper()
+		const headroom = 1152 << 10
+		if _, err := call(t, headroom, func() (proto.Message, error) { return run(false) }); err != nil {
+			t.Fatalf("narrow adjacency control did not fit: %v", err)
+		}
+		broad := func() (proto.Message, error) { return run(true) }
+		if msg, err := call(t, headroom, broad); msg != nil || connect.CodeOf(err) != connect.CodeResourceExhausted ||
+			!strings.Contains(err.Error(), "response materialization") {
+			t.Errorf("wide adjacency under %d bytes: compact response bytes=%d, err=%v; want read workspace refusal", headroom, proto.Size(msg), err)
+		}
+		msg, err := call(t, 16<<20, broad)
+		if err != nil || msg == nil || proto.Size(msg) > 256 {
+			t.Fatalf("same query failed after capacity returned or did not remain compact: bytes=%d, %v", proto.Size(msg), err)
+		}
+	}
+	t.Run("BFS", func(t *testing.T) {
+		check(t, func(broad bool) (proto.Message, error) {
+			prefix := winner
+			if broad {
+				prefix = "route:" // Includes the lower-weight neighbor, not returned by fan-out 1.
+			}
+			res, err := client.Illuminate(ctx, connect.NewRequest(&pb.IlluminateRequest{
+				Seed: wide, VertexPrefix: prefix, Params: &pb.IlluminateRequest_Bfs{Bfs: &pb.BfsParams{Step: 1, FanOut: 1}},
+			}))
+			if res == nil {
+				return nil, err
+			}
+			g := res.Msg.GetGraph()
+			e := g.GetEdges()
+			if len(g.GetVertices()) != 2 || len(e) != 1 || e[0].GetTail() != wide || e[0].GetHead() != winner ||
+				e[0].GetWeight() != 5 || !proto.Equal(e[0].GetExpiration(), deadline) {
+				t.Fatal("BFS changed the winning Edge, TTL or result size")
+			}
+			return res.Msg, err
+		})
+	})
+	for _, tc := range []struct {
+		name      string
+		direction pb.TopVerticesByDegreeRequest_Direction
+		small     uint64
+		large     uint64
+		weights   [2]float64
+	}{
+		{"OUT", pb.TopVerticesByDegreeRequest_DIRECTION_OUT, 1, 2, [2]float64{5, 7}},
+		{"IN", pb.TopVerticesByDegreeRequest_DIRECTION_IN, 1, 1, [2]float64{3, 4}},
+		{"BOTH", pb.TopVerticesByDegreeRequest_DIRECTION_BOTH, 2, 3, [2]float64{8, 11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check(t, func(broad bool) (proto.Message, error) {
+				key, degree, weighted := narrow, tc.small, tc.weights[0]
+				if broad {
+					key, degree, weighted = wide, tc.large, tc.weights[1]
+				}
+				res, err := client.TopVerticesByDegree(ctx, connect.NewRequest(&pb.TopVerticesByDegreeRequest{
+					Prefix: key, K: 1, Direction: tc.direction, Weighted: true,
+				}))
+				if res == nil {
+					return nil, err
+				}
+				entries := res.Msg.GetEntries()
+				if len(entries) != 1 || entries[0].GetKey() != key || entries[0].GetDegree() != degree || entries[0].GetWeightedDegree() != weighted {
+					t.Fatalf("degree result did not count an off-prefix neighbor exactly: %v", entries)
+				}
+				return res.Msg, err
+			})
+		})
+	}
+	t.Run("LosingDegreeCandidate", func(t *testing.T) {
+		check(t, func(broad bool) (proto.Message, error) {
+			prefix := pivot
+			if broad {
+				prefix = "pivot:"
+			}
+			res, err := client.TopVerticesByDegree(ctx, connect.NewRequest(&pb.TopVerticesByDegreeRequest{Prefix: prefix, K: 1}))
+			if res == nil {
+				return nil, err
+			}
+			if entries := res.Msg.GetEntries(); len(entries) != 1 || entries[0].GetKey() != pivot || entries[0].GetDegree() != 0 {
+				t.Fatal("Degree changed the lexical tie between zero-degree candidates")
+			}
+			return res.Msg, err
+		})
+	})
 }
 
 func TestPublicDataStoredReceiptStatusSharesHTTPReservation(t *testing.T) {

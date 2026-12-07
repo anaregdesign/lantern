@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache/internal/queryscope"
 	"github.com/anaregdesign/lantern/core/graphcache/internal/ranking"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 )
 
 // ErrStoredTraversalBudgetExceeded identifies a read or retained-state limit.
@@ -81,6 +82,7 @@ type Traversal[V any] struct {
 
 	reserveVertexRead func(uint64) error
 	retainVertexRead  func(uint64)
+	workspace         traversalWorkspace
 	reserveWork       func(peak, retained uint64) error
 	retainWorkResult  func(uint64)
 }
@@ -174,10 +176,131 @@ func (r *Traversal[V]) WithVertexMaterialization(reserve func(uint64) error, ret
 }
 
 // WithWorkspace lends the caller's aggregate admission to this walk. A
-// growth can temporarily hold both backings. Retain receives the workspace
-// still held by the result after the temporary traversal state is released.
+// growth can hold both backings, as well as the suspended ordered reads.
+// Retain receives the result's workspace after the temporary state is released.
 func (r *Traversal[V]) WithWorkspace(reserve func(peak, retained uint64) error, retain func(uint64)) {
-	r.reserveWork, r.retainWorkResult = reserve, retain
+	r.workspace.reserve, r.retainWorkResult = reserve, retain
+	r.reserveWork = nil
+	if reserve != nil {
+		r.reserveWork = r.workspace.admit
+	}
+}
+
+// scratch holds suspended seek and row backing. keyBytes is the part of the
+// innermost decoded key that a rank, graph or solver can take without copying.
+// Neither is detached output. The caller owns the high-water until teardown.
+type traversalWorkspace struct {
+	reserve                     func(peak, retained uint64) error
+	retained, scratch, keyBytes uint64
+}
+
+func (w *traversalWorkspace) read(ctx context.Context, bytes uint64) error {
+	return chargeWorkspace(ctx, w.reserve, w.retained+w.scratch+w.keyBytes+bytes, w.retained)
+}
+
+func (w *traversalWorkspace) admit(peak, retained uint64) error {
+	if err := w.reserve(peak+w.scratch+w.keyBytes, retained); err != nil {
+		return err
+	}
+	w.retained = retained
+	return nil
+}
+
+func (w *traversalWorkspace) admitKey(peak, retained uint64) error {
+	if w.reserve == nil {
+		return nil
+	}
+	if err := w.reserve(peak+w.scratch, retained); err != nil {
+		return err
+	}
+	w.retained, w.keyBytes = retained, 0
+	return nil
+}
+
+const storageReadShellBytes = 1 << 10
+
+func orderedStringBound(key string) uint64 { return 2 * uint64(len(key)) }
+
+func projectedSeekWork(pivot, lower, upper string) uint64 {
+	// The encoded pivot/prefix and escaped bounds can grow while assembling
+	// each bound. The ordered scan owns string copies of both finished bounds.
+	return storageReadShellBytes + 8*(12+orderedStringBound(pivot)) + 3*(orderedStringBound(lower)+orderedStringBound(upper))
+}
+
+func pointKeyWork(key string) uint64 {
+	// Ordered key construction (including growth) and a separate lookup string.
+	return storageReadShellBytes + 3*(12+orderedStringBound(key))
+}
+
+// readTraversalKeys keeps only one encoded key and its decoded fields while
+// the caller probes, folds or updates its state. Before decode, a third copy
+// covers unescaping. The native identity codec does not copy decoded strings.
+func readTraversalKeys[K any](ctx context.Context, w *traversalWorkspace, seek uint64, scoped bool,
+	check func(int) error, scan func(func(int) error) iter.Seq2[K, error], sizes func(K) (decoded, transferable uint64),
+) iter.Seq2[K, error] {
+	if w.reserve == nil {
+		return scan(check)
+	}
+	return func(yield func(K, error) bool) {
+		var zero K
+		var fixed uint64
+		if scoped {
+			// Before the pair predicate, width may belong to an unreadable
+			// endpoint. Use the same allowance even for an empty interval.
+			fixed = 3 * tarpstorage.GraphMaxRecordBytes
+		}
+		if err := w.read(ctx, seek+fixed); err != nil {
+			yield(zero, err)
+			return
+		}
+		scratch, keyBytes := w.scratch, w.keyBytes
+		defer func() { w.scratch, w.keyBytes = scratch, keyBytes }()
+		base := scratch + keyBytes + seek
+		w.scratch, w.keyBytes = base, 0
+		var raw uint64
+		keys := scan(func(width int) error {
+			if check != nil {
+				if err := check(width); err != nil {
+					return err
+				}
+			}
+			raw = uint64(width)
+			if !scoped {
+				return w.read(ctx, 3*raw)
+			}
+			return nil
+		})
+		for key, err := range keys {
+			if err == nil {
+				decoded, transferable := sizes(key)
+				w.scratch, w.keyBytes = base+raw+decoded-transferable, transferable
+			}
+			if !yield(key, err) || err != nil {
+				return
+			}
+			w.scratch, w.keyBytes = base, 0
+		}
+	}
+}
+
+func (r *Traversal[V]) ranges(ctx context.Context, prefix string, edges bool) iter.Seq2[queryscope.KeyRange, error] {
+	return func(yield func(queryscope.KeyRange, error) bool) {
+		bytes := uint64(len(prefix))
+		// Ranges can hold a temporary copy and its string successor. Only
+		// the successor survives into the borrowed interval's storage scan.
+		if err := r.workspace.read(ctx, 2*bytes); err != nil {
+			yield(queryscope.KeyRange{}, err)
+			return
+		}
+		previous := r.workspace.scratch
+		r.workspace.scratch += bytes
+		defer func() { r.workspace.scratch = previous }()
+		for interval := range r.scope.Ranges(prefix, edges, false) {
+			if !yield(interval, nil) {
+				return
+			}
+		}
+	}
 }
 
 func chargeWorkspace(ctx context.Context, reserve func(peak, retained uint64) error, peak, retained uint64) error {
@@ -211,31 +334,49 @@ func (r *Traversal[V]) vertex(key string) (V, bool, error) {
 // Traversal starts at a live seed and reaches each neighbor through a checked
 // Edge. Degree checks the candidate Vertex before scanning either direction.
 func (r *Traversal[V]) edgeFromLiveEndpoint(ctx context.Context, key graphstore.EdgeKey[string], live string) (graphstore.FoldedEdge[string], error) {
+	var keys uint64
+	if r.reserveWork != nil {
+		// Six pair-width buffers cover the ordered Source seek and keys.
+		// The envelope includes framing, incarnation, HLC and Source ID.
+		// Include the lookup string before its value admission callback.
+		keys = storageReadShellBytes + 7*(128+orderedStringBound(key.Tail)+orderedStringBound(key.Head))
+		if err := r.workspace.read(ctx, keys); err != nil {
+			return graphstore.FoldedEdge[string]{}, err
+		}
+	}
 	left := maxStoredTraversalEdgeBytes
 	detail, err := r.rows.OrderedEdgeAtFromLiveEndpoint(ctx, r.cut.Rows(), key, live, r.now, func(bytes int) error {
 		if bytes > left {
 			return &storedTraversalBudgetError{storedTraversalEdgeBytes, maxStoredTraversalEdgeBytes}
 		}
 		left -= bytes
-		return r.chargeStorageRow(bytes)
+		if err := r.chargeStorageRow(bytes); err != nil {
+			return err
+		}
+		// One verified DATA key/value or cached value at a time. The
+		// generated probe and Source keys are already in the pre-quote.
+		return r.workspace.read(ctx, keys+uint64(bytes))
 	})
 	return graphstore.FoldedEdge[string]{Key: key, Detail: detail}, err
 }
 
 func (r *Traversal[V]) outgoing(ctx context.Context, tail, headPrefix string) iter.Seq2[graphstore.FoldedEdge[string], error] {
-	return r.outgoingRanges(ctx, tail, r.scope.Ranges(headPrefix, true, false), nil)
+	return r.outgoingRanges(ctx, tail, r.ranges(ctx, headPrefix, true), nil)
 }
 
-func (r *Traversal[V]) topologyDegree(key string) (graphstore.TopologyDegree, error) {
+func (r *Traversal[V]) topologyDegree(ctx context.Context, key string) (graphstore.TopologyDegree, error) {
 	// The ordered string field can take up to two bytes per input byte
 	// plus its terminator. Include the family header and both counters.
 	if err := r.chargeStorageRow(28 + 2*len(key)); err != nil {
 		return graphstore.TopologyDegree{}, err
 	}
+	if err := r.workspace.read(ctx, pointKeyWork(key)+28+orderedStringBound(key)); err != nil {
+		return graphstore.TopologyDegree{}, err
+	}
 	return r.rows.GetTopologyDegree(r.cut.Snapshot, r.cut.Generation, key)
 }
 
-func (r *Traversal[V]) scoredOutgoing(tail string, retainedOut int, edges iter.Seq2[graphstore.FoldedEdge[string], error]) iter.Seq2[graphstore.FoldedEdge[string], error] {
+func (r *Traversal[V]) scoredOutgoing(ctx context.Context, tail string, retainedOut int, edges iter.Seq2[graphstore.FoldedEdge[string], error]) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	if r.weight == ranking.WeightingRaw {
 		return edges
 	}
@@ -248,7 +389,7 @@ func (r *Traversal[V]) scoredOutgoing(tail string, retainedOut int, edges iter.S
 				return
 			}
 			if r.weight == ranking.WeightingBM25 && docLen == 0 {
-				degree, err := r.topologyDegree(tail)
+				degree, err := r.topologyDegree(ctx, tail)
 				if err == nil && (degree.Out == 0 || degree.Out > r.topology.Edges || degree.Out > math.MaxInt) {
 					err = fmt.Errorf("%w: invalid topology out-degree", graphstore.ErrInvalidRow)
 				}
@@ -258,7 +399,7 @@ func (r *Traversal[V]) scoredOutgoing(tail string, retainedOut int, edges iter.S
 				}
 				docLen = int(degree.Out)
 			}
-			degree, err := r.topologyDegree(edge.Key.Head)
+			degree, err := r.topologyDegree(ctx, edge.Key.Head)
 			if err == nil && (degree.In == 0 || degree.In > r.topology.NonemptyTails) {
 				err = fmt.Errorf("%w: invalid topology in-degree", graphstore.ErrInvalidRow)
 			}
@@ -274,11 +415,21 @@ func (r *Traversal[V]) scoredOutgoing(tail string, retainedOut int, edges iter.S
 	}
 }
 
-func (r *Traversal[V]) outgoingRanges(ctx context.Context, tail string, ranges iter.Seq[queryscope.KeyRange], keep func(string) bool) iter.Seq2[graphstore.FoldedEdge[string], error] {
+func (r *Traversal[V]) outgoingRanges(ctx context.Context, tail string, ranges iter.Seq2[queryscope.KeyRange, error], keep func(string) bool) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 		var zero graphstore.FoldedEdge[string]
-		for interval := range ranges {
-			for head, err := range r.rows.EdgeHeadsRangeWithReadAdmission(ctx, r.cut.Rows(), tail, interval.Lower, interval.Upper, nil, r.admitStorageEdgeKey) {
+		for interval, err := range ranges {
+			if err != nil {
+				yield(zero, err)
+				return
+			}
+			seek := projectedSeekWork(tail, interval.Lower, interval.Upper)
+			keys := readTraversalKeys(ctx, &r.workspace, seek, r.scope != nil, r.admitStorageEdgeKey, func(admit func(int) error) iter.Seq2[string, error] {
+				return r.rows.EdgeHeadsRangeWithReadAdmission(ctx, r.cut.Rows(), tail, interval.Lower, interval.Upper, nil, admit)
+			}, func(head string) (uint64, uint64) {
+				return uint64(len(tail) + len(head)), uint64(len(head))
+			})
+			for head, err := range keys {
 				if err == nil {
 					err = r.chargeStorageRow(len(tail) + len(head))
 				}
@@ -304,7 +455,11 @@ func (r *Traversal[V]) outgoingRanges(ctx context.Context, tail string, ranges i
 
 func (r *Traversal[V]) incoming(ctx context.Context, head string) iter.Seq2[graphstore.FoldedEdge[string], error] {
 	return func(yield func(graphstore.FoldedEdge[string], error) bool) {
-		for key, err := range r.rows.IncomingEdgesWithReadAdmission(ctx, r.cut.Snapshot, r.cut.Generation, head, r.admitStorageEdgeKey) {
+		keys := readTraversalKeys(ctx, &r.workspace, projectedSeekWork(head, "", ""), r.scope != nil, r.admitStorageEdgeKey,
+			func(admit func(int) error) iter.Seq2[graphstore.EdgeKey[string], error] {
+				return r.rows.IncomingEdgesWithReadAdmission(ctx, r.cut.Snapshot, r.cut.Generation, head, admit)
+			}, func(key graphstore.EdgeKey[string]) (uint64, uint64) { return uint64(len(key.Tail) + len(key.Head)), 0 })
+		for key, err := range keys {
 			if err == nil {
 				err = r.chargeStorageRow(len(key.Tail) + len(key.Head))
 			}

@@ -203,10 +203,10 @@ func TestStoredDegreeWorkspaceUsesWinningRank(t *testing.T) {
 	if err != nil || len(retained.GetEntries()) != 2 || retained.GetEntries()[0].GetKey() != "n:a" || retained.GetEntries()[1].GetKey() != "n:b" {
 		t.Fatalf("stored lexical tie = %v/%v", retained, err)
 	}
-	// The ranker admits just two 32-byte entries and their keys, and
-	// includes both earlier and replacement backing during the growth.
-	if !slices.Equal(original, []uint64{35, 102, 70 + 2*degreeWireEntryBytes}) {
-		t.Fatalf("retained ranking and response charge = %v", original)
+	// Only the two winning entries and their keys survive into rendering.
+	wantOutput := uint64(2 * (32 + len("n:a") + degreeWireEntryBytes))
+	if len(original) < 3 || original[len(original)-1] != wantOutput {
+		t.Fatalf("response kept scratch or omitted the rank: %v", original)
 	}
 	var retry []uint64
 	result, err := executor.TopVerticesByDegree(requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
@@ -219,19 +219,27 @@ func TestStoredDegreeWorkspaceUsesWinningRank(t *testing.T) {
 	if err != nil || len(result.GetEntries()) != 2 || result.GetEntries()[0].GetKey() != "n:c" || result.GetEntries()[1].GetKey() != "n:a" {
 		t.Fatalf("winning ranking = %v/%v", result, err)
 	}
-	if want := []uint64{35, 102, 35, 102, 73, 70 + 2*degreeWireEntryBytes}; !slices.Equal(retry, want) {
-		t.Fatalf("retry reserved the discarded rank or omitted retained output: %v, want %v", retry, want)
+	var fresh []uint64
+	if _, err := executor.TopVerticesByDegree(requestbudget.WithResponseMaterialization(ctx, func(bytes uint64) error {
+		fresh = append(fresh, bytes)
+		return nil
+	}), query); err != nil {
+		t.Fatal(err)
+	}
+	if len(retry) != len(original)+len(fresh)-1 || !slices.Equal(retry[:len(original)-1], original[:len(original)-1]) ||
+		!slices.Equal(retry[len(original)-1:], fresh) || fresh[len(fresh)-1] != wantOutput {
+		t.Fatalf("retry did not independently reserve each cut: original %v, retry %v, fresh %v", original, retry, fresh)
 	}
 	refusal := connect.NewError(connect.CodeResourceExhausted, errors.New("degree workspace unavailable"))
 	calls := 0
 	result, err = executor.TopVerticesByDegree(requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
 		calls++
-		if calls == 2 {
+		if calls == len(fresh)-1 {
 			return refusal
 		}
 		return nil
 	}), query)
-	if result != nil || !errors.Is(err, refusal) || calls != 2 {
-		t.Fatalf("refused ranking returned partial result: %v/%v, calls %d", result, err, calls)
+	if result != nil || !errors.Is(err, refusal) || calls != len(fresh)-1 {
+		t.Fatalf("refused Degree attempt returned partial result: %v/%v, calls %d", result, err, calls)
 	}
 }

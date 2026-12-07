@@ -56,10 +56,13 @@ func SweepCommunityWithWorkspace[S comparable](seed S, maxSize int, touched []S,
 			return nil, err
 		}
 	}
-	// Presence identifies a candidate. Its boolean marks admitted members.
-	members := make(map[S]bool, limit)
-	for _, key := range order[:limit] {
-		members[key] = false
+	// Presence identifies a candidate. The ordered keys also let the sweep
+	// keep using their backing instead of retaining newly streamed keys.
+	members := make(map[S]int, limit)
+	for i, key := range order[:limit] {
+		if _, seen := members[key]; !seen {
+			members[key] = i
+		}
 	}
 	frontierWeight := make(map[S]float64, limit)
 	var cut, vol float64
@@ -69,19 +72,19 @@ func SweepCommunityWithWorkspace[S comparable](seed S, maxSize int, touched []S,
 	nonIncreasing, nonDecreasing := true, true
 	for i := 0; i < limit; i++ {
 		v := order[i]
-		members[v] = true
 		cut -= frontierWeight[v]
 		delete(frontierWeight, v)
 		for edge, err := range outgoing(v) {
 			if err != nil {
 				return nil, err
 			}
-			if members[edge.Head] {
+			position, candidate := members[edge.Head]
+			if candidate && position <= i {
 				continue
 			}
 			cut += edge.Weight
-			if _, candidate := members[edge.Head]; candidate {
-				frontierWeight[edge.Head] += edge.Weight
+			if candidate {
+				frontierWeight[order[position]] += edge.Weight
 			}
 		}
 		vol += dw[v]

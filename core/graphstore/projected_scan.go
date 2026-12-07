@@ -139,6 +139,14 @@ func (r *Rows[K, V]) decodeVertexKey(raw []byte) (K, error) {
 // VertexKeysRange visits keys only. A caller enforcing data policy can
 // select admitted key ranges before reading potentially private values.
 func (r *Rows[K, V]) VertexKeysRange(ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse bool) iter.Seq2[K, error] {
+	return r.VertexKeysRangeWithReadAdmission(ctx, cut, lower, upper, after, reverse, nil)
+}
+
+// VertexKeysRangeWithReadAdmission visits the same index keys and admits
+// each width before the encoded key is reconstructed.
+func (r *Rows[K, V]) VertexKeysRangeWithReadAdmission(
+	ctx context.Context, cut GenerationRows, lower, upper string, after *K, reverse bool, admit func(int) error,
+) iter.Seq2[K, error] {
 	return func(yield func(K, error) bool) {
 		var zero K
 		p, err := rowcodec.FamilyPrefix(cut.generation, rowcodec.VertexMetadataFamily)
@@ -155,7 +163,7 @@ func (r *Rows[K, V]) VertexKeysRange(ctx context.Context, cut GenerationRows, lo
 			}
 			bounds = bounds.after(k, reverse)
 		}
-		for key, err := range cut.snapshot.KeysRange(ctx, bounds.lower, bounds.upper, scanOptions(reverse)...) {
+		for key, err := range keysInBounds(ctx, cut.snapshot, bounds, reverse, admit) {
 			if err != nil {
 				yield(zero, err)
 				return

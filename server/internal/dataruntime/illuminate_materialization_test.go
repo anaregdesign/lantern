@@ -52,7 +52,7 @@ func TestStoredIlluminateMaterializationUsesWinningAttempt(t *testing.T) {
 	}), request); err != nil {
 		t.Fatal(err)
 	}
-	if len(fresh) != 4 || len(reservations) <= len(fresh) || fresh[0] <= reservations[0] ||
+	if len(fresh) < 4 || len(reservations) <= len(fresh) || fresh[0] <= reservations[0] ||
 		!slices.Equal(reservations[len(reservations)-len(fresh):], fresh) {
 		t.Fatalf("discarded attempt leaked working bytes: retry %v fresh %v", reservations, fresh)
 	}

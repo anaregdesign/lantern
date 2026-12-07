@@ -63,29 +63,37 @@ func TestStoredNeighborChargesActualWorkspace(t *testing.T) {
 	}
 	newReader := func() *Traversal[string] { return NewTraversal(rows, view, now, nil, traversal.PPRWorkBudget{}) }
 	reader := newReader()
-	var charges []uint64
+	var growth []uint64
 	var resultBytes uint64
-	reader.WithWorkspace(func(peak, _ uint64) error { charges = append(charges, peak); return nil }, func(bytes uint64) { resultBytes = bytes })
+	reader.WithWorkspace(func(peak, retained uint64) error {
+		if len(growth) == 0 || retained != growth[len(growth)-1] {
+			growth = append(growth, retained)
+			if (retained == want[2] || retained == want[6]) && peak <= retained {
+				t.Errorf("selected Edge lost its live read scratch: peak=%d retained=%d", peak, retained)
+			}
+		}
+		return nil
+	}, func(bytes uint64) { resultBytes = bytes })
 	walk, expirations, err := reader.Neighbor(ctx, "seed", "", 2, math.MaxInt, false)
 	if err != nil || walk.Edges["seed"]["head"] != 2 || walk.Edges["head"]["leaf"] != 2 || !expirations["head"]["leaf"].Equal(deadline) {
 		t.Fatalf("admitted walk = %v/%v/%v", walk, expirations, err)
 	}
-	if !slices.Equal(charges, want) || resultBytes != want[len(want)-1]-heap-2*frontier {
-		t.Fatalf("BFS capacity = %v (result %d), want %v", charges, resultBytes, want)
+	if !slices.Equal(growth, want) || resultBytes != want[len(want)-1]-heap-2*frontier {
+		t.Fatalf("BFS retained capacity = %v (result %d), want %v", growth, resultBytes, want)
 	}
 	failure := errors.New("workspace unavailable")
-	for _, deny := range []int{3, 4, 6} {
+	for _, deny := range []uint64{want[2], want[3], want[5]} {
 		reader = newReader()
-		calls := 0
-		reader.WithWorkspace(func(_, _ uint64) error {
-			calls++
-			if calls == deny {
+		refusals := 0
+		reader.WithWorkspace(func(_, retained uint64) error {
+			if retained == deny {
+				refusals++
 				return failure
 			}
 			return nil
 		}, func(uint64) { t.Error("refused walk retained partial output") })
-		if walk, expires, err := reader.Neighbor(ctx, "seed", "", 2, math.MaxInt, false); walk != nil || expires != nil || !errors.Is(err, failure) || calls != deny {
-			t.Fatalf("denied at allocation %d: %v/%v/%v, %d calls", deny, walk, expires, err, calls)
+		if walk, expires, err := reader.Neighbor(ctx, "seed", "", 2, math.MaxInt, false); walk != nil || expires != nil || !errors.Is(err, failure) || refusals != 1 {
+			t.Fatalf("denied at retained size %d: %v/%v/%v, %d refusals", deny, walk, expires, err, refusals)
 		}
 	}
 	canceled, cancel := context.WithCancel(ctx)

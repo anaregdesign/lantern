@@ -952,10 +952,21 @@ frame. IDENTITY does not read the Edge. A capacity refusal does not advance
 the event's cursor, and the response high-water remains charged until stream
 teardown, separately from queue and encoding credit.
 
-The durable Degree and Illuminate adapters visit the ordered topology under
-the borrowed cut and require the certified Source fold for each live Edge they
-read. The admitted scope and work budget apply during the walk. Illuminate
-reduces the detached result after releasing the cut.
+The durable Degree and Illuminate adapters borrow the existing response
+materialization reservation on both OFF and OIDC for ordered reads and for
+their live rank, graph or solver state.
+On the selected cut, they admit seek backing and each encoded key before
+reconstruction. A suspended range carries one encoded and decoded row;
+Degree's candidate can overlap an inner adjacency scan. A key retained by
+the rank, graph or streamed solver transfers its charge without a copy.
+The certified Source fold admits its pair-derived seeks before construction
+and reuses the allowance for one endpoint, header or Source row at a time.
+Cumulative row and byte limits remain independent. Scoped adjacency uses
+a fixed key-decode allowance before pair filtering, so a denied pair's
+width cannot change that materialization quote; denied pairs are never
+folded. Scratch ends with the read, while the HTTP request keeps its
+high-water through encoding. Illuminate reduces the detached result after
+releasing the cut.
 On a durable runtime, Server status reads the retained Edge total from the
 certified topology projection under its committed view.
 
