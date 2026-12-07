@@ -16,6 +16,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -87,6 +88,119 @@ func TestTarpSnapshotStreamsPinnedGraphAndExactReceiptCut(t *testing.T) {
 				}
 			}
 
+		})
+	}
+}
+
+func TestTarpReceiptSnapshotChecksCutBeforeFrameRefusal(t *testing.T) {
+	for _, name := range []string{"valid cut", "invalid Graph", "invalid Receipt witness"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := durableRuntimeTestConfig(filepath.Join(t.TempDir(), "store"))
+			cfg.NamespaceFormat = "namespaced-v1"
+			runtime, executor, replica := newActivatedReceiptServiceWithConfig(t, cfg)
+			key := "receipt/" + strings.Repeat("k", 800)
+			if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{
+				Vertex: &pb.Vertex{Key: key}, ReceiptContext: publicReceiptContext(t, runtime, 0x57, 1),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			req := &pb.SnapshotRequest{
+				RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, NamespaceFormat: cfg.NamespaceFormat,
+				ReceiptOriginSection: true,
+			}
+			reference := &replicationSnapshotRecorder{}
+			if err := replica.Snapshot(ctx, req, reference); err != nil {
+				t.Fatal(err)
+			}
+			var receiptBytes, otherBytes int
+			for _, frame := range reference.frames {
+				if frame.GetReceipt() != nil {
+					receiptBytes = proto.Size(frame)
+				} else {
+					otherBytes = max(otherBytes, proto.Size(frame))
+				}
+			}
+			if receiptBytes <= otherBytes {
+				t.Fatalf("fixture: Receipt frame=%d, other=%d", receiptBytes, otherBytes)
+			}
+			req.MaxFrameBytes = uint32(receiptBytes - 1)
+
+			db := runtime.GraphStore()
+			switch name {
+			case "invalid Graph":
+				rows, err := diskRows()
+				if err != nil {
+					t.Fatal(err)
+				}
+				physicalKey := "data:" + key
+				if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					v, found, err := rows.GetVertex(snap, gen, physicalKey)
+					if err != nil {
+						return err
+					}
+					if !found || v.HLC.NodeID != cfg.NodeID {
+						return errors.New("missing Vertex from the committed Origin")
+					}
+					v.HLC.Logical++ // Later than the sole committed event from this Origin.
+					return rows.PutVertex(w, gen, physicalKey, v)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "invalid Receipt witness":
+				if err := db.UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+					w.Delete(receiptdeadline.Prefix{}.AppendKey(tarpServiceKey(gen, tarpReceiptDeadline)))
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			type witnesses struct {
+				relay  tarpRelayCut
+				ledger tarpReceiptCut
+			}
+			read := func() witnesses {
+				t.Helper()
+				var cut witnesses
+				if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+					var relayErr, ledgerErr error
+					cut.relay, relayErr = runtime.tarp.readCut(snap, gen)
+					cut.ledger, ledgerErr = readTarpReceiptCut(snap, gen)
+					return errors.Join(relayErr, ledgerErr)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return cut
+			}
+			before := read()
+			if before.relay.floor == (hlc.Timestamp{}) || before.relay.last != 1 || before.ledger.count != 1 {
+				t.Fatalf("expected a committed floor and one retained Original: floor=%v tip=%d receipts=%d",
+					before.relay.floor, before.relay.last, before.ledger.count)
+			}
+			stream := &replicationSnapshotRecorder{}
+			err := replica.Snapshot(ctx, req, stream)
+			switch name {
+			case "valid cut":
+				if connect.CodeOf(err) != connect.CodeResourceExhausted {
+					t.Fatalf("size refusal: %v", err)
+				}
+			case "invalid Graph":
+				if err == nil || !strings.Contains(err.Error(), "invalid stored Snapshot Vertex HLC") {
+					t.Fatalf("Graph fault masked by the size refusal: %v", err)
+				}
+			case "invalid Receipt witness":
+				if !errors.Is(err, receiptdeadline.ErrProof) {
+					t.Fatalf("Receipt proof fault masked by the size refusal: %v", err)
+				}
+			}
+			_, active, reserved, _ := runtime.ExportWorkSample()
+			if pins := db.StorageObservation().GraphReadViews; len(stream.frames) != 0 || pins != 0 || active != 0 || reserved != 0 {
+				t.Fatalf("refused Snapshot: %d frames, %d pins, %d exports and %d bytes", len(stream.frames), pins, active, reserved)
+			}
+			if read() != before {
+				t.Fatal("refused Snapshot changed the durable Receipt or Relay/Origin/HLC-floor witness")
+			}
+			t.Log("fault precedence, exact durable witnesses and release verified")
 		})
 	}
 }

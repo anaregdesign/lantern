@@ -198,9 +198,6 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		if err != nil {
 			return err
 		}
-		if activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer); err != nil {
-			return err
-		}
 	} else if originSection != nil {
 		header.GraphOriginSection, err = originSection.certify(ctx, hlc.Timestamp{})
 		if err != nil {
@@ -209,7 +206,18 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		footer.OriginCount = header.GraphOriginSection.GetCount()
 	}
 	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, s.namespaceFormat, maxFrame, bounds)
+	var receiptFrameErr error
 	if ledger != nil {
+		// Remember a size refusal without short-circuiting validation of
+		// the pinned ledger, its witness, or the graph.
+		activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer, func(frame *pb.SnapshotResponse) {
+			if receiptFrameErr == nil && maxFrame < receiptsnapshot.MaxFrameBytes {
+				receiptFrameErr = reader.CheckFrameSize(frame)
+			}
+		})
+		if err != nil {
+			return err
+		}
 		// Fail before the header on invalid stored graph rows. The second
 		// pass walks exactly the same immutable rows and expiry sample.
 		if err = reader.Walk(ctx, func(*pb.SnapshotResponse) error { return nil }); err != nil {
@@ -221,6 +229,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if receiptFrameErr != nil {
+		return receiptFrameErr
 	}
 	send := func(frame *pb.SnapshotResponse) error {
 		if err := reader.CheckFrameSize(frame); err != nil {

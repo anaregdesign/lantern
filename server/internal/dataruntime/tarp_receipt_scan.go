@@ -376,16 +376,21 @@ func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptSer
 }
 
 // prepareFrames adds Receipt policy and counts to the header whose wire Origin
-// section was already filled by the certified pinned scan.
-func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter) (tarpActiveReceiptWitness, error) {
+// section was already filled by the certified pinned scan. The observer borrows
+// one intrinsically valid Receipt frame at a time and must not retain it.
+func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter,
+	observe func(*pb.SnapshotResponse),
+) (tarpActiveReceiptWitness, error) {
 	metadata := header.ReceiptMetadata
 	metadata.ActivePolicy = receiptSnapshotPolicy(t.active.Config, t.cut.policy)
 	metadata.ClockHighWaterUnixMs = uint64(t.cut.highWater)
 	var previousRetired mutationreceipt.Epoch
 	witness, err := t.scanAt(ctx, t.cut.highWater, nil, func(policy tarpReceiptPolicy, rec mutationreceipt.Receipt) error {
-		if _, err := t.frame(rec); err != nil {
+		frame, err := t.frame(rec)
+		if err != nil {
 			return err
 		}
+		observe(frame)
 		if policy.Epoch != t.cut.epoch {
 			if policy.Epoch != previousRetired {
 				footer.RetiredEpochCount++

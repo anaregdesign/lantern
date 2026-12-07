@@ -1217,9 +1217,14 @@ Framing contract:
   count mismatches, duplicate/missing
   header/footer frames, or any out-of-order body frame before advancing resume
   watermarks.
-- Before sending the header, the receipt producer owns the complete detached
-  sequence and canonicalizes graph frames by phase and identity. Contributions
-  inside each edge are sorted by raw contribution ID. The receiver stages the
+- Before sending any frames, the native Receipt producer validates the pinned
+  ledger and Graph. If an otherwise valid Receipt frame exceeds the serving
+  limit or a lower `max_frame_bytes` requested by the receiver, it finishes
+  validating the cut before refusing the stream. A successful stream walks the
+  same pinned cut in canonical order.
+  The standalone producer instead owns the complete detached sequence and
+  canonicalizes graph frames by phase and identity. Contributions inside each
+  edge are sorted by raw contribution ID. The receiver stages the
   whole candidate, reconstructs both receipt stores, and compares a canonical
   deterministic re-encoding before any serving-state mutation.
 - Pump and anti-entropy share one outbound Snapshot receive slot on the local

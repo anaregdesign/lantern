@@ -8093,6 +8093,184 @@ func TestDurableReceiptSnapshotSignedWireReusesEquivalentGraph(t *testing.T) {
 	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{})
 }
 
+func TestDurableReceiptSnapshotFrameLimitPreflightSignedWire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const namespace = "namespaced-v1"
+	now := time.Now().UTC()
+	var config service.ReceiptDatabaseConfig
+	fixture := newPeerSecurityFixture(t, peerSecurityOptions{
+		OpenData: func(index int, path string, id hlc.NodeID, log mutationlog.Options) (*service.ServingRuntime, error) {
+			if index != 0 {
+				graph := provider.NewGraphCache(provider.CacheConfig{CacheSettings: provider.CacheSettings{TTL: time.Hour}}, provider.SearchConfig{})
+				return service.OpenGraphDatabase(ctx, path, id, graph, log, namespace)
+			}
+			config = durableReceiptWireConfig(path, id)
+			config.NamespaceFormat, config.Log = namespace, log
+			config.Now, config.Receipt.ClockHighWater = now, now
+			configure := config.ConfigureGraph
+			config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+				graph.RetainDanglingEdgeHistory()
+				return configure(graph)
+			}
+			runtime, err := service.OpenReceiptDatabase(ctx, config, true)
+			if err == nil {
+				runtime.Executor().WithTombstoneTTL(time.Hour)
+			}
+			return runtime, err
+		},
+	})
+	source := mountReceiptProtocolWireRuntime(t, fixture.data[0], config, provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
+	replica := source.runtime.Replication()
+	t.Cleanup(replica.CloseSnapshotTails)
+	rawPeer := graphv1connect.NewLanternReplicationServiceClient(fixture.runtimes[1].HTTPClient(), fixture.servers[0].URL)
+	vertex := &pb.Vertex{
+		Key: "snapshot-receipt/" + strings.Repeat("k", 800), Value: &pb.Vertex_String_{String_: "value"},
+		Expiration: timestamppb.New(now.Add(time.Hour)),
+	}
+	receipt := receiptProtocolContext(t, receiptProtocolCapability(t, source), 0x53, 1, now)
+	wantOutcome := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
+	if got, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: vertex, ReceiptContext: receipt})); err != nil || got.Msg.GetOutcome() != wantOutcome {
+		t.Fatalf("commit the Original through PutVertex: %v/%v", got, err)
+	}
+	readStatus := func() *pb.ReceiptStatus {
+		t.Helper()
+		got, err := source.raw.GetReceiptStatus(ctx, connect.NewRequest(&pb.GetReceiptStatusRequest{OperationId: receipt.GetOperationIds()[0]}))
+		if err != nil || got.Msg.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+			t.Fatalf("committed Receipt status: %v/%v", got, err)
+		}
+		return got.Msg.GetStatus()
+	}
+	wantStatus := readStatus()
+	witness := mutationCut(t, source.runtime)
+	db := source.runtime.GraphStore()
+	wantOrigins := requireOriginResumeCursor(t, fixture.primary[0])
+	checkCut := func() {
+		t.Helper()
+		if got, err := source.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: vertex.GetKey()})); err != nil || !proto.Equal(got.Msg.GetVertex(), vertex) {
+			t.Fatal("native Snapshot changed the selected Vertex", err)
+		}
+		if !proto.Equal(readStatus(), wantStatus) {
+			t.Fatal("native Snapshot changed the confirmed Original")
+		}
+		if mutationCut(t, source.runtime) != witness || !reflect.DeepEqual(requireOriginResumeCursor(t, fixture.primary[0]), wantOrigins) {
+			t.Fatal("native Snapshot changed the selected Receipt/Origin/Relay witness")
+		}
+	}
+	checkOwners := func(wantSlots int) {
+		t.Helper()
+		backups, exports, reserved, refusals := source.runtime.ExportWorkSample()
+		slots, entries, encoded, tailRefusals := replica.SnapshotTailSample()
+		if pins := db.StorageObservation().GraphReadViews; pins != 0 || backups != 0 || exports != 0 || reserved != 0 || refusals != 0 ||
+			slots != wantSlots || entries != 0 || encoded != 0 || tailRefusals != 0 {
+			t.Fatalf("after Snapshot or claim: pins=%d export=(%d,%d,%d,%d) tail=(%d,%d,%d,%d), want only %d ready tail slots",
+				pins, backups, exports, reserved, refusals, slots, entries, encoded, tailRefusals, wantSlots)
+		}
+	}
+	read := func(limit uint32, reserve bool) ([]*pb.SnapshotResponse, string, error) {
+		t.Helper()
+		req := connect.NewRequest(&pb.SnapshotRequest{
+			RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, NamespaceFormat: namespace,
+			MaxFrameBytes: limit, ReceiptOriginSection: true,
+		})
+		if reserve {
+			req.Header().Set(service.SnapshotTailHeader, "reserve-finite")
+		}
+		stream, err := rawPeer.Snapshot(ctx, req)
+		if err != nil {
+			return nil, "", err
+		}
+		defer func() { _ = stream.Close() }()
+		var frames []*pb.SnapshotResponse
+		for stream.Receive() {
+			frames = append(frames, proto.CloneOf(stream.Msg()))
+		}
+		return frames, stream.ResponseHeader().Get(service.SnapshotTailHeader), stream.Err()
+	}
+	claim := func(token string) *connect.ServerStreamForClient[pb.SubscribeResponse] {
+		t.Helper()
+		req := connect.NewRequest(&pb.SubscribeRequest{
+			NamespaceFormat: namespace, FromLocalSeq: witness.LocalSeq + 1,
+			AcceptReceiptEnvelopes: true, AcceptGraphMutations: true,
+		})
+		req.Header().Set(service.SnapshotTailHeader, "finite."+token)
+		stream, err := rawPeer.Subscribe(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream
+	}
+
+	reference, _, err := read(0, false)
+	if err != nil || len(reference) != 5 {
+		t.Fatalf("reference Snapshot: %d frames, %v", len(reference), err)
+	}
+	header, row, footer := reference[0].GetHeader(), reference[2].GetReceipt(), reference[4].GetFooter()
+	original := wantStatus.GetReceipt()
+	if header.GetCutoffLocalSeq() != 1 || header.GetCutoffLocalSeq() != witness.LocalSeq ||
+		header.GetReceiptMetadata().GetOriginSection().GetCount() != 1 || reference[1].GetOriginChunk() == nil ||
+		row.GetKind() != pb.SnapshotReceiptKind_SNAPSHOT_RECEIPT_KIND_PUT_VERTEX || row.GetResource().GetLogicalKey() != vertex.GetKey() ||
+		row.GetItemIndex() != original.GetItemIndex() || row.GetItemCount() != original.GetItemCount() || !bytes.Equal(row.GetOperationId(), original.GetOperationId()) ||
+		!bytes.Equal(row.GetLogicalCallId(), original.GetLogicalCallId()) || !bytes.Equal(row.GetIntentSha256(), original.GetIntentSha256()) ||
+		row.GetDeadlineUnixMs() != original.GetDeadlineUnixMs() || !bytes.Equal(row.GetOriginalResult(), []byte{byte(wantOutcome)}) ||
+		reference[3].GetVertex().GetVertex().GetKey() != "data:"+vertex.GetKey() ||
+		!proto.Equal(footer, &pb.SnapshotFooter{VertexCount: 1, ActiveReceiptCount: 1, OriginCount: 1}) {
+		t.Fatal("reference Snapshot did not stream the exact committed Original and canonical one-Vertex cut")
+	}
+	fit := proto.Size(reference[2])
+	other := max(proto.Size(reference[0]), proto.Size(reference[1]), proto.Size(reference[3]), proto.Size(reference[4]))
+	if other >= fit {
+		t.Fatalf("fixture must exceed the negotiated limit only for the Receipt: receipt=%d other=%d", fit, other)
+	}
+	t.Logf("negotiated exact fit=%d lower=%d largest non-Receipt frame=%d", fit, fit-1, other)
+	partial, token, err := read(uint32(fit-1), true)
+	if connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), fmt.Sprintf("Snapshot frame exceeds %d bytes", fit-1)) {
+		t.Fatalf("one byte under the Receipt frame: %v", err)
+	}
+	if len(partial) != 0 {
+		t.Errorf("oversized Receipt Snapshot emitted %d frames before refusal (header=%t, counted Origin=%t)",
+			len(partial), partial[0].GetHeader() != nil, len(partial) > 1 && partial[1].GetOriginChunk() != nil)
+	}
+	checkOwners(0)
+	checkCut()
+	if token != "" {
+		stale := claim(token)
+		if stale.Receive() || connect.CodeOf(stale.Err()) != connect.CodeFailedPrecondition {
+			t.Fatalf("refused Snapshot returned a claimable tail: %v", stale.Err())
+		}
+	}
+	t.Logf("one-byte-under refusal: frames=%d, no claimable tail, no work or pin debt, selected cut unchanged", len(partial))
+
+	got, token, err := read(uint32(fit), true)
+	if err != nil || token == "" || len(got) != len(reference) || got[0].GetHeader() == nil || got[0].GetHeader().GetReceiptMetadata() == nil {
+		t.Fatalf("exact-fit retry: %d frames, tail present=%t, %v", len(got), token != "", err)
+	}
+	// These two observations can advance without a committed mutation.
+	header.CutoffHlc = got[0].GetHeader().GetCutoffHlc()
+	header.ReceiptMetadata.ClockHighWaterUnixMs = got[0].GetHeader().GetReceiptMetadata().GetClockHighWaterUnixMs()
+	for i, frame := range got {
+		if proto.Size(frame) > fit || !proto.Equal(frame, reference[i]) {
+			t.Fatalf("exact-fit retry changed canonical frame %d (%T)", i, frame.GetEntry())
+		}
+	}
+	checkOwners(1)
+	checkCut()
+
+	if _, err := source.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "snapshot-receipt-suffix"}})); err != nil {
+		t.Fatal(err)
+	}
+	tail := claim(token)
+	if !tail.Receive() || tail.Msg().GetMutation().GetSeq() != 2 || !bytes.Equal(tail.Msg().GetMutation().GetOrigin(), config.NodeID[:]) {
+		t.Fatalf("exact-fit retry did not deliver the same responder's next mutation: %v", tail.Err())
+	}
+	if tail.Receive() || tail.Err() != nil || tail.ResponseTrailer().Get("Lantern-Snapshot-Tail-Complete") != "2" {
+		t.Fatalf("retry tail did not complete the exact suffix: %v", tail.Err())
+	}
+	checkOwners(0)
+	t.Log("exact-fit retry: canonical cut preserved, claimed one exact suffix, all owners drained")
+}
+
 func TestDurableReceiptSnapshotSignedWireInheritsVertexExpiryWatermark(t *testing.T) {
 	testDurableReceiptSnapshotSignedWireGraphProjection(t, receiptSnapshotGraphChange{reclaimVertex: true})
 }
