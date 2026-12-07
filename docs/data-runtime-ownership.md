@@ -933,6 +933,16 @@ continuation positions from the successful attempt. Vertex prefix Delete dry
 run shares the Count path. Edge prefix Delete dry run counts authorized
 live Edges from the ordered durable read view. Each applies its victim limit.
 
+Both OFF and OIDC lend these counts the existing public read workspace.
+Vertex counts admit each encoded key before reconstruction, including keys
+whose metadata proves they have expired. They never fetch value attachments.
+Edge dry runs reuse the ordered Edge page's Tail/Head and Source-fold
+allowances, including the fixed Tail/Head allowance under a scoped view so
+excluded pair widths do not affect admission. Counts reuse work credit
+across rows and certified attempts without retaining keys. The cut closes
+and all read credit returns before the transport encodes the scalar result.
+Only the dry-run branches of prefix Delete use this read workspace.
+
 The durable Degree and Illuminate adapters visit the ordered topology under
 the borrowed cut and require the certified Source fold for each live Edge they
 read. The admitted scope and work budget apply during the walk. Illuminate

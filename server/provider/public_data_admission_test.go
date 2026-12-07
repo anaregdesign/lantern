@@ -27,11 +27,13 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/service"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -838,6 +840,141 @@ func TestPublicDataStoredVertexMaterializationUsesHTTPReservation(t *testing.T) 
 			t.Fatalf("admitted final page (%v) failed: %v, %v", order, page, err)
 		}
 		waitReleased()
+	}
+}
+
+func TestPublicDataStoredPrefixCountsUseHTTPWorkspace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	config, err := NewConfig([]string{
+		"LANTERN_STRICT_CONFIG=true", "LANTERN_DATA_DIR=" + t.TempDir(),
+		"LANTERN_MAX_KEY_LEN=1048576", "LANTERN_SEARCH_ENABLED=false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, closeRuntime, err := NewServingRuntime(config.Receipts, config.Cache, config.Search,
+		config.MutationLog, config.Replication, config.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRuntime)
+	primary := rt.Executor()
+	if _, err := NewRuntimeCertified(rt, primary, rt.Replication(), config.Net); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{
+		{Key: "v:a:1" + strings.Repeat("x", 256<<10), Value: &pb.Vertex_Bytes{Bytes: make([]byte, 192<<10)}},
+		{Key: "v:a:2" + strings.Repeat("x", 256<<10)},
+		{Key: "v:b:" + strings.Repeat("x", 320<<10)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: "tail", Head: "e:a:live", Weight: 1},
+		{Tail: "tail", Head: "e:a:elapsed", Weight: 1},
+		{Tail: "tail", Head: "e:b:" + strings.Repeat("x", 96<<10), Weight: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed already elapsed rows on disk without a sleep or a born-expired Put.
+	db := rt.GraphStore()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(-time.Minute)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		for _, key := range []string{"data:v:a:0" + strings.Repeat("x", 256<<10), "data:e:a:elapsed"} {
+			value := &pb.Vertex{Key: key, Expiration: timestamppb.New(expires)}
+			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[*pb.Vertex]{Value: value, Expiration: expires}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	revision := db.CommittedRevision()
+
+	admission := newPublicDataAdmission(16 << 10)
+	// Compressed input takes an independent decode quote; exactly 1152 KiB
+	// remain for read work, or for encoding the small scalar after settlement.
+	admission.maxBytes = admission.decodeCharge + 1152<<10
+	security, closeSecurity, err := NewSecurityRuntime(ctx, config.Security, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeSecurity)
+	_, handler, err := security.dataHTTPHandler(primary, admission, false,
+		connect.WithInterceptors(NewValidationInterceptor(config.Validation).ConnectInterceptor()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() { finished <- struct{}{} }()
+		handler.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	client := graphv1connect.NewLanternServiceClient(server.Client(), server.URL,
+		connect.WithProtoJSON(), connect.WithSendGzip(), connect.WithCompressMinBytes(1))
+	checkReturned := func(t *testing.T) {
+		t.Helper()
+		select {
+		case <-finished:
+		case <-ctx.Done():
+			t.Fatal("public count did not return its reservation", ctx.Err())
+		}
+		admission.mu.Lock()
+		defer admission.mu.Unlock()
+		if admission.bytes != 0 || admission.active != 0 {
+			t.Fatalf("count retained %d bytes in %d requests", admission.bytes, admission.active)
+		}
+		if pins := db.StorageObservation().GraphReadViews; pins != 0 || db.CommittedRevision() != revision {
+			t.Fatalf("count changed the committed cut or retained a pin: revision=%d pins=%d", db.CommittedRevision(), pins)
+		}
+	}
+	for _, tc := range []struct {
+		name, small, wide string
+		wantSmall         uint64
+		call              func(string) (count uint64, responded bool, err error)
+	}{
+		{"vertex count", "v:a:", "v:", 2, func(prefix string) (uint64, bool, error) {
+			resp, err := client.CountVerticesByPrefix(ctx, connect.NewRequest(&pb.CountVerticesByPrefixRequest{Prefix: prefix}))
+			if resp == nil {
+				return 0, false, err
+			}
+			return resp.Msg.GetCount(), true, err
+		}},
+		{"vertex dry run", "v:a:", "v:", 2, func(prefix string) (uint64, bool, error) {
+			resp, err := client.DeleteVerticesByPrefix(ctx, connect.NewRequest(&pb.DeleteVerticesByPrefixRequest{Prefix: prefix, DryRun: true, Limit: 10}))
+			if resp == nil {
+				return 0, false, err
+			}
+			return resp.Msg.GetDeleted(), true, err
+		}},
+		{"edge dry run", "e:a:", "e:", 1, func(prefix string) (uint64, bool, error) {
+			resp, err := client.DeleteEdgesByPrefix(ctx, connect.NewRequest(&pb.DeleteEdgesByPrefixRequest{TailPrefix: "tail", HeadPrefix: prefix, DryRun: true, Limit: 10}))
+			if resp == nil {
+				return 0, false, err
+			}
+			return resp.Msg.GetDeleted(), true, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, prefix := range []string{tc.small, tc.wide, tc.small} {
+				count, responded, err := tc.call(prefix)
+				checkReturned(t)
+				if prefix == tc.small {
+					if err != nil || !responded || count != tc.wantSmall {
+						t.Errorf("admitted count for %q = %d/%t/%v, want %d", prefix, count, responded, err, tc.wantSmall)
+					}
+				} else if responded || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response materialization") {
+					t.Errorf("oversized read for %q = %d/%t/%v, want no count and workspace refusal", prefix, count, responded, err)
+				}
+			}
+		})
 	}
 }
 

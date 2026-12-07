@@ -66,6 +66,14 @@ func graphReadError(err error) error {
 	}
 }
 
+func projectedReadError(err error) error {
+	var admission *connect.Error
+	if errors.As(err, &admission) {
+		return err
+	}
+	return graphReadError(err)
+}
+
 func storedTraversalError(err error, redactWork bool) error {
 	if errors.Is(err, graphcache.ErrStoredTraversalBudgetExceeded) {
 		return connect.NewError(connect.CodeResourceExhausted, graphcache.ErrStoredTraversalBudgetExceeded)
@@ -232,11 +240,15 @@ func (r graphRead) CountVertices(ctx context.Context, prefix string, limit uint6
 		}
 		return count, rpcwire.ContextError(ctx.Err())
 	}
+	var admitKey func(int) error
+	if work := r.projectedPage; work != nil {
+		admitKey = work.reserveVertexKeyWork
+	}
 	var count uint64
 	for interval := range r.scope.Ranges(prefix, false, false) {
-		for _, err := range r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false, true, r.now) {
+		for _, err := range r.rows.LiveVertexKeyRangeWithReadAdmission(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false, r.now, admitKey) {
 			if err != nil {
-				return 0, graphReadError(err)
+				return 0, projectedReadError(err)
 			}
 			count++
 			if count == limit {
@@ -374,11 +386,7 @@ func (r graphRead) VisitEdgePage(ctx context.Context, page graphread.EdgePage, v
 	n := 0
 	for e, err := range r.scopedEdges(ctx, page.TailPrefix, page.HeadPrefix, page.After.Tail, page.After.Head) {
 		if err != nil {
-			var admission *connect.Error
-			if errors.As(err, &admission) {
-				return false, err
-			}
-			return false, graphReadError(err)
+			return false, projectedReadError(err)
 		}
 		if n == page.Limit {
 			return true, nil
@@ -404,7 +412,7 @@ func (r graphRead) CountEdges(ctx context.Context, tailPrefix, headPrefix string
 	}
 	for _, err := range r.scopedEdges(ctx, tailPrefix, headPrefix, "", "") {
 		if err != nil {
-			return 0, graphReadError(err)
+			return 0, projectedReadError(err)
 		}
 		count++
 		if count == limit {

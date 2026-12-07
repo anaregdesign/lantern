@@ -52,6 +52,18 @@ func (s *Executor) projectedPageRead(ctx context.Context) (func(context.Context,
 	}, page
 }
 
+func (s *Executor) withProjectedCountRows(ctx context.Context, visit func(graphRead) error) error {
+	capture, work := s.projectedPageRead(ctx)
+	err := capture(ctx, visit)
+	// No key backing survives a count. The HTTP owner quotes the scalar
+	// response separately; return the read credit after closing the cut.
+	finishErr := work.settle(false)
+	if err != nil {
+		return err
+	}
+	return finishErr
+}
+
 func (p *projectedPageMaterialization) settle(keep bool) error {
 	if p == nil || p.finish == nil {
 		return nil

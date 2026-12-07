@@ -152,7 +152,7 @@ func (s *Executor) CountVerticesByPrefix(ctx context.Context, in *pb.CountVertic
 		return nil, rpcwire.ContextError(err)
 	}
 	start := time.Now()
-	n, err := graphread.CountVertices(ctx, borrowVertexRead(s.withGraphRows), in.GetPrefix(), 0)
+	n, err := graphread.CountVertices(ctx, borrowVertexRead(s.withProjectedCountRows), in.GetPrefix(), 0)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +176,7 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 	limit := clampLimit(in.GetLimit(), scan.DeleteByPrefixDefaultLimit, scan.DeleteByPrefixMaxLimit)
 
 	if in.GetDryRun() {
-		n, err := graphread.CountVertices(ctx, borrowVertexRead(s.withGraphRows), in.GetPrefix(), uint64(limit))
+		n, err := graphread.CountVertices(ctx, borrowVertexRead(s.withProjectedCountRows), in.GetPrefix(), uint64(limit))
 		if err != nil {
 			return nil, err
 		}
@@ -469,7 +469,7 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 	limit := clampLimit(in.GetLimit(), scan.DeleteByPrefixDefaultLimit, scan.DeleteByPrefixMaxLimit)
 
 	if in.GetDryRun() {
-		n, err := graphread.CountEdges(ctx, borrowEdgeRead(s.withGraphRows), in.GetTailPrefix(), in.GetHeadPrefix(), int(limit))
+		n, err := graphread.CountEdges(ctx, borrowEdgeRead(s.withProjectedCountRows), in.GetTailPrefix(), in.GetHeadPrefix(), int(limit))
 		if err != nil {
 			return nil, err
 		}
