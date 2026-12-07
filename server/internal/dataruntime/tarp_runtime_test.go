@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
@@ -155,6 +157,100 @@ func TestTarpRuntimeRestoresLocalGraphAndRetainedRelay(t *testing.T) {
 	edge, err = s.GetEdge(t.Context(), &pb.GetEdgeRequest{Tail: "a", Head: "b"})
 	if err != nil || edge.GetEdge().GetWeight() != 6 {
 		t.Fatalf("next restored edge %v, %v", edge, err)
+	}
+}
+
+func TestTarpRuntimeRejectsMalformedRelayOnFullReopen(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+	}{
+		{"key_width", "invalid or noncontiguous Tarp relay entry"},
+		{"position_gap", "invalid or noncontiguous Tarp relay entry"},
+		{"value_too_wide", "invalid Tarp relay value width"},
+		{"short_value", "invalid Tarp relay value width"},
+		{"body", "unknown version or nonzero reserved header"},
+		{"chain", "relay history chain differs"},
+		{"cursor_width", "invalid Tarp relay retirement cursor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, dir := t.Context(), t.TempDir()
+			rt, executor := openNamespacedStoredPrefixRuntime(t, dir)
+			for i := range 2 {
+				vertex := &pb.Vertex{Key: "payload", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{byte(i + 1)}, 256<<10)}}
+				if got, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil ||
+					got.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+					t.Fatalf("seed legal relay position %d: %v/%v", i+1, got, err)
+				}
+			}
+			node := rt.NodeID()
+			if err := rt.GraphStore().UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+				first := tarpEntryKey(gen, 1)
+				switch tc.name {
+				case "key_width":
+					raw, err := snap.Get(first)
+					if err != nil {
+						return err
+					}
+					w.Delete(first)
+					w.Put(append(first, 0), raw)
+				case "position_gap":
+					w.Delete(first)
+				case "value_too_wide":
+					w.Put(first, make([]byte, sha256.Size+walwire.MaxRecordBytes+1))
+				case "short_value":
+					w.Put(first, make([]byte, sha256.Size+walwire.RecordHeaderSize-1))
+				case "body":
+					raw, err := snap.Get(first)
+					if err != nil {
+						return err
+					}
+					raw[sha256.Size] ^= 1
+					w.Put(first, raw)
+				case "chain":
+					second := tarpEntryKey(gen, 2)
+					raw, err := snap.Get(second)
+					if err != nil {
+						return err
+					}
+					raw[0] ^= 1
+					w.Put(second, raw)
+				case "cursor_width":
+					w.Put(tarpServiceKey(gen, tarpRelayRetiring), make([]byte, 64<<10))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Tarp Full accepts the physical records; the selected application
+			// cut must still reject them before any runtime can be certified.
+			db, err := graphstore.OpenExisting(ctx, dir, node)
+			if err != nil {
+				t.Fatal("physical Full reopen:", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+			graph.RetainDanglingEdgeHistory()
+			graphcache.EnableStorageKeyPrefixIndex(graph)
+			stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+			if err != nil {
+				t.Fatal("private Graph restore:", err)
+			}
+			revision := db.CommittedRevision()
+			reopened, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+			if reopened != nil {
+				_ = reopened.Close()
+			}
+			if reopened != nil || err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("application Full reopen = %v/%v, want %q", reopened, err, tc.reason)
+			}
+			if db.CommittedRevision() != revision || db.StorageObservation().GraphReadViews != 0 {
+				t.Fatal("rejected startup changed the selected revision or retained its read view")
+			}
+		})
 	}
 }
 

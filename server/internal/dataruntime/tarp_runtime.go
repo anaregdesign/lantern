@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -231,6 +233,8 @@ type tarpRelayStartup struct {
 	retiring bool
 }
 
+var errInvalidTarpRelayEntry = errors.New("invalid or noncontiguous Tarp relay entry")
+
 // resume always validates before enabling writes. A changed replay capacity
 // can discard the oldest retained entries, but can never rewind the local tip.
 func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) error) (tarpRelayStartup, error) {
@@ -325,23 +329,33 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	scanRelay := func(add func([]byte) error) error {
 		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
 		pos := physicalFirst - 1
+		keys := view.Snapshot.KeysRangeWithAdmission(ctx, lo, hi, func(width int) error {
+			if width != len(lo)+8 {
+				return errInvalidTarpRelayEntry
+			}
+			return nil
+		})
 		var digest [32]byte
-		for item, scanErr := range view.Snapshot.ScanRange(ctx, lo, hi) {
+		for key, scanErr := range keys {
 			if scanErr != nil {
 				return scanErr
 			}
-			if len(item.Key) != len(lo)+8 || len(item.Value) <= 32 || pos == math.MaxUint64 || binary.BigEndian.Uint64(item.Key[len(lo):]) != pos+1 || pos+1 > cut.last {
-				return errors.New("invalid or noncontiguous Tarp relay entry")
+			if pos == math.MaxUint64 || pos+1 > cut.last || binary.BigEndian.Uint64(key[len(lo):]) != pos+1 {
+				return errInvalidTarpRelayEntry
+			}
+			raw, err := view.Snapshot.GetDataWithAdmission(ctx, key, admitTarpRelayValueWidth)
+			if err != nil {
+				return err
 			}
 			pos++
-			if pos != physicalFirst && !bytes.Equal(digest[:], item.Value[:32]) {
+			if pos != physicalFirst && !bytes.Equal(digest[:], raw[:sha256.Size]) {
 				return errors.New("relay history chain differs")
 			}
-			digest = tarpEntryDigest([32]byte(item.Value[:32]), pos, item.Value[32:])
+			digest = tarpEntryDigest([sha256.Size]byte(raw[:sha256.Size]), pos, raw[sha256.Size:])
 			if pos < cut.first {
 				continue
 			}
-			op, err := decodeReceiptWALUnion(item.Value[32:])
+			op, err := decodeReceiptWALUnion(raw[sha256.Size:])
 			if err != nil {
 				return err
 			}
@@ -381,7 +395,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				origins[id] = originRow{seq: seq, hlc: entry.HLC}
 			}
 			if cut.last-pos < r.capacity {
-				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest, bytes: relayRecordBytes(item.Key, item.Value)}
+				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest, bytes: relayRecordBytes(key, raw)}
 				if err := visit(entry); err != nil {
 					return err
 				}
@@ -453,6 +467,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 		return tarpRelayStartup{}, fmt.Errorf("build acknowledged Origin recovery image: %w", scratchErr)
 	}
 	return restored, nil
+}
+
+func admitTarpRelayValueWidth(width int64) error {
+	if width < sha256.Size+walwire.RecordHeaderSize || width > sha256.Size+walwire.MaxRecordBytes {
+		return fmt.Errorf("invalid Tarp relay value width %d", width)
+	}
+	return nil
 }
 
 const relayOriginScratchWidth = len(hlc.NodeID{}) + 8 + tarpOriginValueBytes

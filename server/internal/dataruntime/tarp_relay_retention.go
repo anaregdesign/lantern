@@ -46,15 +46,17 @@ func (r *ServingRuntime) MutationLogRetiredRowsPending(ctx context.Context) (row
 // The cursor is present only while selected Tarp still holds a contiguous
 // obsolete prefix. The relay manifest's first position always governs replay.
 func readRelayPhysicalFirst(ctx context.Context, snap *tarp.Snapshot, gen, first uint64) (uint64, error) {
-	raw, err := snap.GetContext(ctx, tarpServiceKey(gen, tarpRelayRetiring))
+	raw, err := snap.GetContextWithAdmission(ctx, tarpServiceKey(gen, tarpRelayRetiring), func(width int64) error {
+		if width != 8 {
+			return errors.New("invalid Tarp relay retirement cursor")
+		}
+		return nil
+	})
 	if errors.Is(err, tarp.ErrNotFound) {
 		return first, nil
 	}
 	if err != nil {
 		return 0, err
-	}
-	if len(raw) != 8 {
-		return 0, errors.New("invalid Tarp relay retirement cursor")
 	}
 	physicalFirst := binary.BigEndian.Uint64(raw)
 	if physicalFirst == 0 || physicalFirst >= first {
