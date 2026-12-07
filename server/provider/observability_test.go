@@ -17,8 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/readiness"
+	"github.com/anaregdesign/lantern/server/service"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -195,26 +199,7 @@ func TestMetricsMuxExposesServingTarpHandles(t *testing.T) {
 	registry := NewPrometheusRegistry()
 	WireDomainMetrics(runtime.GraphCache(), runtime, NewDomainMetrics(registry, cfg.Observability))
 	mux := newMetricsMux(registry, nil, false)
-	read := func() map[string]float64 {
-		t.Helper()
-		out := httptest.NewRecorder()
-		mux.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-		if out.Code != http.StatusOK {
-			t.Fatalf("metrics status = %d", out.Code)
-		}
-		got := make(map[string]float64)
-		for line := range strings.SplitSeq(out.Body.String(), "\n") {
-			if strings.HasPrefix(line, "lantern_tarp_") {
-				key, value, _ := strings.Cut(line, " ")
-				number, err := strconv.ParseFloat(value, 64)
-				if err != nil {
-					t.Fatalf("invalid sample %q: %v", line, err)
-				}
-				got[key] = number
-			}
-		}
-		return got
-	}
+	read := func() map[string]float64 { return scrapeMetrics(t, mux, "lantern_tarp_") }
 	got := read()
 	for name, want := range map[string]float64{
 		`lantern_tarp_store_open{store="graph"}`:                 1,
@@ -276,4 +261,142 @@ func TestMetricsMuxExposesServingTarpHandles(t *testing.T) {
 	if len(got) != 2 || got[`lantern_tarp_store_open{store="graph"}`] != 0 || got[`lantern_tarp_store_open{store="search"}`] != 0 {
 		t.Fatalf("closed runtime exposes stale metrics: %v", got)
 	}
+}
+
+func TestMetricsMuxExposesServingExportWork(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	runtime := securityDataFixture(t)
+	primary, replication := runtime.Executor(), runtime.Replication()
+	cert, err := NewRuntimeCertified(runtime, primary, replication, NetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := NewPrometheusRegistry()
+	WireDomainMetrics(runtime.GraphCache(), runtime, NewDomainMetrics(registry, ObservabilityConfig{}))
+	metricsServer := NewMetricsServer(ObservabilityConfig{MetricsAddr: "127.0.0.1:0"}, registry, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), cert)
+	metricsHTTP, ok := metricsServer.(*httpMetricsServer)
+	if !ok {
+		t.Fatal("metrics server did not construct an HTTP handler")
+	}
+	const bytesMetric = "lantern_export_work_reserved_logical_bytes"
+	check := func(backups, snapshots, refusals int) float64 {
+		t.Helper()
+		got := scrapeMetrics(t, metricsHTTP.srv.Handler, "lantern_")
+		for name, want := range map[string]int{
+			`lantern_export_work_active_owners{kind="logical_backup"}`:  backups,
+			`lantern_export_work_active_owners{kind="native_snapshot"}`: snapshots,
+			"lantern_export_work_capacity_refusals_total":               refusals,
+			`lantern_tarp_graph_read_views{store="graph"}`:              0,
+		} {
+			if actual, present := got[name]; !present || actual != float64(want) {
+				t.Fatalf("%s = %g (present=%t), want %d", name, actual, present, want)
+			}
+		}
+		value, present := got[bytesMetric]
+		if !present {
+			t.Fatalf("missing %s", bytesMetric)
+		}
+		return value
+	}
+	if bytes := check(0, 0, 0); bytes != 0 {
+		t.Fatalf("initial export reservation = %g", bytes)
+	}
+	_, finishFirst, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finishFirst()
+	_, finishSecond, err := replication.ReserveSnapshotRequest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finishSecond()
+	nativeBytes := check(0, 2, 0)
+	if nativeBytes <= 0 {
+		t.Fatalf("no reservation for admitted native Snapshots: %g", nativeBytes)
+	}
+	if _, err := primary.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "kept"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, handler := graphv1connect.NewLanternServiceHandler(service.NewLanternServiceConnectHandler(primary))
+	cutClosed, ownerClosed := make(chan struct{}), make(chan struct{})
+	output, finishOutput := context.WithCancel(ctx)
+	owner := ownPublicBackupRequest(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		handler.ServeHTTP(w, req)
+		// Hold the real outer owner after Connect and the read cut have returned.
+		close(cutClosed)
+		<-output.Done()
+	}), runtime, 0)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(ownerClosed)
+		owner.ServeHTTP(w, req)
+	}))
+	defer server.Close()
+	defer finishOutput()
+	raw := graphv1connect.NewLanternServiceClient(server.Client(), server.URL)
+	stream, err := raw.BackupSnapshot(ctx, connect.NewRequest(&pb.BackupSnapshotRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	if !stream.Receive() || stream.Msg().GetVertex().GetKey() != "kept" {
+		t.Fatal("logical Backup did not stream its Vertex", stream.Err())
+	}
+	select {
+	case <-cutClosed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	mixedBytes := check(1, 2, 0)
+	if mixedBytes <= nativeBytes {
+		t.Fatalf("logical Backup reservation disappeared with its read pin: %g <= %g", mixedBytes, nativeBytes)
+	}
+	if _, _, err := replication.ReserveSnapshotRequest(ctx); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("saturated native Snapshot admission = %v", err)
+	}
+	if bytes := check(1, 2, 1); bytes != mixedBytes {
+		t.Fatalf("capacity refusal changed reserved bytes: %g, want %g", bytes, mixedBytes)
+	}
+	finishOutput()
+	select {
+	case <-ownerClosed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if bytes := check(0, 2, 1); bytes != nativeBytes {
+		t.Fatalf("HTTP owner cleanup returned the wrong credit: %g, want %g", bytes, nativeBytes)
+	}
+	if stream.Receive() || stream.Err() != nil {
+		t.Fatal("logical Backup did not finish successfully", stream.Err())
+	}
+	finishSecond()
+	finishFirst()
+	if bytes := check(0, 0, 1); bytes != 0 {
+		t.Fatalf("reservation after all owners finished = %g", bytes)
+	}
+	t.Logf("logical bytes at zero Graph pins: native=%g mixed=%g after HTTP cleanup=%g drained=0", nativeBytes, mixedBytes, nativeBytes)
+}
+
+func scrapeMetrics(t *testing.T, mux http.Handler, prefix string) map[string]float64 {
+	t.Helper()
+	out := httptest.NewRecorder()
+	mux.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if out.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d", out.Code)
+	}
+	got := make(map[string]float64)
+	for line := range strings.SplitSeq(out.Body.String(), "\n") {
+		if strings.HasPrefix(line, prefix) {
+			key, value, _ := strings.Cut(line, " ")
+			number, err := strconv.ParseFloat(value, 64)
+			if err != nil {
+				t.Fatalf("invalid sample %q: %v", line, err)
+			}
+			got[key] = number
+		}
+	}
+	return got
 }

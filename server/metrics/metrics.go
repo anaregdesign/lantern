@@ -118,6 +118,7 @@ type DomainMetrics struct {
 	publication         *publicationMeasurements
 	tarpStorage         *tarpStorageCollector
 	peerMutationReceive *peerMutationReceiveCollector
+	exportWork          *exportWorkCollector
 	vertices            prometheus.Gauge
 	edges               prometheus.Gauge
 	expirations         *prometheus.CounterVec
@@ -499,6 +500,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 	m := &DomainMetrics{
 		tarpStorage:         newTarpStorageCollector(),
 		peerMutationReceive: newPeerMutationReceiveCollector(),
+		exportWork:          newExportWorkCollector(),
 		vertices: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "lantern_vertices",
 			Help: "Number of vertices tracked by the node graph.",
@@ -852,7 +854,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		sampleInterval: opts.SampleInterval,
 	}
 
-	reg.MustRegister(m.tarpStorage, m.peerMutationReceive, m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
+	reg.MustRegister(m.tarpStorage, m.peerMutationReceive, m.exportWork, m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
 		m.mutationLogEntries, m.mutationLogCapacity, m.subscribeActive, m.subscribeDropped, m.changesActive, m.changesDropped,
 		m.pubsubQueueDepth, m.pubsubDropped, m.pubsubDispatchDuration,
 		m.replicationDropped, m.replicationLag,

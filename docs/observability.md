@@ -278,6 +278,18 @@ a leader. Grouped by concern:
   `dense` lanes. The charge spans protobuf decode through Apply and excludes
   Connect transport buffers. `lantern_peer_mutation_receive_refused_total`
   counts admission denials by that budget.
+- **Active Server export work.** `lantern_export_work_active_owners{kind}`
+  counts admitted owners with fixed kinds `logical_backup` (public logical
+  BackupSnapshot) and `native_snapshot` (private native Snapshot).
+  `lantern_export_work_reserved_logical_bytes` is their combined reservation
+  in logical workspace bytes, not measured heap, transport buffering,
+  filesystem scratch volume, or Tarp DATA. The scrape reads both gauges
+  and `lantern_export_work_capacity_refusals_total` from the same Server
+  admission state. The counter only increments on family or shared export
+  capacity refusals; validation, cancellation, transport and physical quota
+  failures are not counted. A Graph read pin may be closed while the request
+  still owns its export credit through transport cleanup, so even zero
+  Graph pin counts do not imply zero export reservations.
 - **Origin recovery scratch.** `lantern_origin_recovery_scratch_reserved_bytes`
   counts the logical bytes reserved by active, staged, and retiring recovery
   files until cleanup is confirmed. It excludes the bounded in-memory delta.

@@ -167,10 +167,13 @@ existing data directory, including one explicitly restored as described above.
 
 Public `BackupSnapshot` and `lantern-cli dump` export the authorized logical
 graph. Each Server process admits up to two concurrent logical exports on its
-Tarp graph. Each export keeps its slot until it closes its read cut, including
-on cancellation or a send error. When both slots are occupied, the Server
-immediately returns `ResourceExhausted` before sending any records. Retry the
-entire export after a slot is available.
+Tarp graph, subject to a shared export limit with private native Snapshots.
+The public HTTP owner keeps its slot and logical byte reservation until
+handler cleanup, even after the Graph read cut closes. Refusal by either
+limit returns `ResourceExhausted` before sending any records. Retry the
+entire export after a slot is available. See the
+[export work metrics](observability.md#5-metrics-taxonomy) for current
+reservations and capacity refusals.
 
 Set `LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME` to a positive duration such as
 `2h` to cap a stored public logical export, including a client that stops
