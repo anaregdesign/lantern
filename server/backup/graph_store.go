@@ -152,7 +152,7 @@ func (b *Backupper) withGraphPointsForPrune(ctx context.Context, pruneAt int, af
 	}
 	var latest graphPoint
 	var needsPrune bool
-	err := graphstore.WithOrderedScratchKeys(ctx, b.graphStore.Directory(), 8, receiptBackupDirectoryMaxEntries,
+	err := b.graphStore.WithOrderedScratchKeys(ctx, 8, receiptBackupDirectoryMaxEntries,
 		func(add func([]byte) error) (bool, error) {
 			maxPoint, count, err := b.collectGraphPointKeys(ctx, add)
 			if err != nil {

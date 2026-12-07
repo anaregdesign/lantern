@@ -110,7 +110,7 @@ func TestRowRunWorkspaceCountsOverlappingMergeAndSorter(t *testing.T) {
 					return
 				}
 			}
-		})
+		}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,7 +175,7 @@ func TestRowRunWorkspaceReleasesPartialOutputOnFailure(t *testing.T) {
 			t.Fatalf("partial run = %+v, want %+v", got, want)
 		}
 		yield(Edit{}, failure)
-	})
+	}, 0)
 	if !errors.Is(err, failure) {
 		t.Fatalf("writeRun returned %v", err)
 	}
@@ -191,7 +191,7 @@ func TestRowRunWorkspaceReleasesMergeInputsOnCorruption(t *testing.T) {
 		t.Helper()
 		run, err := sort.writeRun(func(yield func(Edit, error) bool) {
 			yield(Edit{Key: key, Deleted: true}, nil)
-		})
+		}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -296,7 +296,7 @@ func TestRowRunWorkspaceRefusesBeforeOpenAndReleasesFailedReservation(t *testing
 	workspace := NewWorkspace(1, 1)
 	missing := New(t.Context(), filepath.Join(dir, "missing", "db"), 128, &workspace)
 	write := func(yield func(Edit, error) bool) { yield(Edit{Key: "a", Value: []byte("new")}, nil) }
-	if _, err := missing.writeRun(write); !errors.Is(err, os.ErrNotExist) {
+	if _, err := missing.writeRun(write, 0); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed open = %v", err)
 	}
 	if got := workspace.Observe(); got != (WorkspaceObservation{}) || workspace.opening != 0 {
@@ -307,17 +307,17 @@ func TestRowRunWorkspaceRefusesBeforeOpenAndReleasesFailedReservation(t *testing
 	if err := workspace.reserveOpen(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := missing.writeRun(write); !errors.Is(err, errWorkspaceOpenFiles) {
+	if _, err := missing.writeRun(write, 0); !errors.Is(err, errWorkspaceOpenFiles) {
 		t.Fatalf("second sorter bypassed an in-flight reservation: %v", err)
 	}
 	workspace.finishOpen(false)
 	sort := New(t.Context(), dir, 128, &workspace)
 	for range 2 {
-		run, err := sort.writeRun(write)
+		run, err := sort.writeRun(write, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := missing.writeRun(write); !errors.Is(err, errWorkspaceOpenFiles) {
+		if _, err := missing.writeRun(write, 0); !errors.Is(err, errWorkspaceOpenFiles) {
 			t.Fatalf("second sorter bypassed an open descriptor: %v", err)
 		}
 		if err := run.close(); err != nil {

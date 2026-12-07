@@ -104,8 +104,13 @@ copy. It verifies the backup's storage sequence before publishing both members
 together. With the storage volume budget enabled, the attempt reserves the
 encoded image plus 8 KiB and one file allowance for `cut.json` on the
 destination filesystem. It holds that charge through verification and
-publication. Size the volume separately for retained points and filesystem
-overhead outside this allowance.
+publication. A retention catalog too large to sort in memory charges its
+temporary runs to the GraphStore filesystem until the retention pass ends.
+If both use the same filesystem, the budget must fit the sealed catalog
+and the staged image at the same time. A smaller budget can refuse the
+attempt before publishing or pruning any recovery point. Size the volume
+separately for retained points and filesystem overhead outside these
+allowances.
 
 Before publishing a private point, a failed attempt removes only its own
 staging directory. A missing staging name does not release the reservation:

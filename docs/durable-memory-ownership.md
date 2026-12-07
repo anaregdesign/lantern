@@ -203,6 +203,16 @@ An outer rename followed by a sync error leaves the reported point in place.
 Directory and per-image-file overhead, verification workspace, retained
 published images, and restart-persistent reservation are outside this charge.
 
+**Backup retention catalog.** The single directory census for production or
+retention retry sorts canonical point IDs with the GraphStore scratch owner.
+A resident catalog has no volume charge. When keys spill, each anonymous
+run reserves its rounded encoded bytes plus one file allowance before
+writing. Merge input reservations remain until their files close, alongside
+the output reservation. Only the sealed run remains when production starts
+the image; its charge overlaps the image on a shared filesystem and remains
+through retention. A refusal before publication selects no point and prunes
+nothing. A later retention failure leaves the published point in place.
+
 The native Receipt Snapshot receiver reserves the combined canonical stream and counted Origin payload once. An inline cut needs one file allowance; a counted header needs a second allowance on the same filesystem before Origin rows are accepted. With shared admission, both files are unlinked before data is written, and their reservations follow their open descriptors through collection and candidate use. This does not account for a restart-persistent index.
 
 An Origin rotation streams the old base and its sorted, at most 256-row

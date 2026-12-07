@@ -17,37 +17,52 @@ var ErrByteLease = errors.New("rowrun: logical scratch byte budget exhausted")
 // ErrByteLeaseExceeded means the producer underestimated its complete plan.
 var ErrByteLeaseExceeded = errors.New("rowrun: write exceeds reserved scratch bytes")
 
-// ByteLease owns live encoded bytes across one serial sort plan. The writer
-// grants a complete upper bound before writing. A zero limit forbids a spill.
+// ByteLease bounds live encoded bytes across one serial sort plan.
+// By default volume admission reserves the plan's full limit on first spill.
+// A zero limit forbids a spill.
 type ByteLease struct {
-	Limit  uint64
-	Volume *scratch.VolumeBudget
-	used   uint64
-	volume *scratch.VolumeLease
+	Limit        uint64
+	Volume       *scratch.VolumeBudget
+	used         uint64
+	volume       *scratch.VolumeLease
+	perRunVolume bool
 }
 
-func (l *ByteLease) admitFile(ctx context.Context, file *os.File, workspace *Workspace) error {
+// NewPerRunByteLease reserves volume for each run until it closes. A merge
+// reserves the sum of its input sizes, exact for distinct physical keys.
+func NewPerRunByteLease(limit uint64, volume *scratch.VolumeBudget) *ByteLease {
+	return &ByteLease{Limit: limit, Volume: volume, perRunVolume: true}
+}
+
+func (l *ByteLease) admitFile(ctx context.Context, file *os.File, workspace *Workspace, encoded uint64) (*scratch.VolumeLease, error) {
 	if l == nil || l.Volume == nil {
-		return nil
+		return nil, nil
 	}
 	if workspace == nil || workspace.maxOpenFiles == 0 {
-		return ErrByteLease
+		return nil, ErrByteLease
 	}
 	if l.volume != nil {
 		if err := l.volume.CheckFile(file); err != nil {
-			return errors.Join(ErrByteLease, err)
+			return nil, errors.Join(ErrByteLease, err)
 		}
-		return nil
+		return nil, nil
 	}
-	lease, err := l.Volume.Reserve(ctx, file, l.Limit, workspace.maxOpenFiles)
+	bytes, files := l.Limit, workspace.maxOpenFiles
+	if l.perRunVolume {
+		bytes, files = encoded, 1
+	}
+	lease, err := l.Volume.Reserve(ctx, file, bytes, files)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
-		return errors.Join(ErrByteLease, err)
+		return nil, errors.Join(ErrByteLease, err)
+	}
+	if l.perRunVolume {
+		return lease, nil
 	}
 	l.volume = lease
-	return nil
+	return nil, nil
 }
 
 // CloseVolume returns the shared reservation after every run has closed.

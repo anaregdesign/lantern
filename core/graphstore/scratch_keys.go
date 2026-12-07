@@ -70,12 +70,21 @@ func verifyOrderedScratchKeys(
 // Build may return false to discard the keys without sealing or using them.
 // The add function and the sealed iterator are valid only in their respective
 // callbacks. Only fixed-size sort runs reside in memory, and equal keys are
-// preserved in byte order.
+// preserved in byte order. This form does not reserve shared volume capacity.
 func WithOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) error {
 	return withOrderedScratchKeys(ctx, directory, nil, width, maxKeys, nil, build, use)
+}
+
+// WithOrderedScratchKeys is the database-bound form for fresh work. Spilled
+// runs hold the database's optional scratch volume budget through use.
+func (db *DB) WithOrderedScratchKeys(
+	ctx context.Context, width int, maxKeys uint64,
+	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
+) error {
+	return withOrderedScratchKeys(ctx, db.Directory(), nil, width, maxKeys, db.VolumeBudget(), build, use)
 }
 
 func withOrderedScratchKeys(
@@ -101,7 +110,7 @@ func withOrderedScratchKeys(
 		// Each key belongs to one input run. During a merge, the same
 		// encoded rows can also reside in its output until the inputs close.
 		recordBytes := uint64(width) + ordinalWidth + rowrun.EditHeaderBytes
-		lease = &rowrun.ByteLease{Limit: 2 * maxKeys * recordBytes, Volume: volume}
+		lease = rowrun.NewPerRunByteLease(2*maxKeys*recordBytes, volume)
 	}
 	sorter := rowrun.NewInDirectory(ctx, directory, int64(width)+ordinalWidth, workspace, prepare)
 	sorter.UseByteLease(lease)

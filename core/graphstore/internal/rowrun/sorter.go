@@ -17,11 +17,13 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/privatefile"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
 const (
 	maxPendingEntries = 4096
 	maxPendingBytes   = 4 << 20
+	pendingEntryBytes = 48
 
 	// EditHeaderBytes counts the fixed framing and checksum of each edit.
 	EditHeaderBytes = 13
@@ -89,7 +91,7 @@ func (s *Sorter) Set(key, value []byte, deleted bool) error {
 		s.pending = make(map[string]rowChange)
 	}
 	prev, found := s.pending[string(key)]
-	cost := len(key) + len(change.value) + 48
+	cost := len(key) + len(change.value) + pendingEntryBytes
 	if found {
 		cost = len(change.value) - len(prev.value)
 	}
@@ -97,7 +99,7 @@ func (s *Sorter) Set(key, value []byte, deleted bool) error {
 		if err := s.flush(); err != nil {
 			return err
 		}
-		cost = len(key) + len(change.value) + 48
+		cost = len(key) + len(change.value) + pendingEntryBytes
 	}
 	change.value = bytes.Clone(change.value)
 	s.pending[string(key)] = change
@@ -124,7 +126,9 @@ func (s *Sorter) flush() error {
 	if len(s.pending) == 0 {
 		return nil
 	}
-	run, err := s.writeRun(s.pendingRows())
+	// Replace the resident per-entry allowance with the on-disk frame.
+	encoded := uint64(s.bytes - (pendingEntryBytes-EditHeaderBytes)*len(s.pending))
+	run, err := s.writeRun(s.pendingRows(), encoded)
 	if err != nil {
 		return err
 	}
@@ -218,9 +222,14 @@ type rowRun struct {
 	size      int64
 	workspace *Workspace
 	byteLease *ByteLease
+	volume    *scratch.VolumeLease
+	encoded   uint64
 }
 
 func (r *rowRun) Write(raw []byte) (int, error) {
+	if r.volume != nil && uint64(len(raw)) > r.encoded-uint64(r.size) {
+		return 0, ErrByteLeaseExceeded
+	}
 	if r.byteLease != nil {
 		if err := r.byteLease.reserve(uint64(len(raw))); err != nil {
 			return 0, err
@@ -242,6 +251,7 @@ func (r *rowRun) close() error {
 		return nil
 	}
 	err := r.file.Close()
+	r.volume.Release()
 	if r.byteLease != nil {
 		r.byteLease.release(uint64(r.size))
 		r.byteLease = nil
@@ -253,7 +263,7 @@ func (r *rowRun) close() error {
 	return err
 }
 
-func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
+func (s *Sorter) writeRun(rows iter.Seq2[Edit, error], encoded uint64) (_ *rowRun, err error) {
 	if s.byteLease != nil && s.byteLease.Limit == 0 {
 		return nil, ErrByteLease
 	}
@@ -269,13 +279,14 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error]) (_ *rowRun, err error) {
 	if err != nil {
 		return nil, err
 	}
-	run := &rowRun{file: file, workspace: s.workspace, byteLease: s.byteLease}
+	run := &rowRun{file: file, workspace: s.workspace, byteLease: s.byteLease, encoded: encoded}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, run.close())
 		}
 	}()
-	if err := s.byteLease.admitFile(s.ctx, file, s.workspace); err != nil {
+	run.volume, err = s.byteLease.admitFile(s.ctx, file, s.workspace, encoded)
+	if err != nil {
 		return nil, err
 	}
 	w := bufio.NewWriter(run)
@@ -418,7 +429,7 @@ func (s *Sorter) merge(older, newer *rowRun) (*rowRun, error) {
 			}
 			b, bErr, hasB = nextNew()
 		}
-	})
+	}, uint64(older.size)+uint64(newer.size))
 	err = errors.Join(err, older.close(), newer.close())
 	if err != nil {
 		return nil, errors.Join(err, merged.close())
