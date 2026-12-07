@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"iter"
 	"math"
 	"time"
@@ -12,8 +13,10 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -375,15 +378,24 @@ func (r *tarpRelay) captureReceiptState(ctx context.Context, runtime *receiptSer
 	return active, retired, view, err
 }
 
-// prepareFrames adds Receipt policy and counts to the header whose wire Origin
-// section was already filled by the certified pinned scan. The observer borrows
-// one intrinsically valid Receipt frame at a time and must not retain it.
-func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter,
+// prepareFrames adds Receipt policies to the prebuilt Origin header only
+// while they fit. It returns the complete header's frame size so the caller
+// can defer a negotiated refusal until after Graph validation. The observer
+// borrows one intrinsically valid Receipt frame at a time and must not retain it.
+func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.SnapshotHeader, footer *pb.SnapshotFooter, maxFrame int,
 	observe func(*pb.SnapshotResponse),
-) (tarpActiveReceiptWitness, error) {
+) (tarpActiveReceiptWitness, int, error) {
 	metadata := header.ReceiptMetadata
 	metadata.ActivePolicy = receiptSnapshotPolicy(t.active.Config, t.cut.policy)
 	metadata.ClockHighWaterUnixMs = uint64(t.cut.highWater)
+	const metadataField, headerField = 5, 1
+	metadataBytes := proto.Size(metadata)
+	headerBase := proto.Size(header) - protowire.SizeTag(metadataField) - protowire.SizeBytes(metadataBytes)
+	frameBytes := func() int {
+		return protowire.SizeTag(headerField) +
+			protowire.SizeBytes(headerBase+protowire.SizeTag(metadataField)+protowire.SizeBytes(metadataBytes))
+	}
+	headerBytes := frameBytes()
 	var previousRetired mutationreceipt.Epoch
 	witness, err := t.scanAt(ctx, t.cut.highWater, nil, func(policy tarpReceiptPolicy, rec mutationreceipt.Receipt) error {
 		frame, err := t.frame(rec)
@@ -394,8 +406,12 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 		if policy.Epoch != t.cut.epoch {
 			if policy.Epoch != previousRetired {
 				footer.RetiredEpochCount++
-				if footer.RetiredEpochCount <= uint64(snapshotRetiredPolicyLimit) {
-					metadata.RetiredPolicies = append(metadata.RetiredPolicies, receiptSnapshotPolicy(policy.Config, policy.fingerprint))
+				if headerBytes <= receiptsnapshot.MaxFrameBytes {
+					metadataBytes += retiredSnapshotPolicyFieldBytes(policy.Config)
+					headerBytes = frameBytes()
+					if headerBytes <= maxFrame {
+						metadata.RetiredPolicies = append(metadata.RetiredPolicies, receiptSnapshotPolicy(policy.Config, policy.fingerprint))
+					}
 				}
 				previousRetired = policy.Epoch
 			}
@@ -404,24 +420,38 @@ func (t *tarpReceiptTable) prepareFrames(ctx context.Context, header *pb.Snapsho
 		return nil
 	})
 	if err != nil {
-		return tarpActiveReceiptWitness{}, err
+		return tarpActiveReceiptWitness{}, 0, err
 	}
 	indexed, err := readTarpReceiptLiveUsage(ctx, t.gen, t.snap, t.cut)
 	if err != nil {
-		return tarpActiveReceiptWitness{}, err
+		return tarpActiveReceiptWitness{}, 0, err
 	}
 	if indexed.Count != witness.count || indexed.Bytes != witness.bytes || indexed.Digest != witness.digest {
-		return tarpActiveReceiptWitness{}, errTarpReceiptIndex
+		return tarpActiveReceiptWitness{}, 0, errTarpReceiptIndex
 	}
 	if footer.RetiredEpochCount > uint64(snapshotRetiredPolicyLimit) {
-		return tarpActiveReceiptWitness{}, errors.New("receipt Snapshot header exceeds the frame limit")
+		return tarpActiveReceiptWitness{}, 0, errors.New("receipt Snapshot header exceeds the frame limit")
+	}
+	if headerBytes > receiptsnapshot.MaxFrameBytes {
+		return tarpActiveReceiptWitness{}, 0, fmt.Errorf("receipt Snapshot frame is nil or exceeds %d bytes", receiptsnapshot.MaxFrameBytes)
 	}
 	footer.ActiveReceiptCount = witness.count
 	footer.OriginCount = uint64(len(metadata.OriginCutoffs))
 	if metadata.OriginSection != nil {
 		footer.OriginCount = metadata.OriginSection.Count
 	}
-	return witness, ValidateReceiptSnapshotFrame(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}})
+	return witness, headerBytes, ValidateReceiptSnapshotFrame(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}})
+}
+
+func retiredSnapshotPolicyFieldBytes(policy mutationreceipt.Config) int {
+	// Decoded, validated ReceiptPolicy rows encode all five fields. Size the
+	// repeated entry without constructing policy objects for a refused suffix.
+	size := protowire.SizeTag(1) + protowire.SizeBytes(len(policy.Epoch)) +
+		protowire.SizeTag(2) + protowire.SizeBytes(sha256.Size) +
+		protowire.SizeTag(3) + protowire.SizeVarint(uint64(policy.Retention/time.Millisecond)) +
+		protowire.SizeTag(4) + protowire.SizeVarint(uint64(policy.MaxEntries)) +
+		protowire.SizeTag(5) + protowire.SizeVarint(policy.MaxBytes)
+	return protowire.SizeTag(4) + protowire.SizeBytes(size)
 }
 
 func (t *tarpReceiptTable) frame(rec mutationreceipt.Receipt) (*pb.SnapshotResponse, error) {

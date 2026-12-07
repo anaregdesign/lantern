@@ -1250,10 +1250,12 @@ Framing contract:
   header/footer frames, or any out-of-order body frame before advancing resume
   watermarks.
 - Before sending any frames, the native Receipt producer validates the pinned
-  ledger and Graph. If an otherwise valid Receipt frame exceeds the serving
-  limit or a lower `max_frame_bytes` requested by the receiver, it finishes
-  validating the cut before refusing the stream. A successful stream walks the
-  same pinned cut in canonical order.
+  Origin frontier, ledger and Graph. It stages only the retired policies that
+  fit the header under the effective serving or receiver-requested frame limit.
+  If a header or Receipt row that satisfies the intrinsic format limit cannot
+  fit that effective limit, the producer finishes validating the cut before
+  refusing the stream. A successful stream includes every represented policy
+  and walks the same pinned cut in canonical order.
   The standalone producer instead owns the complete detached sequence and
   canonicalizes graph frames by phase and identity. Contributions inside each
   edge are sorted by raw contribution ID. The receiver stages the

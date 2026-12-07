@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
@@ -191,4 +193,119 @@ func TestTarpReceiptSnapshotRefusesActiveByteWitnessDrift(t *testing.T) {
 	if !errors.Is(err, errTarpReceiptIndex) || len(recorder.frames) != 0 {
 		t.Fatalf("active byte drift sent %d frames and returned %v", len(recorder.frames), err)
 	}
+}
+
+func TestTarpReceiptHeaderStaging(t *testing.T) {
+	const retiredCount = 6
+	cfg := baselineRuntimeTestConfig(t.TempDir() + "/graph.db")
+	image := newReceiptBaselineTestImage(t, cfg)
+	retired := image.capture.Retired
+	var lastID mutationreceipt.ID
+	for i := range retiredCount {
+		policy := cfg.Receipt
+		if i%2 != 0 {
+			policy.MaxEntries = 128
+			policy.MaxBytes = 1 << 12
+		}
+		state, id := mustRetiredCatalogSnapshot(t, policy, retired.ClockHighWaterMillis, byte(i+1))
+		retired.Epochs = append(retired.Epochs, state.Epochs[0])
+		lastID = id
+	}
+	setReceiptBaselineTestRetired(&image, retired)
+	cfg.BaselineCodec = image.codec
+	runtime, primary, replica := newActivatedReceiptServiceWithConfig(t, cfg)
+	ctx := t.Context()
+	if err := primary.InstallReceiptBaseline(ctx, image.capture); err != nil {
+		t.Fatal(err)
+	}
+	db := runtime.GraphStore()
+	prepare := func(t *testing.T, limit int) (*pb.SnapshotResponse, int) {
+		t.Helper()
+		header := &pb.SnapshotHeader{
+			Format:    pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+			CutoffHlc: &pb.HLCTimestamp{WallNs: image.cutoff.WallNs, NodeId: image.origin[:]},
+			ReceiptMetadata: &pb.SnapshotReceiptMetadata{
+				OriginSection: &pb.SnapshotOriginSection{Count: 1, Sha256: make([]byte, sha256.Size)},
+			},
+		}
+		frame := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}}
+		footer := &pb.SnapshotFooter{}
+		var visited, width int
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, cfg.Receipt)
+			if err != nil {
+				return err
+			}
+			_, width, err = table.prepareFrames(ctx, header, footer, limit, func(*pb.SnapshotResponse) { visited++ })
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if visited != retiredCount+1 || footer.GetRetiredEpochCount() != retiredCount ||
+			footer.GetRetiredReceiptCount() != retiredCount || footer.GetActiveReceiptCount() != 1 || footer.GetOriginCount() != 1 {
+			t.Fatalf("staging limit changed whole-ledger validation: visited=%d footer=%v", visited, footer)
+		}
+		return frame, width
+	}
+	full, width := prepare(t, 1<<20)
+	if len(full.GetHeader().GetReceiptMetadata().GetRetiredPolicies()) != retiredCount || width != proto.Size(full) {
+		t.Fatalf("full staged width=%d, actual=%d, want all %d policies", width, proto.Size(full), retiredCount)
+	}
+	prefix := func(n int) *pb.SnapshotResponse {
+		frame := proto.CloneOf(full)
+		meta := frame.GetHeader().GetReceiptMetadata()
+		meta.RetiredPolicies = meta.RetiredPolicies[:n]
+		return frame
+	}
+	for _, tc := range []struct {
+		name      string
+		limit     int
+		wantCount int
+	}{
+		{"exact fit", width, retiredCount},
+		{"one byte under", width - 1, retiredCount - 1},
+		{"first policy fits", proto.Size(prefix(1)), 1},
+		{"base header refuses", proto.Size(prefix(0)) - 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			staged, completeBytes := prepare(t, tc.limit)
+			if completeBytes != width || !proto.Equal(staged, prefix(tc.wantCount)) {
+				t.Fatalf("at %d bytes: complete size=%d (want %d), staged %d policies (want %d)", tc.limit,
+					completeBytes, width, len(staged.GetHeader().GetReceiptMetadata().GetRetiredPolicies()), tc.wantCount)
+			}
+		})
+	}
+	t.Run("retired row fault after the staged prefix", func(t *testing.T) {
+		identity := retiredBaselineRowIdentity(retired.Epochs[retiredCount-1].Policy.Epoch, lastID)
+		if err := db.Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+			key := append(tarpServiceKey(gen, tarpRetiredRow), identity[:]...)
+			raw, err := view.Get(key)
+			if err != nil {
+				return err
+			}
+			row, err := decodeTarpReceipt(raw, lastID[:])
+			if err != nil {
+				return err
+			}
+			row.Digest[0] ^= 1
+			raw, err = encodeTarpReceipt(row)
+			if err == nil {
+				batch.Put(key, raw)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		stream := &replicationSnapshotRecorder{}
+		err := replica.Snapshot(t.Context(), &pb.SnapshotRequest{
+			RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, MaxFrameBytes: uint32(proto.Size(prefix(1))),
+		}, stream)
+		if err == nil || !strings.Contains(err.Error(), "receipt ledger differs from committed witness") || len(stream.frames) != 0 {
+			t.Fatalf("negotiated header size masked late Receipt fault: %v; frames=%d", err, len(stream.frames))
+		}
+		_, snapshots, work, _ := runtime.ExportWorkSample()
+		if snapshots != 0 || work != 0 || db.StorageObservation().GraphReadViews != 0 {
+			t.Fatal("faulted Snapshot retained export work or a Graph pin")
+		}
+	})
 }

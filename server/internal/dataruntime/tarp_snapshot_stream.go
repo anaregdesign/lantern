@@ -84,6 +84,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	if requestedFrameBytes > 0 {
 		maxFrame = int(min(uint64(maxFrame), uint64(requestedFrameBytes)))
 	}
+	frameLimitError := func() error {
+		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
+	}
 	var view *graphstore.ReadView
 	var originSection *tarpSnapshotOriginSection
 	var sampledAt time.Time
@@ -140,7 +143,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			maxOrigins := snapshotOriginLimit(maxFrame)
 			if err := cut.visitRows(ctx, durable, func(origin OriginState) error {
 				if len(header.CutoffSeqPerOrigin) == maxOrigins {
-					return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
+					return frameLimitError()
 				}
 				header.CutoffSeqPerOrigin[hex.EncodeToString(origin.Origin[:])] = origin.LastSeq
 				if metadata := header.GetReceiptMetadata(); metadata != nil {
@@ -207,10 +210,11 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	}
 	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, s.namespaceFormat, maxFrame, bounds)
 	var receiptFrameErr error
+	var receiptHeaderBytes int
 	if ledger != nil {
 		// Remember a size refusal without short-circuiting validation of
 		// the pinned ledger, its witness, or the graph.
-		activeReceiptWitness, err = ledger.prepareFrames(ctx, &header, footer, func(frame *pb.SnapshotResponse) {
+		activeReceiptWitness, receiptHeaderBytes, err = ledger.prepareFrames(ctx, &header, footer, maxFrame, func(frame *pb.SnapshotResponse) {
 			if receiptFrameErr == nil && maxFrame < receiptsnapshot.MaxFrameBytes {
 				receiptFrameErr = reader.CheckFrameSize(frame)
 			}
@@ -232,6 +236,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	}
 	if receiptFrameErr != nil {
 		return receiptFrameErr
+	}
+	if receiptHeaderBytes > maxFrame {
+		return frameLimitError()
 	}
 	send := func(frame *pb.SnapshotResponse) error {
 		if err := reader.CheckFrameSize(frame); err != nil {
