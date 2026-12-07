@@ -933,7 +933,15 @@ continuation positions from the successful attempt. Vertex prefix Delete dry
 run shares the Count path. Edge prefix Delete dry run counts authorized
 live Edges from the ordered durable read view. Each applies its victim limit.
 
-Both OFF and OIDC lend these counts the existing public read workspace.
+Durable `GetEdge` and `GetEdges` borrow the public read workspace from OFF
+and OIDC. They admit the batch plan and one ordered fold's probe and seek
+backing before opening a view, and keep that credit across read attempts.
+After the final attempt releases its view, the fold allowance returns to
+the same request pool. The response borrows its key strings from the
+request and keeps only the positional shell allowance through namespace
+mapping and encoding. A failed read retains no output credit.
+
+Both OFF and OIDC also lend the existing public read workspace to prefix counts.
 Vertex counts admit each encoded key before reconstruction, including keys
 whose metadata proves they have expired. They never fetch value attachments.
 Edge dry runs reuse the ordered Edge page's Tail/Head and Source-fold

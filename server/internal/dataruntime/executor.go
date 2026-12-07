@@ -1269,7 +1269,7 @@ const edgeFoldKeyCopies = 12
 // GetEdges reads several edges in one round trip. Pairs present at call time
 // are returned in Edges; missing (or expired) pairs are reported in Missing.
 // Order within either slice is not guaranteed to follow request order.
-func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*pb.GetEdgesResponse, error) {
+func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (response *pb.GetEdgesResponse, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, rpcwire.ContextError(err)
 	}
@@ -1285,7 +1285,22 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (*
 			longestPair = max(longestPair, uint64(len(key.GetTail()))+uint64(len(key.GetHead())))
 		}
 		const edgePositionBytes = 1 << 10
-		charge := edgePositionBytes*(1+uint64(len(in))) + edgeFoldKeyCopies*longestPair
+		positions := edgePositionBytes * (1 + uint64(len(in)))
+		if work := requestbudget.ResponseWorkspaceFrom(ctx); work.Reserve != nil && work.Finish != nil {
+			reserve = work.Reserve
+			defer func() {
+				// The read attempts and their pins have unwound. Keep the
+				// positional shells for mapping and encoding, not fold scratch.
+				retained := positions
+				if err != nil {
+					retained = 0
+				}
+				if finishErr := work.Finish(retained); err == nil && finishErr != nil {
+					response, err = nil, finishErr
+				}
+			}()
+		}
+		charge := positions + edgeFoldKeyCopies*longestPair
 		if err := s.captureGraphStorage(func() error { return reserve(charge) }); err != nil {
 			return nil, err
 		}
