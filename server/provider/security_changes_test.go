@@ -627,3 +627,289 @@ func TestSecurityChangesStoredEdgeImagesUseHTTPWorkspace(t *testing.T) {
 	_ = resumed.Close()
 	checkClosed(revision, seq)
 }
+
+type valueWatchUsage struct{ requests, bytes, views uint64 }
+
+type valueWatchWrite struct {
+	valueWatchUsage
+	raw uint64
+}
+
+type valueWatchWriteGate struct {
+	sample  func() valueWatchUsage
+	held    chan valueWatchWrite
+	release chan struct{}
+	raw     uint64 // Owned by the Watch handler's synchronous Send and Write.
+}
+
+func (g *valueWatchWriteGate) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc { return next }
+func (g *valueWatchWriteGate) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+func (g *valueWatchWriteGate) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		return next(ctx, valueWatchConn{StreamingHandlerConn: conn, gate: g})
+	}
+}
+
+type valueWatchConn struct {
+	connect.StreamingHandlerConn
+	gate *valueWatchWriteGate
+}
+
+func (c valueWatchConn) Send(message any) error {
+	if frame := message.(*pb.WatchChangesResponse); len(frame.GetInvalidations()) != 0 {
+		c.gate.raw = uint64(proto.Size(frame))
+		defer func() { c.gate.raw = 0 }()
+	}
+	return c.StreamingHandlerConn.Send(message)
+}
+
+type valueWatchWriter struct {
+	http.ResponseWriter
+	ctx  context.Context
+	gate *valueWatchWriteGate
+}
+
+func (w valueWatchWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w valueWatchWriter) Flush()                      { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+func (w valueWatchWriter) Write(body []byte) (int, error) {
+	if raw := w.gate.raw; raw != 0 {
+		// The real response adapter has admitted encoding, but the VALUE
+		// frame cannot finish sending until the test releases this write.
+		w.gate.raw = 0
+		select {
+		case w.gate.held <- valueWatchWrite{valueWatchUsage: w.gate.sample(), raw: raw}:
+		case <-w.ctx.Done():
+			return 0, w.ctx.Err()
+		}
+		select {
+		case <-w.gate.release:
+		case <-w.ctx.Done():
+			return 0, w.ctx.Err()
+		}
+	}
+	return w.ResponseWriter.Write(body)
+}
+
+func TestSecurityChangesValueWorkspaceReturnsWhileWatchIsOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	config, err := NewConfig([]string{
+		"LANTERN_STRICT_CONFIG=true", "LANTERN_DATA_DIR=" + t.TempDir(),
+		"LANTERN_MAX_KEY_LEN=65536", "LANTERN_SEARCH_ENABLED=false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.MutationLog.SubscriberBuffer = 4
+	data, closeData, err := NewServingRuntime(config.Receipts, config.Cache, config.Search,
+		config.MutationLog, config.Replication, config.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeData)
+	primary := data.Executor()
+	if _, err := NewRuntimeCertified(data, primary, data.Replication(), config.Net); err != nil {
+		t.Fatal(err)
+	}
+	security, closeSecurity, err := NewSecurityRuntime(ctx, config.Security, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeSecurity)
+
+	deadline := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+	edge := &pb.Edge{Tail: "overlap:tail", Head: "overlap:wide:" + strings.Repeat("w", 40<<10), Weight: 5, Expiration: timestamppb.New(deadline)}
+	public := primary.Public()
+	if _, err := public.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: edge.GetTail()}, {Key: edge.GetHead()}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge}); err != nil {
+		t.Fatal(err)
+	}
+
+	db, origin := data.GraphStore(), data.NodeID()
+	queue, err := mutationlog.LiveQueueBytes(config.MutationLog.SubscriberBuffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission := newPublicDataAdmission(64 << 10)
+	const capacity = 9_789_720
+	admission.maxBytes = capacity
+	sample := func() valueWatchUsage {
+		admission.mu.Lock()
+		active, used := admission.active, admission.bytes
+		admission.mu.Unlock()
+		return valueWatchUsage{active, used, db.StorageObservation().GraphReadViews}
+	}
+	gate := &valueWatchWriteGate{sample: sample, held: make(chan valueWatchWrite), release: make(chan struct{}, 1)}
+	watchPath, watchHandler, err := security.changeHTTPHandler(primary, service.ChangeServiceOptions{
+		CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{7}}}, CurrentKeyVersion: 1, Heartbeat: 100 * time.Millisecond,
+	}, admission, false, connect.WithInterceptors(gate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	watchReturned := make(chan valueWatchUsage, 1)
+	unaryReady, unaryReturned := make(chan valueWatchUsage, 1), make(chan valueWatchUsage, 1)
+	dataPath, dataHandler, err := security.dataHTTPHandler(primary, admission, false,
+		connect.WithInterceptors(NewValidationInterceptor(config.Validation).ConnectInterceptor(), connect.UnaryInterceptorFunc(
+			func(next connect.UnaryFunc) connect.UnaryFunc {
+				return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+					response, err := next(ctx, req)
+					if err == nil {
+						unaryReady <- sample()
+					}
+					return response, err
+				}
+			},
+		)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle(dataPath, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		dataHandler.ServeHTTP(w, req)
+		unaryReturned <- sample()
+	}))
+	mux.Handle(watchPath, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		watchHandler.ServeHTTP(valueWatchWriter{ResponseWriter: w, ctx: req.Context(), gate: gate}, req)
+		watchReturned <- sample()
+	}))
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.ProtoMajor != 2 {
+			t.Errorf("expected real HTTP/2, got %s", req.Proto)
+		}
+		mux.ServeHTTP(w, req)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	watchClient := graphv1connect.NewLanternChangeServiceClient(server.Client(), server.URL)
+	edgeClient := graphv1connect.NewLanternServiceClient(server.Client(), server.URL, connect.WithSendGzip(), connect.WithCompressMinBytes(1))
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	stream, err := watchClient.WatchChanges(watchCtx, connect.NewRequest(&pb.WatchChangesRequest{
+		Prefix: "overlap:", Bootstrap: true, Projection: pb.ChangeProjection_CHANGE_PROJECTION_VALUE,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+	if !stream.Receive() || !stream.Msg().GetBootstrap() || len(stream.Msg().GetCursor()) == 0 {
+		t.Fatalf("bootstrap did not return its checkpoint: %v", stream.Err())
+	}
+	cursor := bytes.Clone(stream.Msg().GetCursor())
+
+	expect := func(stage string, got valueWatchUsage, owners, used uint64) {
+		t.Helper()
+		if got != (valueWatchUsage{owners, used, 0}) || used > capacity {
+			t.Fatalf("%s: %+v, want %d owners, %d bytes, no pins (cap %d)", stage, got, owners, used, capacity)
+		}
+	}
+	waitUsage := func(ch <-chan valueWatchUsage) valueWatchUsage {
+		t.Helper()
+		select {
+		case state := <-ch:
+			return state
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return valueWatchUsage{}
+		}
+	}
+	encoding := func(raw uint64) uint64 { return publicDataEncodingScratch + publicDataEncodingMultiplier*raw }
+	get := func() (*connect.Response[pb.GetEdgeResponse], error) {
+		return edgeClient.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: edge.GetTail(), Head: edge.GetHead()}))
+	}
+	var revision, seq, projectionBytes uint64
+	weight := edge.GetWeight()
+	checkCut := func() {
+		t.Helper()
+		if gotRevision, gotSeq := db.CommittedRevision(), primary.LocalSeq(origin); gotRevision != revision || gotSeq != seq {
+			t.Fatalf("Watch or GetEdge changed Graph/Origin: %d/%d, want %d/%d", gotRevision, gotSeq, revision, seq)
+		}
+	}
+	for i, delta := range []float32{2, 3} {
+		expiration := timestamppb.New(deadline.Add(time.Duration(i+1) * time.Hour))
+		before := primary.LocalSeq(origin)
+		if _, err := public.AddEdge(ctx, &pb.AddEdgeRequest{Edge: &pb.Edge{
+			Tail: edge.GetTail(), Head: edge.GetHead(), Weight: delta, Expiration: expiration,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		weight += delta
+		want := &pb.Edge{Tail: edge.GetTail(), Head: edge.GetHead(), Weight: weight, Expiration: expiration}
+		revision, seq = db.CommittedRevision(), primary.LocalSeq(origin)
+		if seq != before+1 {
+			t.Fatalf("expected exactly one fixture commit, got Origin %d -> %d", before, seq)
+		}
+		var held valueWatchWrite
+		select {
+		case held = <-gate.held:
+		case <-ctx.Done():
+			t.Fatal("VALUE Send never reached its body write", ctx.Err())
+		}
+		idleBytes := 2*publicDataDecodeCharge(watchChangesReadBytes) + queue + encoding(held.raw)
+		rawEdge := uint64(proto.Size(&pb.GetEdgeResponse{Edge: want}))
+		const retainedEdge = 2 << 10
+		unaryEncode := admission.decodeCharge + retainedEdge + encoding(rawEdge)
+		if idleBytes+unaryEncode > capacity || held.bytes+unaryEncode <= capacity || held.views != 0 || held.requests != 1 {
+			t.Fatalf("held VALUE and idle encoding allowances do not separate: held=%+v idle=%d unary=%d", held, idleBytes, unaryEncode)
+		}
+		if i == 0 {
+			projectionBytes = held.bytes - idleBytes
+		} else if got := held.bytes - idleBytes; got != projectionBytes {
+			t.Fatalf("next VALUE did not reacquire its projection credit: %d, want %d", got, projectionBytes)
+		}
+		response, err := get()
+		if response != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !strings.Contains(err.Error(), "response encoding capacity") {
+			t.Fatalf("wide GetEdge did not reach its encoding limit during VALUE Send: %v", err)
+		}
+		expect("held unary read finished", waitUsage(unaryReady), 2, held.bytes+admission.decodeCharge+retainedEdge)
+		expect("held unary returned", waitUsage(unaryReturned), 1, held.bytes)
+		gate.release <- struct{}{}
+		for {
+			if !stream.Receive() {
+				t.Fatalf("VALUE Send did not complete: %v", stream.Err())
+			}
+			if len(stream.Msg().GetInvalidations()) != 0 {
+				break
+			}
+		}
+		frame := stream.Msg()
+		items := frame.GetInvalidations()
+		if len(items) != 1 || !proto.Equal(items[0].GetEdge(), want) || items[0].GetEdgeKey().GetTail() != want.GetTail() ||
+			items[0].GetEdgeKey().GetHead() != want.GetHead() || len(frame.GetCursor()) == 0 || bytes.Equal(frame.GetCursor(), cursor) {
+			t.Fatalf("VALUE frame lost its identity, image, TTL or cursor: items=%d err=%v", len(items), stream.Err())
+		}
+		cursor = bytes.Clone(frame.GetCursor())
+		// A later heartbeat comes from the idle loop, not the previous
+		// Send callback. Projection and ticket delivery have both unwound.
+		if !stream.Receive() || len(stream.Msg().GetInvalidations()) != 0 || stream.Msg().GetBootstrap() || len(stream.Msg().GetCursor()) == 0 {
+			t.Fatalf("open Watch did not reach its idle heartbeat: %v", stream.Err())
+		}
+		idle := sample()
+		response, err = get()
+		t.Logf("event=%d cap=%d held=%d idle=%d projection=%d idle-want=%d held-encode=%d idle-encode=%d idle-get=%v",
+			i+1, capacity, held.bytes, idle.bytes, held.bytes-idleBytes, idleBytes, held.bytes+unaryEncode, idle.bytes+unaryEncode, err)
+		expect("idle unary read finished", waitUsage(unaryReady), 2, idle.bytes+admission.decodeCharge+retainedEdge)
+		expect("idle unary returned", waitUsage(unaryReturned), 1, idle.bytes)
+		if err != nil || response == nil || !proto.Equal(response.Msg.GetEdge(), want) {
+			t.Fatalf("same wide GetEdge did not return its exact value while Watch was idle: %v", err)
+		}
+		expect("idle Watch", idle, 1, idleBytes)
+		checkCut()
+	}
+	stopWatch()
+	expect("canceled Watch returned", waitUsage(watchReturned), 0, 0)
+	for stream.Receive() {
+		if len(stream.Msg().GetInvalidations()) != 0 {
+			t.Fatal("canceled Watch returned an unexpected VALUE frame")
+		}
+	}
+	if connect.CodeOf(stream.Err()) != connect.CodeCanceled {
+		t.Fatalf("Watch did not cancel normally: %v", stream.Err())
+	}
+	checkCut()
+}

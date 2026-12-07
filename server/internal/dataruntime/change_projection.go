@@ -161,15 +161,30 @@ func changeFrameError() error {
 	return connect.NewError(connect.CodeResourceExhausted, errors.New("change frame capacity exceeded; rebootstrap required"))
 }
 
+func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, advance func(bool) ([]byte, error), send func(*pb.WatchChangesResponse) error) error {
+	workspace := requestbudget.ResponseWorkspaceFrom(ctx)
+	if !p.value || p.svc.runtime.GraphStore() == nil || workspace.Reserve == nil || workspace.Finish == nil {
+		return p.projectMutation(ctx, mutation, advance, send, requestbudget.ResponseMaterializationFrom(ctx))
+	}
+	err := p.projectMutation(ctx, mutation, advance, send, workspace.Reserve)
+	// Even an intermediate Send can hold both the frame and the next image.
+	// Return the credit only after all projection and Send state unwinds.
+	finishErr := workspace.Finish(0)
+	if err != nil {
+		return err
+	}
+	return finishErr
+}
+
 // At most one visible frame plus the existing bounded identity chunk is held.
 // Hidden items and original chunk indexes cannot change visible metadata. An
 // error after earlier frames has no cursor: replay may duplicate invalidations.
-func (p *changeProjection) project(ctx context.Context, mutation *pb.Mutation, advance func(bool) ([]byte, error), send func(*pb.WatchChangesResponse) error) error {
+func (p *changeProjection) projectMutation(ctx context.Context, mutation *pb.Mutation, advance func(bool) ([]byte, error), send func(*pb.WatchChangesResponse) error, reserve requestbudget.ResponseMaterialization) error {
 	var pending *pb.WatchChangesResponse
 	frameSize := 0
 	var reserveImage func(uint64) error
 	var chargeVertex func(int) error
-	if reserve := requestbudget.ResponseMaterializationFrom(ctx); p.value && reserve != nil {
+	if p.value && reserve != nil {
 		reserveImage = func(work uint64) error {
 			// A current-image read can overlap the pending frame. The
 			// renderer drops that frame after sending, so each lookup only

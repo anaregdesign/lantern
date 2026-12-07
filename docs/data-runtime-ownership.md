@@ -951,14 +951,18 @@ across rows and certified attempts without retaining keys. The cut closes
 and all read credit returns before the transport encodes the scalar result.
 Only the dry-run branches of prefix Delete use this read workspace.
 
-Durable `WatchChanges` VALUE Edge images use the response materialization
-reservation lent by both OFF and OIDC. After both endpoints pass scope and the
-committed cut is checked, the known pair widths cover ordered probe and seek
-backing before allocation. Each endpoint, header or canonical Source read
-reuses one row's allowance alongside that backing and the pending visible
-frame. IDENTITY does not read the Edge. A capacity refusal does not advance
-the event's cursor, and the response high-water remains charged until stream
-teardown, separately from queue and encoding credit.
+Durable `WatchChanges` VALUE projections use the existing response workspace
+lent by OFF and OIDC. For Edge images, scope and committed-cut checks precede
+admission of the pair's ordered probe and seek backing. Each endpoint, header
+or canonical Source read reuses one row's allowance alongside that backing and
+the pending visible frame. An intermediate send can still hold the next image,
+so the projection's high-water returns to the request pool only after the
+mutation's entire projection and synchronous sends unwind, also on failure.
+Input, ticket, queue, cursor and transport encoding credit keep their original
+owners and lifetimes. IDENTITY does not read the image. A projection refusal
+does not publish an advanced cursor; a settlement failure terminates the
+stream without masking an earlier projection or send error or revoking a
+cursor already sent.
 
 The durable Degree and Illuminate adapters borrow the existing response
 workspace on both OFF and OIDC for ordered reads and for their live rank,

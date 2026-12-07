@@ -49,7 +49,7 @@ func (r *SecurityRuntime) changeHTTPHandler(svc *dataruntime.Executor, config da
 			return servicePath, ingress.watchChangesHandler(changes, options...)
 		}
 		if r.output != nil && procedure == graphv1connect.LanternChangeServiceWatchChangesProcedure {
-			options = append(options, rpcwire.ResponseMaterializationOption(r.output.ResponseMaterialization))
+			options = append(options, rpcwire.ResponseWorkspaceOption(r.output.ResponseMaterializationWithWorkspace))
 		}
 		return graphv1connect.NewLanternChangeServiceHandler(changes, options...)
 	}, options...)
@@ -88,7 +88,10 @@ func (a *publicDataAdmission) watchChangesHandler(svc graphv1connect.LanternChan
 			return
 		}
 		defer request.release()
-		ctx := requestbudget.WithResponseMaterialization(req.Context(), request.reserveMaterialization)
+		ctx := requestbudget.WithResponseWorkspace(req.Context(), request.reserveMaterialization, requestbudget.ResponseWorkspace{
+			Reserve: request.reserveWorkspace,
+			Finish:  request.finishWorkspace,
+		})
 		req = req.WithContext(dataruntime.WithChangeQueueAdmission(ctx, request.reserveChangeQueue))
 		// The request owns the fresh Connect buffer pools. Its Send interceptor
 		// reserves actual uncompressed encoding before the existing codecs run.

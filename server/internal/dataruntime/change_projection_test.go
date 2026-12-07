@@ -229,6 +229,60 @@ func TestChangeProjectionChargesStoredAttachmentsAcrossPendingFrames(t *testing.
 			}
 		}
 	}
+
+	settlementErr := connect.NewError(connect.CodeInternal, errors.New("injected workspace settlement failure"))
+	for _, tc := range []struct {
+		name      string
+		sendErr   error
+		wantSends int
+		wantErr   error
+	}{
+		{name: "settlement_after_final_send", wantSends: 2, wantErr: settlementErr},
+		{name: "earlier_send_failure_takes_precedence", sendErr: context.Canceled, wantSends: 1, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var peak uint64
+			var sends, finishes int
+			sending := false
+			work := requestbudget.WithResponseWorkspace(ctx, func(uint64) error {
+				t.Fatal("durable VALUE used non-returnable materialization")
+				return nil
+			}, requestbudget.ResponseWorkspace{
+				Reserve: func(n uint64) error {
+					if finishes != 0 {
+						t.Fatal("projection reserved credit after settlement")
+					}
+					peak = max(peak, n)
+					return nil
+				},
+				Finish: func(retained uint64) error {
+					finishes++
+					if retained != 0 || sends != tc.wantSends || sending || peak == 0 {
+						t.Fatalf("settled before sends unwound or retained output: sends=%d sending=%t peak=%d retained=%d", sends, sending, peak, retained)
+					}
+					return settlementErr
+				},
+			})
+			err := p.project(work, mutation, func(visible bool) ([]byte, error) {
+				if !visible || sends != 1 || tc.sendErr != nil || finishes != 0 {
+					t.Fatal("cursor advanced before a complete projection")
+				}
+				return []byte("final"), nil
+			}, func(frame *pb.WatchChangesResponse) error {
+				sending = true
+				defer func() { sending = false }()
+				sends++
+				if finishes != 0 || peak == 0 || len(frame.GetInvalidations()) != 2 ||
+					sends == 1 && len(frame.GetCursor()) != 0 || sends == 2 && string(frame.GetCursor()) != "final" {
+					t.Fatalf("send %d lost its projection credit, items or cursor boundary", sends)
+				}
+				return tc.sendErr
+			})
+			if !errors.Is(err, tc.wantErr) || finishes != 1 {
+				t.Fatalf("projection returned %v and settled %d times, want %v and one settlement", err, finishes, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestChangeProjectionChargesStoredEdgeFoldAcrossPendingFrame(t *testing.T) {
