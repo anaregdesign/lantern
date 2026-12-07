@@ -229,12 +229,18 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 	defer func() { _ = subscription.Close() }()
 	s.metrics.OnSubscribeStarted()
 	defer s.metrics.OnSubscribeEnded()
+	send := stream.Send
+	if s.signedSubscriptionRelay(ctx) != nil {
+		delivery := newReplicationDelivery(ctx, stream, subscription, faultCh)
+		defer delivery.Close()
+		send = delivery.Send
+	}
 	if req.GetBootstrap() {
 		frame := &pb.SubscribeResponse{Event: &pb.SubscribeResponse_Checkpoint{Checkpoint: &pb.IdentityCheckpoint{LastSeqPerOrigin: checkpoint}}}
 		if proto.Size(frame) > maxIdentityFrameBytes {
 			return identityCheckpointTooLarge()
 		}
-		if err := stream.Send(frame); err != nil {
+		if err := send(frame); err != nil {
 			s.metrics.OnSubscribeDropped("send_failed")
 			return err
 		}
@@ -254,7 +260,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 				return publicationGapError()
 			default:
 			}
-			return stream.Send(frame)
+			return send(frame)
 		})
 		if err != nil {
 			if connect.CodeOf(err) == connect.CodeFailedPrecondition {

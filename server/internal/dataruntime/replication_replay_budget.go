@@ -38,17 +38,24 @@ func newNativeLiveQueueBudgets(buffer int) (public, peer *mutationlog.LiveQueueB
 	return mutationlog.NewLiveQueueBudget(publicQueues * bytes), mutationlog.NewLiveQueueBudget(peerQueues * bytes), nil
 }
 
-func (s *Replication) subscribeOrdinary(ctx context.Context, fromLocalSeq uint64, cursor map[string]uint64) (*mutationlog.Subscription, error) {
+func (s *Replication) signedSubscriptionRelay(ctx context.Context) *tarpRelay {
 	// The private peer HTTP handler already owns the signed request lifetime.
 	// Only a native request carrying that admission uses the shared pool.
+	if _, authenticated := peerauth.AdmissionFromContext(ctx); !authenticated || s.runtime == nil {
+		return nil
+	}
+	return s.runtime.tarp
+}
+
+func (s *Replication) subscribeOrdinary(ctx context.Context, fromLocalSeq uint64, cursor map[string]uint64) (*mutationlog.Subscription, error) {
 	filter := s.cursorEntryFilter(cursor)
-	if _, authenticated := peerauth.AdmissionFromContext(ctx); !authenticated || s.runtime == nil || s.runtime.tarp == nil {
+	relay := s.signedSubscriptionRelay(ctx)
+	if relay == nil {
 		return s.log.SubscribeStream(fromLocalSeq, filter)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, rpcwire.ContextError(err)
 	}
-	relay := s.runtime.tarp
 	if relay.relayDeliveryBudget == nil || relay.ordinaryReplay == nil || relay.peerLiveQueues == nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("native subscription budget unavailable"))
 	}

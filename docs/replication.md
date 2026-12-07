@@ -712,6 +712,14 @@ leave the two retained replay windows available. Queue admission pressure
 returns `RESOURCE_EXHAUSTED` so clients can retry using the last applied cursor.
 Snapshot export and reserved Snapshot tails have their own admission paths.
 
+Signed native identity-only `Subscribe` observes terminal delivery independently
+of checkpoint and chunk sends, like full `Subscribe`. When a live queue retires
+during a blocked send, the private HTTP owner interrupts the send. The decoded
+mutation stays charged until that send returns, even if the queue credit has
+already been returned. Retry a transient retirement from the last complete
+identity position, not an unfinished chunk. Only the next cursor check can
+prove missing retained history.
+
 Counted Resume checks each position against the ordered upload before delivery
 and keeps at most one pending position notification while it waits for new
 entries. Decoder credit is returned after the request half-close. The uploaded
