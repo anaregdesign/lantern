@@ -57,19 +57,38 @@ func retainedResumeStart(ctx context.Context, cursor map[string]uint64, retained
 // Origin scan so a caller can finish certifying the frontier before acting
 // on any replay rejection.
 func prepareRetainedResume(ctx context.Context, cursor map[string]uint64, retained iter.Seq[mutationlog.Entry], liveStart uint64) (uint64, func(OriginState) error, error) {
-	type retainedPrefix struct {
-		next uint64
-		gap  uint64
-	}
-	start := liveStart
 	prefixes := make(map[hlc.NodeID]retainedPrefix)
+	start, err := scanRetainedResume(ctx, cursor, retained, liveStart, func(id hlc.NodeID, want, seq uint64) {
+		prefix, ok := prefixes[id]
+		if !ok {
+			prefix.next = want
+		}
+		prefix.add(seq)
+		prefixes[id] = prefix
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	check := func(state OriginState) error {
+		want := retainedCursorNext(cursor, state.Origin)
+		prefix, ok := prefixes[state.Origin]
+		if !ok {
+			prefix.next = want
+		}
+		return prefix.check(state.Origin, state.LastSeq, want)
+	}
+	return start, check, nil
+}
+
+func scanRetainedResume(ctx context.Context, cursor map[string]uint64, retained iter.Seq[mutationlog.Entry], liveStart uint64, visit func(id hlc.NodeID, want, seq uint64)) (uint64, error) {
+	start := liveStart
 	for entry := range retained {
 		if err := ctx.Err(); err != nil {
-			return 0, nil, rpcwire.ContextError(err)
+			return 0, rpcwire.ContextError(err)
 		}
 		id, seq, ok := retainedOrigin(entry)
 		if !ok || seq == 0 {
-			return 0, nil, connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
+			return 0, connect.NewError(connect.CodeInternal, fmt.Errorf("subscription found malformed log entry %d", entry.Seq))
 		}
 		want := retainedCursorNext(cursor, id)
 		if seq < want {
@@ -78,41 +97,41 @@ func prepareRetainedResume(ctx context.Context, cursor map[string]uint64, retain
 		if start == liveStart {
 			start = entry.Seq
 		}
-		prefix, ok := prefixes[id]
-		if !ok {
-			prefix.next = want
-		}
-		if prefix.gap == 0 {
-			if seq == prefix.next {
-				prefix.next++
-			} else {
-				prefix.gap = seq
-			}
-			prefixes[id] = prefix
-		}
+		visit(id, want, seq)
 	}
-	check := func(state OriginState) error {
-		origin, last := state.Origin, state.LastSeq
-		if last == math.MaxUint64 {
-			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %x", origin[:]))
-		}
-		want := retainedCursorNext(cursor, origin)
-		if want > last {
-			return nil
-		}
-		prefix, ok := prefixes[origin]
-		if !ok {
-			prefix.next = want
-		}
-		if prefix.gap != 0 {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d, retained seq %d", origin[:], prefix.next, prefix.gap))
-		}
-		if prefix.next != last+1 {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d through %d", origin[:], prefix.next, last))
-		}
+	return start, nil
+}
+
+type retainedPrefix struct {
+	next uint64
+	gap  uint64
+}
+
+func (p *retainedPrefix) add(seq uint64) {
+	if p.gap != 0 {
+		return
+	}
+	if seq == p.next {
+		p.next++
+	} else {
+		p.gap = seq
+	}
+}
+
+func (p retainedPrefix) check(origin hlc.NodeID, last, want uint64) error {
+	if last == math.MaxUint64 {
+		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("resume cursor exhausted for origin %x", origin[:]))
+	}
+	if want > last {
 		return nil
 	}
-	return start, check, nil
+	if p.gap != 0 {
+		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d, retained seq %d", origin[:], p.next, p.gap))
+	}
+	if p.next != last+1 {
+		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d through %d", origin[:], p.next, last))
+	}
+	return nil
 }
 
 func (s *Replication) retainedResumeStartAtCut(ctx context.Context, cursor map[string]uint64, liveStart uint64) (uint64, error) {

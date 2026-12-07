@@ -1,15 +1,19 @@
 package dataruntime
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
+	"iter"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -93,9 +97,79 @@ func changeInvalidSource() error {
 	return connect.NewError(connect.CodeDataLoss, errors.New("invalid committed change data"))
 }
 
+type nativeChangeResumeOrigin struct {
+	origin hlc.NodeID
+	last   uint64
+	prefix retainedPrefix
+}
+
+type nativeChangeResumeProof struct {
+	origins   [maxChangeOrigins]nativeChangeResumeOrigin
+	count     int
+	overLimit bool
+}
+
+func (p *nativeChangeResumeProof) resumeAtCut(ctx context.Context, owner *Executor, next map[string]uint64, retained iter.Seq[mutationlog.Entry], liveStart uint64) (uint64, error) {
+	// Keep only the first Origins in proof order, but verify the entire
+	// count and root before borrowing any retained references.
+	if err := visitOriginsAtCut(ctx, owner, func(state OriginState) error {
+		if p.count == len(p.origins) {
+			p.overLimit = true
+			return nil
+		}
+		p.origins[p.count] = nativeChangeResumeOrigin{
+			origin: state.Origin, last: state.LastSeq, prefix: retainedPrefix{next: retainedCursorNext(next, state.Origin)},
+		}
+		p.count++
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	rows := p.origins[:p.count]
+	unmatched := false
+	start, err := scanRetainedResume(ctx, next, retained, liveStart, func(id hlc.NodeID, _, seq uint64) {
+		i, found := slices.BinarySearchFunc(rows, id, func(row nativeChangeResumeOrigin, id hlc.NodeID) int {
+			return bytes.Compare(row.origin[:], id[:])
+		})
+		if found {
+			rows[i].prefix.add(seq)
+		} else if !p.overLimit {
+			// Commits and restart bind retained Origins to this frontier;
+			// a Snapshot boundary discards the old retained suffix.
+			unmatched = true
+		}
+	})
+	if err != nil {
+		return 0, err
+	}
+	var admissionErr error
+	if unmatched {
+		admissionErr = connect.NewError(connect.CodeInternal, errors.New("retained log origin is outside the published frontier"))
+	} else {
+		// Preserve the first replay rejection in Origin order, including an
+		// exhausted sequence on an earlier row of an over-limit cut.
+		for _, row := range rows {
+			admissionErr = row.prefix.check(row.origin, row.last, retainedCursorNext(next, row.origin))
+			if admissionErr != nil {
+				break
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, rpcwire.ContextError(err)
+	}
+	if admissionErr != nil {
+		return 0, admissionErr
+	}
+	if p.overLimit {
+		return 0, changeGapError()
+	}
+	return start, nil
+}
+
 // readChangeStartAtCut borrows the same publication cut that will register
 // the subscription. Bootstrap owns its cursor positions directly. Resume
-// checks only retained prefixes while the certified Origin rows pass by.
+// checks retained prefixes before registering any replay or live queue.
 func (h *ChangeService) readChangeStartAtCut(ctx context.Context, bootstrap bool, next map[string]uint64) (uint64, map[string]uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, graphReadError(err)
@@ -116,6 +190,13 @@ func (h *ChangeService) readChangeStartAtCut(ctx context.Context, bootstrap bool
 			next[hex.EncodeToString(state.Origin[:])] = state.LastSeq + 1
 			return nil
 		}
+	case h.svc.runtime != nil && h.svc.runtime.tarp != nil:
+		var proof nativeChangeResumeProof
+		fromLocal, err := proof.resumeAtCut(ctx, h.svc, next, h.svc.log.RetainedReferences(), fromLocal)
+		if err != nil {
+			return 0, nil, err
+		}
+		return fromLocal, next, nil
 	default:
 		fromLocal, check, admissionErr = prepareRetainedResume(ctx, next, retainedResumeEntries(h.svc.log, h.svc.runtime), fromLocal)
 	}

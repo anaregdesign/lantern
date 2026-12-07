@@ -693,6 +693,15 @@ the peer can retry its committed cursor. This pressure does not trigger a
 Snapshot. This budget covers retained references. Frame limits and Tarp's
 retained DATA observations remain independent.
 
+Native `WatchChanges` resume verifies the full selected Origin count and root
+under the subscription's publication cut. It keeps prefix evidence for at most
+the first 128 Origins, the public cursor envelope, and scans the compact relay
+references without copying the ring. Commits and restart certify that retained
+references belong to the selected frontier; a Snapshot boundary discards the
+previous suffix. An over-envelope start still checks the trusted data before
+refusing and does not register a replay window or live queue. This workspace
+bound does not change ordinary signed Subscribe or Counted Resume.
+
 Ticketed `Subscribe` and `WatchChanges` reserve their configured live queue
 depth plus one handoff position, including when a queue is empty. OFF
 `WatchChanges` borrows the bytes from the public API and browser's shared
