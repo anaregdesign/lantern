@@ -389,24 +389,22 @@ func checkGraphStageRetry(t *testing.T, b *Backupper, path string, previous uint
 		}
 	}
 	refused(failure)
-	if budget == nil {
-		// Neither loss of the name nor a replacement directory authorizes
-		// releasing or removing the still-owned original image.
-		moved := filepath.Join(b.cfg.Dir, "test-moved-stage")
-		if err := os.Rename(path, moved); err != nil {
-			t.Fatal(err)
-		}
-		refused(nil)
-		if err := os.Mkdir(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		refused(nil)
-		if err := os.Remove(path); err != nil {
-			t.Fatalf("retry removed the replacement directory: %v", err)
-		}
-		if err := os.Rename(moved, path); err != nil {
-			t.Fatal(err)
-		}
+	// Neither loss of the name nor a replacement directory authorizes
+	// releasing or removing the still-owned original image.
+	moved := filepath.Join(b.cfg.Dir, "test-moved-stage")
+	if err := os.Rename(path, moved); err != nil {
+		t.Fatal(err)
+	}
+	refused(nil)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	refused(nil)
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("retry removed the replacement directory: %v", err)
+	}
+	if err := os.Rename(moved, path); err != nil {
+		t.Fatal(err)
 	}
 	if removals != 1 {
 		t.Fatalf("cleanup attempts against the original stage = %d, want 1", removals)

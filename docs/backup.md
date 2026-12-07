@@ -108,7 +108,9 @@ publication. Size the volume separately for retained points and filesystem
 overhead outside this allowance.
 
 Before publishing a private point, a failed attempt removes only its own
-staging directory. If removal also fails, the error reports both failures.
+staging directory. A missing staging name does not release the reservation:
+the producer checks the pinned directory before considering it reclaimed.
+If removal also fails, the error reports both failures.
 The producer retains that stage and any reservation, and retries its cleanup
 before a later backup can create another stage, even with volume admission
 disabled. This ownership is process-local. A parent-directory sync failure

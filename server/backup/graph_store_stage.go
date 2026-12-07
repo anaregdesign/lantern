@@ -56,7 +56,7 @@ func (s *graphBackupStage) checkName() error {
 	return nil
 }
 
-func (s *graphBackupStage) requireEmpty() error {
+func (s *graphBackupStage) requireEmpty(reclaimIdentity os.FileInfo) error {
 	dir, err := s.root.Open(".")
 	if err != nil {
 		return err
@@ -67,6 +67,15 @@ func (s *graphBackupStage) requireEmpty() error {
 	}
 	if len(names) != 0 {
 		readErr = errors.Join(readErr, errors.New("backup: owned stage still contains unpublished data"))
+	} else if reclaimIdentity != nil && errors.Is(readErr, fs.ErrNotExist) {
+		// Linux may return ENOENT instead of EOF after rmdir. Prove unlink
+		// on this descriptor; a missing pathname does not prove reclamation.
+		info, statErr := dir.Stat()
+		if statErr != nil {
+			readErr = errors.Join(readErr, statErr)
+		} else if info.IsDir() && os.SameFile(info, reclaimIdentity) && backupDirectoryUnlinked(info) {
+			readErr = nil
+		}
 	}
 	return errors.Join(readErr, dir.Close())
 }
@@ -104,7 +113,7 @@ func (s *graphBackupStage) acquireImage(ctx context.Context, dir syscall.RawConn
 	return func() {
 		// Tarp may retry a source repair on the same capture. Reuse the
 		// charge only after the last inner directory and any image are gone.
-		s.retryErr = s.requireEmpty()
+		s.retryErr = s.requireEmpty(nil)
 	}, nil
 }
 
@@ -122,7 +131,7 @@ func (b *Backupper) reclaimGraphStage() error {
 	}
 	// A missing name need not mean the original directory was removed.
 	if err == nil && s.root != nil {
-		err = s.requireEmpty()
+		err = s.requireEmpty(s.identity)
 	}
 	if err != nil {
 		return fmt.Errorf("%w %q: %w", ErrStagingCleanup, s.path, err)
