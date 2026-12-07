@@ -1499,6 +1499,12 @@ projection/distribution delay in the renewal budget. The signing private key
 is never mounted in the database. Trust rotation/domain migration requires
 explicit fenced operator action; no unsigned DNS answer can change trust.
 
+For scheduling only, the Pump treats a live, selected signed roster that
+excludes its enrolled local member as an empty peer set. It cancels existing
+workers on reconciliation and retains their slots until they exit. An
+unavailable or expired roster remains a discovery error and does not replace
+the previous desired set. Transport authority is checked independently.
+
 Kubernetes uses stable per-pod private origins under a headless Service with
 `publishNotReadyAddresses: true`; the public Service remains readiness gated.
 Compose/VM/Nomad use the same exact origin and per-node identity contract.

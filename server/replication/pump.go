@@ -1279,6 +1279,14 @@ func (p *Pump) Run(ctx context.Context) error {
 		}
 		source = StaticSource{Peers: p.cfg.Peers}
 	}
+	resolve := source.Resolve
+	// Signed sources can distinguish explicit withdrawal for scheduling
+	// without changing their authority-bearing discovery for other callers.
+	if scheduler, ok := source.(interface {
+		ResolvePumpPeers(context.Context) ([]string, error)
+	}); ok {
+		resolve = scheduler.ResolvePumpPeers
+	}
 
 	var workerLimit int
 	if p.cfg.PeerTransport != nil && p.cfg.PeerTransport.approvedOrigin != nil {
@@ -1287,7 +1295,7 @@ func (p *Pump) Run(ctx context.Context) error {
 	sup := newPeerSupervisor(ctx, p.runPeer, workerLimit)
 	defer sup.shutdown()
 
-	initial, err := source.Resolve(ctx)
+	initial, err := resolve(ctx)
 	if err != nil {
 		p.cfg.Logger.Warn("replication pump: initial peer resolution failed",
 			slog.Any("err", err))
@@ -1315,7 +1323,7 @@ func (p *Pump) Run(ctx context.Context) error {
 			p.cfg.Logger.Info("replication pump: stopped")
 			return nil
 		case <-ticker.C:
-			peers, err := source.Resolve(ctx)
+			peers, err := resolve(ctx)
 			if err != nil {
 				p.cfg.Logger.Warn("replication pump: peer resolution failed (keeping previous set)",
 					slog.Any("err", err))
