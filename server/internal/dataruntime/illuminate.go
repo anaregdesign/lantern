@@ -9,7 +9,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
-	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -44,9 +43,11 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 	}
 	phase = "traversal"
 	started := time.Now()
+	work := s.traversalResponseWorkspace(ctx)
+	defer func() { _ = work.settle(0) }()
 	var materialization *illuminateMaterialization
-	if reserve := requestbudget.ResponseMaterializationFrom(ctx); reserve != nil && s.runtime.GraphStore() != nil {
-		materialization = &illuminateMaterialization{reserve: reserve}
+	if work.reserve != nil {
+		materialization = &illuminateMaterialization{reserve: work.reserve}
 	}
 	borrow := s.borrowTraversalRead(weightingToCore(request.GetWeighting()), policy.Traversal.WorkBudget, materialization)
 	result, err := graphread.Traverse(ctx, borrow, plan.walk)
@@ -77,8 +78,10 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 		return nil, rpcwire.ContextError(err)
 	}
 
+	var retained uint64
 	if materialization != nil {
-		if err := materialization.reserveGraph(result.Graph); err != nil {
+		retained, err = materialization.reserveGraph(result.Graph)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -97,9 +100,13 @@ func (s *Executor) Illuminate(ctx context.Context, request *pb.IlluminateRequest
 		}
 	}
 
+	response := &pb.IlluminateResponse{Graph: &pb.Graph{Vertices: vertices, Edges: edges}}
+	if err := work.settle(retained); err != nil {
+		return nil, err
+	}
 	s.metrics.OnIlluminate(algoLabel, redLabel, objLabel, weightLabel, len(vertices), len(edges), traversalDuration, reductionDuration)
 	phase = "complete"
-	return &pb.IlluminateResponse{Graph: &pb.Graph{Vertices: vertices, Edges: edges}}, nil
+	return response, nil
 }
 
 type illuminatePlan struct {

@@ -961,8 +961,8 @@ the event's cursor, and the response high-water remains charged until stream
 teardown, separately from queue and encoding credit.
 
 The durable Degree and Illuminate adapters borrow the existing response
-materialization reservation on both OFF and OIDC for ordered reads and for
-their live rank, graph or solver state.
+workspace on both OFF and OIDC for ordered reads and for their live rank,
+graph or solver state.
 On the selected cut, they admit seek backing and each encoded key before
 reconstruction. A suspended range carries one encoded and decoded row;
 Degree's candidate can overlap an inner adjacency scan. A key retained by
@@ -974,9 +974,13 @@ a fixed key-decode allowance before pair filtering. If retained work grows
 beyond what that allowance covered, the scan renews it after releasing the
 current row and before advancing, even if there is no next key. A denied
 pair's width cannot change the quote, and denied pairs are never folded.
-Scratch ends with the read, while the HTTP request keeps its high-water
-through encoding. Illuminate reduces the detached result after releasing
-the cut.
+The workspace keeps its high-water across certified attempts and through
+response assembly. Illuminate still reserves reduction scratch for the
+detached result after releasing the cut. After assembly the unused credit
+returns to the same request pool. Degree keeps its final rank and shell quote;
+Illuminate keeps its conservative detached graph, decoded values, reduction
+result and shell quote for namespace mapping and encoding. A failure
+before handoff returns the workspace without retaining output credit.
 On a durable runtime, Server status reads the retained Edge total from the
 certified topology projection under its committed view.
 

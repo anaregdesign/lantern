@@ -13,6 +13,31 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
+type traversalResponseWork struct {
+	reserve requestbudget.ResponseMaterialization
+	finish  func(uint64) error
+}
+
+func (s *Executor) traversalResponseWorkspace(ctx context.Context) traversalResponseWork {
+	reserve := requestbudget.ResponseMaterializationFrom(ctx)
+	if reserve == nil || s.runtime.GraphStore() == nil {
+		return traversalResponseWork{}
+	}
+	if work := requestbudget.ResponseWorkspaceFrom(ctx); work.Reserve != nil && work.Finish != nil {
+		return traversalResponseWork{reserve: work.Reserve, finish: work.Finish}
+	}
+	return traversalResponseWork{reserve: reserve}
+}
+
+func (work *traversalResponseWork) settle(retained uint64) error {
+	finish := work.finish
+	work.finish = nil
+	if finish != nil {
+		return finish(retained)
+	}
+	return nil
+}
+
 type degreeRead struct {
 	graph      graphRead
 	budget     graphcache.PPRWorkBudget
@@ -61,7 +86,7 @@ func (s *Executor) borrowTraversalRead(weighting graphcache.EdgeWeighting, budge
 				}
 				if materialization != nil {
 					// Traverse drops a discarded attempt before rebuilding.
-					// The transport keeps its request high-water.
+					// The workspace keeps its high-water through assembly.
 					materialization.vertexBytes, materialization.workspaceBytes, materialization.resultBytes = 0, 0, 0
 					view.stored.WithVertexMaterialization(materialization.reserveVertex, materialization.retainVertex)
 					view.stored.WithWorkspace(materialization.reserveWorkspace, materialization.retainWorkspaceResult)

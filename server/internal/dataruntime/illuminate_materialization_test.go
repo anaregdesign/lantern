@@ -135,7 +135,7 @@ func TestStoredIlluminateReductionBorrowsDetachedCut(t *testing.T) {
 		t.Run(reduction.String(), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			_, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
+			rt, executor := newStagedGraphFirstVertexRuntime(t, t.TempDir())
 			deadline := time.Date(2060, time.January, 1, 0, 0, 0, 0, time.UTC)
 			put := func(tail, head string, weight float32) error {
 				_, err := executor.PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{
@@ -164,38 +164,83 @@ func TestStoredIlluminateReductionBorrowsDetachedCut(t *testing.T) {
 			// The raw call's final reservation assembles protobuf. In the
 			// reduced call the solver first borrows that detached input.
 			params.Reduction = reduction
+			var expected []uint64
+			if _, err := read(func(n uint64) error {
+				expected = append(expected, n)
+				return nil
+			}); err != nil || len(expected) <= traversal+1 {
+				t.Fatalf("reference reduction quotes: %v/%v", expected, err)
+			}
+
+			var quoted, finished []uint64
+			var finishAt int
+			var finishErr error
+			readWithWorkspace := func(visit func() error) (*pb.IlluminateResponse, error) {
+				quoted, finished, finishAt = nil, nil, 0
+				budgeted := requestbudget.WithResponseWorkspace(ctx, func(uint64) error {
+					t.Fatal("Illuminate used permanent materialization despite the workspace")
+					return nil
+				}, requestbudget.ResponseWorkspace{
+					Reserve: func(n uint64) error {
+						quoted = append(quoted, n)
+						if visit != nil {
+							return visit()
+						}
+						return nil
+					},
+					Finish: func(retained uint64) error {
+						if views := rt.GraphStore().StorageObservation().GraphReadViews; views != 0 {
+							t.Fatalf("Illuminate settled with %d pinned read views", views)
+						}
+						finishAt = len(quoted)
+						finished = append(finished, retained)
+						return finishErr
+					},
+				})
+				return executor.Illuminate(budgeted, request)
+			}
 			refusal := connect.NewError(connect.CodeResourceExhausted, errors.New("reduction workspace exhausted"))
-			calls := 0
-			denied, err := read(func(uint64) error {
-				calls++
-				if calls == traversal {
+			denied, err := readWithWorkspace(func() error {
+				if len(quoted) == traversal {
 					return refusal
 				}
 				return nil
 			})
-			if denied != nil || !errors.Is(err, refusal) || calls != traversal {
-				t.Fatalf("denied reduction returned %v/%v with %d reservations", denied, err, calls)
+			if denied != nil || !errors.Is(err, refusal) || len(quoted) != traversal ||
+				finishAt != traversal || !slices.Equal(finished, []uint64{0}) {
+				t.Fatalf("denied reduction returned %v/%v with %d quotes and handoff %v at %d", denied, err, len(quoted), finished, finishAt)
 			}
 
-			calls = 0
-			reduced, err := read(func(uint64) error {
-				calls++
-				if calls == traversal {
+			reduced, err := readWithWorkspace(func() error {
+				if len(quoted) == traversal {
 					// Publish a cheaper direct path after selection. Reduction
 					// and its TTLs still come from the winning detached input.
 					return put("r", "b", 3)
 				}
 				return nil
 			})
-			if err != nil || len(reduced.GetGraph().GetVertices()) != 3 || len(reduced.GetGraph().GetEdges()) != 2 || calls <= traversal+1 {
-				t.Fatalf("reduction returned %v/%v with %d reservations", reduced, err, calls)
+			if err != nil || len(reduced.GetGraph().GetVertices()) != 3 || len(reduced.GetGraph().GetEdges()) != 2 {
+				t.Fatalf("reduction returned %v/%v", reduced, err)
 			}
-			expected := map[[2]string]float32{{"r", "a"}: 8, {"a", "b"}: 1}
+			// Solver map iteration may reorder scratch quotes. The traversal
+			// and final response quotes must match the materialization-only call.
+			if len(quoted) <= traversal+1 || !slices.Equal(quoted[:traversal], expected[:traversal]) ||
+				quoted[len(quoted)-1] != expected[len(expected)-1] || finishAt != len(quoted) ||
+				!slices.Equal(finished, quoted[len(quoted)-1:]) {
+				t.Fatalf("reduction quotes %v (want %v) and final handoff %v at %d", quoted, expected, finished, finishAt)
+			}
+			weights := map[[2]string]float32{{"r", "a"}: 8, {"a", "b"}: 1}
 			for _, edge := range reduced.GetGraph().GetEdges() {
-				weight, found := expected[[2]string{edge.GetTail(), edge.GetHead()}]
+				weight, found := weights[[2]string{edge.GetTail(), edge.GetHead()}]
 				if !found || edge.GetWeight() != weight || !edge.GetExpiration().AsTime().Equal(deadline) {
 					t.Fatalf("reduction escaped its detached cut: %v", edge)
 				}
+			}
+			finishErr = connect.NewError(connect.CodeInternal, errors.New("Illuminate handoff refused"))
+			denied, err = readWithWorkspace(nil)
+			if denied != nil || !errors.Is(err, finishErr) || len(quoted) <= traversal+1 ||
+				finishAt != len(quoted) || !slices.Equal(finished, quoted[len(quoted)-1:]) {
+				t.Fatalf("failed Illuminate handoff returned %v/%v with quotes %v and handoff %v at %d", denied, err, quoted, finished, finishAt)
 			}
 		})
 	}

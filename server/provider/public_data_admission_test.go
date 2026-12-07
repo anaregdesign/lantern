@@ -1502,7 +1502,7 @@ func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := rt.GraphStore()
-	revision := db.CommittedRevision()
+	revision, seq := db.CommittedRevision(), primary.LocalSeq(rt.NodeID())
 	security, closeSecurity, err := NewSecurityRuntime(ctx, config.Security, rt)
 	if err != nil {
 		t.Fatal(err)
@@ -1514,9 +1514,9 @@ func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	finished := make(chan int, 1)
+	finished := make(chan bool, 1)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		defer func() { finished <- req.ProtoMajor }()
+		defer func() { finished <- req.ProtoMajor == 2 && req.Header.Get("Content-Encoding") == "gzip" }()
 		handler.ServeHTTP(w, req)
 	}))
 	protocols := new(http.Protocols)
@@ -1535,21 +1535,22 @@ func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
 		admission.mu.Unlock()
 		msg, err := run()
 		select {
-		case version := <-finished:
-			if version != 2 {
-				t.Fatalf("adjacency request negotiated HTTP/%d", version)
+		case ok := <-finished:
+			if !ok {
+				t.Fatal("adjacency request did not use the configured compressed HTTP/2 input")
 			}
 		case <-ctx.Done():
 			t.Fatal("adjacency request did not return", ctx.Err())
 		}
 		admission.mu.Lock()
 		defer admission.mu.Unlock()
-		if views := db.StorageObservation().GraphReadViews; admission.active != 0 || admission.bytes != 0 || views != 0 || db.CommittedRevision() != revision {
+		if views := db.StorageObservation().GraphReadViews; admission.active != 0 || admission.bytes != 0 || views != 0 ||
+			db.CommittedRevision() != revision || primary.LocalSeq(rt.NodeID()) != seq {
 			t.Fatalf("adjacency request retained %d owners/%d bytes/%d views or changed the cut", admission.active, admission.bytes, views)
 		}
 		return msg, err
 	}
-	check := func(t *testing.T, run func(bool) (proto.Message, error)) {
+	check := func(t *testing.T, handoffBudget uint64, run func(bool) (proto.Message, error)) {
 		t.Helper()
 		const headroom = 1152 << 10
 		if _, err := call(t, headroom, func() (proto.Message, error) { return run(false) }); err != nil {
@@ -1564,9 +1565,15 @@ func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
 		if err != nil || msg == nil || proto.Size(msg) > 256 {
 			t.Fatalf("same query failed after capacity returned or did not remain compact: bytes=%d, %v", proto.Size(msg), err)
 		}
+		// The read peak and the compact result with its encoder each fit.
+		// Encoding must not also pay for the already closed read.
+		if msg, err := call(t, handoffBudget, broad); err != nil || msg == nil {
+			t.Fatalf("adjacency response with %d bytes after input = %d bytes/%v", handoffBudget, proto.Size(msg), err)
+		}
 	}
+	const foldHandoffBudget = 11 << 19
 	t.Run("BFS", func(t *testing.T) {
-		check(t, func(broad bool) (proto.Message, error) {
+		check(t, foldHandoffBudget, func(broad bool) (proto.Message, error) {
 			prefix := winner
 			if broad {
 				prefix = "route:" // Includes the lower-weight neighbor, not returned by fan-out 1.
@@ -1578,8 +1585,9 @@ func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
 				return nil, err
 			}
 			g := res.Msg.GetGraph()
-			e := g.GetEdges()
-			if len(g.GetVertices()) != 2 || len(e) != 1 || e[0].GetTail() != wide || e[0].GetHead() != winner ||
+			v, e := g.GetVertices(), g.GetEdges()
+			if len(v) != 2 || (v[0].GetKey() != wide || v[1].GetKey() != winner) && (v[1].GetKey() != wide || v[0].GetKey() != winner) ||
+				len(e) != 1 || e[0].GetTail() != wide || e[0].GetHead() != winner ||
 				e[0].GetWeight() != 5 || !proto.Equal(e[0].GetExpiration(), deadline) {
 				t.Fatal("BFS changed the winning Edge, TTL or result size")
 			}
@@ -1598,7 +1606,7 @@ func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
 		{"BOTH", pb.TopVerticesByDegreeRequest_DIRECTION_BOTH, 2, 3, [2]float64{8, 11}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			check(t, func(broad bool) (proto.Message, error) {
+			check(t, foldHandoffBudget, func(broad bool) (proto.Message, error) {
 				key, degree, weighted := narrow, tc.small, tc.weights[0]
 				if broad {
 					key, degree, weighted = wide, tc.large, tc.weights[1]
@@ -1618,7 +1626,7 @@ func TestPublicDataStoredAdjacencyUsesHTTPWorkspace(t *testing.T) {
 		})
 	}
 	t.Run("LosingDegreeCandidate", func(t *testing.T) {
-		check(t, func(broad bool) (proto.Message, error) {
+		check(t, 8<<20, func(broad bool) (proto.Message, error) {
 			prefix := pivot
 			if broad {
 				prefix = "pivot:"
