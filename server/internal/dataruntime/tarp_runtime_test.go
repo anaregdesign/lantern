@@ -24,6 +24,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -378,12 +379,17 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 		name, mismatch string
 		seq            uint64
 		substitute     bool
+		relayFault     string
+		wrongRoot      bool
 	}{
 		{name: "missing terminal Origin", mismatch: "terminal origin is missing"},
 		{name: "different terminal Origin with the same count", substitute: true, mismatch: "terminal origin is missing"},
 		{name: "Origin before retained suffix", seq: 1, mismatch: "terminal sequence differs"},
 		{name: "Origin after retained suffix", seq: 3, mismatch: "terminal sequence differs"},
 		{name: "different HLC at the same sequence", seq: 2, mismatch: "terminal HLC differs"},
+		{name: "wrong root with a matching terminal", wrongRoot: true, mismatch: "invalid Tarp Origin proof"},
+		{name: "duplicate sequence before recovered ring", relayFault: "duplicate", mismatch: "noncontiguous origin sequence"},
+		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "multiple origins for a single-origin cut"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
@@ -400,17 +406,50 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 					return err
 				}
 				key := tarpOriginKey(gen, node)
-				if tc.substitute {
+				switch {
+				case tc.relayFault != "":
+					firstKey, secondKey := tarpEntryKey(gen, 1), tarpEntryKey(gen, 2)
+					first, err := snap.Get(firstKey)
+					if err != nil {
+						return err
+					}
+					second, err := snap.Get(secondKey)
+					if err != nil {
+						return err
+					}
+					wal := second[sha256.Size:]
+					if tc.relayFault == "other" {
+						other := hlc.NodeID{2}
+						wal, err = encodeRelayRecord(&pb.Mutation{
+							NamespaceFormat: relay.namespace, Origin: other[:], Seq: 1, Hlc: newHLC(1, other),
+							Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+								Vertex: &pb.Vertex{Key: keyspace.DataPrefix + "trimmed"},
+							}}},
+						}, 0)
+						if err != nil {
+							return err
+						}
+					}
+					// Keep both WAL records well shaped, and the same valid
+					// terminal primary, with only the first retained row wrong.
+					predecessor := tarpEntryDigest([sha256.Size]byte(first[:sha256.Size]), 1, wal)
+					batch.Put(firstKey, append(first[:sha256.Size:sha256.Size], wal...))
+					copy(second[:sha256.Size], predecessor[:])
+					batch.Put(secondKey, second)
+					cut.digest = tarpEntryDigest(predecessor, 2, second[sha256.Size:])
+				case tc.wrongRoot:
+					cut.originProof.digest[0] ^= 1
+				case tc.substitute:
 					other := hlc.NodeID{2}
 					raw := encodeTarpOrigin(2, hlc.Timestamp{WallNs: 1, NodeID: other})
 					batch.Delete(key)
 					batch.Put(tarpOriginKey(gen, other), raw)
 					cut.originProof = tarpOriginLeaf(other, raw)
-				} else if tc.seq == 0 {
+				case tc.seq == 0:
 					batch.Delete(key)
 					cut.origins = 0
 					cut.originProof = tarpOriginProofRef{}
-				} else {
+				default:
 					stamp := hlc.Timestamp{WallNs: 1, NodeID: node}
 					raw := encodeTarpOrigin(tc.seq, stamp)
 					batch.Put(key, raw)
@@ -919,5 +958,49 @@ func TestNamespacedTarpReopensCertifiedOriginsWithoutResidentProjection(t *testi
 	}
 	if _, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "must-stay-absent"}); err == nil || executor.LocalSeq(runtime.NodeID()) != 0 {
 		t.Fatalf("refused recovery admission exposed a graph or origin effect: %v", err)
+	}
+}
+
+func TestNamespacedTarpRestoresSingleOriginWithoutRetainedRelay(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	opts := mutationlog.Options{Capacity: 2}
+	rt, executor := openByteBoundRelayGraph(t, dir, opts)
+	donor := openSparseTarpGraphOnlyTestRuntime(t, t.TempDir(), 0x32, keyspace.Version)
+	if _, err := donor.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "from-donor"}}); err != nil {
+		t.Fatal(err)
+	}
+	sink := new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, sink); err != nil {
+		t.Fatal(err)
+	}
+	scratch, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(&initialSnapshotTargetProbe{Executor: executor},
+		replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}, nil)
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil {
+		t.Fatal(err)
+	}
+	want := readTestRelayRetention(t, rt)
+	if want.cut.origins != 1 || want.cut.last == 0 || want.cut.first-1 != want.cut.last || rt.log.Len() != 0 {
+		t.Fatalf("seeded Snapshot lacks an empty retained interval: %+v", want)
+	}
+	frontier := requireTarpPeerOriginFrontier(t, rt)
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, executor = openByteBoundRelayGraph(t, dir, opts)
+	got := requireTarpPeerOriginFrontier(t, rt)
+	if readTestRelayRetention(t, rt) != want || rt.log.Len() != 0 ||
+		!slices.EqualFunc(got, frontier, func(a, b *pb.OriginState) bool { return proto.Equal(a, b) }) ||
+		requireCommittedOriginSequence(t, executor, donor.NodeID()) != 1 {
+		t.Fatalf("Full reopen lost the Snapshot-only certified Origin: %v", got)
 	}
 }

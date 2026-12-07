@@ -232,6 +232,14 @@ the WAL decoder. Count any separate typed decoder allocations apart from
 the raw value; recovered Log entries keep only references. These checks cover
 the application reread, not Tarp Full's earlier physical validation.
 
+A native cut claiming one Origin verifies the entire retained Relay interval
+in position order without sort runs. It keeps one terminal Origin, requires
+one identity and contiguous Origin sequences, and matches the terminal
+against the primary scan that authenticates the exact count and root. An
+empty retained interval still authenticates the frontier. Multiple Origins
+retain the fixed-width external sort. The independent Origin recovery image
+has its own file and is still required.
+
 Origin point proofs admit 98-byte forks and 36-byte leaves;
 an unexpected primary invalidates nonmembership without reading its DATA.
 Namespace, the acknowledged root and the authenticated row contents are still

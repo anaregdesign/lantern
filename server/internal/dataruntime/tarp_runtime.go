@@ -316,10 +316,15 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 		return tarpRelayStartup{}, errors.New("graph-only startup cannot open a receipt store")
 	}
 	restored := tarpRelayStartup{cut: cut, origins: &originStateTracker{}}
-	if !r.requiresOriginRecovery() {
+	nativeOrigins := r.requiresOriginRecovery()
+	if !nativeOrigins {
 		restored.origins = newOriginStateTracker()
 	}
 	origins := restored.origins.m
+	// The manifest count only selects the proof. The primary scan below
+	// still authenticates the count, root and exact terminal.
+	singleOrigin := nativeOrigins && cut.origins == 1
+	var terminal OriginState
 	var unmatchedRelayOrigins uint64
 	physicalFirst, err := readRelayPhysicalFirst(ctx, view.Snapshot, view.Generation, cut.first)
 	if err != nil {
@@ -363,7 +368,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 			if !ok || len(m.GetOrigin()) != len(hlc.NodeID{}) || m.GetNamespaceFormat() != r.namespace {
 				return errors.New("invalid restored relay mutation")
 			}
-			if r.requiresOriginRecovery() {
+			if nativeOrigins {
 				if err := validatePhysicalDataIdentities(m.ProtoReflect()); err != nil {
 					return err
 				}
@@ -376,7 +381,8 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 			if seq == 0 {
 				return errors.New("relay has a noncontiguous origin sequence")
 			}
-			if add != nil {
+			switch {
+			case add != nil:
 				var key [relayOriginScratchWidth]byte
 				copy(key[:], id[:])
 				binary.BigEndian.PutUint64(key[len(id):], pos)
@@ -384,7 +390,23 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				if err := add(key[:]); err != nil {
 					return err
 				}
-			} else {
+			case singleOrigin:
+				// Run the same canonical Origin and HLC checks as the sorted proof.
+				var value [tarpOriginValueBytes]byte
+				next, err := readTarpOrigin(appendTarpOrigin(value[:0], seq, entry.HLC), id)
+				if err != nil {
+					return err
+				}
+				if terminal.LastSeq != 0 {
+					if terminal.Origin != next.Origin {
+						return errors.New("retained relay contains multiple origins for a single-origin cut")
+					}
+					if next.LastSeq != terminal.LastSeq+1 {
+						return errors.New("relay has a noncontiguous origin sequence")
+					}
+				}
+				terminal = next
+			default:
 				previous, seen := origins[id]
 				if seen && seq != previous.seq+1 {
 					return errors.New("relay has a noncontiguous origin sequence")
@@ -406,7 +428,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 		}
 		return nil
 	}
-	if r.requiresOriginRecovery() {
+	if nativeOrigins && !singleOrigin {
 		err = validateRetainedRelayOrigins(ctx, view, cut, scanRelay)
 	} else {
 		err = scanRelay(nil)
@@ -432,13 +454,11 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 		if frontierErr != nil {
 			return
 		}
-		if frontier, exists := origins[row.Origin]; exists {
-			switch {
-			case frontier.seq != row.LastSeq:
-				frontierErr = errors.New("relay terminal sequence differs from origin frontier")
-			case !frontier.hlc.Equal(row.LastHLC):
-				frontierErr = errors.New("relay terminal HLC differs from origin frontier")
-			}
+		if terminal.LastSeq != 0 && terminal.Origin == row.Origin {
+			frontierErr = checkTarpRelayTerminal(row, terminal.LastSeq, terminal.LastHLC)
+			terminal = OriginState{}
+		} else if frontier, exists := origins[row.Origin]; exists {
+			frontierErr = checkTarpRelayTerminal(row, frontier.seq, frontier.hlc)
 			unmatchedRelayOrigins--
 		} else if origins != nil {
 			origins[row.Origin] = originRow{seq: row.LastSeq, hlc: row.LastHLC}
@@ -455,7 +475,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	if frontierErr != nil {
 		return tarpRelayStartup{}, frontierErr
 	}
-	if unmatchedRelayOrigins != 0 {
+	if terminal.LastSeq != 0 || unmatchedRelayOrigins != 0 {
 		return tarpRelayStartup{}, errors.New("relay terminal origin is missing from frontier")
 	}
 	if initialImage != nil {
@@ -463,7 +483,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	} else if scratchErr == nil {
 		restored.recovery, scratchErr = builder.finish(ctx)
 	}
-	if scratchErr != nil && r.requiresOriginRecovery() {
+	if scratchErr != nil && nativeOrigins {
 		return tarpRelayStartup{}, fmt.Errorf("build acknowledged Origin recovery image: %w", scratchErr)
 	}
 	return restored, nil
@@ -477,6 +497,16 @@ func admitTarpRelayValueWidth(width int64) error {
 }
 
 const relayOriginScratchWidth = len(hlc.NodeID{}) + 8 + tarpOriginValueBytes
+
+func checkTarpRelayTerminal(row OriginState, seq uint64, stamp hlc.Timestamp) error {
+	if row.LastSeq != seq {
+		return errors.New("relay terminal sequence differs from origin frontier")
+	}
+	if !row.LastHLC.Equal(stamp) {
+		return errors.New("relay terminal HLC differs from origin frontier")
+	}
+	return nil
+}
 
 // Sort only fixed Origin evidence from the retained relay. Ordering by
 // relay position inside each Origin proves contiguity without one map entry
@@ -498,13 +528,7 @@ func validateRetainedRelayOrigins(ctx context.Context, view *graphstore.ReadView
 		if err != nil {
 			return err
 		}
-		if row.LastSeq != terminal.LastSeq {
-			return errors.New("relay terminal sequence differs from origin frontier")
-		}
-		if !row.LastHLC.Equal(terminal.LastHLC) {
-			return errors.New("relay terminal HLC differs from origin frontier")
-		}
-		return nil
+		return checkTarpRelayTerminal(row, terminal.LastSeq, terminal.LastHLC)
 	}
 	err := graphstore.VerifyOrderedScratchKeys(ctx, view.Database().Directory(), relayOriginScratchWidth, cut.last-(cut.first-1), scan, func(key string) error {
 		var id hlc.NodeID
