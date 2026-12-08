@@ -1,5 +1,5 @@
-github.com/RoaringBitmap/roaring/v2 v2.30.0 h1:1sD4xsCenNd9n/gOWaExCWanP9WTyiNuqLAvaDQ5jkY=
-github.com/RoaringBitmap/roaring/v2 v2.30.0/go.mod h1:BZufmFbox589n3j5eOmyTaLSGXbRLc2LmQvjKjzSEGU=
+github.com/RoaringBitmap/roaring/v2 v2.33.0 h1:5X7oQjezlpxgk9y3a09xZjpAMSJZXcv7TxUMz2h7uyU=
+github.com/RoaringBitmap/roaring/v2 v2.33.0/go.mod h1:BZufmFbox589n3j5eOmyTaLSGXbRLc2LmQvjKjzSEGU=
 github.com/anaregdesign/tarp v0.18.1-0.20261205024322-badecd6567ce h1:oYTszWM6NI4c+5QWUphZubSfhpPsdTVjUqxUlMRA6hs=
 github.com/anaregdesign/tarp v0.18.1-0.20261205024322-badecd6567ce/go.mod h1:V+x1ZRDKaituOeiBNQl7XvWP43S8iqPAVEfsN/JtUXc=
 github.com/bits-and-blooms/bitset v1.24.4 h1:95H15Og1clikBrKr/DuzMXkQzECs1M6hhoGXLwLQOZE=
