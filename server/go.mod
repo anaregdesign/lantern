@@ -11,7 +11,7 @@ require (
 	github.com/anaregdesign/lantern/core v0.21.4
 	github.com/anaregdesign/lantern/pb v0.17.0
 	github.com/anaregdesign/tarp v0.18.1-0.20261205024322-badecd6567ce
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/prometheus/common v0.74.0
