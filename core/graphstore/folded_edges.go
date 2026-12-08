@@ -3,6 +3,7 @@ package graphstore
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"iter"
 	"strings"
@@ -265,24 +266,33 @@ func (r *Rows[K, V]) walkOrderedEdges(ctx context.Context, snap *tarp.Snapshot, 
 			return err
 		}
 		edge := header.edge
-		bucket, err := sourcePrefix(pair, rowcodec.SourceOrderFamily, header.incarnation)
-		if err != nil {
-			return err
+		keyExtra := rowcodec.SourceIdentitySize
+		if header.incarnation != 0 {
+			keyExtra += 8
 		}
+		primary := make([]byte, len(row.Key), len(row.Key)+keyExtra)
+		copy(primary, row.Key)
+		primary[len(order)-1] = rowcodec.SourceFamily
+		if header.incarnation != 0 {
+			primary = binary.BigEndian.AppendUint64(primary, header.incarnation)
+		}
+		// The order scan already fixes the generation and family. Match
+		// its bucket after that header using the primary's encoded scope.
+		scope := primary[len(order):]
 		fold := edgeSourceFold{now: now}
 		var stats edgeRecoveryStats
 		if recovery {
 			fold.recovery = &stats
 		}
-		primary := sourceKeyBuffer(bucket)
 		for has && scanErr == nil {
-			if !bytes.HasPrefix(physical, bucket) {
-				if bytes.Compare(physical, bucket) < 0 {
+			locator := physical[len(order):]
+			if !bytes.HasPrefix(locator, scope) {
+				if bytes.Compare(locator, scope) < 0 {
 					return fmt.Errorf("%w: Source order without Edge", ErrInvalidRow)
 				}
 				break
 			}
-			if err := fold.add(ctx, snap, primary, physical[len(bucket):], edge.LastOrdinal, nil); err != nil {
+			if err := fold.add(ctx, snap, primary, locator[len(scope):], edge.LastOrdinal, nil); err != nil {
 				return err
 			}
 			physical, scanErr, has = next()

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"reflect"
@@ -331,6 +332,15 @@ func receiptSnapshotCollectorFixtureWithRetired(
 	t *testing.T,
 ) ([]*pb.SnapshotResponse, mutationreceipt.Config) {
 	t.Helper()
+	return receiptSnapshotCollectorFixtureWithRetiredRows(t, []byte{0x11, 0x21}, 1)
+}
+
+func receiptSnapshotCollectorFixtureWithRetiredRows(
+	t *testing.T,
+	epochs []byte,
+	rowsPerEpoch byte,
+) ([]*pb.SnapshotResponse, mutationreceipt.Config) {
+	t.Helper()
 	frames, policy := receiptSnapshotCollectorFixture(t)
 	retiredConfig := mutationreceipt.RetiredCatalogConfig{
 		ActiveEpoch: policy.Epoch, MaxEntries: policy.MaxEntries, MaxBytes: policy.MaxBytes,
@@ -340,29 +350,26 @@ func receiptSnapshotCollectorFixtureWithRetired(
 		t.Fatal(err)
 	}
 	highWater := capture.Receipts.ClockHighWater()
-	for _, item := range []struct {
-		epoch mutationreceipt.Epoch
-		nonce byte
-	}{
-		{mutationreceipt.Epoch{0x11}, 0x12},
-		{mutationreceipt.Epoch{0x21}, 0x22},
-	} {
+	for _, first := range epochs {
+		epoch := mutationreceipt.Epoch{first}
 		memberPolicy := mutationreceipt.Config{
-			Epoch: item.epoch, Retention: 2 * time.Hour,
+			Epoch: epoch, Retention: 2 * time.Hour,
 			MaxEntries: 8, MaxBytes: 1 << 20, ClockHighWater: highWater,
 		}
 		store, err := mutationreceipt.New(memberPolicy)
 		if err != nil {
 			t.Fatal(err)
 		}
-		appendReceiptSnapshotTestRow(t, store, item.epoch, highWater, item.nonce)
+		for i := range rowsPerEpoch {
+			appendReceiptSnapshotTestRow(t, store, epoch, highWater, first+i+1)
+		}
 		state, err := store.Snapshot()
 		if err != nil {
 			t.Fatal(err)
 		}
 		capture.Retired.Epochs = append(capture.Retired.Epochs, mutationreceipt.RetiredEpochSnapshot{
 			Policy: mutationreceipt.RetiredEpochPolicy{
-				Epoch: item.epoch, Retention: memberPolicy.Retention,
+				Epoch: epoch, Retention: memberPolicy.Retention,
 				MaxEntries: memberPolicy.MaxEntries, MaxBytes: memberPolicy.MaxBytes,
 			},
 			State: state,
@@ -650,6 +657,45 @@ func TestReceiptSnapshotCollectorRetainsRetiredEvidence(t *testing.T) {
 	status, got, err := retired.Lookup(row.ID, capture.Receipts.ClockHighWater())
 	if err != nil || status != mutationreceipt.Confirmed || !reflect.DeepEqual(got, row) {
 		t.Fatalf("staged retired lookup = (%v, %+v, %v)", status, got, err)
+	}
+}
+
+func TestReceiptSnapshotCollectorBorrowsOwnedRetiredPolicyBacking(t *testing.T) {
+	for _, epochs := range [][]byte{{0x11, 0x51}, {0x11, 0x19, 0x21, 0x41, 0x51, 0x61}} {
+		t.Run(fmt.Sprintf("%d retired epochs", len(epochs)), func(t *testing.T) {
+			frames, policy := receiptSnapshotCollectorFixtureWithRetiredRows(t, epochs, 1)
+			collector := newReceiptSnapshotTestCollector(t, t.TempDir(), policy, receiptSnapshotCollectorLimits())
+			raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(frames[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			header, err := decodeReceiptSnapshotSpoolFrame(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state receiptSnapshotCollectState
+			if err := collector.acceptReceiptSnapshotFrame(t.Context(), header, 0, true, 0, nil, &state); err != nil {
+				t.Fatal(err)
+			}
+			policies := header.GetHeader().GetReceiptMetadata().GetRetiredPolicies()
+			if got := state.remainingRetiredPolicies; len(got) != len(epochs) ||
+				&got[0] != &policies[0] || state.materializedRetiredEpochs != nil {
+				t.Fatal("native membership did not reuse the owned header's policy backing")
+			}
+			for i, frame := range frames[1:] {
+				if frame.GetReceipt() == nil {
+					break
+				}
+				if err := collector.acceptReceiptSnapshotFrame(t.Context(), frame, uint64(i+1), true, 0, nil, &state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := state.remainingRetiredPolicies; len(got) != 1 ||
+				&got[0] != &policies[len(policies)-1] || state.materializedRetiredEpochs != nil {
+				t.Fatal("advancing native membership did not keep borrowing the same backing")
+			}
+			t.Logf("%d admitted retired policies: original policy backing at start and end; no extra membership map", len(policies))
+		})
 	}
 }
 

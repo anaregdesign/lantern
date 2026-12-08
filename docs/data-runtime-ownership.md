@@ -32,6 +32,13 @@ production dataruntime. It also verifies that Core graph rules and the Server
 graphread application depend only on logical graph and collection code plus the
 standard library. Dataruntime's external tests can use Backup for fixtures.
 
+The [Go module boundary gate](../tests/integration/module_boundary_gate_test.go)
+rejects direct production `server/replication` imports of `core/graphstore`,
+`core/storage/tarp`, and `github.com/anaregdesign/tarp`, including subpackages.
+The peer workflow uses runtime and transport contracts for physical storage
+work. Generic `core/storage/scratch`, explicit GraphCache Snapshot compatibility,
+and test fixtures remain outside this guard.
+
 ## Identity and publication
 
 Opening the Tarp database recovers the graph, relay, HLC, origin tracker and
@@ -835,11 +842,21 @@ physical generations. Decoder scratch has the separate allowance below.
 
 A Search selection retry checks the Graph lineage and previous selector on
 the writer's Snapshot. Both checks share the cut that can install the next
-selector reference. Retirement replaces per-base reservation markers with
-one durable allocation floor, atomically with removing the finished markers.
+selector reference. Refresh proves whether the pending base is still selected
+on a pinned Graph cut. It adopts a proven selection on that cut. If the cut
+proves the base is unselected, refresh releases its Graph pin before retiring
+the obsolete sidecar base and captures the current Graph cut before resuming.
+An interrupted retirement keeps the pending ID for retry. Retirement replaces
+per-base reservation markers with one durable allocation floor, atomically
+with removing the finished markers.
 Startup processes at most 64 marker-only bases per turn, preserving selected
-and pending bases and the views of old pins. This bounds logical retired-ID
-reservations, not old physical Tarp DATA/INDEX.
+and pending bases. After withdrawing a base's footer, the exclusive writer
+collects one sized key-only delete batch at a time. It closes the iterator
+and its Snapshot before applying the batch, then seeks to the remaining
+rows. The marker stays discoverable until all rows are gone. The cleanup
+does not defer reuse of B+tree pages across batches with its own scan pin;
+independent readers keep their old roots. This does not bound old physical
+Tarp DATA/INDEX or guarantee a reduction in filesystem allocation.
 
 Query emits one bounded terminal Search observation. The serving provider
 records it in Prometheus and on the original request trace.
@@ -928,10 +945,58 @@ continuation positions from the successful attempt. Vertex prefix Delete dry
 run shares the Count path. Edge prefix Delete dry run counts authorized
 live Edges from the ordered durable read view. Each applies its victim limit.
 
-The durable Degree and Illuminate adapters visit the ordered topology under
-the borrowed cut and require the certified Source fold for each live Edge they
-read. The admitted scope and work budget apply during the walk. Illuminate
-reduces the detached result after releasing the cut.
+Durable `GetEdge` and `GetEdges` borrow the public read workspace from OFF
+and OIDC. They admit the batch plan and one ordered fold's probe and seek
+backing before opening a view, and keep that credit across read attempts.
+After the final attempt releases its view, the fold allowance returns to
+the same request pool. The response borrows its key strings from the
+request and keeps only the positional shell allowance through namespace
+mapping and encoding. A failed read retains no output credit.
+
+Both OFF and OIDC also lend the existing public read workspace to prefix counts.
+Vertex counts admit each encoded key before reconstruction, including keys
+whose metadata proves they have expired. They never fetch value attachments.
+Edge dry runs reuse the ordered Edge page's Tail/Head and Source-fold
+allowances, including the fixed Tail/Head allowance under a scoped view so
+excluded pair widths do not affect admission. Counts reuse work credit
+across rows and certified attempts without retaining keys. The cut closes
+and all read credit returns before the transport encodes the scalar result.
+Only the dry-run branches of prefix Delete use this read workspace.
+
+Durable `WatchChanges` VALUE projections use the existing response workspace
+lent by OFF and OIDC. For Edge images, scope and committed-cut checks precede
+admission of the pair's ordered probe and seek backing. Each endpoint, header
+or canonical Source read reuses one row's allowance alongside that backing and
+the pending visible frame. An intermediate send can still hold the next image,
+so the projection's high-water returns to the request pool only after the
+mutation's entire projection and synchronous sends unwind, also on failure.
+Input, ticket, queue, cursor and transport encoding credit keep their original
+owners and lifetimes. IDENTITY does not read the image. A projection refusal
+does not publish an advanced cursor; a settlement failure terminates the
+stream without masking an earlier projection or send error or revoking a
+cursor already sent.
+
+The durable Degree and Illuminate adapters borrow the existing response
+workspace on both OFF and OIDC for ordered reads and for their live rank,
+graph or solver state.
+On the selected cut, they admit seek backing and each encoded key before
+reconstruction. A suspended range carries one encoded and decoded row;
+Degree's candidate can overlap an inner adjacency scan. A key retained by
+the rank, graph or streamed solver transfers its charge without a copy.
+The certified Source fold admits its pair-derived seeks before construction
+and reuses the allowance for one endpoint, header or Source row at a time.
+Cumulative row and byte limits remain independent. Scoped adjacency uses
+a fixed key-decode allowance before pair filtering. If retained work grows
+beyond what that allowance covered, the scan renews it after releasing the
+current row and before advancing, even if there is no next key. A denied
+pair's width cannot change the quote, and denied pairs are never folded.
+The workspace keeps its high-water across certified attempts and through
+response assembly. Illuminate still reserves reduction scratch for the
+detached result after releasing the cut. After assembly the unused credit
+returns to the same request pool. Degree keeps its final rank and shell quote;
+Illuminate keeps its conservative detached graph, decoded values, reduction
+result and shell quote for namespace mapping and encoding. A failure
+before handoff returns the workspace without retaining output credit.
 On a durable runtime, Server status reads the retained Edge total from the
 certified topology projection under its committed view.
 

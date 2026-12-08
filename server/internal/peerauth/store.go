@@ -218,8 +218,16 @@ func (s *Store) FixedMemberCount() int {
 }
 
 func (s *Store) liveLocked(now time.Time) bool {
-	return s.current != nil && s.manifestLiveLocked(s.current.manifest, now) && s.selfLiveLocked(now) &&
-		(s.options.Self == (Member{}) || s.current.member(s.options.Self.Identity) == s.options.Self)
+	return s.rosterLiveLocked(now) && s.localMemberSelectedLocked()
+}
+
+func (s *Store) rosterLiveLocked(now time.Time) bool {
+	return s.current != nil && s.manifestLiveLocked(s.current.manifest, now) && s.selfLiveLocked(now)
+}
+
+func (s *Store) localMemberSelectedLocked() bool {
+	self := s.options.Self
+	return self == (Member{}) || s.current.member(self.Identity) == self
 }
 
 func (s *Store) selfLiveLocked(high time.Time) bool {
@@ -343,13 +351,30 @@ func (s *Store) appliedPeersLocked() []Member {
 }
 
 func (s *Store) Origins() ([]string, error) {
+	return s.origins(false)
+}
+
+// PumpOrigins is for worker scheduling, not authorization. A live signed
+// roster that excludes the enrolled local member schedules no workers.
+// Unavailable, faulted, or expired membership still returns an error.
+func (s *Store) PumpOrigins() ([]string, error) {
+	return s.origins(true)
+}
+
+func (s *Store) origins(withdrawalMeansEmpty bool) ([]string, error) {
 	if s == nil {
 		return nil, ErrMembership
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, valid := s.nowLocked()
-	if !valid || !s.liveLocked(now) {
+	if !valid || !s.rosterLiveLocked(now) {
+		return nil, ErrMembership
+	}
+	if !s.localMemberSelectedLocked() {
+		if withdrawalMeansEmpty {
+			return nil, nil
+		}
 		return nil, ErrMembership
 	}
 	result := make([]string, 0, len(s.current.manifest.Members))

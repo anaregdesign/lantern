@@ -1106,6 +1106,157 @@ func TestReceiptSnapshotInstallerPublishesRetiredEvidence(t *testing.T) {
 	}
 }
 
+func TestReceiptSnapshotInstallerRetiredPolicyCursor(t *testing.T) {
+	makeFrames := func(t *testing.T, epochs []byte) ([]*pb.SnapshotResponse, mutationreceipt.Config) {
+		t.Helper()
+		frames, policy := receiptSnapshotCollectorFixtureWithRetiredRows(t, epochs, 2)
+		frames[0].GetHeader().NamespaceFormat = keyspace.Version
+		for _, frame := range frames {
+			if vertex := frame.GetVertex().GetVertex(); vertex != nil {
+				vertex.Key = keyspace.DataPrefix + vertex.Key
+			}
+			if edge := frame.GetEdge(); edge != nil {
+				edge.Tail, edge.Head = keyspace.DataPrefix+edge.Tail, keyspace.DataPrefix+edge.Head
+				edge.NoEndpointCreation = true
+			}
+		}
+		return frames, policy
+	}
+	limits := receiptSnapshotCollectorLimits()
+	limits.MaxRetiredReceipts = 12
+	deriveReceiptSnapshotTestFrameLimit(&limits)
+	for _, epochs := range [][]byte{{0x11, 0x51}, {0x11, 0x19, 0x21, 0x41, 0x51, 0x61}} {
+		t.Run(fmt.Sprintf("%d retired epochs", len(epochs)), func(t *testing.T) {
+			ctx := t.Context()
+			frames, policy := makeFrames(t, epochs)
+			retiredRows := frames[len(frames)-1].GetFooter().GetRetiredReceiptCount()
+			want, err := dataruntime.DecodeReceiptSnapshotFrames(frames, policy, receiptSnapshotRetiredConfig(policy))
+			if err != nil {
+				t.Fatal(err)
+			}
+			codec := ReceiptBaselineCodec{}
+			wantDigest, wantSize, err := codec.DigestCombinedReceiptBaseline(ctx, want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, limits)
+			before := receiptSnapshotInstallerWitness(t, runtime, nil)
+			target := installer.target
+			installer.target = receiptInstallTargetFunc(func(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
+				retired := capture.RetiredSource
+				if retired == nil || !retired.MatchesGraph(capture.GraphSource) {
+					t.Fatal("retired Receipt source lost its sealed Graph cut")
+				}
+				highWater, policies, rows := retired.Metadata()
+				if highWater != want.Receipts.ClockHighWaterMillis || policies != uint64(len(epochs)) || rows != retiredRows {
+					t.Fatalf("sealed retired Receipt metadata = %d/%d/%d", highWater, policies, rows)
+				}
+				digest, size, err := codec.DigestCombinedReceiptBaseline(ctx, capture)
+				if err != nil || digest != wantDigest || size != wantSize {
+					t.Fatalf("sealed archive digest/size = %x/%d/%v, want %x/%d", digest, size, err, wantDigest, wantSize)
+				}
+				return target.InstallOwnedReceiptBaseline(ctx, capture)
+			})
+
+			borrowed := cloneReceiptSnapshotCollectorFrames(frames)
+			stream := &receiptSnapshotTestStream{frames: borrowed, current: -1, before: func(index int) {
+				if index == 1 {
+					// A transport can reuse its message as soon as it advances.
+					for _, policy := range borrowed[0].GetHeader().GetReceiptMetadata().GetRetiredPolicies() {
+						clear(policy.DeploymentEpoch)
+					}
+				}
+			}}
+			result, err := installer.Install(ctx, &receiptSnapshotDecodedTestStream{stream: stream})
+			if err != nil || !proto.Equal(result.Header, frames[0].GetHeader()) ||
+				result.Graph.Vertices != 2 || result.Graph.Edges != 1 {
+				t.Fatalf("native Receipt install = %+v/%v", result, err)
+			}
+			witness := receiptSnapshotInstallerWitness(t, runtime, nil)
+			// The selected Tarp witness counts policy records as well as Originals.
+			wantRetiredRecords := uint64(len(epochs)) + retiredRows
+			if witness.Generation != before.Generation+1 || witness.LocalSeq != before.LocalSeq+1 ||
+				witness.ReceiptEpoch != policy.Epoch || witness.ReceiptCount != 1 ||
+				witness.ReceiptRetiredCount != wantRetiredRecords || witness.ReceiptBaselineDigest != wantDigest {
+				t.Fatalf("selected witness = %+v, want one new generation with archive %x", witness, wantDigest)
+			}
+			edge, err := runtime.Executor().Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: "tail", Head: "head"})
+			if err != nil || edge.GetEdge().GetWeight() != 1.5 {
+				t.Fatalf("selected graph edge = %v/%v", edge, err)
+			}
+			t.Logf("selected and archived %d retired policies/%d Originals around active epoch %x; generation=%d retired records=%d archive=%x",
+				len(epochs), retiredRows, policy.Epoch, witness.Generation, witness.ReceiptRetiredCount, wantDigest)
+		})
+	}
+
+	t.Run("invalid retired evidence leaves the cut selected", func(t *testing.T) {
+		ctx := t.Context()
+		valid, _ := makeFrames(t, []byte{0x11, 0x51})
+		installer, runtime := newReceiptSnapshotInstallerFixture(t, valid, limits)
+		if _, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: valid, current: -1}); err != nil {
+			t.Fatal(err)
+		}
+		selected := receiptSnapshotInstallerWitness(t, runtime, nil)
+		// Header, two lower-epoch rows, active row, two upper-epoch rows.
+		const upper = 4
+		for _, tc := range []struct {
+			name  string
+			want  string
+			reads int // zero means the sealed pass rejects after all frames
+			edit  func([]*pb.SnapshotResponse) []*pb.SnapshotResponse
+		}{
+			{"unordered policies", "retired receipt epochs are not in strict order", 1, func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
+				slices.Reverse(frames[0].GetHeader().GetReceiptMetadata().GetRetiredPolicies())
+				return frames
+			}},
+			{"duplicate policy", "duplicate retired receipt epoch", 1, func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
+				policies := frames[0].GetHeader().GetReceiptMetadata().GetRetiredPolicies()
+				policies[1] = proto.CloneOf(policies[0])
+				return frames
+			}},
+			{"undeclared epoch", "row belongs to an undeclared epoch", upper + 1, func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
+				metadata := frames[0].GetHeader().GetReceiptMetadata()
+				metadata.RetiredPolicies = metadata.GetRetiredPolicies()[:1]
+				return frames
+			}},
+			{"unordered rows", "receipt rows are not in strict epoch and ID order", upper + 2, func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
+				frames[upper], frames[upper+1] = frames[upper+1], frames[upper]
+				return frames
+			}},
+			{"declared policy without rows", "retired policy has no rows", 0, func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
+				frames[len(frames)-1].GetFooter().RetiredReceiptCount -= 2
+				return slices.Delete(frames, upper, upper+2)
+			}},
+			{"policy fingerprint drift", "policy fingerprint is invalid", 0, func(frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
+				frames[0].GetHeader().GetReceiptMetadata().GetRetiredPolicies()[1].Fingerprint[0] ^= 1
+				return frames
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				frames := tc.edit(cloneReceiptSnapshotCollectorFrames(valid))
+				stream := &receiptSnapshotTestStream{frames: frames, current: -1}
+				result, err := installer.Install(t.Context(), stream)
+				wantReads := tc.reads
+				if wantReads == 0 {
+					wantReads = len(frames)
+				}
+				if result.Header != nil || !errors.Is(err, errReceiptSnapshotCollect) ||
+					!strings.Contains(err.Error(), tc.want) || stream.next != wantReads {
+					t.Fatalf("invalid retired Receipt install = %+v/%v after %d frames, want %q after %d",
+						result, err, stream.next, tc.want, wantReads)
+				}
+				if witness := receiptSnapshotInstallerWitness(t, runtime, nil); witness != selected {
+					t.Fatalf("refusal changed the selected witness: %+v -> %+v", selected, witness)
+				}
+				if spools, err := filepath.Glob(filepath.Join(installer.collector.config.TempDir, ".lantern-receipt-snapshot-*.stream")); err != nil || len(spools) != 0 {
+					t.Fatalf("refusal retained a Snapshot spool: %v/%v", spools, err)
+				}
+				t.Logf("refused after %d frames: %s", wantReads, tc.want)
+			})
+		}
+	})
+}
+
 func TestReceiptSnapshotInstallerWaitHonorsCancellation(t *testing.T) {
 	frames, _ := receiptSnapshotCollectorFixture(t)
 	installer, _ := newReceiptSnapshotInstallerFixture(

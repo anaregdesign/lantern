@@ -256,6 +256,7 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 			"provider.NewGraphPolicyOwner", "newLanternService", "newLanternReplicationService",
 		}},
 		{"provider.NewManagedShutdownPlan", 0, []string{"provider.NewManagedLifecycleRuntime"}},
+		{"provider.NewServingMetricsServer", 4, []string{"provider.NewRuntimeCertified", "provider.NewPublicLanternListener"}},
 		{"provider.NewManagedReplicationPump", 0, []string{"provider.NewManagedReplicationRuntime"}},
 		{"provider.NewManagedAntiEntropyDriver", 0, []string{"provider.NewManagedReplicationRuntime"}},
 		{"provider.NewPeerPlaneServer", 1, []string{"provider.NewWorkloadPeerIdentity", "newLanternReplicationService"}},

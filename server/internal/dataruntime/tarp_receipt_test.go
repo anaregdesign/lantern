@@ -518,12 +518,131 @@ func TestTarpReceiptRetiredWitnessCorruptionRejectsCaptureAndRestart(t *testing.
 	}
 }
 
+func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spill bool
+	}{
+		{name: "resident"},
+		{name: "spill", spill: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+			config.Receipt.MaxEntries = 2049
+			image := newReceiptBaselineTestImage(t, config)
+			issued := image.capture.Receipts.ClockHighWater()
+			retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, issued.UnixMilli(), 0x53)
+			member := &retired.Epochs[0]
+			seed := member.State.Receipts[0]
+			// Each Add contributes two postings. One extra Put crosses the
+			// sorter's 4,096-posting bound without changing the byte limit.
+			count := 2048
+			if tc.spill {
+				count++
+			}
+			member.State.Receipts = make([]mutationreceipt.Receipt, count)
+			for i := range member.State.Receipts {
+				var nonce [24]byte
+				binary.BigEndian.PutUint64(nonce[:], uint64(i+1))
+				row := seed
+				id, err := mutationreceipt.NewID(member.Policy.Epoch, issued, nonce)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row.ID = id
+				copy(row.Group[:], nonce[:])
+				if i < 2048 {
+					row.Kind, row.HasContrib, row.ContribID = mutationreceipt.AddEdge, true, nonce
+					row.Result = []byte{0x3f, 0x80, 0, 0}
+				}
+				member.State.Receipts[i] = row
+			}
+			setReceiptBaselineTestRetired(&image, retired)
+			config.BaselineCodec = image.codec
+			runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+			if err := primary.InstallReceiptBaseline(ctx, image.capture); err != nil {
+				t.Fatal(err)
+			}
+			var before TarpBackupWitness
+			db := runtime.GraphStore()
+			revision := db.CommittedRevision()
+			scratchDir := runtime.receipt.retiredSpoolPath
+			unavailable := filepath.Join(t.TempDir(), "missing-parent", "proof")
+			if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				var err error
+				before, err = runtime.TarpBackupWitness(snap, gen)
+				if err != nil {
+					return err
+				}
+				cut, err := readTarpReceiptStartupState(ctx, snap, gen, runtime.receipt.policy, unavailable)
+				if tc.spill {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("spilled proof without workspace = %v, want missing directory", err)
+					}
+				} else if err != nil || cut.endpoint != before.ReceiptGeneration || cut.retiredDigest != before.ReceiptRetiredDigest {
+					t.Errorf("resident proof required a writable workspace or changed the cut: %v", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened, err := OpenReceiptDatabase(ctx, config, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = reopened.Close() })
+			primary, replication := reopened.Executor().WithTombstoneTTL(time.Hour), reopened.Replication()
+			if err := reopened.CertifyInstallation(primary, replication); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(scratchDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Full reopen left a retired proof workspace: %v", err)
+			}
+			if reopened.GraphStore().CommittedRevision() != revision || primary.LocalSeq(image.origin) != 1 {
+				t.Fatal("Full reopen changed the accepted revision or origin")
+			}
+			if err := reopened.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+				after, err := reopened.TarpBackupWitness(snap, gen)
+				if err != nil {
+					return err
+				}
+				if after != before || after.ReceiptCount != 1 || after.ReceiptRetiredCount != uint64(count+1) {
+					t.Fatal("Full reopen changed the accepted witness")
+				}
+				table, err := openTarpReceiptTable(ctx, gen, snap, reopened.receipt.policy)
+				if err != nil {
+					return err
+				}
+				active, actual, err := table.capture(ctx)
+				if err != nil {
+					return err
+				}
+				if !slices.EqualFunc(active.Receipts, image.capture.Receipts.Receipts, sameReceiptWALDecision) ||
+					len(actual.Epochs) != 1 || actual.Epochs[0].Policy != member.Policy ||
+					!slices.EqualFunc(actual.Epochs[0].State.Receipts, member.State.Receipts, sameReceiptWALDecision) {
+					t.Fatal("Full reopen changed an active or retired Original")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
+		conflictCount        bool
 		conflictContribution bool
 	}{
 		{name: "group position"},
+		{name: "group count", conflictCount: true},
 		{name: "contribution owner", conflictContribution: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,6 +666,9 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 			}
 			duplicate := *row
 			duplicate.ID = receiptOperationID(t, member.Policy.Epoch, time.UnixMilli(highWater), 0x54)
+			if tc.conflictCount {
+				duplicate.Index, duplicate.Count = 1, 2
+			}
 			if tc.conflictContribution {
 				duplicate.Group = mutationreceipt.GroupID{0x54}
 			}

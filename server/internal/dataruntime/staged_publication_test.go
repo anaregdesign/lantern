@@ -2259,6 +2259,15 @@ func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, volume physicalENOSPCV
 		requireCommittedOriginSequence(t, seed.Executor(), cfg.NodeID) != 1 {
 		t.Fatalf("seed Receipt Original = %v/%v", original, err)
 	}
+	// A cold Full cut only requires an Origin file beyond the resident delta.
+	const originCount = tarpOriginChunkRows + 1
+	wall := seed.clock.Now().WallNs
+	for i := 1; i < originCount; i++ {
+		if err := seed.Executor().ApplyMutation(ctx, testStartupPeerOrigin(i, wall, "other-origin")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retained := seed.log.Len()
 	before := observeCut(seed.GraphStore())
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
@@ -2292,13 +2301,13 @@ func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, volume physicalENOSPCV
 	}
 	t.Cleanup(func() { _ = ready.Close() })
 	if recovered := observeCut(ready.GraphStore()); recovered != before ||
-		ready.OriginRecoveryScratchBytes() != originRecoveryRecordBytes || ready.log.Len() != 1 ||
+		ready.OriginRecoveryScratchBytes() != originCount*originRecoveryRecordBytes || ready.log.Len() != retained ||
 		requireCommittedOriginSequence(t, ready.Executor(), cfg.NodeID) != 1 {
 		t.Fatalf("reopen changed the selected cut or Original: got %+v, want %+v", recovered, before)
 	}
 	public = activate(ready)
 	replay, err := public.PutVertices(ctx, request)
-	if err != nil || !proto.Equal(replay, original) || ready.log.Len() != 1 {
+	if err != nil || !proto.Equal(replay, original) || ready.log.Len() != retained {
 		t.Fatalf("exact if-absent original retry = %v/%v", replay, err)
 	}
 	operationID := request.GetReceiptContext().GetOperationIds()[0]

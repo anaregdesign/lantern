@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -417,6 +418,129 @@ func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 	}
 	if stats := db.Stats(); stats.LiveKeys != 1 {
 		t.Fatalf("retirement kept %d live rows; want only the ID reservation", stats.LiveKeys)
+	}
+}
+
+type diskRetirementCancelContext struct {
+	context.Context
+	db      *tarp.DB
+	commits uint64
+	cancel  context.CancelFunc
+}
+
+func (c diskRetirementCancelContext) Err() error {
+	if c.db.Stats().WriteCommits >= c.commits {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestDiskBuildRetirementResumesAfterCommittedPage(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	options := tarp.Options{
+		IndexMode: tarp.IndexBTree, OpenValidation: tarp.Indexed,
+		MaxRecordBytes: 2 << 10, TargetSegmentBytes: 4 << 10,
+	}
+	db, err := tarp.Open(dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	kept := diskTestDocuments([]DiskDocument{{Key: "kept", Document: Text("alpha beta")}})
+	if err := BuildDiskBase(ctx, db, 1, source, kept, analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	selectedRows := db.Stats().LiveKeys
+	seal, err := db.Get(diskKey(1, diskFooterRow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := strings.Repeat("x", 1800)
+	docs := make([]DiskDocument, 24)
+	for i := range docs {
+		docs[i] = DiskDocument{Key: fmt.Sprintf("%02d%s", i, suffix), Document: Text("alpha beta")}
+	}
+	if err := BuildDiskBase(ctx, db, 2, source, diskTestDocuments(docs), analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	old, err := OpenDiskIndex(ctx, db, 2, source, analyzer, nil, WithPositions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pin.Close() })
+	before := db.Stats()
+	cancellable, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Withdraw the footer and commit one delete page, then interrupt at the
+	// next context check instead of racing the writer.
+	stop := diskRetirementCancelContext{cancellable, db, before.WriteCommits + 2, cancel}
+	if err := RetireDiskBase(stop, db, 2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted retirement = %v", err)
+	}
+	if after := db.Stats(); after.WriteCommits != stop.commits ||
+		after.LiveKeys <= selectedRows+1 || after.LiveKeys >= before.LiveKeys {
+		t.Fatalf("interruption did not leave a partial base: before=%+v after=%+v", before, after)
+	}
+	if _, err := OpenDiskIndex(ctx, db, 2, source, analyzer, nil, WithPositions()); !errors.Is(err, ErrDiskIndex) {
+		t.Fatalf("interrupted base still opens: %v", err)
+	}
+	if marker, err := db.Get(diskKey(2, diskMarker)); err != nil || len(marker) != 0 {
+		t.Fatalf("interrupted base lost its marker: %x/%v", marker, err)
+	}
+	if floor, err := readDiskRetiredBaseFloor(ctx, db); floor != 0 || err != nil {
+		t.Fatalf("interruption advanced the floor: %d/%v", floor, err)
+	}
+	if raw, err := pin.Get(diskKey(2, diskFooterRow)); err != nil || !bytes.Equal(raw, old.seal) {
+		t.Fatalf("independent pin lost its footer: %v", err)
+	}
+	raw, err := pin.Get(diskKey(2, diskDocIDRow, uint64(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, key, err := decodeDiskDoc(raw); err != nil || string(key) != docs[0].Key {
+		t.Fatalf("independent pin lost its document: %v", err)
+	}
+	if err := errors.Join(pin.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	options.OpenValidation = tarp.Full
+	reopened, err := tarp.OpenExisting(ctx, dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if last, err := SweepDiskBase(ctx, reopened, 2, 1); last != 2 || err != nil {
+		t.Fatalf("startup could not finish the interrupted base: %d/%v", last, err)
+	}
+	if got := reopened.Stats(); got.LiveKeys != selectedRows+1 || got.WriteCommits < 3 {
+		t.Fatalf("restarted sweep did not finish multiple pages: %+v", got)
+	}
+	if next, err := NextDiskBase(ctx, reopened, 1); next != 0 || err != nil {
+		t.Fatalf("restart left retired rows: %d/%v", next, err)
+	}
+	if err := BuildDiskBase(ctx, reopened, 2, source, kept, analyzer, WithPositions()); !errors.Is(err, ErrDiskIndex) {
+		t.Fatalf("retired ID was reused: %v", err)
+	}
+	if err := BuildDiskBase(ctx, reopened, 3, source, kept, analyzer, WithPositions()); err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []uint64{1, 3} {
+		index, err := OpenDiskIndex(ctx, reopened, base, source, analyzer, nil, WithPositions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if base == 1 && !bytes.Equal(index.seal, seal) {
+			t.Fatal("retirement changed the selected base's seal")
+		}
+		hits, _, err := index.Search(ctx, "alpha beta", 1, nil, MatchOptions{}, true, Budget{})
+		if err != nil || len(hits) != 1 || hits[0].ID != "kept" {
+			t.Fatalf("base %d lost its phrase hit: %v/%v", base, hits, err)
+		}
 	}
 }
 

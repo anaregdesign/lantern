@@ -247,8 +247,22 @@ func (w *tarpSearchRefresh) refreshSelectedGraph(ctx, rebuildCtx context.Context
 	if err != nil {
 		return err
 	}
-	if err := w.resolvePending(ctx, view); err != nil {
+	retire, err := w.resolvePending(ctx, view)
+	if err != nil {
 		return err
+	}
+	if retire {
+		// Graph replacement can drop a selector, but only this worker can
+		// select a Search base. Retire without holding the Graph cut, then
+		// recapture before using its source or selector.
+		if err := view.Close(); err != nil {
+			return err
+		}
+		if err := search.RetireDiskBase(ctx, w.derived.Load(), w.pending); err != nil {
+			return err
+		}
+		w.pending = 0
+		return w.refreshSelectedGraph(ctx, rebuildCtx)
 	}
 	ref, err := readTarpSearchBaseRef(ctx, view)
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) && !errors.Is(err, errTarpSearchCut) {
@@ -428,35 +442,32 @@ func (w *tarpSearchRefresh) reclaimAbandonedBase(ctx context.Context) error {
 	}
 }
 
-func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstore.ReadView) error {
+// resolvePending adopts a proven selection or reports that the pending base
+// can be retired. A selector read failure leaves it untouched.
+func (w *tarpSearchRefresh) resolvePending(ctx context.Context, graph *graphstore.ReadView) (retire bool, err error) {
 	if w.pending == 0 {
-		return nil
+		return false, nil
 	}
-	derived := w.derived.Load()
 	ref, err := readTarpSearchBaseRef(ctx, graph)
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
-		return err
+		return false, err
 	}
-	if err == nil && ref.ID == w.pending {
-		// An earlier Graph selector commit may have returned an uncertain
-		// outcome. Reopen exactly what Graph names before any retirement.
-		selected, err := openSelectedTarpSearchBase(ctx, graph, derived, w.config.analyzer, w.config.scorer, w.config.options...)
-		if err != nil {
-			return err
-		}
-		old := w.active
-		w.active, w.pending = ref.ID, 0
-		if old != ref.ID {
-			w.pending = old
-		}
-		w.relay.diskSearch.base.Store(selected)
-		return nil
+	if err != nil || ref.ID != w.pending {
+		return true, nil
 	}
-	if err := search.RetireDiskBase(ctx, derived, w.pending); err != nil {
-		return err
+	// An earlier Graph selector commit may have returned an uncertain
+	// outcome. Reopen exactly what Graph names before any retirement.
+	selected, err := openSelectedTarpSearchBase(ctx, graph, w.derived.Load(), w.config.analyzer, w.config.scorer, w.config.options...)
+	if err != nil {
+		return false, err
 	}
-	w.pending = 0
-	return nil
+	old := w.active
+	w.active, w.pending = ref.ID, 0
+	if old != ref.ID {
+		w.pending = old
+	}
+	w.relay.diskSearch.base.Store(selected)
+	return false, nil
 }
 
 func (w *tarpSearchRefresh) rebuild(ctx context.Context, input tarpDiskSearchInput, selectedID uint64) error {

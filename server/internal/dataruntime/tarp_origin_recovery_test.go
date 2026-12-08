@@ -45,28 +45,40 @@ func TestOriginRecoveryScratchReservesBeforeBuildAndRefundsAfterCleanup(t *testi
 		t.Fatalf("scratch before first row = %d bytes, want %d", reserved, want)
 	}
 	image := builder.image
-	originalPath := image.path
-	// Simulate a named file whose directory entry cannot be removed after
-	// close. Cleanup must retain the charge until the removal is confirmed.
-	stuck := t.TempDir()
-	if err := os.WriteFile(filepath.Join(stuck, "child"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	image.path = stuck
-	if err := image.close(); err == nil || scratch.reserved.Load() != want {
-		t.Fatalf("failed unlink returned scratch early: %d/%v", scratch.reserved.Load(), err)
-	}
-	image.path = originalPath
 	for range 2 {
 		if err := image.close(); err != nil || scratch.reserved.Load() != 0 {
-			t.Fatalf("confirmed cleanup retained scratch: %d/%v", scratch.reserved.Load(), err)
+			t.Fatalf("anonymous file close retained scratch: %d/%v", scratch.reserved.Load(), err)
 		}
 	}
+}
+
+var errTestOriginUnlink = errors.New("test: block empty Origin scratch unlink")
+
+func blockOriginScratchUnlink(s *originRecoveryScratch) func() {
+	s.files.openAnonymous = func(*os.File) (*os.File, error) { return nil, nil }
+	s.files.unlink = func(*os.File, string) error { return errTestOriginUnlink }
+	return func() { s.files.unlink = nil }
+}
+
+func requireEmptyOriginScratch(t *testing.T, s *originRecoveryScratch, graphDir string) *originScratchWorkspace {
+	t.Helper()
+	work := s.files.pending
+	if work == nil || work.file == nil {
+		t.Fatal("expected the owned empty fallback file")
+	}
+	info, err := work.file.Stat()
+	named, nameErr := os.Lstat(work.file.Name())
+	if err != nil || nameErr != nil || !os.SameFile(info, named) || !info.Mode().IsRegular() ||
+		info.Size() != 0 || filepath.Dir(work.dir.Name()) != filepath.Dir(graphDir) {
+		t.Fatalf("wrong empty sibling backing: %v/%v, %v/%v", info, err, named, nameErr)
+	}
+	return work
 }
 
 func TestFreshNativeOriginRotationRefusesVolumeBeforeAcceptance(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	rt, executor := openNamespacedStoredPrefixRuntime(t, dir)
+	foldTestOriginRecovery(t, rt)
 	state := &rt.tarp.recoveryOrigins
 	// One distinct committed Origin fills the otherwise production-shaped
 	// delta. A fresh local write will need to build a successor image.
@@ -127,37 +139,32 @@ func TestFreshNativeOriginRotationRefusesVolumeBeforeAcceptance(t *testing.T) {
 	}
 	full.Release()
 
-	// Leave a named-retirement failure once. The replacement is equivalent
-	// and readable, while the unfinished old file's overlap is still charged.
-	blocked := t.TempDir()
-	child := filepath.Join(blocked, "child")
-	if err := os.WriteFile(child, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	base.path = blocked
+	allow := blockOriginScratchUnlink(&state.scratch)
 	if _, err := public.PutVertex(ctx, request); connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Fatalf("fresh operation with unfinished retirement = %v", err)
+		t.Fatalf("fresh operation without unlinked scratch = %v", err)
 	}
+	work := requireEmptyOriginScratch(t, &state.scratch, db.Directory())
 	checkPrior()
-	if got := budget.Observe(); got.AccountedBytes == 0 || got.Refusals != 1 ||
-		state.base == base || len(state.delta) != 0 || state.rotationCleanup.image != base {
-		t.Fatalf("retirement did not hold its exact overlap charge: %+v", got)
+	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) ||
+		state.base != base || len(state.delta) != 1 || state.rotationCleanup.image != nil {
+		t.Fatalf("an empty named file acquired an overlap charge: %+v", got)
 	}
-	if err := os.Remove(child); err != nil {
-		t.Fatal(err)
-	}
+	allow()
 	if _, err := public.PutVertex(ctx, request); err != nil {
 		t.Fatal(err)
 	}
 	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) ||
-		state.rotationCleanup.image != nil || db.CommittedRevision() != revision+1 ||
+		state.scratch.files.pending != nil || state.rotationCleanup.image != nil || db.CommittedRevision() != revision+1 ||
 		rt.log.Len() != entries+1 || requireCommittedOriginSequence(t, executor, rt.NodeID()) != 1 ||
 		requireCommittedOriginSequence(t, executor, peer) != 1 {
 		t.Fatalf("retry did not settle once and release the overlap: %+v", got)
 	}
+	if _, err := os.Lstat(work.dir.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rotation retry left the fallback workspace: %v", err)
+	}
 }
 
-func TestNativeOriginRotationKeepsUnbudgetedRetirement(t *testing.T) {
+func TestNativeOriginRotationRetriesEmptyScratch(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	rt, executor := openNamespacedStoredPrefixRuntime(t, dir)
 	const key = "one-vertex"
@@ -168,6 +175,7 @@ func TestNativeOriginRotationKeepsUnbudgetedRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt, executor = openNamespacedStoredPrefixRuntime(t, dir)
+	foldTestOriginRecovery(t, rt)
 	state, db := &rt.tarp.recoveryOrigins, rt.GraphStore()
 	base := state.base
 	const slots = tarpOriginChunkRows
@@ -205,85 +213,49 @@ func TestNativeOriginRotationKeepsUnbudgetedRetirement(t *testing.T) {
 	original := mutation(slots+1, 2*slots+2)
 	id, stamp := hlc.NodeID(original.GetOrigin()), hlcFromProto(original.GetHlc())
 
-	// Simulate an unremovable name on the already certified image. Close
-	// still closes the actual image file and calls os.Remove in production.
-	blocked := t.TempDir()
-	child := filepath.Join(blocked, "child")
-	if err := os.WriteFile(child, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	path := base.path
-	base.path = blocked
-	defer func() {
-		base.path = path
-		if err := base.close(); err != nil {
-			t.Error(err)
-		}
-	}()
-
+	allow := blockOriginScratchUnlink(&state.scratch)
 	prior := old.acknowledged
-	retained := base.scratchBytes + prior.count*originRecoveryRecordBytes
-	err = executor.ApplyMutation(ctx, original)
-	equivalent := state.base
-	tip, _ := rt.log.LastSeq()
-	t.Logf("rotation with blocked name: delta=%d/%d base=%d->%d rows reserved=%d retained=%t revision=%d->%d relay=%d->%d err=%v",
-		len(state.delta), cap(state.delta), base.witness.count, equivalent.witness.count, state.scratch.reserved.Load(),
-		state.rotationCleanup.image == base, old.view.Revision, db.CommittedRevision(), old.relayTip, tip, err)
-	if equivalent == base || equivalent.witness != prior.tarpOriginWitness || !base.fileClosed {
-		t.Fatal("the attempted rotation did not build an equivalent image and close its predecessor")
-	}
-	if row, err := equivalent.point(ctx, prior.tarpOriginWitness, lastID); err != nil ||
-		row != (OriginState{Origin: lastID, LastSeq: 1, LastHLC: lastStamp}) {
-		t.Fatalf("equivalent independent Origin = %+v/%v", row, err)
-	}
-	if row, err := equivalent.point(ctx, prior.tarpOriginWitness, id); err != nil || row != (OriginState{}) {
-		t.Fatalf("new Origin appeared in the equivalent image: %+v/%v", row, err)
-	}
-	checkRefusal := func(err error, witness *tarpAcknowledgedOrigins, revision uint64) {
+	checkRefusal := func(err error) {
 		t.Helper()
 		pending := executor.pendingMutations[id][1]
 		tip, _ := rt.log.LastSeq()
 		if connect.CodeOf(err) != connect.CodeUnavailable || executor.publicationFaultCount != 0 ||
 			pending == nil || pending.applied || pending.faulted || !proto.Equal(pending.mutation, original) ||
-			rt.tarp.acknowledgedOrigins.Load() != witness || db.CommittedRevision() != revision || tip != witness.tip ||
-			state.base != equivalent || state.rotationCleanup.image != base || state.rotationCleanup.lease != nil ||
-			base.path != blocked || !base.fileClosed || state.scratch.reserved.Load() != retained {
-			t.Fatalf("named retirement did not keep the exact prior cut, unapplied delivery and cleanup: %v", err)
+			rt.tarp.acknowledgedOrigins.Load() != prior || db.CommittedRevision() != old.view.Revision || tip != prior.tip ||
+			state.base != base || state.rotationCleanup.image != nil || len(state.delta) != slots ||
+			base.fileClosed || state.scratch.reserved.Load() != base.scratchBytes {
+			t.Fatalf("blocked creation changed the exact prior cut or unapplied delivery: %v", err)
 		}
 	}
-	checkRefusal(err, prior, old.view.Revision)
-	if len(state.delta) != 0 {
-		t.Fatal("rotation did not fold the acknowledged delta before retiring the predecessor")
+	checkRefusal(executor.ApplyMutation(ctx, original))
+	work := requireEmptyOriginScratch(t, &state.scratch, db.Directory())
+	checkRefusal(executor.ApplyMutation(ctx, original))
+	if got := requireEmptyOriginScratch(t, &state.scratch, db.Directory()); got != work {
+		t.Fatal("repeat refusal used a new fallback workspace")
 	}
-	fill(slots + 2)
-	before, revision := rt.tarp.acknowledgedOrigins.Load(), db.CommittedRevision()
-	checkRefusal(executor.ApplyMutation(ctx, original), before, revision)
-	t.Logf("second full delta: rows=%d/%d, only first overlap retained (%d bytes)", len(state.delta), cap(state.delta), retained)
-
-	if path != "" {
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Remove(child); err != nil {
-		t.Fatal(err)
-	}
+	wantPrior := OriginState{Origin: lastID, LastSeq: 1, LastHLC: lastStamp}
+	revision := old.view.Revision
+	allow()
 	for range 2 {
 		if err := executor.ApplyMutation(ctx, original); err != nil {
 			t.Fatal(err)
 		}
 	}
 	after := rt.tarp.acknowledgedOrigins.Load()
-	if _, err := os.Stat(blocked); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("recovered retry did not remove the retired name: %v", err)
+	if _, err := os.Stat(work.dir.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovered retry did not remove the empty workspace: %v", err)
 	}
-	if state.rotationCleanup.image != nil || state.scratch.reserved.Load() != before.count*originRecoveryRecordBytes ||
-		state.base.witness != before.tarpOriginWitness || len(state.delta) != 1 ||
-		after.count != before.count+1 || after.tip != before.tip+1 || db.CommittedRevision() != revision+1 {
+	if state.scratch.files.pending != nil || !base.fileClosed || state.rotationCleanup.image != nil ||
+		state.scratch.reserved.Load() != prior.count*originRecoveryRecordBytes ||
+		state.base.witness != prior.tarpOriginWitness || len(state.delta) != 1 ||
+		after.count != prior.count+1 || after.tip != prior.tip+1 || db.CommittedRevision() != revision+1 {
 		t.Fatal("recovered retry did not select once with a single base and delta point")
 	}
-	t.Logf("removed the retired name: revision=%d->%d relay=%d->%d base=%d rows/%d bytes delta=%d/%d",
-		revision, db.CommittedRevision(), before.tip, after.tip, state.base.witness.count, state.scratch.reserved.Load(),
+	if row, err := state.base.point(ctx, prior.tarpOriginWitness, lastID); err != nil || row != wantPrior {
+		t.Fatalf("rotated prior Origin = %+v/%v, want %+v", row, err, wantPrior)
+	}
+	t.Logf("reclaimed the empty sibling: revision=%d->%d relay=%d->%d base=%d rows/%d bytes delta=%d/%d",
+		revision, db.CommittedRevision(), prior.tip, after.tip, state.base.witness.count, state.scratch.reserved.Load(),
 		len(state.delta), cap(state.delta))
 	want := OriginState{Origin: id, LastSeq: 1, LastHLC: stamp}
 	checked := 0
@@ -326,7 +298,7 @@ func TestNativeOriginRotationKeepsUnbudgetedRetirement(t *testing.T) {
 	if err := executor.ApplyMutation(ctx, original); err != nil {
 		t.Fatal(err)
 	}
-	tip, _ = rt.log.LastSeq()
+	tip, _ := rt.log.LastSeq()
 	got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
 	if err != nil || got.GetVertex().GetInt64() != slots+1 || tip != after.tip ||
 		rt.GraphStore().CommittedRevision() != revision+1 {
@@ -353,7 +325,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 			t.Fatal(err)
 		}
 		witness := tarpOriginWitness{tip: seq, count: 1, root: root}
-		image, err := state.scratch.build(ctx, dir, witness, func(accept func(OriginState) error) error { return accept(row) })
+		image, err := buildTestOriginRecovery(ctx, &state.scratch, dir, witness, func(accept func(OriginState) error) error { return accept(row) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -361,7 +333,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 		return image, tarpAcknowledgedOrigins{tarpOriginWitness: witness}, row
 	}
 	base, prior, previous := build(1)
-	state.adoptInitial(base)
+	state.adoptInitial(base, nil, base.witness)
 	next, after, current := build(2)
 	entered, release := make(chan struct{}), make(chan struct{})
 	finishRead := sync.OnceFunc(func() { close(release) })
@@ -397,7 +369,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 	}
 	replaced := make(chan *originRecoveryImage, 1)
 	workers.Go(func() {
-		old, ok := state.replace(next, after)
+		old, ok := state.replace(next, nil, after)
 		if !ok {
 			t.Error("replacement lost its sealed image")
 		}

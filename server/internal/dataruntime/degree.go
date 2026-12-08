@@ -10,7 +10,6 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/application/graphread"
-	"github.com/anaregdesign/lantern/server/internal/requestbudget"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -52,12 +51,10 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 	start := time.Now()
 	k := clampLimit(in.GetK(), scan.ScanDefaultLimit, scan.ScanMaxLimit)
 
-	var reserve requestbudget.ResponseMaterialization
-	if s.runtime.GraphStore() != nil {
-		reserve = requestbudget.ResponseMaterializationFrom(ctx)
-	}
+	work := s.traversalResponseWorkspace(ctx)
+	defer func() { _ = work.settle(0) }()
 	var rankingBytes uint64
-	borrow := s.borrowDegreeRead(policy.Traversal.WorkBudget, reserve, func(bytes uint64) { rankingBytes = bytes })
+	borrow := s.borrowDegreeRead(policy.Traversal.WorkBudget, work.reserve, func(bytes uint64) { rankingBytes = bytes })
 	ranked, err := graphread.TopVerticesByDegree(ctx, borrow, graphread.DegreeQuery{
 		Prefix: in.GetPrefix(), Limit: int(k), Direction: degreeDirection(in.GetDirection()), Weighted: in.GetWeighted(),
 	})
@@ -65,8 +62,10 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 		return nil, err
 	}
 
-	if reserve != nil {
-		if err := reserve(rankingBytes + uint64(len(ranked))*degreeWireEntryBytes); err != nil {
+	var retained uint64
+	if work.reserve != nil {
+		retained = rankingBytes + uint64(len(ranked))*degreeWireEntryBytes
+		if err := work.reserve(retained); err != nil {
 			return nil, err
 		}
 	}
@@ -78,8 +77,12 @@ func (s *Executor) TopVerticesByDegree(ctx context.Context, in *pb.TopVerticesBy
 			WeightedDegree: e.WeightedDegree,
 		}
 	}
+	response := &pb.TopVerticesByDegreeResponse{Entries: entries}
+	if err := work.settle(retained); err != nil {
+		return nil, err
+	}
 	s.metrics.OnScan("TopVerticesByDegree", len(entries), time.Since(start))
-	return &pb.TopVerticesByDegreeResponse{Entries: entries}, nil
+	return response, nil
 }
 
 // degreeDirection maps the request Direction enum to the core degree axis,

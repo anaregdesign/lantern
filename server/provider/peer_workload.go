@@ -25,6 +25,16 @@ func (s workloadPeerSource) Resolve(ctx context.Context) ([]string, error) {
 	return s.peer.ApprovedOrigins()
 }
 
+func (s workloadPeerSource) ResolvePumpPeers(ctx context.Context) ([]string, error) {
+	if s.peer == nil || s.peer.store == nil {
+		return nil, peerauth.ErrMembership
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.peer.store.PumpOrigins()
+}
+
 // fixedSingleton distinguishes a verified immutable topology from an empty
 // discovery result. Serving authority and continuing membership validity remain
 // independently enforced by the security runtime and workers.

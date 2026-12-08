@@ -425,6 +425,10 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 	cfg := testConfig(t.TempDir())
 	cfg.Retain = 0
 	b := testBackupper(t, cfg)
+	budget := scratch.NewVolumeBudget(1 << 20)
+	if err := b.graphStore.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
 	prefix := graphPointPrefix(cfg.InstanceID)
 	name := func(id uint64) string { return prefix + graphPointID(id) }
 	for _, id := range []uint64{10, 20, 30, 40, 50} {
@@ -482,6 +486,9 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 	var removed []string
 	b.fs.removePoint = func(path string) error {
 		removed = append(removed, filepath.Base(path))
+		if budget.Observe().AccountedBytes == 0 {
+			t.Error("retention lost custody of the spilled catalog")
+		}
 		if filepath.Base(path) == name(20) {
 			return interrupted
 		}
@@ -489,7 +496,7 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 	}
 	stats, err := b.BackupNow(ctx)
 	if err != nil || stats.PointID != 61 || !errors.Is(stats.RetentionError, interrupted) || scans != 1 ||
-		!slices.Equal(removed, []string{name(30), name(20)}) {
+		!slices.Equal(removed, []string{name(30), name(20)}) || budget.Observe() != (scratch.VolumeObservation{}) {
 		t.Fatalf("retention across runs = %+v, %v, scans %d, removals %v", stats, err, scans, removed)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.Dir, name(10))); err != nil {
@@ -506,6 +513,235 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 	}
 	if err != nil || !slices.Equal(ids, []uint64{61, 60, 50, 40}) {
 		t.Fatalf("retained points after retry = %v, %v", ids, err)
+	}
+}
+
+func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig(t.TempDir())
+	cfg.NamespaceFormat = keyspace.Version
+	graphDir := filepath.Join(t.TempDir(), "graph")
+	node, foreign := hlc.NodeID{7}, hlc.NodeID{8}
+	open := func(dir string, id hlc.NodeID, budget *scratch.VolumeBudget) (*Backupper, func() error) {
+		t.Helper()
+		rt, err := dataruntime.OpenGraphDatabase(ctx, dir, id, graphcache.NewGraphCache[string, *pb.Vertex](0),
+			mutationlog.Options{Capacity: 8}, cfg.NamespaceFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		if err := rt.GraphStore().SetVolumeBudget(budget); err != nil {
+			t.Fatal(err)
+		}
+		b := NewGraphStore(rt.Executor(), rt.GraphStore(), cfg, nil, nil)
+		b.now = func() time.Time { return time.Unix(0, 1) }
+		return b, rt.Close
+	}
+	publish := func(b *Backupper, id int64) {
+		t.Helper()
+		b.now = func() time.Time { return time.Unix(0, id) }
+		if stats, err := b.BackupNow(ctx); err != nil || stats.PointID != uint64(id) || stats.RetentionError != nil {
+			t.Fatalf("create recovery point %d = %+v/%v", id, stats, err)
+		}
+	}
+	pointPath := func(id uint64) string {
+		return filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(id))
+	}
+	verify := func(id uint64, owner hlc.NodeID) []byte {
+		t.Helper()
+		cut, raw, _, err := loadGraphPoint(ctx, pointPath(id), cfg.InstanceID, id, cfg.NamespaceFormat)
+		if err != nil || cut.Application.NodeID != owner {
+			t.Fatalf("verify point %d for %x: %+v/%v", id, owner, cut, err)
+		}
+		return raw
+	}
+	const resident, firstInvalid = 4096, 100
+	const lastInvalid = firstInvalid + resident - 4
+	addInvalid := func(id uint64) {
+		t.Helper()
+		if err := os.WriteFile(pointPath(id), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg.Retain = 0
+	probe := scratch.NewVolumeBudget(4 << 20)
+	b, closeGraph := open(graphDir, node, probe)
+	if _, err := b.svc.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		Key: "image", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte("x"), 256<<10)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{10, 20, 30} {
+		publish(b, id)
+	}
+	other, closeOther := open(filepath.Join(t.TempDir(), "foreign"), foreign, nil)
+	publish(other, 50)
+	if err := closeOther(); err != nil {
+		t.Fatal(err)
+	}
+	prior, foreignCut := verify(30, node), verify(50, foreign)
+	for id := uint64(firstInvalid); id < lastInvalid; id++ {
+		addInvalid(id)
+	}
+
+	// Read the rounding unit from the actual filesystem without keeping a
+	// competing lease during any backup attempt.
+	dir, err := os.Open(cfg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, err := dir.SyscallConn()
+	if err != nil {
+		t.Fatal(errors.Join(err, dir.Close()))
+	}
+	unit, err := probe.ReserveConnection(ctx, connection, 1, 0)
+	if err != nil {
+		t.Fatal(errors.Join(err, dir.Close()))
+	}
+	block := probe.Observe().AccountedBytes
+	unit.Release()
+	if err := dir.Close(); err != nil {
+		t.Fatal(err)
+	}
+	charge := func(payload uint64) uint64 { return ((payload+block-1)/block + 2) * block }
+	cfg.Retain = 2
+	if err := b.ApplyProduction(ProductionSnapshot{Generation: 1, Config: ProductionConfig{
+		Enabled: true, Interval: time.Hour, Retain: cfg.Retain,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	b.now = func() time.Time { return time.Unix(0, 1) }
+	stop := errors.New("resident image observed")
+	var image uint64
+	realFS := b.fs
+	b.fs.syncPointDir = func(path string) error {
+		if path != cfg.Dir {
+			image = charge(b.stage.imageBytes + maxGraphCutBytes)
+			got := probe.Observe().AccountedBytes
+			t.Logf("resident: candidates=%d block=%d encoded image=%d image charge=%d total=%d",
+				resident, block, b.stage.imageBytes, image, got)
+			if got != image {
+				t.Errorf("resident catalog acquired a lease: got %d, want image only %d", got, image)
+			}
+			return stop
+		}
+		return realFS.syncPointDir(path)
+	}
+	if stats, err := b.BackupNow(ctx); stats != (Stats{}) || !errors.Is(err, stop) || image == 0 ||
+		probe.Observe() != (scratch.VolumeObservation{}) {
+		t.Fatalf("resident image control = %+v/%v, volume=%+v", stats, err, probe.Observe())
+	}
+	if err := closeGraph(); err != nil {
+		t.Fatal(err)
+	}
+	addInvalid(lastInvalid)
+
+	const rowBytes = 8 + 8 + 13 // complement ID, unique ordinal and RowRun framing
+	const pointID = lastInvalid + 1
+	catalog := charge((resident + 1) * rowBytes)
+	merge := charge(resident*rowBytes) + charge(rowBytes) + catalog
+	tight := catalog + image - 1
+	if merge > tight || image > tight {
+		t.Fatalf("catalog and image must each fit the refusal allowance: merge=%d image=%d max=%d", merge, image, tight)
+	}
+	for _, tc := range []struct {
+		name string
+		max  uint64
+	}{
+		{"one byte short", tight},
+		{"exact combined allowance", tight + 1},
+	} {
+		if !t.Run(tc.name, func(t *testing.T) {
+			budget := scratch.NewVolumeBudget(tc.max)
+			b, done := open(graphDir, node, budget)
+			defer func() {
+				if err := done(); err != nil {
+					t.Error(err)
+				}
+			}()
+			realFS := b.fs
+			scans := 0
+			b.fs.openDir = func(path string) (receiptBackupReadDir, error) {
+				scans++
+				return realFS.openDir(path)
+			}
+			var copying, cleanup uint64
+			b.fs.syncPointDir = func(path string) error {
+				if path != cfg.Dir {
+					copying = budget.Observe().AccountedBytes
+					t.Logf("image before rename: limit=%d encoded image=%d expected image=%d expected catalog=%d accounted=%d",
+						tc.max, b.stage.imageBytes, image, catalog, copying)
+					if size := charge(b.stage.imageBytes + maxGraphCutBytes); size != image {
+						t.Errorf("unchanged cut changed its image charge: %d, want %d", size, image)
+					}
+				}
+				return realFS.syncPointDir(path)
+			}
+			var removed []string
+			b.fs.removePoint = func(path string) error {
+				removed = append(removed, path)
+				got := budget.Observe().AccountedBytes
+				t.Logf("prune %s: accounted=%d", filepath.Base(path), got)
+				if got != catalog {
+					t.Errorf("retention after image handoff accounted %d, want catalog %d", got, catalog)
+				}
+				return realFS.removePoint(path)
+			}
+			b.fs.removeStage = func(path string) error {
+				cleanup = budget.Observe().AccountedBytes
+				return realFS.removeStage(path)
+			}
+			stats, err := b.BackupNow(ctx)
+			if scans != 1 || b.stage != nil || len(b.attempt) != 0 {
+				t.Fatalf("backup scans=%d stage=%v active attempts=%d", scans, b.stage, len(b.attempt))
+			}
+			if tc.max == tight {
+				t.Logf("one byte short: limit=%d merge=%d image=%d catalog=%d cleanup=%d final=%+v",
+					tc.max, merge, image, catalog, cleanup, budget.Observe())
+				if !errors.Is(err, scratch.ErrVolumeBudget) || stats != (Stats{}) || copying != 0 ||
+					cleanup != catalog || len(removed) != 0 || budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+					t.Fatalf("copy with unmetered catalog or incomplete refusal: %+v/%v, copied=%d cleanup=%d pruned=%v",
+						stats, err, copying, cleanup, removed)
+				}
+				if _, err := os.Lstat(pointPath(pointID)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("refused copy selected point %d: %v", pointID, err)
+				}
+				verify(10, node)
+				verify(20, node)
+				retentionCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				var beforeCancel uint64
+				b.fs.syncPointDir = func(path string) error {
+					err := realFS.syncPointDir(path)
+					beforeCancel = budget.Observe().AccountedBytes
+					cancel()
+					return err
+				}
+				if err := b.RetryRetention(retentionCtx); !errors.Is(err, context.Canceled) ||
+					beforeCancel != charge(resident*rowBytes) || scans != 2 || len(removed) != 0 ||
+					budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+					t.Fatalf("canceled retention held %d then %+v, scanned %d times, pruned %v: %v",
+						beforeCancel, budget.Observe(), scans, removed, err)
+				}
+				t.Logf("canceled retention after scan: accounted=%d then %+v", beforeCancel, budget.Observe())
+			} else {
+				if err != nil || stats.PointID != pointID || stats.RetentionError != nil ||
+					copying != tc.max || cleanup != 0 || !slices.Equal(removed, []string{pointPath(20), pointPath(10)}) ||
+					budget.Observe() != (scratch.VolumeObservation{}) {
+					t.Fatalf("shared-volume backup = %+v/%v, copied=%d cleanup=%d pruned=%v volume=%+v",
+						stats, err, copying, cleanup, removed, budget.Observe())
+				}
+				verify(pointID, node)
+			}
+			if !bytes.Equal(verify(30, node), prior) || !bytes.Equal(verify(50, foreign), foreignCut) {
+				t.Fatal("retention changed a protected point")
+			}
+			if info, err := os.Lstat(pointPath(lastInvalid)); err != nil || !info.Mode().IsRegular() {
+				t.Fatalf("retention removed the malformed canonical point: %v/%v", info, err)
+			}
+		}) {
+			return
+		}
 	}
 }
 

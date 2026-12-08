@@ -929,6 +929,178 @@ func TestStoredEdgePageWorkspaceHidesDeniedPairWidth(t *testing.T) {
 	}
 }
 
+func countWorkspace(t *testing.T, ctx context.Context, db *graphstore.DB, reserve func(uint64) error) context.Context {
+	t.Helper()
+	settled := false
+	t.Cleanup(func() {
+		if !settled {
+			t.Error("count did not settle its read workspace")
+		}
+	})
+	return requestbudget.WithResponseWorkspace(ctx, func(uint64) error {
+		t.Fatal("count fell back to a request-lifetime reservation")
+		return nil
+	}, requestbudget.ResponseWorkspace{
+		Reserve: reserve,
+		Finish: func(retained uint64) error {
+			if pins := db.StorageObservation().GraphReadViews; settled || retained != 0 || pins != 0 {
+				t.Fatalf("count settlement: previously settled=%t retained=%d pins=%d", settled, retained, pins)
+			}
+			settled = true
+			return nil
+		},
+	})
+}
+
+func TestStoredVertexCountAdmitsElapsedKeyAcrossCertifiedRetry(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := openStoredPrefixRuntime(t, t.TempDir())
+	db := rt.GraphStore()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(-time.Minute)
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		if err := rows.PutVertex(w, gen, "count:a", graphstore.Vertex[*pb.Vertex]{}); err != nil {
+			return err
+		}
+		return rows.PutVertex(w, gen, "count:b"+strings.Repeat("x", 32<<10), graphstore.Vertex[*pb.Vertex]{Expiration: expires})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var widths []int
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		for _, err := range rows.LiveVertexKeyRangeWithReadAdmission(ctx, view.Rows(), "count:", "count;", nil, false, time.Now(), func(width int) error {
+			widths = append(widths, width)
+			return nil
+		}) {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil || len(widths) != 2 || widths[1] < 32<<10 {
+		t.Fatalf("expected a visited wide elapsed key: widths=%v err=%v", widths, err)
+	}
+	exact := 2*vertexPositionBytes + 4*uint64(widths[1])
+	t.Logf("elapsed key width=%d, read workspace=%d", widths[1], exact)
+	request := &pb.CountVerticesByPrefixRequest{Prefix: "count:"}
+	refused := connect.NewError(connect.CodeResourceExhausted, errors.New("test count workspace"))
+	limited := countWorkspace(t, ctx, db, func(bytes uint64) error {
+		if bytes > exact-1 {
+			return refused
+		}
+		return nil
+	})
+	if resp, err := executor.CountVerticesByPrefix(limited, request); resp != nil || !errors.Is(err, refused) {
+		t.Fatalf("elapsed key bypassed admission or produced a partial count: %v/%v", resp, err)
+	}
+	attempts := 0
+	admitted := countWorkspace(t, ctx, db, func(bytes uint64) error {
+		if bytes > exact {
+			return refused
+		}
+		if bytes == exact {
+			attempts++
+			if attempts == 1 {
+				completeTestPublicationInterval(t, executor)
+			}
+		}
+		return nil
+	})
+	if resp, err := executor.CountVerticesByPrefix(admitted, request); err != nil || resp.GetCount() != 1 || attempts != 2 {
+		t.Fatalf("certified retry count=%v err=%v attempts=%d", resp, err, attempts)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	canceled = countWorkspace(t, canceled, db, func(bytes uint64) error {
+		if bytes == exact {
+			cancel()
+		}
+		return canceled.Err()
+	})
+	if resp, err := executor.CountVerticesByPrefix(canceled, request); resp != nil || connect.CodeOf(err) != connect.CodeCanceled || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled row yielded a count or lost its context error: %v/%v", resp, err)
+	}
+}
+
+func TestStoredEdgeDryRunUsesScopedFoldWorkspace(t *testing.T) {
+	ctx := t.Context()
+	rt, executor := openStoredPrefixRuntime(t, t.TempDir())
+	const tail = "tail"
+	wide := "public:b" + strings.Repeat("x", 16<<10)
+	if _, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: tail, Head: "public:a", Weight: 1},
+		{Tail: tail, Head: wide, Weight: 2},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	db := rt.GraphStore()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var widths []int
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		_, err := rows.OrderedEdgeAtWithReadCharge(ctx, view.Rows(), graphstore.EdgeKey[string]{Tail: tail, Head: wide}, time.Now(), func(width int) error {
+			widths = append(widths, width)
+			return nil
+		})
+		return err
+	}); err != nil || len(widths) < 4 || widths[len(widths)-1] <= slices.Max(widths[:len(widths)-1]) {
+		t.Fatalf("expected a wider canonical Source read after endpoint and header probes: widths=%v err=%v", widths, err)
+	}
+	sourceWidth := widths[len(widths)-1]
+	exact := 2*edgeTailPivotWork + 2*vertexPositionBytes + vertexFetchFactor*uint64(sourceWidth)
+	t.Logf("Source read width=%d, scoped read workspace=%d", sourceWidth, exact)
+	all := []graphcache.KeyRange{{}}
+	scope, err := graphcache.NewQueryViewWithEdgeFilters(all, all, []graphcache.EdgeRangeFilter{
+		{Included: []graphcache.KeyPairRange{{Tail: graphcache.KeyRange{}, Head: graphcache.KeyRange{Lower: "public:", Upper: "public;"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := connect.NewError(connect.CodeResourceExhausted, errors.New("test Source fold workspace"))
+	read := func(quota uint64, limit uint32) (*pb.DeleteEdgesByPrefixResponse, []uint64, error) {
+		t.Helper()
+		revision := db.CommittedRevision()
+		var quotes []uint64
+		input := countWorkspace(t, graphcache.WithQueryView(ctx, scope), db, func(bytes uint64) error {
+			quotes = append(quotes, bytes)
+			if bytes > quota {
+				return refused
+			}
+			return nil
+		})
+		resp, err := executor.DeleteEdgesByPrefix(input, &pb.DeleteEdgesByPrefixRequest{TailPrefix: tail, Limit: limit, DryRun: true})
+		if db.CommittedRevision() != revision {
+			t.Fatal("dry run changed the committed graph")
+		}
+		return resp, quotes, err
+	}
+	resp, quotes, err := read(exact-1, 2)
+	if resp != nil || !errors.Is(err, refused) || len(quotes) == 0 || quotes[len(quotes)-1] != exact {
+		t.Fatalf("Source fold refusal leaked a count or missed the exact quote: %v/%v/%v", resp, quotes, err)
+	}
+	if resp, _, err := read(exact-1, 1); err != nil || resp.GetDeleted() != 1 {
+		t.Fatalf("smaller victim limit visited the wide second pair: %v/%v", resp, err)
+	}
+	resp, before, err := read(exact, 2)
+	if err != nil || resp.GetDeleted() != 2 || len(before) == 0 || slices.Max(before) != exact {
+		t.Fatalf("exact Source budget did not admit both pairs: %v/%v/%v", resp, before, err)
+	}
+	if _, err := executor.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
+		{Tail: tail, Head: "hidden:a" + strings.Repeat("x", 48<<10), Weight: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	resp, after, err := read(exact, 2)
+	if err != nil || resp.GetDeleted() != 2 || !slices.Equal(after, before) {
+		t.Fatalf("earlier excluded pair changed the scoped count or its workspace: %v/%v != %v, err=%v", resp, after, before, err)
+	}
+}
+
 func TestStoredEdgePrefixDeleteWithoutTombstoneRetention(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

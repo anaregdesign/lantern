@@ -70,9 +70,9 @@ func TestCurrentPublicOutputCodecBoundsBeforeMarshal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		bound, ok := protoschema.ProtoJSONSizeBound(message.ProtoReflect(), 1<<20)
-		if !ok || bound < len(actual) {
-			t.Fatalf("JSON bound underestimated %T: %d > %d", message, len(actual), bound)
+		bound, err := protoschema.ProtoJSONSizeBound(message.ProtoReflect(), 1<<20)
+		if err != nil || bound < len(actual) {
+			t.Fatalf("JSON bound underestimated %T: %d > %d (%v)", message, len(actual), bound, err)
 		}
 		for _, name := range []string{"proto", "json", "json; charset=utf-8"} {
 			codec := boundedMessageCodec{name: name, read: 1 << 20, send: 1 << 20}

@@ -48,12 +48,13 @@ func (m *illuminateMaterialization) reserveReduction(bytes uint64) error {
 	return m.reserve(m.vertexBytes + m.resultBytes + bytes)
 }
 
-func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb.Vertex]) error {
+func (m *illuminateMaterialization) reserveGraph(result *graph.Graph[string, *pb.Vertex]) (uint64, error) {
 	items := uint64(len(result.Vertices))
 	for _, heads := range result.Edges {
 		items += uint64(len(heads))
 	}
-	// This is the reduced shape's protobuf and namespace shell/slice
-	// allowance. Owned Vertex bodies are already counted once above.
-	return m.reserveReduction(m.reductionBytes + vertexPositionBytes + illuminateWireItemShellBytes*items)
+	// Keep the conservative detached input and reduction result quote plus
+	// the shape's protobuf and namespace shells. Vertex bodies count once.
+	bytes := m.vertexBytes + m.resultBytes + m.reductionBytes + vertexPositionBytes + illuminateWireItemShellBytes*items
+	return bytes, m.reserve(bytes)
 }

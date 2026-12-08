@@ -16,7 +16,7 @@ The process budget counts base state, all live and retiring Tarp and Lantern cac
 | D3 and D4 causal metadata | Certified GraphStore rows own settled Vertex and Contribution D4 membership and deadlines. [GraphCache](../core/graphcache/causal_capacity.go) owns accepted edits and applied counts. The Edge witness binds D3/D4 to its durable census. | Core owns exact identities, byte counts and retirement semantics. Expiry revalidates the chosen rows on the writer cut. Compatibility Edge projections still serve some mutation and recovery paths. |
 | Accepted graph and peer work | The [publication owner](../server/internal/dataruntime/publication.go) retains accepted effects, their original identity and repair evidence. Peer origin-gap admission has limits of 4,096 entries, 32 MiB of charged bytes and a sequence gap of 4,096. Future entries leave one slot for the next contiguous sequence. With a certified finite frame limit, they also leave enough bytes for one admissible predecessor, including the higher charge for a mixed Receipt mutation. | The Server owner retains the bounded overlay, original WAL/relay evidence, and repair reservation until reliable completion. Track actual decoded, encoded, and duplicated objects and waiters as well as charged bytes. Reserve work before acceptance and preserve accepted ownership on cancellation or failure. |
 | Receipt | [Tarp publication](../server/internal/dataruntime/tarp_receipt.go) owns the exact original record, epoch, high-water and active reverse indexes. The serving [Store](../core/mutationreceipt/store.go) retains the admitted clock. Startup joins the active index families in order and verifies retired relationships with fixed-size staging. Larger retired histories can spill ordered keys beside the Graph database under the existing Receipt workspace owner. | Core owns identity and retention rules. The Server owns admission, current disclosure and the final combined outcome. Charge lookup borrows, pending results and startup scratch independently. Status and capability observation persist only the high-water. The GraphStore maintenance worker reclaims one bounded expired prefix per turn. Writers reserve against live usage and reclaim the expired rows necessary to fit their reservation under the physical cap. A reservation under pressure can span multiple bounded expiry turns. |
-| Relay, Origin and CDC | Tarp co-publishes relay, Origin rows and the released frontier proof with the Graph commit. Native point reads borrow the certified cut. The [independent Origin recovery image](../server/internal/dataruntime/tarp_origin_recovery.go) serves acknowledged cuts when the GraphStore cannot supply them. [MutationLog](../core/mutationlog/mutationlog.go) owns retained references, subscriber delivery and gap reporting. [FileWAL](../core/filewal/) owns standalone file framing and recovery. | Namespaced serving keeps recovery rows in a private, ordered file with a bounded write delta. Its owner reserves 84 logical bytes per certified row before opening each image, including overlapping active, rotating and staged images. The charge survives until readers release the image, the file closes, and any remaining name is removed. An open with the exclusive GraphStore lease reclaims stale owned names. An aggregate admission limit still requires pre-effect coverage for recovery and historical Origin growth. Counted native Resume carries the local committed frontier in bounded chunks and owns the scratch files on each side. Ticketed subscriptions charge replay references and live queue positions separately. The [private mutation transport](../server/replication/peer_mutation_wire.go) shares data and terminal payload budgets across ordinary and counted Subscribe. It reserves from the header before Connect buffers the payload, including the configured decompressed allowance, and releases at Receive return. The decoded charge remains through Apply. Active buffer capacity and idle HTTP and Connect retention are accounted separately. Preserve replay order, deduplication and same-responder tail evidence. |
+| Relay, Origin and CDC | Tarp co-publishes relay, Origin rows and the released frontier proof with the Graph commit. Native point reads borrow the certified cut. [Independent Origin recovery](../server/internal/dataruntime/tarp_origin_recovery.go) serves acknowledged cuts when the GraphStore cannot supply them. [MutationLog](../core/mutationlog/mutationlog.go) owns retained references, subscriber delivery and gap reporting. [FileWAL](../core/filewal/) owns standalone file framing and recovery. | Namespaced serving uses one bounded write delta and an ordered base, fileless when startup or Snapshot replacement fits entirely in the delta. Its owner reserves 84 logical bytes per certified row before opening a file-backed image, including overlapping active, rotating and staged images. A payload image starts without a name and stays charged until its last reader leaves and its descriptor closes. An aggregate admission limit still requires pre-effect coverage for recovery and historical Origin growth. Counted native Resume carries the local committed frontier in bounded chunks and owns the scratch files on each side. Ticketed subscriptions charge replay references and live queue positions separately. The [private mutation transport](../server/replication/peer_mutation_wire.go) shares data and terminal payload budgets across ordinary and counted Subscribe. It reserves from the header before Connect buffers the payload, including the configured decompressed allowance, and releases at Receive return. The decoded charge remains through Apply. Active buffer capacity and idle HTTP and Connect retention are accounted separately. Preserve replay order, deduplication and same-responder tail evidence. |
 | Search journal | The [Tarp relay writer](../server/internal/dataruntime/tarp_relay.go) stages graph effects and the Graph-side Search journal in the operation transaction. The [Search refresher](../server/internal/dataruntime/tarp_search_refresh.go) consumes the journal for a separate derived index. | The latest Graph cut owns at most 8 MiB of encoded Search journal key and value bytes and 4,096 changed Vertex identities across usable and retiring rows. The same Graph commit publishes a rebuild boundary when the suffix cannot fit. Graph maintenance can retire its old rows while the sidecar is unavailable. Old pins keep their original suffixes under Tarp ownership. Search owns refresh work and partly built or pinned derived bases. The Graph Search source uses LNS2 and rejects other versions under the repository’s v0 format policy. |
 
 `lantern_mutation_log_retained_storage_bytes` reports the exact application key and value width of the published relay suffix, including chain and union framing. With `LANTERN_MUTATION_LOG_RETAINED_BYTES` set, the selected suffix fits both the entry and byte limits and includes the newest legal record. Full reopen certifies current rows and publishes any tighter logical limit before serving. Old rows from a larger prior limit can remain through readiness. The durable reclaim cursor lets a mutation retire any number of obsolete rows logically while deleting at most 32 on that append. Each joined maintenance turn can delete up to 1,024 more, including debt carried into a count-only reopen. An append that leaves reclaim debt deletes 32 rows while adding one, so the physical row count cannot grow while that debt remains. Original replay pins, engine framing and old DATA awaiting reclamation have separate lifetimes.
@@ -121,10 +121,13 @@ another archive file.
 Active staging can overlap two bounded generation arenas (primary/bindings
 and deadline projection) with one current row and the fixed-depth deadline
 builder. Group staging and the later retired generation writer are separate.
-Full reopen of accepted retired rows still uses separate verification scratch
-without fresh quota admission. A Tarp row returned to the caller is a raw
-input; engine iterator, cache and Apply backing and independent old pins
-remain separate.
+Full reopen still checks for and reclaims interrupted owned Receipt workspaces.
+A resident retired relationship proof does not create a workspace. Just before
+the first spill, startup prepares the marked sibling directory. The verifier
+closes its runs before startup removes that directory. An accepted proof does
+not take fresh quota admission, but a spill still needs writable space.
+A Tarp row returned to the caller is a raw input; engine iterator, cache and
+Apply backing and independent old pins remain separate.
 
 In [native Graph staging](../server/backup/receipt_native_stage.go), the
 ordered Vertex D3/D4 joins pull only signals and release matched floor
@@ -200,13 +203,29 @@ An outer rename followed by a sync error leaves the reported point in place.
 Directory and per-image-file overhead, verification workspace, retained
 published images, and restart-persistent reservation are outside this charge.
 
+**Backup retention catalog.** The single directory census for production or
+retention retry sorts canonical point IDs with the GraphStore scratch owner.
+A resident catalog has no volume charge. When keys spill, each anonymous
+run reserves its rounded encoded bytes plus one file allowance before
+writing. Merge input reservations remain until their files close, alongside
+the output reservation. Only the sealed run remains when production starts
+the image; its charge overlaps the image on a shared filesystem and remains
+through retention. A refusal before publication selects no point and prunes
+nothing. A later retention failure leaves the published point in place.
+
 The native Receipt Snapshot receiver reserves the combined canonical stream and counted Origin payload once. An inline cut needs one file allowance; a counted header needs a second allowance on the same filesystem before Origin rows are accepted. With shared admission, both files are unlinked before data is written, and their reservations follow their open descriptors through collection and candidate use. This does not account for a restart-persistent index.
+
+Native retired Receipt membership walks the strictly ordered policies already
+owned by the receive header and, independently, the sealed verifier's decoded
+policy vector. Each pass uses one forward cursor over existing backing, even
+when active rows sort between retired epochs. The bounded header, normalized
+policy metadata and per-epoch row counts for archive replay remain required.
 
 An Origin rotation streams the old base and its sorted, at most 256-row
 delta into a buffered file builder with a fixed proof stack, not a second
 resident vector. Overlapping files reserve 84 logical bytes per row of
-each image; an optional volume reservation is separate. A failed close or
-unlink leaves the image and its charge in one rotation cleanup slot,
+each image; an optional volume reservation is separate. A failed close
+leaves the image and its charge in one rotation cleanup slot,
 including on unbudgeted admission and accepted Original repair. A verified
 replacement still serves the same acknowledgment. A failed retirement
 refuses the triggering admission before selecting a new effect; an
@@ -215,11 +234,62 @@ the delta reuse that base, but another rotation must first reclaim the
 outstanding file. Old Graph read pins retain their own Tarp view, not the
 replaced independent Origin file.
 
-A Snapshot with the same authenticated Origin count and root can reuse the certified independent image if the selected prior cut still matches at publication. The owner retains the image and its existing bounded delta through the selector and old-reader pins. A different frontier follows the independent image build path.
+A Snapshot with the same authenticated Origin count and root can reuse the certified independent frontier if the selected prior cut still matches at publication. A non-reused native frontier of at most 256 rows uses one separate ordered candidate delta instead of a file. The pinned primary, fork, count and root proof still runs in full. Until selection there are at most two owned delta backings, each with capacity for 256 rows: the selected delta and the candidate. Publication transfers the candidate backing to the acknowledged frontier above an empty base; cancellation drops it. The bounded staging chunk and transient reuse-check copy are separate workspace, not extra retained deltas. Larger replacements still stream the MAC-protected file.
+
+Full recovery, Snapshot and Receipt selection, and rotation use the same
+file creation boundary. Linux prefers `O_TMPFILE` on the Graph filesystem.
+The same-volume fallback owns at most one empty sibling directory and one
+empty file until the exact inode is unlinked. It admits neither payload nor
+shared volume reservation until then. A retry in the live owner does not
+stack new workspaces on unresolved cleanup. Close releases its descriptors;
+an unclaimed sibling blocks another named fallback but is outside Tarp and
+does not affect fileless recovery. Existing in-engine orphans still fail
+Tarp's Full name validation. This is not a startup scavenger or a
+restart-persistent quota ledger.
+
+Native GraphOnly and Receipt Snapshot replacement uses one cleanup slot for
+the candidate base before selection and for the retired image afterward. A failed
+close keeps that image and its logical charge, plus any
+volume reservation, until cleanup succeeds. This also applies without a
+volume budget and during accepted Add repair, which does not reserve fresh
+volume. Another replacement must reclaim the same image before allocating a
+resident candidate or opening a new file. Retirement failure does not undo
+a selected cut or its witness. Old Graph pins retain their independent Tarp
+view, not the Origin delta or the retired recovery file.
 
 The fixed 155-byte Relay manifest is admitted against the indexed width on
 startup, writer, Snapshot selection and pinned Origin cuts before reading
-DATA. Origin point proofs likewise admit 98-byte forks and 36-byte leaves;
+DATA. The optional retirement cursor admits exactly eight bytes. The Full
+startup Relay scan walks the pinned keys once: it admits the fixed key width
+before copying, checks the next position against the cut, then admits the
+indexed value width before fetching DATA. That value is a 32-byte predecessor
+digest plus the WAL envelope (16 bytes through 32 MiB, including its header).
+Obsolete rows still contribute their raw bytes to the chain but never enter
+the WAL decoder. Count any separate typed decoder allocations apart from
+the raw value; recovered Log entries keep only references. These checks cover
+the application reread, not Tarp Full's earlier physical validation.
+
+A native cut claiming at most 256 Origins verifies the entire retained Relay
+interval in position order without sort runs, including rows outside a smaller
+replay ring. It keeps one temporary terminal per observed Origin, rejects
+distinct IDs beyond the claimed count, requires contiguous sequences per
+Origin, and matches every terminal against the pinned primary scan that
+authenticates the exact count, forks and root. Origins absent from the Relay
+interval still participate in that proof, including when the interval is
+empty. The terminal map can coexist with the bounded recovery delta during
+verification; only the delta survives startup. Larger native frontiers retain
+the fixed-width external sort.
+
+Fresh and Full namespaced startup with at most 256 certified Origins
+transfers the ordered rows from the pinned proof into the existing delta
+without opening an Origin recovery file. The acknowledged tip, count and
+root belong to the combined frontier, not the fileless empty base. Point
+and ordered recovery do not need a GraphStore pin. A larger cut still
+streams the MAC-protected image, and a new Origin that would overflow the
+delta must prepare the existing file rotation before the WAL. This does
+not remove other Full startup workspace or Tarp INDEX requirements.
+
+Origin point proofs admit 98-byte forks and 36-byte leaves;
 an unexpected primary invalidates nonmembership without reading its DATA.
 Namespace, the acknowledged root and the authenticated row contents are still
 verified on the same cut. The ordered Origin scans for startup, the exported
@@ -228,8 +298,7 @@ before reconstructing the key, then require 36 bytes before verifying physical
 DATA. Before writing a hidden chunk, the Snapshot union releases the
 iterator and keeps at most 256 decoded Origin rows. Retained relay terminal
 checks and Snapshot causal point reads also admit the 36-byte primary width.
-These are row bounds, not coverage of recovery images, variable relay payloads
-or Tarp internals.
+These Origin checks bound individual rows, not recovery images or Tarp internals.
 
 Certified serving cuts keep settled Contribution D4 HLCs and deadlines in Tarp. GraphCache keeps the exact applied count, logical bytes and minimum deadline as scalars. An indexed overlay covers only unpublished edits, and each acknowledged publication releases exact matches from that overlay. The writer verifies the primary row on its current cut and co-publishes the matching ordered deadline row. Startup and normalized native Snapshot recovery stream the floor census. Edge-floor-only Snapshot replay on a certified GraphOnly cut also streams inherited Contribution D4 from the selected cut and keeps its sparse accounting through refusal. An already-pinned view keeps its own floor records. Standalone GraphStore cuts without a certified index use the primary-row expiry scan.
 
@@ -543,6 +612,27 @@ this allowance nor the framed input charge proves physical capacity for
 publication or recovery.
 
 Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
+
+**Startup Edge census on a certified cut.** The causal merge holds one raw
+header, D3 and D4 key when all three cursors have a row. A nonmatching floor is
+lookahead for a later Edge. A consumed row can coexist with its replacement
+until the cursor advances. The separate Source fold holds the decoded Edge
+identity and an order locator; after the last matching Source, the next
+locator belongs to the next bucket and must survive the join. The census
+compares the two decoded identities and headers and exhausts the Source
+stream for coverage; it does not retain a per-Edge inventory.
+
+While folding a bucket, [ordered Edge recovery](../core/graphstore/folded_edges.go)
+derives one primary key from the verified encoded header key. Its capacity
+is the header key width plus the optional 8-byte incarnation and the 25-byte
+Source identity. The order comparison borrows that scope after the family
+header; it needs no second encoded bucket or growth to append the identity.
+On namespaced GraphOnly Full reopen with adjacent 1 MiB logical heads and
+an escaped zero, the primary used 1,048,635 B at Source lookup. The prior fold
+also held a distinct 1,318,912 B order-bucket backing at the same point.
+Causal cursors and decoded strings, the independent scanner's raw keys,
+unescape scratch, other recovery passes and Tarp internals are separate.
+This is a backing observation and a scope bound, not a heap or RSS bound.
 
 **Startup Source-order backfill.** When Full reopen finds no completion
 marker, [the build and its verification](../core/graphstore/source_order_build.go)

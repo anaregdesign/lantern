@@ -53,10 +53,12 @@ func TestStoredCommunityAdmitsSweepAndInducedTopology(t *testing.T) {
 	reader := newReader()
 	keysBytes := uint64(len(seed) + len(smallest))
 	wantResult := traversalGraphBytes + 2*(traversalVertexBytes+traversalRowBytes+traversalEdgeBytes) + 2*keysBytes
-	var charges [][2]uint64
+	var growth [][2]uint64
 	var resultBytes uint64
 	reader.WithWorkspace(func(peak, retained uint64) error {
-		charges = append(charges, [2]uint64{peak, retained})
+		if len(growth) == 0 || growth[len(growth)-1][1] != retained {
+			growth = append(growth, [2]uint64{peak, retained})
+		}
 		return nil
 	}, func(bytes uint64) { resultBytes = bytes })
 	got, expires, err := reader.Community(ctx, seed, "p:", 2, 0.5, 0.01)
@@ -64,26 +66,26 @@ func TestStoredCommunityAdmitsSweepAndInducedTopology(t *testing.T) {
 		got.Edges[seed][smallest] != 2 || got.Edges[smallest][seed] != 2 || !expires[smallest][seed].Equal(deadline) {
 		t.Fatalf("admitted community = %v/%v/%v", got, expires, err)
 	}
-	if len(charges) < 4 || resultBytes != wantResult || charges[len(charges)-1][1] != wantResult+2*traversalKeySlotBytes {
-		t.Fatalf("community capacity = %v, retained result = %d, want %d", charges, resultBytes, wantResult)
+	if len(growth) < 5 || resultBytes != wantResult || growth[len(growth)-1][1] != wantResult+2*traversalKeySlotBytes {
+		t.Fatalf("community capacity = %v, retained result = %d, want %d", growth, resultBytes, wantResult)
 	}
-	transition := charges[len(charges)-4]
+	transition := growth[len(growth)-4]
 	if transition[1] != keysBytes+2*traversalKeySlotBytes || transition[0] <= transition[1] {
-		t.Fatalf("community kept sweep workspace into result hydration: %v", charges)
+		t.Fatalf("community kept sweep workspace into result hydration: %v", growth)
 	}
 	refused := errors.New("community capacity refused")
-	for _, deny := range []int{len(charges) - 5, len(charges)} {
+	for _, deny := range []uint64{growth[len(growth)-5][1], growth[len(growth)-1][1]} {
 		reader = newReader()
-		calls := 0
-		reader.WithWorkspace(func(_, _ uint64) error {
-			calls++
-			if calls == deny {
+		refusals := 0
+		reader.WithWorkspace(func(_, retained uint64) error {
+			if retained == deny {
+				refusals++
 				return refused
 			}
 			return nil
 		}, func(uint64) { t.Error("refused community retained a partial graph") })
-		if result, deadlines, err := reader.Community(ctx, seed, "p:", 2, 0.5, 0.01); result != nil || deadlines != nil || !errors.Is(err, refused) || calls != deny {
-			t.Fatalf("rejection at stage %d: %v/%v/%v, calls %d", deny, result, deadlines, err, calls)
+		if result, deadlines, err := reader.Community(ctx, seed, "p:", 2, 0.5, 0.01); result != nil || deadlines != nil || !errors.Is(err, refused) || refusals != 1 {
+			t.Fatalf("rejection at retained size %d: %v/%v/%v, refusals %d", deny, result, deadlines, err, refusals)
 		}
 	}
 }

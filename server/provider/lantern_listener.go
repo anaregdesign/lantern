@@ -71,9 +71,11 @@ func authenticatedHandlerOptions(netCfg NetConfig, val *ValidationInterceptor, r
 // LanternListener is the primary transport with its certified public handler.
 // LanternServer.Run drives its lifecycle.
 type LanternListener struct {
-	server   *http.Server
-	listener net.Listener
-	tls      bool
+	server        *http.Server
+	listener      net.Listener
+	tls           bool
+	publicRuntime *SecurityRuntime
+	publicData    *publicDataAdmission
 }
 
 // Server returns the underlying *http.Server so LanternServer can

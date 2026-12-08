@@ -119,6 +119,58 @@ func TestWithOrderedScratchKeysDiscardsUnneededRuns(t *testing.T) {
 	}
 }
 
+func TestWithOrderedScratchKeysReleasesMergeInputsOnVolumeRefusal(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db, err := Open(ctx, dir, hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	directory, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := scratch.NewVolumeBudget(1 << 20)
+	unit, err := probe.Reserve(ctx, directory, 0, 1)
+	if err != nil {
+		t.Fatal(errors.Join(err, directory.Close()))
+	}
+	block := probe.Observe().AccountedBytes / 2
+	unit.Release()
+	if err := directory.Close(); err != nil {
+		t.Fatal(err)
+	}
+	const resident, width, rowBytes = 4096, 8, 8 + 8 + 13
+	charge := func(n uint64) uint64 { return ((n*rowBytes+block-1)/block + 2) * block }
+	first := charge(resident)
+	limit := first + charge(1) + charge(resident+1) - 1
+	budget := scratch.NewVolumeBudget(limit)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	var firstRun uint64
+	err = db.WithOrderedScratchKeys(ctx, width, resident+1, func(add func([]byte) error) (bool, error) {
+		var key [width]byte
+		for range resident + 1 {
+			if err := add(key[:]); err != nil {
+				return false, err
+			}
+		}
+		firstRun = budget.Observe().AccountedBytes
+		return true, nil
+	}, func(iter.Seq2[string, error]) error {
+		t.Fatal("merge refusal must precede catalog use")
+		return nil
+	})
+	t.Logf("merge refusal: limit=%d first run=%d inputs=%d output=%d final=%+v",
+		limit, firstRun, first+charge(1), charge(resident+1), budget.Observe())
+	if !errors.Is(err, scratch.ErrVolumeBudget) || firstRun != first ||
+		budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+		t.Fatalf("merge refusal kept scratch or did not reach the merge: first run=%d volume=%+v err=%v",
+			firstRun, budget.Observe(), err)
+	}
+}
+
 func TestVerifyOrderedScratchKeysChargesOnlySpilledProofs(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

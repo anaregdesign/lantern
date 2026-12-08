@@ -19,7 +19,18 @@ func VerifyOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
-	return verifyOrderedScratchKeys(ctx, directory, width, maxKeys, nil, build, verify)
+	return VerifyOrderedScratchKeysWithSpillDirectory(ctx, directory, nil, width, maxKeys, build, verify)
+}
+
+// VerifyOrderedScratchKeysWithSpillDirectory verifies previously accepted
+// state without fresh volume admission. It calls prepare only before the first
+// file open, never for a resident proof, and closes all runs before returning.
+// The caller owns cleanup of the prepared directory.
+func VerifyOrderedScratchKeysWithSpillDirectory(
+	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64,
+	build func(add func([]byte) error) error, verify func(string) error,
+) error {
+	return verifyOrderedScratchKeys(ctx, directory, prepare, width, maxKeys, nil, build, verify)
 }
 
 // VerifyOrderedScratchKeys charges a fresh verification's sort runs to the
@@ -30,17 +41,17 @@ func (db *DB) VerifyOrderedScratchKeys(
 	ctx context.Context, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
-	return verifyOrderedScratchKeys(ctx, db.Directory(), width, maxKeys, db.VolumeBudget(), build, verify)
+	return verifyOrderedScratchKeys(ctx, db.Directory(), nil, width, maxKeys, db.VolumeBudget(), build, verify)
 }
 
 func verifyOrderedScratchKeys(
-	ctx context.Context, directory string, width int, maxKeys uint64, volume *scratch.VolumeBudget,
+	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64, volume *scratch.VolumeBudget,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
 	if build == nil || verify == nil {
 		return errors.New("graphstore: invalid ordered scratch key callbacks")
 	}
-	return withOrderedScratchKeys(ctx, directory, width, maxKeys, volume, func(add func([]byte) error) (bool, error) {
+	return withOrderedScratchKeys(ctx, directory, prepare, width, maxKeys, volume, func(add func([]byte) error) (bool, error) {
 		return true, build(add)
 	}, func(keys iter.Seq2[string, error]) error {
 		for key, err := range keys {
@@ -59,16 +70,25 @@ func verifyOrderedScratchKeys(
 // Build may return false to discard the keys without sealing or using them.
 // The add function and the sealed iterator are valid only in their respective
 // callbacks. Only fixed-size sort runs reside in memory, and equal keys are
-// preserved in byte order.
+// preserved in byte order. This form does not reserve shared volume capacity.
 func WithOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) error {
-	return withOrderedScratchKeys(ctx, directory, width, maxKeys, nil, build, use)
+	return withOrderedScratchKeys(ctx, directory, nil, width, maxKeys, nil, build, use)
+}
+
+// WithOrderedScratchKeys is the database-bound form for fresh work. Spilled
+// runs hold the database's optional scratch volume budget through use.
+func (db *DB) WithOrderedScratchKeys(
+	ctx context.Context, width int, maxKeys uint64,
+	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
+) error {
+	return withOrderedScratchKeys(ctx, db.Directory(), nil, width, maxKeys, db.VolumeBudget(), build, use)
 }
 
 func withOrderedScratchKeys(
-	ctx context.Context, directory string, width int, maxKeys uint64, volume *scratch.VolumeBudget,
+	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64, volume *scratch.VolumeBudget,
 	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) (err error) {
 	const ordinalWidth = 8
@@ -90,9 +110,9 @@ func withOrderedScratchKeys(
 		// Each key belongs to one input run. During a merge, the same
 		// encoded rows can also reside in its output until the inputs close.
 		recordBytes := uint64(width) + ordinalWidth + rowrun.EditHeaderBytes
-		lease = &rowrun.ByteLease{Limit: 2 * maxKeys * recordBytes, Volume: volume}
+		lease = rowrun.NewPerRunByteLease(2*maxKeys*recordBytes, volume)
 	}
-	sorter := rowrun.NewInDirectory(ctx, directory, int64(width)+ordinalWidth, workspace)
+	sorter := rowrun.NewInDirectory(ctx, directory, int64(width)+ordinalWidth, workspace, prepare)
 	sorter.UseByteLease(lease)
 	defer func() {
 		err = errors.Join(err, sorter.Close())

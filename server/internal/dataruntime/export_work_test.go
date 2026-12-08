@@ -17,13 +17,36 @@ func TestSharedExportWorkHoldsCanceledBackupUntilPinRelease(t *testing.T) {
 	if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "kept"}}); err != nil {
 		t.Fatal(err)
 	}
-	for range maxActiveNativeSnapshots {
+	backupBytes, snapshotBytes := runtime.exportWorkBytes()
+	checkWork := func(wantBackups, wantSnapshots int, wantRefusals uint64) {
+		t.Helper()
+		wantBytes := uint64(wantBackups)*backupBytes + uint64(wantSnapshots)*snapshotBytes
+		backups, snapshots, bytes, refusals := runtime.ExportWorkSample()
+		if backups != wantBackups || snapshots != wantSnapshots || bytes != wantBytes || refusals != wantRefusals {
+			t.Fatalf("export work = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+				backups, snapshots, bytes, refusals, wantBackups, wantSnapshots, wantBytes, wantRefusals)
+		}
+	}
+	checkWork(0, 0, 0)
+	var finishSnapshots [maxActiveNativeSnapshots]func()
+	for i := range finishSnapshots {
 		_, finish, err := runtime.Replication().ReserveSnapshotRequest(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
+		finishSnapshots[i] = finish
 		defer finish()
 	}
+	canceled, cancelReservation := context.WithCancel(ctx)
+	cancelReservation()
+	if _, _, err := runtime.Replication().ReserveSnapshotRequest(canceled); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("canceled Snapshot admission = %v", err)
+	}
+	checkWork(0, maxActiveNativeSnapshots, 0)
+	if _, _, err := runtime.Replication().ReserveSnapshotRequest(ctx); connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("native Snapshot family saturation = %v", err)
+	}
+	checkWork(0, maxActiveNativeSnapshots, 1)
 	backupCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	entered := make(chan struct{})
@@ -51,6 +74,7 @@ func TestSharedExportWorkHoldsCanceledBackupUntilPinRelease(t *testing.T) {
 	if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 1 {
 		t.Fatalf("pinned backup during blocked send = %d", pins)
 	}
+	checkWork(1, maxActiveNativeSnapshots, 1)
 	// The second public request fits its family cap but must return before
 	// it even waits for the publication cut to take a new pin.
 	executor.replicationCutMu.Lock()
@@ -66,6 +90,10 @@ func TestSharedExportWorkHoldsCanceledBackupUntilPinRelease(t *testing.T) {
 		executor.replicationCutMu.Unlock()
 		t.Fatal("shared admission waited for the publication cut")
 	}
+	if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 1 {
+		t.Fatalf("shared capacity refusal changed read pins: %d", pins)
+	}
+	checkWork(1, maxActiveNativeSnapshots, 2)
 	close(unblock)
 	select {
 	case err := <-done:
@@ -78,9 +106,14 @@ func TestSharedExportWorkHoldsCanceledBackupUntilPinRelease(t *testing.T) {
 	if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
 		t.Fatalf("pinned backup after send cleanup = %d", pins)
 	}
+	checkWork(0, maxActiveNativeSnapshots, 2)
 	if err := executor.BackupSnapshot(ctx, request, &recordingSender{}); err != nil {
 		t.Fatalf("backup credit not returned after cleanup: %v", err)
 	}
+	for _, finish := range finishSnapshots {
+		finish()
+	}
+	checkWork(0, 0, 2)
 }
 
 func (w *exportWorkAdmission) count(kind exportWorkKind) int {

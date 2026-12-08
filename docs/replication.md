@@ -693,6 +693,30 @@ the peer can retry its committed cursor. This pressure does not trigger a
 Snapshot. This budget covers retained references. Frame limits and Tarp's
 retained DATA observations remain independent.
 
+Signed namespaced full and identity-only `Subscribe` prove portable resume
+before replay admission without storing a per-Origin prefix table. They
+scan the existing compact relay references for the earliest qualifying local
+position and compare their count with the requested positions in the fully
+verified Origin frontier. Commit and restart certify unique retained positions
+through each Origin's selected terminal; a Snapshot boundary drops the
+previous suffix. The qualifying references are therefore a subset of the
+required positions, so equal counts prove exact coverage, including for
+Origins omitted from the request. A deficit is missing history, not replay
+pressure. Sequence exhaustion preserves any earlier Origin's gap and can
+require one extra pass over the bounded ring. The proof's own state is fixed
+size, separate from the decoded request cursor, Origin verification, retained
+ring, replay credit and decoder. This adds no Origin cap to the existing
+server request limit; the caller's inline producer policy is independent.
+
+Native `WatchChanges` resume verifies the full selected Origin count and root
+under the subscription's publication cut. It keeps prefix evidence for at most
+the first 128 Origins, the public cursor envelope, and scans the compact relay
+references without copying the ring. Commits and restart certify that retained
+references belong to the selected frontier; a Snapshot boundary discards the
+previous suffix. An over-envelope start still checks the trusted data before
+refusing and does not register a replay window or live queue. This workspace
+bound does not cap ordinary signed Subscribe or Counted Resume.
+
 Ticketed `Subscribe` and `WatchChanges` reserve their configured live queue
 depth plus one handoff position, including when a queue is empty. OFF
 `WatchChanges` borrows the bytes from the public API and browser's shared
@@ -702,6 +726,14 @@ anti-entropy stream for each possible remote member. These queue reservations
 leave the two retained replay windows available. Queue admission pressure
 returns `RESOURCE_EXHAUSTED` so clients can retry using the last applied cursor.
 Snapshot export and reserved Snapshot tails have their own admission paths.
+
+Signed native identity-only `Subscribe` observes terminal delivery independently
+of checkpoint and chunk sends, like full `Subscribe`. When a live queue retires
+during a blocked send, the private HTTP owner interrupts the send. The decoded
+mutation stays charged until that send returns, even if the queue credit has
+already been returned. Retry a transient retirement from the last complete
+identity position, not an unfinished chunk. Only the next cursor check can
+prove missing retained history.
 
 Counted Resume checks each position against the ordered upload before delivery
 and keeps at most one pending position notification while it waits for new
@@ -1217,9 +1249,16 @@ Framing contract:
   count mismatches, duplicate/missing
   header/footer frames, or any out-of-order body frame before advancing resume
   watermarks.
-- Before sending the header, the receipt producer owns the complete detached
-  sequence and canonicalizes graph frames by phase and identity. Contributions
-  inside each edge are sorted by raw contribution ID. The receiver stages the
+- Before sending any frames, the native Receipt producer validates the pinned
+  Origin frontier, ledger and Graph. It stages only the retired policies that
+  fit the header under the effective serving or receiver-requested frame limit.
+  If a header or Receipt row that satisfies the intrinsic format limit cannot
+  fit that effective limit, the producer finishes validating the cut before
+  refusing the stream. A successful stream includes every represented policy
+  and walks the same pinned cut in canonical order.
+  The standalone producer instead owns the complete detached sequence and
+  canonicalizes graph frames by phase and identity. Contributions inside each
+  edge are sorted by raw contribution ID. The receiver stages the
   whole candidate, reconstructs both receipt stores, and compares a canonical
   deterministic re-encoding before any serving-state mutation.
 - Pump and anti-entropy share one outbound Snapshot receive slot on the local
@@ -1498,6 +1537,12 @@ renewal cannot leave an indefinitely authorized idle stream. Account for
 projection/distribution delay in the renewal budget. The signing private key
 is never mounted in the database. Trust rotation/domain migration requires
 explicit fenced operator action; no unsigned DNS answer can change trust.
+
+For scheduling only, the Pump treats a live, selected signed roster that
+excludes its enrolled local member as an empty peer set. It cancels existing
+workers on reconciliation and retains their slots until they exit. An
+unavailable or expired roster remains a discovery error and does not replace
+the previous desired set. Transport authority is checked independently.
 
 Kubernetes uses stable per-pod private origins under a headless Service with
 `publishNotReadyAddresses: true`; the public Service remains readiness gated.

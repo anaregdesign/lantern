@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1271,6 +1273,308 @@ func TestPeerSecurityRealConnectAdmissionRemovalAndRestart(t *testing.T) {
 	if _, err := f.runtimes[1].ApprovedOrigins(); err == nil {
 		t.Fatal("locally removed replica retained outbound authority")
 	}
+}
+
+type withdrawalDiscovery struct {
+	replication.PeerSource
+	entered, step chan struct{}
+	results       chan withdrawalResolution
+}
+
+type withdrawalResolution struct {
+	peers []string
+	err   error
+}
+
+func (s withdrawalDiscovery) Resolve(ctx context.Context) ([]string, error) {
+	return s.poll(ctx, s.PeerSource.Resolve)
+}
+
+func (s withdrawalDiscovery) ResolvePumpPeers(ctx context.Context) ([]string, error) {
+	if pump, ok := s.PeerSource.(interface {
+		ResolvePumpPeers(context.Context) ([]string, error)
+	}); ok {
+		return s.poll(ctx, pump.ResolvePumpPeers)
+	}
+	return s.Resolve(ctx)
+}
+
+func (s withdrawalDiscovery) poll(ctx context.Context, resolve func(context.Context) ([]string, error)) ([]string, error) {
+	select {
+	case s.entered <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-s.step:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	peers, err := resolve(ctx)
+	s.results <- withdrawalResolution{peers, err}
+	return peers, err
+}
+
+type withdrawalApply struct {
+	*service.LanternService
+	held    chan context.Context
+	unwind  <-chan struct{}
+	settled chan withdrawalSettlement
+	calls   atomic.Uint32
+}
+
+type withdrawalSettlement struct {
+	seq uint64
+	err error
+}
+
+func (a *withdrawalApply) ApplyMutation(ctx context.Context, m *pb.Mutation) error {
+	call := a.calls.Add(1)
+	err := a.LanternService.ApplyMutation(ctx, m)
+	if m.GetSeq() == 2 && call == 2 && err == nil {
+		// The mutation has committed, but the receive frame still belongs to
+		// this worker until its synchronous Apply callback returns.
+		a.held <- ctx
+		<-a.unwind
+	}
+	a.settled <- withdrawalSettlement{m.GetSeq(), err}
+	return err
+}
+
+type withdrawalMetrics struct {
+	snapshotCountMetrics
+	connects atomic.Uint32
+}
+
+func (m *withdrawalMetrics) OnPumpConnect(string) { m.connects.Add(1) }
+
+func receiveWithdrawalPhase[T any](t *testing.T, ctx context.Context, events <-chan T, phase string) T {
+	t.Helper()
+	select {
+	case event := <-events:
+		return event
+	case <-ctx.Done():
+		t.Fatalf("waiting for %s: %v", phase, ctx.Err())
+		var zero T
+		return zero
+	}
+}
+
+func TestPeerSecurityPumpDrainsSelectedLocalWithdrawal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var timeUnavailable atomic.Bool
+	f := newPeerSecurityFixture(t, peerSecurityOptions{Now: time.Now, TimeBounds: func() (time.Time, time.Time, error) {
+		if timeUnavailable.Load() {
+			return time.Time{}, time.Time{}, errors.New("test time unavailable")
+		}
+		now := time.Now()
+		return now, now, nil
+	}})
+	const namespace = "namespaced-v1"
+	member := f.runtimes[1]
+	remote := f.servers[0].URL
+	resolver := provider.NewWorkloadPeerResolver(member)
+	discovery := withdrawalDiscovery{
+		PeerSource: resolver.Source, entered: make(chan struct{}), step: make(chan struct{}),
+		results: make(chan withdrawalResolution, 1),
+	}
+	transport, err := provider.NewWorkloadPeerTransport(member, provider.NetConfig{MaxSendMsgBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	unwind := sync.OnceFunc(func() { close(release) })
+	apply := &withdrawalApply{
+		LanternService: f.primary[1], held: make(chan context.Context, 1), unwind: release,
+		settled: make(chan withdrawalSettlement, 8),
+	}
+	metrics := &withdrawalMetrics{}
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(f.primary[1], graphSnapshotSpoolConfig(t), nil)
+	pump := replication.NewPump(replication.Config{
+		Source: discovery, PeerTransport: transport, NamespaceFormat: namespace, NodeID: f.data[1].NodeID(),
+		DiscoveryInterval: time.Millisecond, BackoffMin: time.Hour, BackoffMax: time.Hour,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Metrics: metrics,
+	}, apply, installer)
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = pump.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		unwind()
+		select {
+		case <-done:
+			if runErr != nil {
+				t.Error(runErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Pump did not join after cancellation")
+		}
+	})
+	receiveWithdrawalPhase(t, ctx, discovery.entered, "initial discovery")
+	step := func() withdrawalResolution {
+		t.Helper()
+		select {
+		case discovery.step <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		out := receiveWithdrawalPhase(t, ctx, discovery.results, "resolve result")
+		// Entering the next Resolve proves Run already handled this result.
+		receiveWithdrawalPhase(t, ctx, discovery.entered, "reconciled discovery")
+		return out
+	}
+	resolve := func(phase string, want ...string) {
+		t.Helper()
+		got := step()
+		if got.err != nil || !slices.Equal(got.peers, want) {
+			t.Fatalf("%s: discovery = %v/%v, want %v", phase, got.peers, got.err, want)
+		}
+		t.Logf("WITHDRAWAL %s discovery_peers=%d", phase, len(want))
+	}
+	manifest := f.manifest
+	reload := func(members ...peerOperatorMember) {
+		t.Helper()
+		manifest.Version++
+		manifest.Members = members
+		if err := os.WriteFile(f.configs[1].ManifestFile, peerSecuritySign(t, manifest, f.key), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := member.ReloadMembership(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(key string) {
+		t.Helper()
+		if _, err := f.primary[0].PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: key}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settled := func(seq uint64) {
+		t.Helper()
+		result := receiveWithdrawalPhase(t, ctx, apply.settled, "settled Apply")
+		if result.seq != seq || result.err != nil {
+			t.Fatalf("Apply sequence %d = %+v", seq, result)
+		}
+	}
+	drain := func() {
+		t.Helper()
+		poll := time.NewTicker(time.Millisecond)
+		defer poll.Stop()
+		for {
+			regular, frames, dense, refused := transport.MutationReceiveSample()
+			if len(pump.Snapshot()) == 0 && regular == 0 && frames == 0 && dense == 0 && refused == 0 {
+				return
+			}
+			receiveWithdrawalPhase(t, ctx, poll.C, "worker and receive credit drain")
+		}
+	}
+	checkHeld := func(phase string) {
+		t.Helper()
+		regular, frames, dense, refused := transport.MutationReceiveSample()
+		rows := pump.Snapshot()
+		if len(rows) != 1 || rows[0].Address != remote || regular <= 0 || frames != 1 || dense != 0 || refused != 0 ||
+			apply.calls.Load() != 2 || metrics.connects.Load() != 2 {
+			t.Fatalf("%s: worker/credit changed: rows=%v bytes=%d frames=%d dense=%d refused=%d calls=%d connects=%d",
+				phase, rows, regular, frames, dense, refused, apply.calls.Load(), metrics.connects.Load())
+		}
+		t.Logf("WITHDRAWAL %s workers=1 frames=%d receive_bytes=%d", phase, frames, regular)
+	}
+	origin := f.data[0].NodeID()
+	checkCut := func(key string, seq, revision uint64) {
+		t.Helper()
+		read, err := f.primary[1].GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		originSeq, originErr := f.primary[1].CommittedOriginSequence(ctx, origin)
+		last, found := f.lastSeq(1)
+		if err != nil || originErr != nil || read.GetVertex().GetString_() != key || originSeq != seq ||
+			!found || last != seq || f.data[1].GraphStore().CommittedRevision() != revision {
+			t.Fatalf("committed cut for %q: origin=%d relay=%d revision=%d read=%v errors=%v/%v",
+				key, originSeq, last, f.data[1].GraphStore().CommittedRevision(), read, err, originErr)
+		}
+	}
+
+	resolve("initial", remote)
+	write("data:pump-before")
+	settled(1)
+	reload(f.manifest.Members[1])
+	resolve("ordinary-remote-removal")
+	if err := member.CheckWorkload(ctx); err != nil {
+		t.Fatal("remote removal withdrew local authority", err)
+	}
+	drain()
+	reload(f.manifest.Members...)
+	resolve("ordinary-remote-return", remote)
+	const heldKey = "data:pump-withdrawal"
+	before := f.data[1].GraphStore().CommittedRevision()
+	write(heldKey)
+	worker := receiveWithdrawalPhase(t, ctx, apply.held, "committed Apply with borrowed frame")
+	checkCut(heldKey, 2, before+1)
+	checkHeld("before-withdrawal")
+
+	// Neither an invalid file nor a validly signed older self-excluding
+	// roster can select a new desired set.
+	older := f.manifest
+	older.Members = older.Members[:1]
+	for _, raw := range [][]byte{[]byte("invalid signed roster"), peerSecuritySign(t, older, f.key)} {
+		if err := os.WriteFile(f.configs[1].ManifestFile, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := member.ReloadMembership(); err == nil {
+			t.Fatal("invalid or stale roster was accepted")
+		}
+	}
+	resolve("rejected-reloads", remote)
+	timeUnavailable.Store(true)
+	if got := step(); got.err == nil || len(got.peers) != 0 || worker.Err() != nil {
+		t.Fatalf("unavailable discovery did not retain its old worker: %+v, worker=%v", got, worker.Err())
+	}
+	checkHeld("temporarily-unavailable")
+	timeUnavailable.Store(false)
+
+	reload(f.manifest.Members[0])
+	if _, err := member.ApprovedOrigins(); err == nil || member.CheckWorkload(ctx) == nil {
+		t.Fatal("selected local withdrawal retained transport authority")
+	}
+	if _, err := resolver.Source.Resolve(ctx); err == nil {
+		t.Fatal("ordinary discovery no longer fails closed after withdrawal")
+	}
+	for i, runtime := range f.runtimes {
+		client := graphv1connect.NewLanternReplicationServiceClient(runtime.HTTPClient(), f.servers[1-i].URL)
+		if _, err := client.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: namespace})); err == nil {
+			t.Fatalf("signed transport admitted PeerStatus in direction %d after local withdrawal", i)
+		}
+	}
+	t.Logf("WITHDRAWAL selected version=%d inbound_denied=true outbound_denied=true", manifest.Version)
+	got := step()
+	checkHeld("selected-withdrawal-unwinding")
+	if got.err != nil || len(got.peers) != 0 || !errors.Is(worker.Err(), context.Canceled) {
+		t.Fatalf("selected local withdrawal kept the worker: discovery=%+v worker_context=%v", got, worker.Err())
+	}
+	checkCut(heldKey, 2, before+1)
+
+	reload(f.manifest.Members...)
+	resolve("authorized-rejoin-during-unwind", remote)
+	checkHeld("rejoin-still-owns-old-slot")
+	const afterKey = "data:pump-rejoined"
+	write(afterKey)
+	unwind()
+	settled(2)
+	settled(3) // Starts from the committed cursor without another discovery result.
+	checkCut(afterKey, 3, before+2)
+
+	reload(f.manifest.Members[0])
+	resolve("withdrawal-without-rejoin")
+	drain()
+	if apply.calls.Load() != 3 || metrics.connects.Load() != 3 || metrics.snapshots.Load() != 0 {
+		t.Fatalf("rejoin duplicated workers or Apply: connects=%d apply=%d snapshots=%d",
+			metrics.connects.Load(), apply.calls.Load(), metrics.snapshots.Load())
+	}
+	t.Log("WITHDRAWAL drained workers=0 mutation_frames=0 origin=3 relay=3 apply_calls=3 connections=3")
 }
 
 func TestPeerSecurityOriginPointStatusOverPrivateTLS(t *testing.T) {

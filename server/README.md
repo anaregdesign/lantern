@@ -331,6 +331,13 @@ concurrency even for small messages. When sizing these settings, include the
 largest expected replication frame and monitor
 `lantern_public_output_request_capacity_refusals_total`.
 
+In OFF mode, API and browser Data and WatchChanges share a separate 2 GiB
+logical workspace for input, response materialization and encoding. Watch
+queues use the same budget but release their credit independently of the HTTP
+owner. Monitor `lantern_off_public_work_*` on the
+[metrics endpoint](../docs/observability.md); these reservations are not
+measurements of heap, transport buffering, export workspace, or Tarp storage.
+
 The receive and send caps are independent: a public request may fit
 `LANTERN_MAX_RECV_MSG_BYTES` while its mutation plus `SubscribeResponse`
 envelope exceeds `LANTERN_MAX_SEND_MSG_BYTES`. Lantern returns
@@ -422,6 +429,9 @@ runtime, process, and `grpc_server_*` collectors):
 | `lantern_search_index_physical_documents` | gauge | — | Documents in the materialized index, including entries that have since expired. |
 | `lantern_search_index_expired_documents` | gauge | — | Expired documents still present in the materialized index. |
 | `lantern_search_index_expiration_queue_entries` | gauge | — | Materialized Tarp deadline rows or entries in the in-memory expiration heap. |
+| `lantern_off_public_work_active_http_owners` | gauge | — | Admitted OFF Data and WatchChanges HTTP owners on API and browser mounts. |
+| `lantern_off_public_work_reserved_logical_bytes` | gauge | — | Logical OFF Data and WatchChanges bytes, including independently released Watch queue credit. |
+| `lantern_off_public_work_capacity_refusals_total` | counter | — | Failed reservations from the shared OFF pool, not independent message, validation or authority limits. |
 | `lantern_public_output_request_capacity_refusals_total` | counter | — | Requests refused before RPC handling because the protected public output owner reached its request, stream or byte budget. |
 | `lantern_search_index_expiration_purged` | gauge | — | Documents removed by in-memory query-time purge. Tarp applies deadlines to each read cut and reports zero. |
 | `lantern_search_index_last_expiration_purge_duration_seconds` | gauge | — | Latest in-memory query-time purge duration. Tarp reports zero. |

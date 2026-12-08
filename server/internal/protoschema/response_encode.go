@@ -21,7 +21,7 @@ func EncodeResponse(m proto.Message, binary, stable bool, limit int) ([]byte, er
 		}
 		return (proto.MarshalOptions{Deterministic: stable}).Marshal(m)
 	}
-	if _, ok := ProtoJSONSizeBound(m.ProtoReflect(), limit); !ok {
+	if _, err := ProtoJSONSizeBound(m.ProtoReflect(), limit); err != nil {
 		return nil, ErrResponseEncodingLimit
 	}
 	raw, err := protojson.Marshal(m)

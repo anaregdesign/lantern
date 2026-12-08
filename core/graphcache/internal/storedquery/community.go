@@ -64,7 +64,7 @@ func (r *Traversal[V]) Community(ctx context.Context, seed, headPrefix string, m
 	for _, tail := range selected {
 		var weights map[string]float32
 		var deadlines map[string]time.Time
-		for edge, err := range r.scoredOutgoing(tail, 0, r.outgoingRanges(ctx, tail, r.communityRanges(tail, headPrefix, seed), keep)) {
+		for edge, err := range r.scoredOutgoing(ctx, tail, 0, r.outgoingRanges(ctx, tail, r.communityRanges(ctx, tail, headPrefix, seed), keep)) {
 			if err != nil {
 				return nil, nil, err
 			}
@@ -75,7 +75,7 @@ func (r *Traversal[V]) Community(ctx context.Context, seed, headPrefix string, m
 			if weights == nil {
 				growth += traversalRowBytes
 			}
-			if err := chargeWorkspace(ctx, r.reserveWork, result+slots+growth, result+slots+growth); err != nil {
+			if err := chargeWorkspace(ctx, r.workspace.admitKey, result+slots+growth, result+slots+growth); err != nil {
 				return nil, nil, err
 			}
 			if weights == nil {
@@ -135,7 +135,7 @@ func (r *Traversal[V]) communityMembers(ctx context.Context, seed, headPrefix st
 		if row, ok := sweepRow(tail); ok {
 			return row.Edges
 		}
-		return positiveEdges(r.scoredOutgoing(tail, 0, r.outgoingRanges(ctx, tail, r.communityRanges(tail, headPrefix, seed), nil)))
+		return positiveEdges(r.scoredOutgoing(ctx, tail, 0, r.outgoingRanges(ctx, tail, r.communityRanges(ctx, tail, headPrefix, seed), nil)))
 	}
 	degrees := make(map[string]float64, count)
 	var volume float64
@@ -191,23 +191,33 @@ func (r *Traversal[V]) communityMembers(ctx context.Context, seed, headPrefix st
 
 // The forward-push prefix excludes nonmatching heads. The subsequent sweep
 // and induced graph also admit a permitted edge back to the seed.
-func (r *Traversal[V]) communityRanges(tail, prefix, seed string) iter.Seq[queryscope.KeyRange] {
-	ranges := r.scope.Ranges(prefix, true, false)
+func (r *Traversal[V]) communityRanges(ctx context.Context, tail, prefix, seed string) iter.Seq2[queryscope.KeyRange, error] {
+	ranges := r.ranges(ctx, prefix, true)
 	if strings.HasPrefix(seed, prefix) || !r.scope.Edge(tail, seed) {
 		return ranges
 	}
-	anchor := queryscope.KeyRange{Lower: seed, Upper: seed + "\x00"}
-	return func(yield func(queryscope.KeyRange) bool) {
-		if seed < prefix && !yield(anchor) {
+	return func(yield func(queryscope.KeyRange, error) bool) {
+		anchor := func() bool {
+			bytes := uint64(len(seed)) + 1
+			if err := r.workspace.read(ctx, bytes); err != nil {
+				yield(queryscope.KeyRange{}, err)
+				return false
+			}
+			previous := r.workspace.scratch
+			r.workspace.scratch += bytes
+			defer func() { r.workspace.scratch = previous }()
+			return yield(queryscope.KeyRange{Lower: seed, Upper: seed + "\x00"}, nil)
+		}
+		if seed < prefix && !anchor() {
 			return
 		}
-		for interval := range ranges {
-			if !yield(interval) {
+		for interval, err := range ranges {
+			if !yield(interval, err) || err != nil {
 				return
 			}
 		}
 		if seed >= prefix {
-			yield(anchor)
+			anchor()
 		}
 	}
 }

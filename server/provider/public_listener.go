@@ -113,6 +113,7 @@ func NewPublicLanternListener(lis net.Listener, netCfg NetConfig, tlsCfg TLSConf
 		// final write, which can happen after the RPC handler returns.
 		listener.server.Handler = ownPublicBackupRequest(listener.server.Handler, runtime.data, netCfg.BackupSnapshotMaxLifetime)
 	}
+	listener.publicRuntime, listener.publicData = runtime, ingress
 	return listener, nil
 }
 

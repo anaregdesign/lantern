@@ -23,8 +23,8 @@ const (
 	KindVertexPut              = byte(7)
 	KindVertexDelete           = byte(8)
 	KindEdgeContributionDelete = byte(9)
-	// Each accepted-effect envelope fits one Tarp relay record, including its
-	// 32-byte digest prefix. Receipt bodies have their own 8 MiB limit.
+	// MaxRecordBytes includes the WAL header, but not the caller's storage
+	// prefix. Receipt bodies have their own 8 MiB limit.
 	MaxRecordBytes = 32 << 20
 )
 

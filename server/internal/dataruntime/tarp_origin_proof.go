@@ -372,6 +372,7 @@ type tarpSealedOrigins struct {
 	root            tarpOriginProofRef
 	receipts        bool
 	recovery        *originRecoveryImage
+	delta           []OriginState
 	reuse           tarpOriginRecoveryReuse
 	volume          *scratch.VolumeBudget
 	overlap         *tarpOriginRecovery
@@ -384,13 +385,12 @@ func (s tarpSealedOrigins) matches(target *graphstore.Generation, generation uin
 
 func (s *tarpSealedOrigins) closeRecovery() {
 	if s.overlap != nil {
-		s.overlap.finishSnapshotImage()
+		s.overlap.finishSnapshotRecovery()
 		s.overlap = nil
-		s.recovery = nil
 	} else if s.recovery != nil {
 		_ = s.recovery.close()
-		s.recovery = nil
 	}
+	s.recovery, s.delta = nil, nil
 }
 
 func (s *tarpSealedOrigins) checkRecovery(ctx context.Context, relay *tarpRelay, target *graphstore.Generation) error {
@@ -412,6 +412,12 @@ func (s *tarpSealedOrigins) checkRecovery(ctx context.Context, relay *tarpRelay,
 	if s.recovery == nil {
 		return errOriginRecoveryUnavailable
 	}
+	if s.delta != nil {
+		if uint64(len(s.delta)) != s.count || cap(s.delta) != tarpOriginChunkRows {
+			return errInvalidTarpOriginProof
+		}
+		return relay.recoveryOrigins.checkSnapshotDelta(s.recovery)
+	}
 	witness := s.recovery.witness
 	if witness.count != s.count || witness.root != s.root {
 		return errInvalidTarpOriginProof
@@ -427,9 +433,9 @@ func (s *tarpSealedOrigins) publishRecovery(owner *tarpOriginRecovery, next tarp
 		}
 		return nil
 	}
-	old, accepted := owner.replace(s.recovery, next)
+	old, accepted := owner.replace(s.recovery, s.delta, next)
 	if accepted {
-		s.recovery = nil
+		s.recovery, s.delta = nil, nil
 	}
 	return old
 }
@@ -461,16 +467,22 @@ func (r *tarpRelay) sealStagedOrigins(ctx context.Context, target *graphstore.Ge
 
 func (s *tarpSealedOrigins) verifyRecovery(ctx context.Context, active *graphstore.ReadView, staged graphstore.GenerationRows, cut tarpRelayCut, relay *tarpRelay, build bool) error {
 	local := active.Database().NodeID()
+	var localSeq uint64
+	var base *originRecoveryImage
+	var delta []OriginState
 	var builder *originRecoveryImageBuilder
 	var scratchErr error
 	if build {
 		owner := &relay.recoveryOrigins
-		if s.volume != nil {
-			builder, scratchErr = owner.beginSnapshotImage(ctx, active.Database().Directory(), cut.originWitness(), s.volume)
+		if relay.requiresOriginRecovery() {
+			base, builder, scratchErr = owner.beginSnapshotRecovery(ctx, active.Database().Directory(), cut.originWitness(), s.volume)
 			if scratchErr != nil {
 				return fmt.Errorf("admit selected Origin recovery image: %w", originRecoveryReadError(scratchErr))
 			}
 			s.overlap = owner
+			if base != nil {
+				delta = make([]OriginState, 0, tarpOriginChunkRows)
+			}
 		} else {
 			builder, scratchErr = owner.scratch.newBuilder(ctx, active.Database().Directory(), cut.originWitness())
 			if builder != nil {
@@ -480,9 +492,14 @@ func (s *tarpSealedOrigins) verifyRecovery(ctx context.Context, active *graphsto
 	}
 	err := verifyTarpOriginCut(ctx, active.Snapshot, staged.ID(), cut, func(state OriginState) {
 		if state.Origin == local {
-			s.localSeq = state.LastSeq
+			localSeq = state.LastSeq
 		}
-		if builder != nil && scratchErr == nil {
+		switch {
+		case delta != nil:
+			if uint64(len(delta)) < cut.origins {
+				delta = append(delta, state)
+			}
+		case builder != nil && scratchErr == nil:
 			scratchErr = builder.add(ctx, state)
 		}
 	})
@@ -495,6 +512,10 @@ func (s *tarpSealedOrigins) verifyRecovery(ctx context.Context, active *graphsto
 	if scratchErr != nil && relay.requiresOriginRecovery() {
 		return fmt.Errorf("prepare selected Origin recovery image: %w", scratchErr)
 	}
+	if delta != nil {
+		s.recovery, s.delta = base, delta
+	}
+	s.localSeq = localSeq
 	return nil
 }
 

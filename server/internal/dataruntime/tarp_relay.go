@@ -723,7 +723,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 }
 
 func encodeTarpOrigin(seq uint64, ts hlc.Timestamp) []byte {
-	value := binary.BigEndian.AppendUint64(nil, seq)
+	return appendTarpOrigin(nil, seq, ts)
+}
+
+func appendTarpOrigin(value []byte, seq uint64, ts hlc.Timestamp) []byte {
+	value = binary.BigEndian.AppendUint64(value, seq)
 	value = encodeTarpClock(value, ts)
 	return append(value, ts.NodeID[:]...)
 }

@@ -455,6 +455,54 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 		t.Fatal(err)
 	}
 	defer func() { _ = old.Close() }()
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorVertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+"vertex")
+	if err != nil || !found || priorVertex.Value.GetString_() != "prior" {
+		t.Fatalf("inline pin = %+v/%t/%v, want prior Vertex", priorVertex, found, err)
+	}
+	witness := func(view *graphstore.ReadView) dataruntime.TarpBackupWitness {
+		t.Helper()
+		got, err := target.data.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	prior := witness(old)
+	assertPriorCut := func(phase string, view *graphstore.ReadView) {
+		t.Helper()
+		if got := witness(view); got != prior || view.Lineage() != old.Lineage() {
+			t.Fatalf("%s changed the selected cut: lineage %d → %d, witness %+v → %+v",
+				phase, old.Lineage(), view.Lineage(), prior, got)
+		}
+		v, found, err := rows.GetVertex(view.Snapshot, view.Generation, keyspace.DataPrefix+"vertex")
+		if err != nil || !found || v.HLC != priorVertex.HLC || !v.Expiration.Equal(priorVertex.Expiration) ||
+			!graphstorage.EqualVertexBytes(v.Value, priorVertex.Value) {
+			t.Fatalf("%s changed the prior Vertex: %+v/%t/%v, want %+v", phase, v, found, err, priorVertex)
+		}
+	}
+	peerStatusReq := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
+	assertNotSelected := func(phase string) {
+		t.Helper()
+		// Search can publish its own base on the same generation and advance
+		// the application revision without selecting a Receipt Snapshot.
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			assertPriorCut(phase, view)
+			t.Logf("%s left generation/lineage %d/%d at revision %d (prior revision %d)",
+				phase, view.Generation, view.Lineage(), view.Revision, old.Revision)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := inline.frames[0].GetHeader().GetReceiptMetadata().GetOriginCutoffs()
+		status, err := target.data.Replication().PeerStatus(ctx, peerStatusReq)
+		if got := status.GetOrigins(); err != nil || len(got) != 1 || len(want) != 1 || !proto.Equal(got[0], want[0]) {
+			t.Fatalf("%s changed the selected Origin: %v/%v, want %v", phase, got, err, want)
+		}
+	}
 	capability, err := donor.primary.Public().GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
 	if err != nil || !capability.GetEnabled() {
 		t.Fatalf("donor Receipt capability = %v/%v", capability, err)
@@ -484,10 +532,11 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 			cancel()
 		}
 	}}
-	if _, err := selection.selected().Install(cancelCtx, canceled); !errors.Is(err, context.Canceled) || db.CommittedRevision() != old.Revision {
-		t.Fatalf("canceled install changed the selected cut: revision %d → %d, %v", old.Revision, db.CommittedRevision(), err)
+	if _, err := selection.selected().Install(cancelCtx, canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("counted collection did not return cancellation: %v", err)
 	}
 	assertReleased()
+	assertNotSelected("canceled collection")
 
 	countedBlocker := block()
 	before := owner.Observe()
@@ -502,28 +551,36 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	}}
 	result, err = selection.selected().Install(ctx, tight)
 	after := owner.Observe()
-	if !errors.Is(err, scratch.ErrVolumeBudget) || tight.index != 1 || db.CommittedRevision() != old.Revision ||
+	if !errors.Is(err, scratch.ErrVolumeBudget) || tight.index != 1 ||
 		after.AccountedBytes != before.AccountedBytes || after.Refusals != before.Refusals+1 {
-		t.Fatalf("counted refusal = %+v/%v after %d receives; revision %d → %d, volume %+v → %+v",
-			result, err, tight.index, old.Revision, db.CommittedRevision(), before, after)
+		t.Fatalf("counted refusal = %+v/%v after %d receives; volume %+v → %+v",
+			result, err, tight.index, before, after)
 	}
-	t.Logf("refused after header at revision %d; only competing charge remains: %+v", old.Revision, after)
+	t.Logf("refused after header; only competing charge remains: %+v", after)
 	countedBlocker.Release()
 	assertReleased()
+	assertNotSelected("header quota refusal")
 	result, err = selection.selected().Install(ctx, &providerReceiptSnapshotStream{frames: counted})
-	if err != nil || result.Graph.Vertices != 1 || !proto.Equal(result.Header, counted[0].GetHeader()) ||
-		db.CommittedRevision() <= old.Revision {
-		t.Fatalf("exact counted retry = %+v/%v, revision %d → %d", result, err, old.Revision, db.CommittedRevision())
+	if err != nil || result.Graph.Vertices != 1 || !proto.Equal(result.Header, counted[0].GetHeader()) {
+		t.Fatalf("exact counted retry = %+v/%v", result, err)
 	}
 	assertReleased()
-	revision := db.CommittedRevision()
-	rows, err := graphstorage.Rows()
-	if err != nil {
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		got := witness(view)
+		if got.Generation <= prior.Generation || view.Lineage() == old.Lineage() || got.LocalSeq != prior.LocalSeq+1 ||
+			got.Digest == prior.Digest || got.ReceiptGeneration == prior.ReceiptGeneration ||
+			got.ReceiptEpoch != prior.ReceiptEpoch || got.ReceiptCount != 1 ||
+			got.ReceiptHighWaterMillis != int64(result.Header.GetReceiptMetadata().GetClockHighWaterUnixMs()) {
+			return fmt.Errorf("counted retry did not select once: lineage %d → %d, witness %+v → %+v",
+				old.Lineage(), view.Lineage(), prior, got)
+		}
+		t.Logf("counted retry selected generation/lineage %d/%d at revision %d, Relay tip %d → %d",
+			view.Generation, view.Lineage(), view.Revision, prior.LocalSeq, got.LocalSeq)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if v, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+"vertex"); err != nil || !found || v.Value.GetString_() != "prior" {
-		t.Fatalf("prior pin changed: %+v/%t/%v", v, found, err)
-	}
+	assertPriorCut("old pin after retry", old)
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +589,6 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	if err != nil || wantReceipt.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
 		t.Fatalf("source Receipt = %v/%v", wantReceipt, err)
 	}
-	peerStatusReq := &pb.PeerStatusRequest{NamespaceFormat: keyspace.Version}
 	donorStatus, err := donor.data.Replication().PeerStatus(ctx, peerStatusReq)
 	if err != nil || len(donorStatus.GetOrigins()) != 1 {
 		t.Fatalf("source Origin frontier = %v/%v", donorStatus, err)
@@ -560,7 +616,7 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	check(target)
 	target.close()
 	check(open(directory, config.Replication.NodeID, ReceiptModeRestart))
-	t.Logf("same counted cut selected at revision %d; old pin, reopened Vertex/Receipt/Origin and released scratch verified", revision)
+	t.Log("same counted cut verified by the old pin, reopened Vertex/Receipt/Origin and released scratch")
 }
 
 func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {

@@ -23,7 +23,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	now := time.Unix(0, 0).UTC()
 	later := now.Add(time.Hour)
 	k := EdgeKey[string]{Tail: "a\x00", Head: "a"}
-	next := EdgeKey[string]{Tail: "a\x00", Head: "東"}
+	next := EdgeKey[string]{Tail: k.Tail, Head: k.Head + "\x00東"}
 	missing := EdgeKey[string]{Tail: "a\x00z", Head: "dangling"}
 	var b tarp.WriteBatch
 	b.Put([]byte(manifestKey), (manifest{node: hlc.NodeID{1}, active: 1, allocated: 1}).encode())
@@ -84,9 +84,10 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	latestRows := GenerationRows{&generationCut{snapshot: latest, generation: 1}}
 	var scanErr error
 	for _, err := range rows.FoldedEdges(t.Context(), latestRows, "", now) {
-		if err != nil {
-			scanErr = err
+		if err == nil {
+			t.Fatal("fold yielded an Edge before rejecting the preceding unowned Source")
 		}
+		scanErr = err
 	}
 	if !errors.Is(scanErr, ErrInvalidRow) {
 		t.Fatalf("unowned source error = %v", scanErr)

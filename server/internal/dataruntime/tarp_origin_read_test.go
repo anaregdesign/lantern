@@ -1046,7 +1046,7 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	before := cut.acknowledged.tarpOriginWitness
 	imageDir := t.TempDir()
 	var scratch originRecoveryScratch
-	base, err := scratch.build(ctx, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
+	base, err := buildTestOriginRecovery(ctx, &scratch, imageDir, before, func(accept func(OriginState) error) error { return cut.visit(ctx, accept) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1074,7 +1074,7 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 		t.Fatalf("old image admitted a newer acknowledgment: %v", err)
 	}
 	rotate := func(delta []OriginState) (*originRecoveryImage, error) {
-		return scratch.build(ctx, imageDir, after, func(emit func(OriginState) error) error {
+		return buildTestOriginRecovery(ctx, &scratch, imageDir, after, func(emit func(OriginState) error) error {
 			return base.visitMerged(ctx, delta, emit)
 		})
 	}
@@ -1123,32 +1123,32 @@ func TestOriginRecoveryImageProofReadsExactPointsAfterGraphCloses(t *testing.T) 
 	}
 }
 
-func TestOriginRecoveryStartupReclaimsOnlyOwnedScratchNames(t *testing.T) {
+func TestOriginRecoveryStartupLeavesLegacyInEngineName(t *testing.T) {
 	dir := t.TempDir()
+	rt := openDurableD3SnapshotTestRuntime(t, dir, 1)
+	node := rt.NodeID()
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
 	owner, err := privatefile.CreateTemp(dir, originRecoveryScratchPrefix)
 	if err != nil {
+		t.Fatal(err)
+	}
+	const oldPayload = "legacy in-engine scratch"
+	if _, err := owner.WriteString(oldPayload); err != nil {
+		_ = owner.Close()
 		t.Fatal(err)
 	}
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	unrelated := filepath.Join(dir, originRecoveryScratchPrefix+"keep")
-	if err := os.WriteFile(unrelated, []byte("other"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	matchedDir := filepath.Join(dir, originRecoveryScratchPrefix+hex.EncodeToString(make([]byte, 16)))
-	if err := os.Mkdir(matchedDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := reclaimOriginRecoveryScratch(t.Context(), dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(owner.Name()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("interrupted scratch was not removed: %v", err)
-	}
-	for _, path := range []string{unrelated, matchedDir} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("unrelated path changed: %s, %v", path, err)
+	if db, err := graphstore.OpenExisting(t.Context(), dir, node); !errors.Is(err, tarp.ErrCorrupt) {
+		if db != nil {
+			_ = db.Close()
 		}
+		t.Fatalf("Full accepted the unknown engine name: %v", err)
+	}
+	if got, err := os.ReadFile(owner.Name()); err != nil || string(got) != oldPayload {
+		t.Fatalf("old in-engine file was removed or changed: %q, %v", got, err)
 	}
 }

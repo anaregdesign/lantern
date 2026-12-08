@@ -83,8 +83,8 @@ func TestLanternModuleBoundaries(t *testing.T) {
 						t.Errorf("%s imports observability implementation %q from the data runtime", source, imported)
 					}
 					if module.path == "server" && inPath(source, "replication") && !strings.HasSuffix(source, "_test.go") &&
-						inPath(imported, lantern+"/core/graphstore") {
-						t.Errorf("%s imports GraphStore implementation %q from replication", source, imported)
+						(inPath(imported, lantern+"/core/graphstore") || inPath(imported, lantern+"/core/storage/tarp") || inPath(imported, tarp)) {
+						t.Errorf("%s imports physical storage implementation %q from replication", source, imported)
 					}
 					if module.path == "server" && inPath(source, "internal/rpcwire") && !strings.HasSuffix(source, "_test.go") &&
 						(inPath(imported, tarp) || inPath(imported, lantern) && !inPath(imported, lantern+"/pb") &&

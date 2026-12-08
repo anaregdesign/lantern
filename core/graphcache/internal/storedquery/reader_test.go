@@ -1,8 +1,10 @@
 package storedquery
 
 import (
+	"context"
 	"errors"
 	"iter"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,7 +128,138 @@ func TestStoredTraversalAdmitsAdjacencyBeforeDecodingAndChargesOnce(t *testing.T
 			if err := read(reader, tc.bad); !errors.Is(err, graphstore.ErrInvalidRow) || reader.storageRows != 0 {
 				t.Fatalf("admitted malformed key = %d rows, %v", reader.storageRows, err)
 			}
+			var quotes [2][]uint64
+			for i, endpoint := range []string{tc.good, strings.Repeat("z", len(tc.good))} {
+				reader = walk(maxStoredTraversalReadBytes)
+				reader.WithWorkspace(func(peak, _ uint64) error { quotes[i] = append(quotes[i], peak); return nil }, nil)
+				if err := read(reader, endpoint); err != nil || reader.storageRows != 1-i {
+					t.Fatalf("workspace changed scope or folded a denied pair: %d rows, %v", reader.storageRows, err)
+				}
+				if reader.workspace.scratch != 0 || reader.workspace.keyBytes != 0 {
+					t.Fatal("scoped scan kept read scratch")
+				}
+			}
+			if len(quotes[0]) == 0 || !slices.Equal(quotes[0], quotes[1]) {
+				t.Fatalf("scope rejection gave the denied key a different quote from absence: %v", quotes)
+			}
 		})
+	}
+}
+
+func TestStoredTraversalRenewsScopedAllowanceAfterRetainedGrowth(t *testing.T) {
+	const full, bare, allowed, denied = "full", "bare", "a-visible", "z-hidden"
+	db, err := graphstore.Open(t.Context(), t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		for _, key := range []string{full, bare, allowed, denied} {
+			if err := rows.PutVertex(writer, gen, key, graphstore.Vertex[string]{Value: "live"}); err != nil {
+				return err
+			}
+		}
+		for _, pair := range []graphstore.EdgeKey[string]{
+			{Tail: full, Head: allowed}, {Tail: full, Head: denied}, {Tail: bare, Head: allowed},
+		} {
+			if err := putTestResetEdge(rows, writer, gen, pair, graphstore.Edge{}, graphstore.Source{Weight: 1}); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(writer, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+	all := []queryscope.KeyRange{{}}
+	scope, err := queryscope.NewViewWithEdgeFilters(all, all, []queryscope.EdgeRangeFilter{{
+		Endpoints: all,
+		Excluded:  []queryscope.KeyPairRange{{Head: queryscope.KeyRange{Lower: denied, Upper: denied + "\x00"}}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const held, growth uint64 = 32 << 10, 128
+	refused := errors.New("scoped read allowance refused")
+	type attempt struct {
+		quotes []uint64
+		rows   int
+		err    error
+	}
+	run := func(t *testing.T, tail string, limit uint64, afterGrowth func(context.CancelFunc) bool) attempt {
+		t.Helper()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		reader := NewTraversal(rows, view, time.Time{}, scope, traversal.PPRWorkBudget{})
+		var got attempt
+		reader.WithWorkspace(func(peak, _ uint64) error {
+			got.quotes = append(got.quotes, peak)
+			if peak > limit {
+				return refused
+			}
+			return nil
+		}, nil)
+		if err := reader.reserveWork(held, held); err != nil {
+			t.Fatal(err)
+		}
+		seen := false
+		for edge, err := range reader.outgoing(ctx, tail, "") {
+			if err != nil {
+				got.err = err
+				break
+			}
+			if seen || edge.Key.Head != allowed {
+				t.Fatalf("unexpected visible Edge: %v", edge.Key)
+			}
+			seen = true
+			// Retain the decoded head and a selection slot, as BFS does.
+			if err := reader.workspace.admitKey(held+growth, held+growth); err != nil {
+				t.Fatalf("visible selection should fit before advancing: %v", err)
+			}
+			if afterGrowth != nil && !afterGrowth(cancel) {
+				break
+			}
+		}
+		if !seen || reader.workspace.retained != held+growth || reader.workspace.scratch != 0 || reader.workspace.keyBytes != 0 {
+			t.Fatalf("scan lost the admitted selection or kept read scratch: visible=%t, err=%v", seen, got.err)
+		}
+		got.rows = reader.storageRows
+		return got
+	}
+	stop := func(context.CancelFunc) bool { return false }
+	stopped := run(t, full, ^uint64(0), stop)
+	limit := slices.Max(stopped.quotes) + growth
+	if stopped.err != nil || run(t, full, limit-1, stop).err != nil {
+		t.Fatal("consumer stop should not reserve an unread row")
+	}
+	for _, tail := range []string{bare, full} {
+		t.Run(tail, func(t *testing.T) {
+			short := run(t, tail, limit-1, nil)
+			if !errors.Is(short.err, refused) || short.rows != stopped.rows {
+				t.Errorf("advanced without the renewed allowance: rows=%d (before advance %d), err=%v", short.rows, stopped.rows, short.err)
+			}
+			exact := run(t, tail, limit, nil)
+			wantRows := stopped.rows
+			if tail == full {
+				wantRows++ // The denied key consumes logical work but is never folded.
+			}
+			if exact.err != nil || exact.rows != wantRows || slices.Max(exact.quotes) != limit {
+				t.Errorf("exact allowance should cover just one next decode: rows=%d (want %d), peak=%d (want %d), err=%v",
+					exact.rows, wantRows, slices.Max(exact.quotes), limit, exact.err)
+			}
+		})
+	}
+	cancelled := run(t, full, limit-1, func(cancel context.CancelFunc) bool { cancel(); return true })
+	if !errors.Is(cancelled.err, context.Canceled) || cancelled.rows != stopped.rows {
+		t.Fatalf("cancellation after selection lost priority: rows=%d, err=%v", cancelled.rows, cancelled.err)
 	}
 }
 
@@ -134,6 +267,115 @@ type edgeKeyFixture [][]byte
 
 func (f *edgeKeyFixture) Put(key, _ []byte) { *f = append(*f, key) }
 func (*edgeKeyFixture) Delete([]byte)       { panic("unexpected Edge deletion") }
+
+func TestStoredTraversalWorkspaceReusesTheSourceRowAllowance(t *testing.T) {
+	db, err := graphstore.Open(t.Context(), t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0).UTC()
+	deadline := now.Add(time.Hour)
+	key := graphstore.EdgeKey[string]{Tail: "seed", Head: strings.Repeat("head\x00", 1<<10)}
+	const sources = 3
+	if err := db.UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		for _, endpoint := range []string{key.Tail, key.Head} {
+			if err := rows.PutVertex(writer, gen, endpoint, graphstore.Vertex[string]{Value: "live"}); err != nil {
+				return err
+			}
+		}
+		if err := putTestResetEdge(rows, writer, gen, key, graphstore.Edge{LastOrdinal: sources},
+			graphstore.Source{Weight: 100, Expiration: now}); err != nil {
+			return err
+		}
+		for i := range uint64(sources) {
+			id := graphstore.SourceID{Ordinal: i + 1}
+			if err := rows.ReplaceSource(writer, gen, key, id, nil, &graphstore.Source{Weight: 2, Expiration: deadline}); err != nil {
+				return err
+			}
+		}
+		return rows.MarkSourceOrder(writer, gen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = view.Close() })
+	const held = 32 << 10
+	refused := errors.New("read scratch refused")
+	var rawQuote uint64
+	var sourceQuotes []uint64
+	run := func(capacity uint64, cancelOnSource bool) (int, int, error) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		r := NewTraversal(rows, view, now, nil, traversal.PPRWorkBudget{})
+		r.WithWorkspace(func(peak, retained uint64) error {
+			if retained != held {
+				t.Fatalf("scratch became retained work: %d", retained)
+			}
+			if r.storageRows == 0 {
+				rawQuote = max(rawQuote, peak)
+			}
+			// The adjacency key, other endpoint and Edge header precede the Sources.
+			if r.storageRows > 3 {
+				sourceQuotes = append(sourceQuotes, peak)
+				if cancelOnSource {
+					cancel()
+				}
+			}
+			if peak > capacity {
+				return refused
+			}
+			return nil
+		}, nil)
+		if err := r.reserveWork(held, held); err != nil {
+			t.Fatal(err)
+		}
+		var edges int
+		var readErr error
+		for edge, err := range r.outgoing(ctx, key.Tail, "") {
+			if err != nil {
+				readErr = err
+				break
+			}
+			if edge.Key != key || edge.Detail.Weight != 2*sources || !edge.Detail.Expiration.Equal(deadline) {
+				t.Fatalf("fold changed its key, live weight or TTL: %v/%v", edge.Detail, edge.Key == key)
+			}
+			edges++
+		}
+		if r.workspace.scratch != 0 || r.workspace.keyBytes != 0 || r.workspace.retained != held {
+			t.Fatal("finished read kept a seek, Source row or borrowed key")
+		}
+		return r.storageRows, edges, readErr
+	}
+	if rows, edges, err := run(^uint64(0), false); err != nil || rows != 4+sources || edges != 1 || len(sourceQuotes) != 1+sources {
+		t.Fatalf("fold did not visit every Source with one output: rows=%d, edges=%d, quotes=%v, err=%v", rows, edges, sourceQuotes, err)
+	}
+	sourceQuote := sourceQuotes[0]
+	for _, quote := range sourceQuotes {
+		if quote != sourceQuote {
+			t.Fatalf("fold accumulated previously visited Sources: %v", sourceQuotes)
+		}
+	}
+	if rows, edges, err := run(rawQuote-1, false); !errors.Is(err, refused) || rows != 0 || edges != 0 {
+		t.Fatalf("reconstruction happened despite refusal: rows=%d edges=%d err=%v", rows, edges, err)
+	}
+	if rows, edges, err := run(sourceQuote-1, false); !errors.Is(err, refused) || rows != 4 || edges != 0 {
+		t.Fatalf("Source refusal was not at the first value admission: rows=%d edges=%d err=%v", rows, edges, err)
+	}
+	if _, edges, err := run(sourceQuote, false); err != nil || edges != 1 {
+		t.Fatalf("same cut failed with its exact Source quote: edges=%d err=%v", edges, err)
+	}
+	if _, edges, err := run(sourceQuote, true); !errors.Is(err, context.Canceled) || edges != 0 {
+		t.Fatalf("canceled fold returned a result: edges=%d err=%v", edges, err)
+	}
+}
 
 func TestStoredTraversalVertexMaterializationKeepsOnlyLiveOwnedReads(t *testing.T) {
 	ctx := t.Context()

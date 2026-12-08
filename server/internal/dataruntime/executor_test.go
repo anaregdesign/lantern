@@ -46,6 +46,7 @@ func TestStoredGetEdgesReservesBeforePlanAndPin(t *testing.T) {
 	request := &pb.GetEdgesRequest{Edges: []*pb.EdgeKey{found, absent, found}}
 	refused := connect.NewError(connect.CodeResourceExhausted, errors.New("test Edge result reservation"))
 	calls := 0
+	var batchQuote uint64
 	admit := func(bytes uint64) error {
 		calls++
 		if bytes <= uint64(len(head)) {
@@ -57,6 +58,7 @@ func TestStoredGetEdgesReservesBeforePlanAndPin(t *testing.T) {
 		if calls < 3 {
 			return refused
 		}
+		batchQuote = bytes
 		return nil
 	}
 	charged := requestbudget.WithResponseMaterialization(ctx, admit)
@@ -71,6 +73,55 @@ func TestStoredGetEdgesReservesBeforePlanAndPin(t *testing.T) {
 		!proto.Equal(response.GetEdges()[0], edge) || !proto.Equal(response.GetEdges()[1], edge) ||
 		!proto.Equal(response.GetMissing()[0], absent) || calls != 3 {
 		t.Fatalf("admitted batch edges=%d missing=%d calls=%d: %v", len(response.GetEdges()), len(response.GetMissing()), calls, err)
+	}
+	finishRefused := connect.NewError(connect.CodeInternal, errors.New("test Edge workspace handoff"))
+	const shells = 4 << 10 // one batch envelope and three response positions
+	for _, tc := range []struct {
+		name                           string
+		reserveErr, finishErr, wantErr error
+		cancel                         bool
+		retained                       uint64
+	}{
+		{name: "Detached", retained: shells},
+		{name: "ReadRefusal", reserveErr: refused, finishErr: finishRefused, wantErr: refused},
+		{name: "Canceled", cancel: true, wantErr: context.Canceled},
+		{name: "HandoffRefusal", finishErr: finishRefused, wantErr: finishRefused, retained: shells},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reserves, finishes := 0, 0
+			charged := requestbudget.WithResponseWorkspace(ctx, func(uint64) error {
+				t.Fatal("point read used non-returnable materialization instead of the workspace")
+				return nil
+			}, requestbudget.ResponseWorkspace{
+				Reserve: func(bytes uint64) error {
+					reserves++
+					if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 || bytes != batchQuote {
+						t.Fatalf("point quote changed or followed pin acquisition: bytes=%d (want %d), pins=%d", bytes, batchQuote, pins)
+					}
+					if tc.cancel {
+						cancel()
+					}
+					return tc.reserveErr
+				},
+				Finish: func(retained uint64) error {
+					finishes++
+					if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 || retained != tc.retained {
+						t.Fatalf("point handoff: retained=%d (want %d), pins=%d", retained, tc.retained, pins)
+					}
+					return tc.finishErr
+				},
+			})
+			got, err := public.GetEdges(charged, request)
+			want := response
+			if tc.wantErr != nil {
+				want = nil
+			}
+			if !errors.Is(err, tc.wantErr) || !proto.Equal(got, want) || reserves != 1 || finishes != 1 {
+				t.Fatalf("point batch: exact=%t, reservations=%d/%d, err=%v (want %v)", proto.Equal(got, want), reserves, finishes, err, tc.wantErr)
+			}
+		})
 	}
 }
 

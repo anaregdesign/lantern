@@ -104,8 +104,13 @@ copy. It verifies the backup's storage sequence before publishing both members
 together. With the storage volume budget enabled, the attempt reserves the
 encoded image plus 8 KiB and one file allowance for `cut.json` on the
 destination filesystem. It holds that charge through verification and
-publication. Size the volume separately for retained points and filesystem
-overhead outside this allowance.
+publication. A retention catalog too large to sort in memory charges its
+temporary runs to the GraphStore filesystem until the retention pass ends.
+If both use the same filesystem, the budget must fit the sealed catalog
+and the staged image at the same time. A smaller budget can refuse the
+attempt before publishing or pruning any recovery point. Size the volume
+separately for retained points and filesystem overhead outside these
+allowances.
 
 Before publishing a private point, a failed attempt removes only its own
 staging directory. A missing staging name does not release the reservation:
@@ -162,10 +167,13 @@ existing data directory, including one explicitly restored as described above.
 
 Public `BackupSnapshot` and `lantern-cli dump` export the authorized logical
 graph. Each Server process admits up to two concurrent logical exports on its
-Tarp graph. Each export keeps its slot until it closes its read cut, including
-on cancellation or a send error. When both slots are occupied, the Server
-immediately returns `ResourceExhausted` before sending any records. Retry the
-entire export after a slot is available.
+Tarp graph, subject to a shared export limit with private native Snapshots.
+The public HTTP owner keeps its slot and logical byte reservation until
+handler cleanup, even after the Graph read cut closes. Refusal by either
+limit returns `ResourceExhausted` before sending any records. Retry the
+entire export after a slot is available. See the
+[export work metrics](observability.md#5-metrics-taxonomy) for current
+reservations and capacity refusals.
 
 Set `LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME` to a positive duration such as
 `2h` to cap a stored public logical export, including a client that stops
@@ -206,6 +214,16 @@ backup destination protects against loss of the live volume. Each restored
 node must retain its assigned identity and join the configured native cluster
 through Lantern's authenticated replication path. See the
 [HA runbook](ha-runbook.md) and [replication contract](replication.md).
+
+File-backed independent Origin recovery uses unnamed storage inside the
+Graph volume on Linux when the filesystem supports it. Otherwise, including
+on macOS, the database needs a writable, protected parent directory on the
+same filesystem for an empty private sibling workspace. Mount the volume at
+the parent and put the Graph database in a child directory if unnamed
+creation is unavailable. The Server never puts named recovery files in the
+Tarp inventory or falls back to another volume. It will not adopt an
+abandoned `.lantern-origin-work-*` sibling or delete an old in-engine file;
+investigate those names offline before retrying.
 
 ## Compacting the node database
 

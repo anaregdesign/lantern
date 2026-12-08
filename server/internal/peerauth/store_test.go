@@ -68,6 +68,9 @@ func TestStoreFixedTopologyRenewalRejectsLiveExpansionAndRemoval(t *testing.T) {
 			if _, err := store.Origins(); err == nil {
 				t.Fatal("topology fault retained outbound authority")
 			}
+			if _, err := store.PumpOrigins(); !errors.Is(err, ErrMembership) {
+				t.Fatal("rejected topology became a successful scheduling result", err)
+			}
 		})
 	}
 	t.Run("construction and reopen pin original members", func(t *testing.T) {
@@ -199,6 +202,72 @@ func TestStoreLocalRemovalStopsAllPeerAuthority(t *testing.T) {
 	}
 	if _, err := s.Origins(); err == nil {
 		t.Fatal("removed local member kept outbound authority")
+	}
+}
+
+func TestStorePumpOriginsOnSelectedWithdrawal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{name: "omission_then_roster_expiry"},
+		{name: "replacement_then_certificate_expiry", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, key, options, now := membershipFixture(t)
+			options.Self = m.Members[0]
+			remote := Member{ID: [16]byte{8}, Identity: "spiffe://lantern.test/node-b", SPKI: [32]byte{9}, Origin: "https://localhost:6382"}
+			m.Members = append(m.Members, remote)
+			expiry, certEnd := m.ExpiresAt, m.ExpiresAt.Add(time.Minute)
+			if tc.replace {
+				certEnd = m.IssuedAt.Add(30 * time.Second)
+				expiry = certEnd
+			}
+			options.SelfCertificates = []CertificateWindow{{Start: m.IssuedAt, End: certEnd}}
+			available, samples := true, 0
+			options.TimeBounds = func() (time.Time, time.Time, error) {
+				samples++
+				if !available {
+					return time.Time{}, time.Time{}, errors.New("test time unavailable")
+				}
+				return *now, *now, nil
+			}
+			store, err := CreateStore(options, signFixture(t, m, key))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeStoreForTest(t, store)
+			expect := func(phase string, wantErr error, want ...string) {
+				t.Helper()
+				prior := samples
+				got, err := store.PumpOrigins()
+				if !errors.Is(err, wantErr) || !slices.Equal(got, want) || samples != prior+1 {
+					t.Fatalf("%s: PumpOrigins = %v, %v using %d time samples; want %v, %v using one",
+						phase, got, err, samples-prior, want, wantErr)
+				}
+			}
+
+			expect("enrolled", nil, remote.Origin)
+			m.Version++
+			m.Members = []Member{remote}
+			if tc.replace {
+				replacement := options.Self
+				replacement.SPKI = [32]byte{7}
+				m.Members = []Member{replacement, remote}
+			}
+			if err := store.Apply(signFixture(t, m, key)); err != nil {
+				t.Fatal(err)
+			}
+			expect("selected withdrawal", nil)
+			if _, err := store.Origins(); !errors.Is(err, ErrMembership) {
+				t.Fatalf("withdrawn endpoint retained authority: %v", err)
+			}
+			available = false
+			expect("unavailable time", ErrMembership)
+			available = true
+			*now = expiry.Add(-ClockMargin)
+			expect("expired", ErrMembership)
+		})
 	}
 }
 

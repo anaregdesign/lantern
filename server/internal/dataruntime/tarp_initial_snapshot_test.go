@@ -1087,6 +1087,12 @@ func openDurableD3SnapshotTestRuntime(t *testing.T, dir string, node byte) *Serv
 	if err != nil {
 		t.Fatal(err)
 	}
+	return restoreDurableD3SnapshotTestRuntime(t, db)
+}
+
+func restoreDurableD3SnapshotTestRuntime(t *testing.T, db *graphstore.DB) *ServingRuntime {
+	t.Helper()
+	ctx := t.Context()
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
 	graph.RetainDanglingEdgeHistory()
 	graphcache.EnableStorageKeyPrefixIndex(graph)
@@ -3535,6 +3541,12 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	}
 	if volumeBudget != nil && volumeBudget.Observe() != (storagescratch.VolumeObservation{AccountedBytes: competingScratchBytes}) {
 		t.Fatal("covering accepted-owner Snapshot left a reservation or refused under pressure")
+	}
+	if volumeBudget != nil {
+		ack, recovery := target.tarp.acknowledgedOrigins.Load(), &target.tarp.recoveryOrigins
+		if recovery.base.file != nil || uint64(len(recovery.delta)) != ack.count || ack.count == 0 || target.OriginRecoveryScratchBytes() != 0 {
+			t.Fatal("covering accepted-owner Snapshot did not publish the resident Origin cut")
+		}
 	}
 	if !strings.Contains(events.String(), fmt.Sprintf("graph_descriptors_reused=%t", wantReuse)) {
 		t.Fatalf("descriptor reuse = %t wanted, events: %s", wantReuse, &events)

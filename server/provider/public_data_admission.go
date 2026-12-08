@@ -26,15 +26,28 @@ const (
 	publicDataEncodingScratch    = 1 << 20
 )
 
-// publicDataAdmission owns OFF Data and WatchChanges byte reservations through
-// handler return. Browser and API requests share the same pool.
+// publicDataAdmission owns OFF Data and WatchChanges byte reservations.
+// Browser and API requests share one pool with the independently owned Watch queue.
 type publicDataAdmission struct {
-	mu           sync.Mutex
-	active       uint64
-	bytes        uint64
-	maxBytes     uint64
-	decodeCharge uint64
-	readBytes    int
+	mu               sync.Mutex
+	active           uint64
+	bytes            uint64
+	capacityRefusals uint64
+	maxBytes         uint64
+	decodeCharge     uint64
+	readBytes        int
+}
+
+func (a *publicDataAdmission) sample() (active, bytes, refusals uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.active, a.bytes, a.capacityRefusals
+}
+
+func (a *publicDataAdmission) noteCapacityRefusalLocked(ctx context.Context) {
+	if ctx.Err() == nil {
+		a.capacityRefusals++
+	}
 }
 
 func newPublicDataAdmission(configuredRead int) *publicDataAdmission {
@@ -115,6 +128,12 @@ type publicDataRequest struct {
 	released        bool
 }
 
+func (r *publicDataRequest) noteCapacityRefusalLocked(ctx context.Context) {
+	if !r.released {
+		r.admission.noteCapacityRefusalLocked(ctx)
+	}
+}
+
 func (a *publicDataAdmission) reserveRequest(req *http.Request) (*publicDataRequest, int) {
 	name, _ := strings.CutPrefix(req.URL.Path, "/"+graphv1connect.LanternServiceName+"/")
 	method := pb.File_graph_v1_graph_proto.Services().ByName("LanternService").Methods().ByName(protoreflect.Name(name))
@@ -146,6 +165,7 @@ func (a *publicDataAdmission) reserve(req *http.Request, input, encoding uint64)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if input+encoding > a.maxBytes-a.bytes {
+		a.noteCapacityRefusalLocked(req.Context())
 		return nil
 	}
 	a.active++
@@ -183,6 +203,7 @@ func (r *publicDataRequest) reserveResponseBytes(bytes uint64, workspace bool) e
 			a.bytes += growth
 			return nil
 		}
+		a.noteCapacityRefusalLocked(r.request.Context())
 	}
 	return connect.NewError(connect.CodeResourceExhausted, errors.New("public Data response materialization capacity is saturated"))
 }
@@ -209,22 +230,26 @@ func (r *publicDataRequest) reserveEncoding(ctx context.Context, m proto.Message
 	a := r.admission
 	a.mu.Lock()
 	available := a.maxBytes - a.bytes + r.encodingCharge
-	released := r.released
-	a.mu.Unlock()
-	if released || available < publicDataEncodingScratch {
+	if r.released || available < publicDataEncodingScratch {
+		r.noteCapacityRefusalLocked(ctx)
+		a.mu.Unlock()
 		return publicDataEncodingRefusal()
 	}
+	a.mu.Unlock()
 	maxRaw := int((available - publicDataEncodingScratch) / publicDataEncodingMultiplier)
 	var raw int
 	if binary {
 		raw = proto.Size(m)
 		if raw > maxRaw {
-			return publicDataEncodingRefusal()
+			return r.refuseEncodingQuote(ctx)
 		}
 	} else {
-		var ok bool
-		raw, ok = protoschema.ProtoJSONSizeBound(m.ProtoReflect(), maxRaw)
-		if !ok {
+		var err error
+		raw, err = protoschema.ProtoJSONSizeBound(m.ProtoReflect(), maxRaw)
+		if err == protoschema.ErrResponseEncodingLimit {
+			return r.refuseEncodingQuote(ctx)
+		}
+		if err != nil {
 			return publicDataEncodingRefusal()
 		}
 	}
@@ -236,6 +261,7 @@ func (r *publicDataRequest) reserveEncoding(ctx context.Context, m proto.Message
 	charge := publicDataEncodingScratch + publicDataEncodingMultiplier*uint64(raw)
 	growth := max(charge, r.encodingCharge) - r.encodingCharge
 	if r.released || growth > a.maxBytes-a.bytes {
+		r.noteCapacityRefusalLocked(ctx)
 		return publicDataEncodingRefusal()
 	}
 	a.bytes += growth
@@ -244,6 +270,14 @@ func (r *publicDataRequest) reserveEncoding(ctx context.Context, m proto.Message
 		r.approved, r.approvedBinary = m, binary
 	}
 	return nil
+}
+
+func (r *publicDataRequest) refuseEncodingQuote(ctx context.Context) error {
+	a := r.admission
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.noteCapacityRefusalLocked(ctx)
+	return publicDataEncodingRefusal()
 }
 
 func (r *publicDataRequest) beforeMarshal(m proto.Message, binary bool) error {

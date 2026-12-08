@@ -278,10 +278,50 @@ a leader. Grouped by concern:
   `dense` lanes. The charge spans protobuf decode through Apply and excludes
   Connect transport buffers. `lantern_peer_mutation_receive_refused_total`
   counts admission denials by that budget.
+- **OFF public work.** A single unlabeled scrape sample reports
+  `lantern_off_public_work_active_http_owners`,
+  `lantern_off_public_work_reserved_logical_bytes` and
+  `lantern_off_public_work_capacity_refusals_total` from the listener's shared
+  API/browser Data and WatchChanges pool. Logical bytes cover admitted input,
+  response workspace and detached output through encoding and handler cleanup,
+  plus live Watch queue credit until the queue owner releases it. Watch queue
+  release is independent of the HTTP owner count. The counter counts failed
+  shared-pool reservations, not all `ResourceExhausted` replies. Independent
+  message or validation limits, authority failures, cancellation and closed
+  owners do not contribute. These metrics are separate from protected
+  CurrentOutput, export work, transport buffers, Tarp storage, and measured
+  heap or RSS.
+- **Active Server export work.** `lantern_export_work_active_owners{kind}`
+  counts admitted owners with fixed kinds `logical_backup` (public logical
+  BackupSnapshot) and `native_snapshot` (private native Snapshot).
+  `lantern_export_work_reserved_logical_bytes` is their combined reservation
+  in logical workspace bytes, not measured heap, transport buffering,
+  filesystem scratch volume, or Tarp DATA. The scrape reads both gauges
+  and `lantern_export_work_capacity_refusals_total` from the same Server
+  admission state. The counter only increments on family or shared export
+  capacity refusals; validation, cancellation, transport and physical quota
+  failures are not counted. A Graph read pin may be closed while the request
+  still owns its export credit through transport cleanup, so even zero
+  Graph pin counts do not imply zero export reservations.
+- **Reserved Snapshot tails.** One unlabeled scrape sample reports
+  `lantern_snapshot_tail_occupied_slots`,
+  `lantern_snapshot_tail_charged_entries`,
+  `lantern_snapshot_tail_reserved_encoded_bytes` and
+  `lantern_snapshot_tail_capacity_refusals_total`. Slots include claimed and
+  closing owners until their final release. Entry and byte credits cover
+  projection (including reserved space before encoding), queued frames and
+  frames held by a synchronous send after dequeue. A tail can remain charged
+  after its Snapshot export releases its Graph pin and workspace. These are
+  encoded payload credits, not export workspace, raw Relay replay, peer receive
+  credits, decoded objects, transport buffers, measured heap or Tarp DATA.
+  The counter counts only refusals at the manager's global or per-peer slot
+  limit or its per-tail or shared entry and byte limits. It excludes shutdown,
+  invalid or canceled requests, publication and authority failures, and core
+  channel overflow or replay outcomes.
 - **Origin recovery scratch.** `lantern_origin_recovery_scratch_reserved_bytes`
   counts the logical bytes reserved by active, staged, and retiring recovery
-  files until cleanup is confirmed. Disk allocation and peer transfer scratch
-  have separate lifetimes.
+  files until cleanup is confirmed. It excludes the bounded in-memory delta.
+  Disk allocation and peer transfer scratch have separate lifetimes.
 
 Publication timing separates queueing from owner work. The histogram
 `lantern_publication_gate_seconds{category,phase}` records four monotonic

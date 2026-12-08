@@ -31,9 +31,10 @@ const (
 const maxConcurrentExports = 3
 
 type exportWorkAdmission struct {
-	mu     sync.Mutex
-	active [2]int
-	bytes  uint64
+	mu               sync.Mutex
+	active           [2]int
+	bytes            uint64
+	capacityRefusals uint64
 }
 
 type exportWorkCredit struct {
@@ -54,6 +55,7 @@ func (r *ServingRuntime) acquireExportWork(ctx context.Context, kind exportWorkK
 	work.mu.Lock()
 	defer work.mu.Unlock()
 	if work.active[kind] >= limits[kind] {
+		work.capacityRefusals++
 		if kind == logicalBackupWork {
 			return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("too many active logical backups"))
 		}
@@ -62,11 +64,21 @@ func (r *ServingRuntime) acquireExportWork(ctx context.Context, kind exportWorkK
 	charge := charges[kind]
 	if work.active[logicalBackupWork]+work.active[nativeSnapshotWork] >= maxConcurrentExports ||
 		work.bytes > maxBytes || charge > maxBytes-work.bytes {
+		work.capacityRefusals++
 		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("shared export work capacity exhausted"))
 	}
 	work.active[kind]++
 	work.bytes += charge
 	return &exportWorkCredit{owner: work, kind: kind, bytes: charge}, nil
+}
+
+// ExportWorkSample reads both export families, their shared logical reservation,
+// and capacity refusals from one admission cut.
+func (r *ServingRuntime) ExportWorkSample() (logicalBackups, nativeSnapshots int, reservedBytes, capacityRefusals uint64) {
+	work := &r.exportWork
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	return work.active[logicalBackupWork], work.active[nativeSnapshotWork], work.bytes, work.capacityRefusals
 }
 
 func (w *exportWorkCredit) release() {

@@ -767,27 +767,73 @@ func RetireDiskBase(ctx context.Context, db *tarp.DB, base uint64) error {
 	if err := db.Delete(diskKey(base, diskFooterRow)); err != nil && !errors.Is(err, tarp.ErrNotFound) {
 		return err
 	}
-	snap, err := db.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snap.Close()
-	batch := &diskBuildBatch{db: db, sizer: db.WriteBatchSizer()}
 	lower, upper := tarp.PrefixRange(diskBasePrefix(base))
-	for key, err := range snap.KeysRange(ctx, lower, upper) {
+	var batch tarp.WriteBatch
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		snap, err := db.Snapshot()
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(key, marker) {
-			if err := batch.remove(ctx, key); err != nil {
+		done, err := collectDiskRetirementPage(ctx, snap, db.WriteBatchSizer(), lower, upper, marker, &batch)
+		// Do not pin a root across Apply: it would defer reuse of pages
+		// replaced by this and every later batch, even without a reader.
+		if err := errors.Join(err, snap.Close()); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if batch.Len() != 0 {
+			if err := db.Apply(&batch); err != nil {
 				return err
 			}
 		}
+		if done {
+			return finishDiskRetirement(ctx, db, retired, base)
+		}
+		batch.Reset()
 	}
-	if err := batch.flush(); err != nil {
-		return err
+}
+
+var errDiskRetirementPageFull = errors.New("search: disk retirement page full")
+
+func collectDiskRetirementPage(ctx context.Context, snap *tarp.Snapshot, sizer tarp.WriteBatchSizer,
+	lower, upper, marker []byte, batch *tarp.WriteBatch,
+) (bool, error) {
+	var used int
+	var next tarp.WriteBatchSizer
+	admit := func(width int) error {
+		next = sizer
+		if err := next.Add(uint64(width), 0); err != nil {
+			var limit *tarp.BatchLimitError
+			if batch.Len() > 0 && errors.As(err, &limit) &&
+				(limit.Kind == tarp.BatchRecordBytesLimit || limit.Kind == tarp.BatchInputCountLimit) {
+				return errDiskRetirementPageFull
+			}
+			return err
+		}
+		if batch.Len() > 0 && width > diskBuildBatchBytes-used {
+			return errDiskRetirementPageFull
+		}
+		return nil
 	}
-	return finishDiskRetirement(ctx, db, retired, base)
+	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, admit) {
+		if err == errDiskRetirementPageFull {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(key, marker) {
+			batch.Delete(key)
+			sizer = next
+			used += len(key)
+		}
+	}
+	return true, nil
 }
 
 func finishDiskRetirement(ctx context.Context, db *tarp.DB, retired uint64, bases ...uint64) error {
