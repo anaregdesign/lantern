@@ -28,3 +28,26 @@ func TestSignedFenceCanonicalWire(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiptHandoffFenceSignsBothProfilesAndFrozenCut(t *testing.T) {
+	fixture := makeReceiptHandoffFixture(t, true)
+	fence := SignedFence{Transition: fixture.certificate.Transition(), Fence: fixture.certificate.Fences[0]}
+	raw, err := fence.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := ParseSignedFence(raw)
+	if err != nil || decoded != fence {
+		t.Fatalf("decoded Receipt handoff fence = %+v/%v", decoded, err)
+	}
+	predecessor := len(fenceMagic) + transitionSize - 2*receiptEpochPolicySize
+	successor := predecessor + receiptEpochPolicySize
+	frozen := len(fenceMagic) + transitionSize + bindingSize + 8 + hlcSize
+	for _, offset := range []int{predecessor, predecessor + 16, successor, successor + 16, frozen + 7, frozen + 15, frozen + 16, frozen + frozenReceiptCutSize - 1} {
+		changed := slices.Clone(raw)
+		changed[offset] ^= 0x40
+		if _, err := ParseSignedFence(changed); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("accepted modified Receipt handoff fence at byte %d: %v", offset, err)
+		}
+	}
+}

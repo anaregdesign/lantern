@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -17,7 +16,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
-	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/lantern/server/provider"
@@ -40,6 +38,8 @@ func dataAuthor(ctx context.Context, args []string, out io.Writer, environment [
 		return activateDataAuthorGenesis(ctx, args[1:], out, environment)
 	case "propose-successor":
 		return proposeDataAuthorSuccessor(ctx, args[1:], out, environment)
+	case "reserve-receipt-epoch":
+		return reserveDataAuthorReceiptEpoch(args[1:], out)
 	case "sign-successor":
 		return signDataAuthorSuccessor(ctx, args[1:], out)
 	case "install-successor":
@@ -51,7 +51,7 @@ func dataAuthor(ctx context.Context, args []string, out io.Writer, environment [
 	case "fence":
 		return fenceDataAuthor(ctx, args[1:], out, environment)
 	case "--help", "-h", "help":
-		_, err := fmt.Fprintln(out, "Usage: data-author {enrollment|init|propose-genesis|sign-genesis|activate-genesis|status|fence|propose-successor|sign-successor|install-successor|resume-successor}")
+		_, err := fmt.Fprintln(out, "Usage: data-author {enrollment|init|propose-genesis|sign-genesis|activate-genesis|status|reserve-receipt-epoch|fence|propose-successor|sign-successor|install-successor|resume-successor}")
 		return err
 	default:
 		return errors.New("unknown data-author operation")
@@ -213,7 +213,7 @@ func statusDataAuthor(ctx context.Context, args []string, out io.Writer, environ
 	}
 	if state.Phase == authorcustody.Unenrolled {
 		if format, policy, profileErr := dataruntime.ReadAuthorGenesisProfile(ctx, db, owner, keyspace.Version); profileErr == nil {
-			_, err = fmt.Fprintf(out, "Genesis profile %s, receipt policy SHA-256 %x.\n", format, policy)
+			_, err = fmt.Fprintf(out, "Genesis profile %s, receipt epoch %x, receipt policy SHA-256 %x.\n", format, policy.Epoch, policy.Fingerprint)
 		}
 	}
 	return err
@@ -245,18 +245,9 @@ func writeDataAuthorStatus(ctx context.Context, out io.Writer, db *graphstore.DB
 		}
 		report.Format = "graph-only"
 		if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-			report.Format, report.ReceiptPolicySHA256 = "receipt", fmt.Sprintf("%x", policy)
-			err := db.WithReadView(func(view *graphstore.ReadView) error {
-				cut, err := dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, false)
-				if err != nil {
-					return err
-				}
-				report.ReceiptEpoch = fmt.Sprintf("%x", cut.Receipt.Epoch)
-				return nil
-			})
-			if err != nil {
-				return err
-			}
+			report.Format = "receipt"
+			report.ReceiptPolicySHA256 = fmt.Sprintf("%x", policy.Fingerprint)
+			report.ReceiptEpoch = fmt.Sprintf("%x", policy.Epoch)
 		}
 	}
 	return json.NewEncoder(out).Encode(report)
@@ -267,42 +258,25 @@ func fenceDataAuthor(ctx context.Context, args []string, out io.Writer, environm
 	flags.SetOutput(out)
 	target := flags.String("target", "", "existing Graph directory of a stopped Lantern node")
 	signer := flags.String("workload-key-file", "", "private PKCS#8 PEM file for the pinned workload signer")
-	epoch := flags.Uint64("successor-epoch", 0, "proposed history epoch number")
-	roster := flags.String("successor-roster-sha256", "", "SHA-256 of the operator-signed successor membership artifact")
-	donor := flags.String("donor-member-id", "", "16-byte Member ID of the selected stopped donor")
-	starts := flags.String("starts", "", "start of the successor coverage interval (RFC3339)")
-	ends := flags.String("ends", "", "end of the successor coverage interval (RFC3339)")
+	plan := flags.String("plan", "", "absolute path to the independently reviewed successor plan JSON")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if flags.NArg() != 0 || *target == "" || *signer == "" || *epoch == 0 {
-		return errors.New("data-author fence requires --target, --workload-key-file, --successor-epoch, --successor-roster-sha256, --donor-member-id, --starts, and --ends")
+	if flags.NArg() != 0 || *target == "" || *signer == "" || *plan == "" {
+		return errors.New("data-author fence requires --target, --workload-key-file, and --plan")
 	}
-	transition := historycoverage.Transition{Epoch: *epoch}
-	if err := parseAuthorHex("--successor-roster-sha256", *roster, transition.ActiveRoster[:]); err != nil {
-		return err
-	}
-	if err := parseAuthorHex("--donor-member-id", *donor, transition.Donor[:]); err != nil {
-		return err
-	}
-	lower, err := time.Parse(time.RFC3339Nano, *starts)
-	if err != nil {
-		return errors.New("--starts requires an RFC3339 timestamp")
-	}
-	upper, err := time.Parse(time.RFC3339Nano, *ends)
-	if err != nil || !lower.Before(upper) || lower.UnixNano() <= 0 || upper.UnixNano() <= lower.UnixNano() ||
-		!time.Unix(0, lower.UnixNano()).Equal(lower) || !time.Unix(0, upper.UnixNano()).Equal(upper) {
-		return errors.New("--ends must be an RFC3339 timestamp after --starts within the supported history interval")
-	}
-	transition.Starts, transition.Ends = lower.UnixNano(), upper.UnixNano()
 	cfg, err := provider.NewConfig(environment)
 	if err != nil {
 		return err
 	}
 	receipt, err := provider.ReadDataAuthorReceiptPolicy(envconfig.NewReader(environment))
+	if err != nil {
+		return err
+	}
+	transition, err := provider.ReadDataAuthorFenceTransition(*plan, receipt)
 	if err != nil {
 		return err
 	}
@@ -315,12 +289,11 @@ func fenceDataAuthor(ctx context.Context, args []string, out io.Writer, environm
 	if err != nil {
 		return err
 	}
-	if state.Phase != authorcustody.Active && state.Phase != authorcustody.Frozen {
+	if state.Phase != authorcustody.Active && state.Phase != authorcustody.Frozen || transition.Domain != state.Identity.Domain ||
+		transition.PreviousEpoch != state.Epoch.Number || transition.PreviousCertificate != state.Epoch.Certificate ||
+		transition.PredecessorRoster != state.Epoch.Roster {
 		return authorcustody.ErrConflict
 	}
-	transition.Domain = state.Identity.Domain
-	transition.PreviousEpoch, transition.PreviousCertificate, transition.PredecessorRoster =
-		state.Epoch.Number, state.Epoch.Certificate, state.Epoch.Roster
 	key, err := provider.ReadDataAuthorSigningKey(*signer)
 	if err != nil {
 		return err

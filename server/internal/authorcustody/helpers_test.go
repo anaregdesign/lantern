@@ -78,7 +78,7 @@ func newCustodyFixtureFor(t *testing.T, format pb.SnapshotFormat) custodyFixture
 		Generation: 1, Revision: 1, Graph: [32]byte{1}, Rows: [32]byte{2}, Clock: certificate.Cut.HLC,
 	}
 	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-		f.empty.Receipt = ReceiptCut{Epoch: mutationreceipt.Epoch{1}, Generation: [16]byte{1}, HighWaterMillis: 1}
+		f.empty.Receipt = ReceiptCut{Epoch: mutationreceipt.Epoch{1}, PolicyFingerprint: [32]byte{1}, Generation: [16]byte{1}, HighWaterMillis: 1}
 	}
 	f.first = f.empty
 	f.first.Generation, f.first.Revision, f.first.Graph, f.first.Rows = 2, 2, [32]byte{2}, [32]byte{3}

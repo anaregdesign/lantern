@@ -26,7 +26,7 @@ var (
 	ErrUncertain = errors.New("data author custody publication is uncertain")
 )
 
-const stateVersion = 1
+const stateVersion = 2
 
 // Identity is selected from independent deployment/workload provisioning and
 // an explicitly enrolled local Graph Origin. A renewal never replaces it.
@@ -91,6 +91,7 @@ func (epoch Epoch) ValidAt(lower, upper time.Time) bool {
 // baseline rows. The zero value designates a GraphOnly cut.
 type ReceiptCut struct {
 	Epoch                 mutationreceipt.Epoch
+	PolicyFingerprint     [32]byte
 	Generation            [16]byte
 	HighWaterMillis       int64
 	Count, RetiredCount   uint64
@@ -102,7 +103,7 @@ func (cut ReceiptCut) valid() bool {
 	if cut.Epoch == (mutationreceipt.Epoch{}) {
 		return cut == (ReceiptCut{})
 	}
-	return cut.Generation != ([16]byte{}) && cut.HighWaterMillis >= 0 &&
+	return cut.PolicyFingerprint != ([32]byte{}) && cut.Generation != ([16]byte{}) && cut.HighWaterMillis >= 0 &&
 		(cut.Count == 0 || cut.Digest != ([32]byte{})) &&
 		(cut.RetiredCount == 0 || cut.RetiredDigest != ([32]byte{}))
 }
@@ -112,7 +113,22 @@ func (cut ReceiptCut) continues(previous ReceiptCut) bool {
 }
 
 func (cut ReceiptCut) continuesEpoch(previous ReceiptCut) bool {
-	return cut.Epoch == previous.Epoch && cut.HighWaterMillis >= previous.HighWaterMillis
+	return cut.Profile() == previous.Profile() && cut.HighWaterMillis >= previous.HighWaterMillis
+}
+
+func (cut ReceiptCut) Profile() historycoverage.ReceiptEpochPolicy {
+	return historycoverage.ReceiptEpochPolicy{Epoch: cut.Epoch, Fingerprint: cut.PolicyFingerprint}
+}
+
+func receiptSelectionMatches(handoff historycoverage.ReceiptEpochHandoff, witness historycoverage.ReceiptHandoffWitness, before, after ReceiptCut) bool {
+	if handoff == (historycoverage.ReceiptEpochHandoff{}) {
+		return witness == (historycoverage.ReceiptHandoffWitness{}) && after.continuesEpoch(before)
+	}
+	return before.Profile() == handoff.Predecessor && after.Profile() == handoff.Successor &&
+		before.Epoch != after.Epoch && before.Generation != after.Generation &&
+		witness.Policy == handoff.Successor && witness.Candidate.Rows != ([32]byte{}) &&
+		witness.Candidate.HighWaterMillis == after.HighWaterMillis && after.HighWaterMillis >= before.HighWaterMillis &&
+		after.Count == 0 && after.Digest == ([32]byte{})
 }
 
 // Cut is a value captured from one actual settled local publication. Graph is
@@ -214,9 +230,10 @@ const (
 // Selection binds an independently verified donor to both exact local cuts.
 // No output or author lease becomes active while this selection is unsettled.
 type Selection struct {
-	Epoch         Epoch
-	Before, After Cut
-	Donor         historycoverage.Cut
+	Epoch          Epoch
+	Before, After  Cut
+	Donor          historycoverage.Cut
+	ReceiptHandoff historycoverage.ReceiptHandoffWitness
 }
 
 // State is a detached observation of the durable record. Holding its fields
@@ -274,6 +291,9 @@ func (s State) valid() bool {
 		if !settled || s.Acknowledged.Rows == ([32]byte{}) || s.Pending != nil || s.Selection != nil || !transitionFencesEpoch(s.Transition, s.Identity, s.Epoch) {
 			return false
 		}
+		if _, ok := frozenReceiptProof(s.Transition, s.Acknowledged); !ok {
+			return false
+		}
 		if len(s.Fence) == 0 {
 			return true // Durable write prohibition precedes signing.
 		}
@@ -288,7 +308,7 @@ func (s State) valid() bool {
 		before, after := s.Selection.Before, s.Selection.After
 		if (after.Generation <= before.Generation && !s.IsSelectingGenesis()) ||
 			before.Origin != after.Origin || before.Original != after.Original || after.Clock.Less(before.Clock) ||
-			!after.Receipt.continuesEpoch(before.Receipt) {
+			!receiptSelectionMatches(s.Transition.ReceiptHandoff, s.Selection.ReceiptHandoff, before.Receipt, after.Receipt) {
 			return false
 		}
 		if empty {
@@ -315,7 +335,25 @@ func (s State) frozenProof() (historycoverage.SignedFence, error) {
 		signed.Fence.LastHLC != s.Acknowledged.Origin.LastHLC {
 		return historycoverage.SignedFence{}, ErrConflict
 	}
+	receipt, ok := frozenReceiptProof(s.Transition, s.Acknowledged)
+	if !ok || signed.Fence.ReceiptCut != receipt {
+		return historycoverage.SignedFence{}, ErrConflict
+	}
 	return signed, nil
+}
+
+func frozenReceiptProof(transition historycoverage.Transition, cut Cut) (historycoverage.FrozenReceiptCut, bool) {
+	handoff := transition.ReceiptHandoff
+	if handoff == (historycoverage.ReceiptEpochHandoff{}) {
+		return historycoverage.FrozenReceiptCut{}, true
+	}
+	if cut.Receipt.Profile() != handoff.Predecessor || handoff.Predecessor.Epoch == ([16]byte{}) ||
+		handoff.Successor.Epoch == ([16]byte{}) || handoff.Successor.Epoch == handoff.Predecessor.Epoch ||
+		handoff.Successor.Fingerprint == ([32]byte{}) || cut.Receipt.HighWaterMillis <= 0 {
+		return historycoverage.FrozenReceiptCut{}, false
+	}
+	return historycoverage.FrozenReceiptCut{Generation: cut.Generation, Revision: cut.Revision,
+		Rows: cut.Rows, HighWaterMillis: cut.Receipt.HighWaterMillis}, true
 }
 
 func transitionFencesEpoch(t historycoverage.Transition, id Identity, epoch Epoch) bool {

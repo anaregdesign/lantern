@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -192,9 +193,9 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		return err
 	}
 	if authored == nil {
-		return emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, maxFrame, stream.Send)
+		return emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, nil, maxFrame, stream.Send)
 	}
-	if err := emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, maxFrame, authored.send); err != nil {
+	if err := emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, nil, maxFrame, authored.send); err != nil {
 		return err
 	}
 	return authored.finish(ctx, view, hlcFromProto(header.GetCutoffHlc()), sampledAt)
@@ -204,7 +205,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 // stopped author artifact and a live request each own pin admission separately.
 func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], view *graphstore.ReadView,
 	originSection *tarpSnapshotOriginSection, sampledAt time.Time, header *pb.SnapshotHeader,
-	receiptPolicy mutationreceipt.Config, maxFrame int, emit func(*pb.SnapshotResponse) error,
+	receiptPolicy mutationreceipt.Config, handoff *ReceiptWholeStateCapture, maxFrame int, emit func(*pb.SnapshotResponse) error,
 ) error {
 	format := header.GetFormat()
 	footer := &pb.SnapshotFooter{}
@@ -225,9 +226,11 @@ func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Ver
 		if err != nil {
 			return err
 		}
-		ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, receiptPolicy, header.GetNamespaceFormat() != "")
-		if err != nil {
-			return err
+		if handoff == nil {
+			ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, receiptPolicy, header.GetNamespaceFormat() != "")
+			if err != nil {
+				return err
+			}
 		}
 	} else if originSection != nil {
 		header.GraphOriginSection, err = originSection.certify(ctx, hlcFromProto(header.CutoffHlc))
@@ -250,6 +253,11 @@ func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Ver
 	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, header.GetNamespaceFormat(), maxFrame, bounds)
 	var receiptFrameErr error
 	var receiptHeaderBytes int
+	if handoff != nil {
+		if err := prepareHandoffReceiptFrames(ctx, *handoff, hdr, footer, maxFrame, reader.CheckFrameSize); err != nil {
+			return err
+		}
+	}
 	if ledger != nil {
 		// Remember a size refusal without short-circuiting validation of
 		// the pinned ledger, its witness, or the graph.
@@ -261,8 +269,9 @@ func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Ver
 		if err != nil {
 			return err
 		}
-		// Fail before the header on invalid stored graph rows. The second
-		// pass walks exactly the same immutable rows and expiry sample.
+	}
+	if ledger != nil || handoff != nil {
+		// Fail before the header on invalid stored Graph rows.
 		if err = reader.Walk(ctx, func(*pb.SnapshotResponse) error { return nil }); err != nil {
 			if originSection != nil && originSection.lookupErr != nil {
 				return originSection.lookupErr
@@ -313,6 +322,11 @@ func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Ver
 			return errors.New("tarp Snapshot active receipts differ from preflight")
 		}
 	}
+	if handoff != nil {
+		if err := walkHandoffReceiptFrames(ctx, handoff.RetiredSpool, nil, send); err != nil {
+			return err
+		}
+	}
 	err = reader.WalkCounted(ctx, footer, emit)
 	if err != nil {
 		if originSection != nil && originSection.lookupErr != nil {
@@ -321,4 +335,64 @@ func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Ver
 		return err
 	}
 	return send(end)
+}
+
+func prepareHandoffReceiptFrames(ctx context.Context, capture ReceiptWholeStateCapture, frame *pb.SnapshotResponse,
+	footer *pb.SnapshotFooter, maxFrame int, checkFrame func(*pb.SnapshotResponse) error,
+) error {
+	metadata := frame.GetHeader().GetReceiptMetadata()
+	if metadata == nil || capture.RetiredSpool == nil || capture.ActiveSource != nil || len(capture.Receipts.Receipts) != 0 {
+		return ErrAuthorSnapshotArtifact
+	}
+	clock, epochs, receipts := capture.RetiredSpool.Metadata()
+	if clock != capture.Receipts.ClockHighWaterMillis || clock <= 0 || epochs > uint64(snapshotRetiredPolicyLimit) {
+		return ErrAuthorSnapshotArtifact
+	}
+	metadata.ActivePolicy = receiptSnapshotPolicy(capture.Policy, capture.Receipts.PolicyFingerprint)
+	metadata.ClockHighWaterUnixMs = uint64(clock)
+	receiptPolicyBytes := 0
+	baseSize := proto.Size(frame)
+	if err := walkHandoffReceiptFrames(ctx, capture.RetiredSpool, func(epoch RetiredBaselineEpoch) error {
+		policy := mutationreceipt.Config{Epoch: epoch.Policy.Epoch, Retention: epoch.Policy.Retention,
+			MaxEntries: epoch.Policy.MaxEntries, MaxBytes: epoch.Policy.MaxBytes}
+		receiptPolicyBytes += retiredSnapshotPolicyFieldBytes(policy)
+		if baseSize+receiptPolicyBytes > maxFrame {
+			return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
+		}
+		metadata.RetiredPolicies = append(metadata.RetiredPolicies, receiptSnapshotPolicy(policy, epoch.Fingerprint))
+		return nil
+	}, checkFrame); err != nil {
+		return err
+	}
+	footer.OriginCount = metadata.OriginSection.GetCount()
+	footer.RetiredEpochCount, footer.RetiredReceiptCount = epochs, receipts
+	return ValidateReceiptSnapshotFrame(frame)
+}
+
+func walkHandoffReceiptFrames(ctx context.Context, spool *RetiredBaselineSpool, policy func(RetiredBaselineEpoch) error,
+	visit func(*pb.SnapshotResponse) error,
+) error {
+	for epoch, err := range spool.Epochs(ctx) {
+		if err != nil {
+			return err
+		}
+		if policy != nil {
+			if err := policy(epoch); err != nil {
+				return err
+			}
+		}
+		for rec, err := range epoch.Rows {
+			if err != nil {
+				return err
+			}
+			row, err := borrowedReceiptSnapshotRow(rec)
+			if err != nil {
+				return err
+			}
+			if err := visit(&pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Receipt{Receipt: row}}); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
 }

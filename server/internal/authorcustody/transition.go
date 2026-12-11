@@ -35,6 +35,10 @@ func (o *Owner) Freeze(epoch Epoch, observed Cut, transition historycoverage.Tra
 	if signer == nil || !observed.recoveryWitness(state.Identity) || !transitionFencesEpoch(transition, state.Identity, epoch) {
 		return historycoverage.SignedFence{}, ErrConflict
 	}
+	receipt, ok := frozenReceiptProof(transition, observed)
+	if !ok {
+		return historycoverage.SignedFence{}, ErrConflict
+	}
 	public, ok := signer.Public().(ed25519.PublicKey)
 	if !ok || !bytes.Equal(public, state.Identity.Key[:]) {
 		return historycoverage.SignedFence{}, ErrInvalid
@@ -47,7 +51,7 @@ func (o *Owner) Freeze(epoch Epoch, observed Cut, transition historycoverage.Tra
 			return historycoverage.SignedFence{}, err
 		}
 	}
-	fence := historycoverage.Fence{Binding: epoch.Binding, LastSeq: observed.Origin.LastSeq, LastHLC: observed.Origin.LastHLC}
+	fence := historycoverage.Fence{Binding: epoch.Binding, LastSeq: observed.Origin.LastSeq, LastHLC: observed.Origin.LastHLC, ReceiptCut: receipt}
 	signature, err := signer.Sign(rand.Reader, transition.FenceSigningMessage(fence), crypto.Hash(0))
 	if err != nil {
 		return historycoverage.SignedFence{}, err
@@ -92,6 +96,23 @@ func (o *Owner) checkFrozenLocked(epoch Epoch, observed Cut) (historycoverage.Si
 // cut. after is measured from the detached local candidate before native
 // selection. Resuming the same plan is idempotent.
 func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual historycoverage.Cut, lookup func(hlc.NodeID) (historycoverage.OriginPoint, error), before, after Cut) error {
+	return o.beginSelection(verified, actual, historycoverage.ReceiptHandoffWitness{}, lookup, before, after)
+}
+
+// BeginReceiptHandoffSelection binds the independently verified staged donor
+// artifact and the exact local ledger transformation to the stopped selector.
+func (o *Owner) BeginReceiptHandoffSelection(verified *historycoverage.Verified, actual historycoverage.Cut, witness historycoverage.ReceiptHandoffWitness,
+	lookup func(hlc.NodeID) (historycoverage.OriginPoint, error), before, after Cut,
+) error {
+	if witness == (historycoverage.ReceiptHandoffWitness{}) {
+		return ErrInvalid
+	}
+	return o.beginSelection(verified, actual, witness, lookup, before, after)
+}
+
+func (o *Owner) beginSelection(verified *historycoverage.Verified, actual historycoverage.Cut, witness historycoverage.ReceiptHandoffWitness,
+	lookup func(hlc.NodeID) (historycoverage.OriginPoint, error), before, after Cut,
+) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if err := o.readyLocked(); err != nil {
@@ -100,10 +121,13 @@ func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual histor
 	state := o.state
 	identity := state.Identity
 	if verified == nil || lookup == nil || !before.recoveryWitness(identity) || !after.recoveryWitness(identity) ||
-		after.Clock.Less(before.Clock) || !after.Receipt.continuesEpoch(before.Receipt) {
+		after.Clock.Less(before.Clock) {
 		return ErrInvalid
 	}
 	transition := verified.Transition()
+	if !receiptSelectionMatches(transition.ReceiptHandoff, witness, before.Receipt, after.Receipt) {
+		return ErrConflict
+	}
 	author, present := verified.Author(identity.Member)
 	if transition.Domain != identity.Domain || !present || !identity.matches(author.Binding) {
 		return ErrConflict
@@ -112,7 +136,7 @@ func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual histor
 		Number: verified.Epoch(), Certificate: verified.Digest(), Roster: verified.ActiveRosterDigest(),
 		Cohort: verified.ActiveCohort(), Starts: transition.Starts, Ends: transition.Ends, Binding: author.Binding,
 	}
-	selection := Selection{Epoch: epoch, Before: before, After: after, Donor: actual}
+	selection := Selection{Epoch: epoch, Before: before, After: after, Donor: actual, ReceiptHandoff: witness}
 	switch state.Phase {
 	case Selecting:
 		return o.checkPreparedSelectionLocked(selection)
@@ -129,7 +153,7 @@ func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual histor
 		// A member that already authored the predecessor must reopen its
 		// original custody. Initial members and genuinely new successor
 		// members both start at the established empty local cut.
-		if _, previouslyEnrolled := verified.PredecessorFence(identity.Member); previouslyEnrolled ||
+		if _, previouslyEnrolled := verified.PredecessorFence(identity.Member); previouslyEnrolled || transition.ReceiptHandoff.IsRotation() ||
 			before.Origin.LastSeq != 0 || before.LocalSeq != 0 {
 			return ErrConflict
 		}
@@ -151,8 +175,14 @@ func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual histor
 		}
 		return point, err
 	}
-	if err := verified.CheckCut(actual, lookupSelected); err != nil {
-		return err
+	var proofErr error
+	if transition.ReceiptHandoff.IsRotation() {
+		proofErr = verified.CheckReceiptHandoff(actual, witness, lookupSelected)
+	} else {
+		proofErr = verified.CheckCut(actual, lookupSelected)
+	}
+	if proofErr != nil {
+		return proofErr
 	}
 	if !seenLocal || local != after.Origin || local != before.Origin || after.Original != before.Original {
 		return ErrConflict
@@ -198,7 +228,8 @@ func (o *Owner) FinishSelection(verified *historycoverage.Verified, observed Cut
 	if err := o.readyLocked(); err != nil {
 		return err
 	}
-	if verified == nil || !verified.ValidAt(lower, upper) {
+	if verified == nil || !verified.ValidAt(lower, upper) ||
+		verified.Transition().ReceiptHandoff.IsRotation() && verified.ReceiptCandidate().HighWaterMillis > lower.UnixMilli() {
 		return ErrConflict
 	}
 	state := o.state
@@ -207,7 +238,7 @@ func (o *Owner) FinishSelection(verified *historycoverage.Verified, observed Cut
 	}
 	if state.Phase != Selecting || state.Selection == nil || state.Selection.Epoch.Certificate != verified.Digest() ||
 		state.Selection.Epoch.Number != verified.Epoch() || state.Selection.Donor != verified.Cut() ||
-		state.Selection.After != observed {
+		state.Selection.After != observed || state.Selection.ReceiptHandoff.Candidate != verified.ReceiptCandidate() {
 		return ErrConflict
 	}
 	if state.Revision == math.MaxUint64 {

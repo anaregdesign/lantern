@@ -970,7 +970,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if spool := item.capture.RetiredSpool; spool != nil && spool.highWater != active.ClockHighWaterMillis {
 		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
 	}
-	activePolicy := s.runtime.receipt.policy
+	activePolicy := item.capture.Policy
 	activePolicy.ClockHighWater = active.ClockHighWater()
 	if err := mutationreceipt.ValidateCanonicalSnapshot(activePolicy, active); err != nil {
 		return nil, fmt.Errorf("service: stage active receipt evidence: %w", err)

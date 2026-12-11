@@ -43,7 +43,7 @@ func TestReconcileAuthorSuccessorRequiresExactSelectedNativeCut(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = db.Close() })
 			var policy *mutationreceipt.Config
-			var fingerprint [32]byte
+			var receiptPolicy historycoverage.ReceiptEpochPolicy
 			format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 			if tc.receipt {
 				policy = &mutationreceipt.Config{Epoch: mutationreceipt.Epoch{5}, Retention: time.Hour, MaxEntries: 8, MaxBytes: 1 << 20}
@@ -51,7 +51,7 @@ func TestReconcileAuthorSuccessorRequiresExactSelectedNativeCut(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				fingerprint = validator.PolicyFingerprint()
+				receiptPolicy = historycoverage.ReceiptEpochPolicy{Epoch: policy.Epoch, Fingerprint: validator.PolicyFingerprint()}
 				format = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 			}
 			operator := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, ed25519.SeedSize))
@@ -86,7 +86,7 @@ func TestReconcileAuthorSuccessorRequiresExactSelectedNativeCut(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			genesisCut, err := historycoverage.EmptyGenesisCut(format, id.Origin, fingerprint)
+			genesisCut, err := historycoverage.EmptyGenesisCut(format, id.Origin, receiptPolicy)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,7 +153,7 @@ func TestReconcileAuthorSuccessorRequiresExactSelectedNativeCut(t *testing.T) {
 				writer.Put(tarpServiceKey(generation, tarpRelayManifest), relay.encode(keyspace.Version))
 				writer.Put(tarpServiceKey(generation, tarpAuthorCoverage), raw)
 				if tc.receipt {
-					ledger := tarpReceiptCut{epoch: policy.Epoch, policy: fingerprint, endpoint: [16]byte{7}, highWater: before.Receipt.HighWaterMillis}
+					ledger := tarpReceiptCut{epoch: policy.Epoch, policy: receiptPolicy.Fingerprint, endpoint: [16]byte{7}, highWater: before.Receipt.HighWaterMillis}
 					writer.Put(tarpServiceKey(generation, tarpReceiptManifest), ledger.encode())
 				}
 				return nil

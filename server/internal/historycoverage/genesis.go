@@ -15,16 +15,17 @@ import (
 // EmptyGenesisCut describes the canonical empty history that an independently
 // registered donor and operator can approve for an entirely new cohort.
 // Receiver-local Graph identity, Receipt endpoint, and Receipt clock remain
-// in the independently checked local native cut. Receipt policy is common.
-func EmptyGenesisCut(format pb.SnapshotFormat, donor hlc.NodeID, receiptPolicy [32]byte) (Cut, error) {
+// in the independently checked local native cut. The Receipt epoch and policy
+// fingerprint are common and signed separately from the D4 epoch.
+func EmptyGenesisCut(format pb.SnapshotFormat, donor hlc.NodeID, receiptPolicy ReceiptEpochPolicy) (Cut, error) {
 	switch format {
 	case pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1:
-		if receiptPolicy != ([32]byte{}) {
+		if receiptPolicy != (ReceiptEpochPolicy{}) {
 			return Cut{}, invalid("GraphOnly genesis has a Receipt policy")
 		}
 	case pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT:
-		if receiptPolicy == ([32]byte{}) {
-			return Cut{}, invalid("Receipt genesis is missing its immutable policy commitment")
+		if !receiptPolicy.valid() {
+			return Cut{}, invalid("Receipt genesis is missing its deployment epoch or immutable policy commitment")
 		}
 	default:
 		return Cut{}, invalid("unsupported empty genesis profile")
@@ -32,9 +33,9 @@ func EmptyGenesisCut(format pb.SnapshotFormat, donor hlc.NodeID, receiptPolicy [
 	if donor == (hlc.NodeID{}) {
 		return Cut{}, invalid("empty genesis is missing its donor")
 	}
-	raw := binary.BigEndian.AppendUint32([]byte("lantern/d4/empty-genesis/v1\x00"), uint32(format))
+	raw := binary.BigEndian.AppendUint32([]byte("lantern/d4/empty-genesis/v2\x00"), uint32(format))
 	raw = append(raw, donor[:]...)
-	raw = append(raw, receiptPolicy[:]...)
+	raw = appendReceiptEpochPolicy(raw, receiptPolicy)
 	empty := sha256.Sum256(nil)
 	return Cut{
 		Format: format, Generation: 1, Revision: 1, HLC: hlc.Timestamp{NodeID: donor},
@@ -54,7 +55,7 @@ func (cut Cut) emptyGenesisShape() bool {
 // the explicit empty epoch. It joins the common genesis profile to the exact
 // native policy observed by the caller while the local Graph is stopped.
 func VerifyGenesis(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte,
-	format pb.SnapshotFormat, receiptPolicy [32]byte, lower, upper time.Time) (*Verified, error) {
+	format pb.SnapshotFormat, receiptPolicy ReceiptEpochPolicy, lower, upper time.Time) (*Verified, error) {
 	verified, err := checkGenesisArtifact(raw, domain, operator, roster, format, receiptPolicy)
 	if err != nil {
 		return nil, err
@@ -70,7 +71,7 @@ func VerifyGenesis(raw []byte, domain peerauth.Domain, operator ed25519.PublicKe
 // profile before the caller acquires a live time owner. Selection still
 // requires VerifyGenesis with the actual qualified observation.
 func CheckGenesisArtifact(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte,
-	format pb.SnapshotFormat, receiptPolicy [32]byte) (Certificate, error) {
+	format pb.SnapshotFormat, receiptPolicy ReceiptEpochPolicy) (Certificate, error) {
 	verified, err := checkGenesisArtifact(raw, domain, operator, roster, format, receiptPolicy)
 	if err != nil {
 		return Certificate{}, err
@@ -79,7 +80,7 @@ func CheckGenesisArtifact(raw []byte, domain peerauth.Domain, operator ed25519.P
 }
 
 func checkGenesisArtifact(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte,
-	format pb.SnapshotFormat, receiptPolicy [32]byte) (*Verified, error) {
+	format pb.SnapshotFormat, receiptPolicy ReceiptEpochPolicy) (*Verified, error) {
 	verified, active, err := verifyAuthorized(raw, domain, operator, roster)
 	if err != nil {
 		return nil, err
@@ -106,9 +107,10 @@ func checkGenesisArtifact(raw []byte, domain peerauth.Domain, operator ed25519.P
 func (v *Verified) IsEmptyGenesis() bool { return v != nil && v.emptyGenesis }
 
 // SignGenesisProposal verifies the donor's exact proposal against the
-// offline operator's independently reviewed complete certificate body.
+// offline operator's independently reviewed complete certificate body. The
+// operator records the Receipt epoch issuance before signing Receipt genesis.
 func SignGenesisProposal(raw []byte, expected Certificate, domain peerauth.Domain, roster []byte,
-	operator ed25519.PrivateKey, receiptPolicy [32]byte) ([]byte, error) {
+	operator ed25519.PrivateKey, receiptPolicy ReceiptEpochPolicy, claim func() error) ([]byte, error) {
 	if len(operator) != ed25519.PrivateKeySize {
 		return nil, invalid("invalid genesis operator key")
 	}
@@ -125,15 +127,16 @@ func SignGenesisProposal(raw []byte, expected Certificate, domain peerauth.Domai
 		proposal.Domain != domain.Digest() || proposal.ActiveRoster != RosterDigest(roster) {
 		return nil, invalid("donor proposal differs from the independently reviewed genesis")
 	}
-	manifest, err := peerauth.VerifyManifest(roster, operator.Public().(ed25519.PublicKey), domain)
+	cut, err := EmptyGenesisCut(proposal.Cut.Format, proposal.Cut.HLC.NodeID, receiptPolicy)
+	if err != nil || cut != proposal.Cut || (proposal.Cut.Format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT) != (claim != nil) {
+		return nil, invalid("genesis proposal or issuance claim differs from the empty native history")
+	}
+	public := operator.Public().(ed25519.PublicKey)
+	manifest, _, members, err := authorizeCertificate(proposal, domain, public, roster)
 	if err != nil {
 		return nil, err
 	}
-	bindings := make([]Binding, len(proposal.Authors))
-	for i, author := range proposal.Authors {
-		bindings[i] = author.Binding
-	}
-	if _, err := verifyCohort(bindings, manifest, operator.Public().(ed25519.PublicKey)); err != nil {
+	if err := verifyPredecessor(proposal, Trust{Genesis: true}, manifest, members); err != nil {
 		return nil, err
 	}
 	donor, ok := findAuthor(proposal.Authors, proposal.Donor)
@@ -145,16 +148,11 @@ func SignGenesisProposal(raw []byte, expected Certificate, domain peerauth.Domai
 	if err != nil {
 		return nil, err
 	}
+	if claim != nil {
+		if err := claim(); err != nil {
+			return nil, err
+		}
+	}
 	copy(proposal.OperatorSignature[:], ed25519.Sign(operator, message))
-	signed, err := proposal.MarshalBinary()
-	if err != nil {
-		return nil, err
-	}
-	// Check the signed artifact's designated authorization instant. Actual
-	// activation independently observes qualified current UTC on the node.
-	starts := time.Unix(0, expected.Starts)
-	if _, err := VerifyGenesis(signed, domain, operator.Public().(ed25519.PublicKey), roster, expected.Cut.Format, receiptPolicy, starts, starts); err != nil {
-		return nil, err
-	}
-	return signed, nil
+	return proposal.MarshalBinary()
 }

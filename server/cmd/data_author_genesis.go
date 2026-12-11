@@ -52,6 +52,7 @@ func signDataAuthorGenesis(args []string, out io.Writer) error {
 	roster := flags.String("roster", "", "absolute path to the operator-signed workload roster")
 	proposal := flags.String("proposal", "", "absolute path to the binary donor proposal")
 	key := flags.String("operator-key-file", "", "absolute path to the offline operator's PKCS#8 Ed25519 key")
+	issuance := flags.String("issuance-directory", "", "absolute path to the private offline Receipt epoch issuance directory, required for Receipt genesis")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -61,7 +62,7 @@ func signDataAuthorGenesis(args []string, out io.Writer) error {
 	if flags.NArg() != 0 || *plan == "" || *roster == "" || *proposal == "" || *key == "" {
 		return errors.New("data-author sign-genesis requires --plan, --roster, --proposal, and --operator-key-file")
 	}
-	raw, err := provider.SignDataAuthorGenesis(*plan, *roster, *proposal, *key)
+	raw, err := provider.SignDataAuthorGenesis(*plan, *roster, *proposal, *key, *issuance)
 	if err != nil {
 		return err
 	}

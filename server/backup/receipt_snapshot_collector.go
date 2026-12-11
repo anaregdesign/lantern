@@ -218,6 +218,16 @@ func (c *ReceiptSnapshotCollector) Collect(
 	return c.collect(ctx, stream, false)
 }
 
+// VerifyBounded validates an offline artifact through the native disk-backed
+// collector and discards its candidate without acquiring installation authority.
+func (c *ReceiptSnapshotCollector) VerifyBounded(ctx context.Context, stream ReceiptSnapshotStream) error {
+	candidate, err := c.collect(ctx, stream, true)
+	if err != nil {
+		return err
+	}
+	return candidate.Close()
+}
+
 func (c *ReceiptSnapshotCollector) collect(
 	ctx context.Context,
 	stream ReceiptSnapshotStream,

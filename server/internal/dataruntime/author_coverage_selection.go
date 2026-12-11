@@ -11,7 +11,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -241,35 +240,35 @@ func SelectAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *authorcu
 	return verified, nil
 }
 
-func readEmptyAuthorGenesis(ctx context.Context, view *graphstore.ReadView, namespace string) (pb.SnapshotFormat, [32]byte, []byte, error) {
+func readEmptyAuthorGenesis(ctx context.Context, view *graphstore.ReadView, namespace string) (pb.SnapshotFormat, historycoverage.ReceiptEpochPolicy, []byte, error) {
 	const graphOnly = pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 	const receipt = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 	const unspecified = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	if view.Generation != 1 || view.Revision < 1 || view.Revision > 2 {
-		return unspecified, [32]byte{}, nil, authorcustody.ErrConflict
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, authorcustody.ErrConflict
 	}
 	raw, err := readAuthorCoverageRow(ctx, view.Snapshot, view.Generation)
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
-		return unspecified, [32]byte{}, nil, err
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, err
 	}
 	if (len(raw) > 0) != (view.Revision == 2) {
-		return unspecified, [32]byte{}, nil, authorcustody.ErrConflict
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, authorcustody.ErrConflict
 	}
 	node := view.Database().NodeID()
 	relay, err := readTarpRelayCutContext(ctx, view.Snapshot, view.Generation, namespace, node)
 	if err != nil {
-		return unspecified, [32]byte{}, nil, err
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, err
 	}
 	if relay != (tarpRelayCut{first: 1, receipts: relay.receipts, floor: hlc.Timestamp{NodeID: node}}) {
-		return unspecified, [32]byte{}, nil, authorcustody.ErrConflict
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, authorcustody.ErrConflict
 	}
 	for _, err := range view.Snapshot.KeysPrefix(ctx, binary.BigEndian.AppendUint64([]byte{'G'}, view.Generation)) {
-		return unspecified, [32]byte{}, nil, errors.Join(authorcustody.ErrConflict, err)
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, errors.Join(authorcustody.ErrConflict, err)
 	}
 	var ledgerPresent, relayPresent, coveragePresent bool
 	for key, err := range view.Snapshot.KeysPrefix(ctx, graphstore.ServicePrefix(view.Generation)) {
 		if err != nil {
-			return unspecified, [32]byte{}, nil, err
+			return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, err
 		}
 		switch {
 		case bytes.Equal(key, tarpServiceKey(view.Generation, tarpRelayManifest)):
@@ -279,24 +278,24 @@ func readEmptyAuthorGenesis(ctx context.Context, view *graphstore.ReadView, name
 		case bytes.Equal(key, tarpServiceKey(view.Generation, tarpAuthorCoverage)):
 			coveragePresent = true
 		default:
-			return unspecified, [32]byte{}, nil, authorcustody.ErrConflict
+			return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, authorcustody.ErrConflict
 		}
 	}
 	if !relayPresent || coveragePresent != (len(raw) > 0) || ledgerPresent != relay.receipts {
-		return unspecified, [32]byte{}, nil, authorcustody.ErrConflict
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, authorcustody.ErrConflict
 	}
 	if !relay.receipts {
-		return graphOnly, [32]byte{}, raw, nil
+		return graphOnly, historycoverage.ReceiptEpochPolicy{}, raw, nil
 	}
 	ledger, err := readTarpReceiptCut(view.Snapshot, view.Generation)
 	if err != nil {
-		return unspecified, [32]byte{}, nil, err
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, err
 	}
 	if ledger.highWater <= 0 || ledger.policy == ([32]byte{}) ||
 		ledger != (tarpReceiptCut{epoch: ledger.epoch, policy: ledger.policy, endpoint: ledger.endpoint, highWater: ledger.highWater}) {
-		return unspecified, [32]byte{}, nil, authorcustody.ErrConflict
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, nil, authorcustody.ErrConflict
 	}
-	return receipt, ledger.policy, raw, nil
+	return receipt, historycoverage.ReceiptEpochPolicy{Epoch: ledger.epoch, Fingerprint: ledger.policy}, raw, nil
 }
 
 // CheckAuthorCoverageEpoch joins the restored signed policy to the independent
@@ -317,24 +316,21 @@ func CheckAuthorCoverageEpoch(verified *historycoverage.Verified, identity autho
 
 // ReadAuthorGenesisProfile validates the stopped local empty cut for donor
 // attestation. The separate selector remains the only way to activate it.
-func ReadAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string) (pb.SnapshotFormat, [32]byte, error) {
-	return readAuthorGenesisProfile(ctx, db, owner, namespace, nil, mutationreceipt.Epoch{})
+func ReadAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string) (pb.SnapshotFormat, historycoverage.ReceiptEpochPolicy, error) {
+	return readAuthorGenesisProfile(ctx, db, owner, namespace, nil)
 }
 
 // CheckAuthorGenesisPreimage validates the exact stopped profile before opening
 // live workload time. A retry must match the independent selection and may
 // find its native coverage row already committed.
 func CheckAuthorGenesisPreimage(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string,
-	selection AuthorCoverageSelection, format pb.SnapshotFormat, policy [32]byte, receiptEpoch mutationreceipt.Epoch,
+	selection AuthorCoverageSelection, format pb.SnapshotFormat, policy historycoverage.ReceiptEpochPolicy,
 ) error {
-	if (format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT) != (receiptEpoch != (mutationreceipt.Epoch{})) {
-		return authorcustody.ErrConflict
-	}
 	expected, err := selection.marshal()
 	if err != nil {
 		return err
 	}
-	actualFormat, actualPolicy, err := readAuthorGenesisProfile(ctx, db, owner, namespace, expected, receiptEpoch)
+	actualFormat, actualPolicy, err := readAuthorGenesisProfile(ctx, db, owner, namespace, expected)
 	if err != nil {
 		return err
 	}
@@ -345,36 +341,36 @@ func CheckAuthorGenesisPreimage(ctx context.Context, db *graphstore.DB, owner *a
 }
 
 func readAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string,
-	expected []byte, receiptEpoch mutationreceipt.Epoch,
-) (pb.SnapshotFormat, [32]byte, error) {
+	expected []byte,
+) (pb.SnapshotFormat, historycoverage.ReceiptEpochPolicy, error) {
 	const unspecified = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	state, err := owner.State()
 	if err != nil {
-		return unspecified, [32]byte{}, err
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, err
 	}
 	marker, err := ReadAuthorCustodyEnrollment(ctx, db)
 	if err != nil {
-		return unspecified, [32]byte{}, err
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, err
 	}
 	if marker != state.Identity.Digest() || db.NodeID() != state.Identity.Origin {
-		return unspecified, [32]byte{}, authorcustody.ErrConflict
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, authorcustody.ErrConflict
 	}
 	pending := state.IsSelectingGenesis()
 	if state.Phase != authorcustody.Unenrolled && (!pending || len(expected) == 0) {
-		return unspecified, [32]byte{}, authorcustody.ErrConflict
+		return unspecified, historycoverage.ReceiptEpochPolicy{}, authorcustody.ErrConflict
 	}
 	if pending {
 		selection, err := parseAuthorCoverageSelection(expected)
 		if err != nil {
-			return unspecified, [32]byte{}, err
+			return unspecified, historycoverage.ReceiptEpochPolicy{}, err
 		}
 		if state.Selection.Epoch.Certificate != sha256.Sum256(selection.Certificate) ||
 			state.Selection.Epoch.Roster != historycoverage.RosterDigest(selection.Roster) {
-			return unspecified, [32]byte{}, authorcustody.ErrConflict
+			return unspecified, historycoverage.ReceiptEpochPolicy{}, authorcustody.ErrConflict
 		}
 	}
 	var format pb.SnapshotFormat
-	var policy [32]byte
+	var policy historycoverage.ReceiptEpochPolicy
 	err = db.WithReadView(func(view *graphstore.ReadView) error {
 		var existing []byte
 		var err error
@@ -395,12 +391,6 @@ func readAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *aut
 			}
 			if err := owner.CheckPreparedSelection(*state.Selection); err != nil {
 				return err
-			}
-		}
-		if receiptEpoch != (mutationreceipt.Epoch{}) {
-			ledger, err := readTarpReceiptCut(view.Snapshot, view.Generation)
-			if err != nil || ledger.epoch != receiptEpoch {
-				return errors.Join(authorcustody.ErrConflict, err)
 			}
 		}
 		return nil

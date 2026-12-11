@@ -71,7 +71,7 @@ func ReconcileAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *aut
 	if err := CheckAuthorCoverageEpoch(coverage, state.Identity, epoch); err != nil {
 		return nil, err
 	}
-	if coverage.Cut() != selection.Donor {
+	if !matchesStoppedAuthorSelection(coverage, selection) {
 		return nil, authorcustody.ErrConflict
 	}
 	cut, err := VerifyStoppedAuthorCut(ctx, db, namespace, coverage, policy, false)

@@ -10,25 +10,28 @@ import (
 )
 
 const (
-	certificateMagic = "LHC1"
-	fenceMagic       = "LHF1"
+	certificateMagic = "LHC2"
+	fenceMagic       = "LHF2"
 
-	transitionSize    = 4*32 + 4*8 + 16
-	bindingSize       = 16 + 32 + 16 + ed25519.PublicKeySize
-	hlcSize           = 8 + 4 + 16
-	fenceSize         = bindingSize + 8 + hlcSize + ed25519.SignatureSize
-	authorSize        = bindingSize + 8
-	cutSize           = 1 + 5*8 + hlcSize + 3*32
-	certificateHeader = len(certificateMagic) + transitionSize + cutSize + 2*2
-	signaturesSize    = 2 * ed25519.SignatureSize
+	receiptEpochPolicySize      = 16 + 32
+	frozenReceiptCutSize        = 3*8 + 32
+	receiptHandoffCandidateSize = 32 + 8
+	transitionSize              = 4*32 + 4*8 + 16 + 2*receiptEpochPolicySize
+	bindingSize                 = 16 + 32 + 16 + ed25519.PublicKeySize
+	hlcSize                     = 8 + 4 + 16
+	fenceSize                   = bindingSize + 8 + hlcSize + frozenReceiptCutSize + ed25519.SignatureSize
+	authorSize                  = bindingSize + 8
+	cutSize                     = 1 + 5*8 + hlcSize + 3*32
+	certificateHeader           = len(certificateMagic) + transitionSize + cutSize + receiptHandoffCandidateSize + 2*2
+	signaturesSize              = 2 * ed25519.SignatureSize
 
 	// MaxCertificateBytes excludes the independently trusted signed rosters.
 	MaxCertificateBytes = certificateHeader + MaxAuthors*fenceSize + MaxAuthors*authorSize + signaturesSize
 	SignedFenceBytes    = len(fenceMagic) + transitionSize + fenceSize
 
-	fenceSignatureDomain    = "lantern/d4/predecessor-fence/v1\x00"
-	donorSignatureDomain    = "lantern/d4/donor-cut/v1\x00"
-	operatorSignatureDomain = "lantern/d4/operator-certificate/v1\x00"
+	fenceSignatureDomain    = "lantern/d4/predecessor-fence/v2\x00"
+	donorSignatureDomain    = "lantern/d4/donor-cut/v2\x00"
+	operatorSignatureDomain = "lantern/d4/operator-certificate/v2\x00"
 )
 
 // Transition identifies the exact history handoff that every predecessor
@@ -40,25 +43,28 @@ type Transition struct {
 	PredecessorRoster, ActiveRoster [32]byte
 	Starts, Ends                    int64
 	Donor                           [16]byte
+	ReceiptHandoff                  ReceiptEpochHandoff
 }
 
 func (c Certificate) Transition() Transition {
 	return Transition{Domain: c.Domain, PreviousEpoch: c.PreviousEpoch, Epoch: c.Epoch,
 		PreviousCertificate: c.PreviousCertificate, PredecessorRoster: c.PredecessorRoster,
-		ActiveRoster: c.ActiveRoster, Starts: c.Starts, Ends: c.Ends, Donor: c.Donor}
+		ActiveRoster: c.ActiveRoster, Starts: c.Starts, Ends: c.Ends, Donor: c.Donor, ReceiptHandoff: c.ReceiptHandoff}
 }
 
 func (c *Certificate) setTransition(t Transition) {
 	c.Domain, c.PreviousEpoch, c.Epoch = t.Domain, t.PreviousEpoch, t.Epoch
 	c.PreviousCertificate, c.PredecessorRoster, c.ActiveRoster = t.PreviousCertificate, t.PredecessorRoster, t.ActiveRoster
 	c.Starts, c.Ends, c.Donor = t.Starts, t.Ends, t.Donor
+	c.ReceiptHandoff = t.ReceiptHandoff
 }
 
 func (t Transition) valid() bool {
 	return t.Domain != ([32]byte{}) && t.ActiveRoster != ([32]byte{}) && t.Donor != ([16]byte{}) &&
 		t.PreviousEpoch < t.Epoch && t.Starts > 0 && t.Starts < t.Ends &&
 		(t.PreviousEpoch == 0) == (t.PreviousCertificate == ([32]byte{})) &&
-		(t.PreviousEpoch == 0) == (t.PredecessorRoster == ([32]byte{}))
+		(t.PreviousEpoch == 0) == (t.PredecessorRoster == ([32]byte{})) &&
+		(!t.ReceiptHandoff.IsRotation() || t.PreviousEpoch != 0 && t.ReceiptHandoff.valid())
 }
 
 // FenceSigningMessage is the canonical domain-separated predecessor signature
@@ -107,10 +113,18 @@ func (s SignedFence) validate() error {
 	f := s.Fence
 	if !s.Transition.valid() || s.Transition.PreviousEpoch == 0 || !f.Binding.valid() ||
 		!validPoint(f.Binding.Origin, OriginPoint{LastSeq: f.LastSeq, LastHLC: f.LastHLC}) ||
+		!s.Transition.matchesReceiptFence(f.ReceiptCut) ||
 		!ed25519.Verify(f.Binding.Key[:], s.Transition.FenceSigningMessage(f), f.Signature[:]) {
 		return invalid("signed predecessor fence")
 	}
 	return nil
+}
+
+func (t Transition) matchesReceiptFence(cut FrozenReceiptCut) bool {
+	if t.ReceiptHandoff.IsRotation() {
+		return cut.valid()
+	}
+	return cut == (FrozenReceiptCut{})
 }
 
 // DonorSigningMessage binds the entire certificate body, including the exact
@@ -154,6 +168,8 @@ func (c Certificate) marshalBody() ([]byte, error) {
 	encoded := make([]byte, 0, certificateHeader+len(c.Fences)*fenceSize+len(c.Authors)*authorSize+signaturesSize)
 	encoded = appendTransition(append(encoded, certificateMagic...), c.Transition())
 	encoded = appendCut(encoded, c.Cut)
+	encoded = append(encoded, c.ReceiptCandidate.Rows[:]...)
+	encoded = binary.BigEndian.AppendUint64(encoded, uint64(c.ReceiptCandidate.HighWaterMillis))
 	encoded = binary.BigEndian.AppendUint16(encoded, uint16(len(c.Fences)))
 	encoded = binary.BigEndian.AppendUint16(encoded, uint16(len(c.Authors)))
 	for _, fence := range c.Fences {
@@ -174,6 +190,7 @@ func decodeCertificate(raw []byte) (Certificate, error) {
 	var result Certificate
 	result.setTransition(d.transition())
 	result.Cut = d.cut()
+	result.ReceiptCandidate = ReceiptHandoffCandidate{Rows: [32]byte(d.take(32)), HighWaterMillis: int64(d.u64())}
 	fences, authors := int(d.u16()), int(d.u16())
 	if fences > MaxAuthors || authors == 0 || authors > MaxAuthors ||
 		len(raw) != certificateHeader+fences*fenceSize+authors*authorSize+signaturesSize {
@@ -197,7 +214,8 @@ func decodeCertificate(raw []byte) (Certificate, error) {
 
 func (c Certificate) validateShape() error {
 	validCut := c.Cut.valid() || c.PreviousEpoch == 0 && c.Cut.emptyGenesisShape()
-	if !c.Transition().valid() || !validCut || len(c.Fences) > MaxAuthors ||
+	transition := c.Transition()
+	if !transition.valid() || !validCut || len(c.Fences) > MaxAuthors ||
 		len(c.Authors) == 0 || len(c.Authors) > MaxAuthors || (c.PreviousEpoch == 0) != (len(c.Fences) == 0) {
 		return invalid("certificate transition, donor cut or record count")
 	}
@@ -206,7 +224,8 @@ func (c Certificate) validateShape() error {
 	for _, fence := range c.Fences {
 		binding := fence.Binding
 		if !binding.valid() || bytes.Compare(previous[:], binding.Member[:]) >= 0 || origins[binding.Origin] ||
-			!validPoint(binding.Origin, OriginPoint{LastSeq: fence.LastSeq, LastHLC: fence.LastHLC}) {
+			!validPoint(binding.Origin, OriginPoint{LastSeq: fence.LastSeq, LastHLC: fence.LastHLC}) ||
+			!transition.matchesReceiptFence(fence.ReceiptCut) {
 			return invalid("predecessor fences are invalid, duplicated or unordered")
 		}
 		previous, origins[binding.Origin] = binding.Member, true
@@ -220,7 +239,7 @@ func (c Certificate) validateShape() error {
 		}
 		previous, origins[binding.Origin] = binding.Member, true
 	}
-	return nil
+	return c.checkReceiptHandoffShape()
 }
 
 func (b Binding) valid() bool {
@@ -237,7 +256,14 @@ func appendTransition(dst []byte, t Transition) []byte {
 	dst = append(dst, t.ActiveRoster[:]...)
 	dst = binary.BigEndian.AppendUint64(dst, uint64(t.Starts))
 	dst = binary.BigEndian.AppendUint64(dst, uint64(t.Ends))
-	return append(dst, t.Donor[:]...)
+	dst = append(dst, t.Donor[:]...)
+	dst = appendReceiptEpochPolicy(dst, t.ReceiptHandoff.Predecessor)
+	return appendReceiptEpochPolicy(dst, t.ReceiptHandoff.Successor)
+}
+
+func appendReceiptEpochPolicy(dst []byte, p ReceiptEpochPolicy) []byte {
+	dst = append(dst, p.Epoch[:]...)
+	return append(dst, p.Fingerprint[:]...)
 }
 
 func appendBinding(dst []byte, binding Binding) []byte {
@@ -249,7 +275,11 @@ func appendBinding(dst []byte, binding Binding) []byte {
 
 func appendFencePoint(dst []byte, f Fence) []byte {
 	dst = binary.BigEndian.AppendUint64(appendBinding(dst, f.Binding), f.LastSeq)
-	return appendHLC(dst, f.LastHLC)
+	dst = appendHLC(dst, f.LastHLC)
+	dst = binary.BigEndian.AppendUint64(dst, f.ReceiptCut.Generation)
+	dst = binary.BigEndian.AppendUint64(dst, f.ReceiptCut.Revision)
+	dst = append(dst, f.ReceiptCut.Rows[:]...)
+	return binary.BigEndian.AppendUint64(dst, uint64(f.ReceiptCut.HighWaterMillis))
 }
 
 func appendHLC(dst []byte, stamp hlc.Timestamp) []byte {
@@ -288,7 +318,12 @@ func (d *decoder) transition() Transition {
 		Domain: [32]byte(d.take(32)), PreviousEpoch: d.u64(), Epoch: d.u64(),
 		PreviousCertificate: [32]byte(d.take(32)), PredecessorRoster: [32]byte(d.take(32)),
 		ActiveRoster: [32]byte(d.take(32)), Starts: int64(d.u64()), Ends: int64(d.u64()), Donor: [16]byte(d.take(16)),
+		ReceiptHandoff: ReceiptEpochHandoff{Predecessor: d.receiptEpochPolicy(), Successor: d.receiptEpochPolicy()},
 	}
+}
+
+func (d *decoder) receiptEpochPolicy() ReceiptEpochPolicy {
+	return ReceiptEpochPolicy{Epoch: [16]byte(d.take(16)), Fingerprint: [32]byte(d.take(32))}
 }
 
 func (d *decoder) binding() Binding {
@@ -303,7 +338,11 @@ func (d *decoder) hlc() hlc.Timestamp {
 }
 
 func (d *decoder) fence() Fence {
-	return Fence{Binding: d.binding(), LastSeq: d.u64(), LastHLC: d.hlc(), Signature: [ed25519.SignatureSize]byte(d.take(ed25519.SignatureSize))}
+	return Fence{
+		Binding: d.binding(), LastSeq: d.u64(), LastHLC: d.hlc(),
+		ReceiptCut: FrozenReceiptCut{Generation: d.u64(), Revision: d.u64(), Rows: [32]byte(d.take(32)), HighWaterMillis: int64(d.u64())},
+		Signature:  [ed25519.SignatureSize]byte(d.take(ed25519.SignatureSize)),
+	}
 }
 
 func (d *decoder) cut() Cut {

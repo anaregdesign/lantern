@@ -271,6 +271,12 @@ func spoolRetiredBaselineUnion(
 			retiredBaselineInput{active: policy, highWater: selected.cut.highWater},
 			inputRows, selected.retiredBaselineRows(ctx), visit)
 	}
+	return spoolRetiredBaselineRows(ctx, db, policy, highWater, merge)
+}
+
+func spoolRetiredBaselineRows(ctx context.Context, db *graphstore.DB, policy mutationreceipt.Config, highWater int64,
+	merge func(visit func(retiredBaselineRecord, bool, bool) error) error,
+) (*RetiredBaselineSpool, error) {
 	plan := retiredBaselineSpoolWriter{limit: math.MaxInt64}
 	// Use the same pin and sealed input for both passes. The relationship
 	// sorter releases its runs before we reserve and write the replay file.

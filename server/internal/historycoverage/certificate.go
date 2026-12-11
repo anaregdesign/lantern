@@ -36,10 +36,11 @@ type Binding struct {
 // Fence records the final durable Original in the predecessor epoch. A
 // never-used author has sequence zero and the zero HLC.
 type Fence struct {
-	Binding   Binding
-	LastSeq   uint64
-	LastHLC   hlc.Timestamp
-	Signature [ed25519.SignatureSize]byte
+	Binding    Binding
+	LastSeq    uint64
+	LastHLC    hlc.Timestamp
+	ReceiptCut FrozenReceiptCut
+	Signature  [ed25519.SignatureSize]byte
 }
 
 // Author starts the new epoch immediately after the frozen Origin position.
@@ -69,7 +70,9 @@ type Certificate struct {
 	PredecessorRoster, ActiveRoster   [32]byte
 	Starts, Ends                      int64
 	Donor                             [16]byte
+	ReceiptHandoff                    ReceiptEpochHandoff
 	Cut                               Cut
+	ReceiptCandidate                  ReceiptHandoffCandidate
 	Fences                            []Fence
 	Authors                           []Author
 	DonorSignature, OperatorSignature [ed25519.SignatureSize]byte
@@ -300,6 +303,8 @@ func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, act
 				author.Binding.Key != fence.Binding.Key || fence.LastSeq == ^uint64(0) || author.FirstSeq != fence.LastSeq+1 {
 				return invalid("continued Graph Origin differs from its fenced author or position")
 			}
+		} else if c.ReceiptHandoff.IsRotation() {
+			return invalid("stopped Receipt handoff requires a frozen predecessor for each active author")
 		} else if author.FirstSeq != 1 {
 			return invalid("new Graph Origin must start at sequence one")
 		}
@@ -348,10 +353,13 @@ func findAuthor(authors []Author, id [16]byte) (int, bool) {
 	})
 }
 
-func (v *Verified) Bytes() []byte                 { return bytes.Clone(v.raw) }
-func (v *Verified) Digest() [32]byte              { return v.digest }
-func (v *Verified) Epoch() uint64                 { return v.certificate.Epoch }
-func (v *Verified) Cut() Cut                      { return v.certificate.Cut }
+func (v *Verified) Bytes() []byte    { return bytes.Clone(v.raw) }
+func (v *Verified) Digest() [32]byte { return v.digest }
+func (v *Verified) Epoch() uint64    { return v.certificate.Epoch }
+func (v *Verified) Cut() Cut         { return v.certificate.Cut }
+func (v *Verified) ReceiptCandidate() ReceiptHandoffCandidate {
+	return v.certificate.ReceiptCandidate
+}
 func (v *Verified) Donor() peerauth.Member        { return v.donor }
 func (v *Verified) Deadline() time.Time           { return time.Unix(0, v.certificate.Ends).UTC() }
 func (v *Verified) Transition() Transition        { return v.certificate.Transition() }
@@ -453,12 +461,27 @@ func (v *Verified) CheckCut(actual Cut, lookup func(hlc.NodeID) (OriginPoint, er
 	if v == nil {
 		return invalid("missing verified donor cut")
 	}
-	return checkCertificateCut(v.certificate, actual, lookup)
+	return checkCertificateCut(v.certificate, actual, ReceiptHandoffWitness{}, lookup)
 }
 
-func checkCertificateCut(c Certificate, actual Cut, lookup func(hlc.NodeID) (OriginPoint, error)) error {
+// CheckReceiptHandoff joins a verified stopped handoff to the canonical donor
+// artifact and its independently observed Receipt candidate. The native
+// receiver still proves its own frozen and staged cuts before selection.
+func (v *Verified) CheckReceiptHandoff(actual Cut, witness ReceiptHandoffWitness,
+	lookup func(hlc.NodeID) (OriginPoint, error),
+) error {
+	if v == nil || witness == (ReceiptHandoffWitness{}) {
+		return invalid("missing verified Receipt handoff or donor witness")
+	}
+	return checkCertificateCut(v.certificate, actual, witness, lookup)
+}
+
+func checkCertificateCut(c Certificate, actual Cut, witness ReceiptHandoffWitness, lookup func(hlc.NodeID) (OriginPoint, error)) error {
 	if lookup == nil || actual != c.Cut {
 		return invalid("actual donor cut differs from signed cut")
+	}
+	if witness != (ReceiptHandoffWitness{Policy: c.ReceiptHandoff.Successor, Candidate: c.ReceiptCandidate}) {
+		return invalid("actual Receipt handoff witness differs from signed candidate")
 	}
 	for _, fence := range c.Fences {
 		point, err := lookup(fence.Binding.Origin)

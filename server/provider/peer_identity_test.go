@@ -188,8 +188,12 @@ func TestGeneratedPeerRequiresCompleteOwnedExpectations(t *testing.T) {
 
 func generatedPeerIdentityFixture(t *testing.T, count int) (PeerIdentityConfig, peerauth.Manifest, ed25519.PrivateKey) {
 	t.Helper()
+	return generatedPeerIdentityFixtureAt(t, count, time.Date(2026, time.October, 25, 0, 0, 0, 0, time.UTC))
+}
+
+func generatedPeerIdentityFixtureAt(t *testing.T, count int, now time.Time) (PeerIdentityConfig, peerauth.Manifest, ed25519.PrivateKey) {
+	t.Helper()
 	dir := t.TempDir()
-	now := time.Date(2026, time.October, 25, 0, 0, 0, 0, time.UTC)
 	var nodes []security.ProvisioningNode
 	for i := 1; i <= count; i++ {
 		nodes = append(nodes, security.ProvisioningNode{Name: fmt.Sprintf("node-%d", i), ControlOrigin: fmt.Sprintf("https://127.0.0.1:%d", 17000+2*i), DataOrigin: fmt.Sprintf("https://127.0.0.1:%d", 17001+2*i), ControlListen: fmt.Sprintf("127.0.0.1:%d", 17000+2*i), StateDir: filepath.Join(dir, fmt.Sprint(i), "state"), RenewableDir: filepath.Join(dir, fmt.Sprint(i), "membership")})

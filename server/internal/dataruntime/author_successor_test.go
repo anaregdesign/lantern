@@ -97,7 +97,7 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool, custodyVo
 		t.Fatal(err)
 	}
 	rosterDigest := historycoverage.RosterDigest(roster)
-	genesisCut, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, donor.origin, [32]byte{})
+	genesisCut, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, donor.origin, historycoverage.ReceiptEpochPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}

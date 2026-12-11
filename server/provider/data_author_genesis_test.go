@@ -82,17 +82,17 @@ func TestDetachedDataAuthorGenesisProposalAndOperatorSigning(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(operatorPKCS8)
-	if _, err := SignDataAuthorGenesis(planPath, identityConfig.ManifestFile, proposalPath, identityConfig.KeyFile); err == nil {
+	if _, err := SignDataAuthorGenesis(planPath, identityConfig.ManifestFile, proposalPath, identityConfig.KeyFile, ""); err == nil {
 		t.Fatal("workload key signed as offline operator")
 	}
 	changed := plan
 	changed.Ends = changed.Ends.Add(time.Second)
 	writePlan(changed)
-	if _, err := SignDataAuthorGenesis(planPath, identityConfig.ManifestFile, proposalPath, operatorFile); err == nil {
+	if _, err := SignDataAuthorGenesis(planPath, identityConfig.ManifestFile, proposalPath, operatorFile, ""); err == nil {
 		t.Fatal("operator accepted a proposal for a different plan")
 	}
 	writePlan(plan)
-	signed, err := SignDataAuthorGenesis(planPath, identityConfig.ManifestFile, proposalPath, operatorFile)
+	signed, err := SignDataAuthorGenesis(planPath, identityConfig.ManifestFile, proposalPath, operatorFile, "")
 	if err != nil {
 		t.Fatal(err)
 	}

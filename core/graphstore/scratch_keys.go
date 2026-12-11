@@ -30,6 +30,15 @@ func VerifyOrderedScratchKeys(
 	return verifyOrderedScratchKeys(ctx, orderedScratchPlacement{directory: directory}, width, maxKeys, nil, build, verify)
 }
 
+// VerifyOrderedScratchKeysOnVolume uses a caller-owned scratch directory and
+// charges spilled runs to the same volume budget as its other scratch files.
+func VerifyOrderedScratchKeysOnVolume(
+	ctx context.Context, directory string, volume *scratch.VolumeBudget, width int, maxKeys uint64,
+	build func(add func([]byte) error) error, verify func(string) error,
+) error {
+	return verifyOrderedScratchKeys(ctx, orderedScratchPlacement{directory: directory}, width, maxKeys, volume, build, verify)
+}
+
 // VerifyOrderedScratchKeys charges a fresh verification's sort runs to the
 // database's optional cooperating scratch budget. Spills use the database's
 // filesystem without creating names in the storage root.

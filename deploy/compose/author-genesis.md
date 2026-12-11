@@ -56,7 +56,7 @@ done
 
 Each stopped node must report a different newly allocated Graph Origin and
 `phase unenrolled`. In Receipt mode check that all three report the same
-nonzero Receipt policy SHA-256. Preserve these Graph Origins and their node
+nonzero Receipt epoch and policy SHA-256. Preserve these Graph Origins and their node
 mapping. They differ from the workload Member IDs.
 
 ## Review and activate one common certificate
@@ -72,9 +72,11 @@ file it observed. The publisher can renew a lease between observations, so
 compare the digest with the specific copied roster version under review.
 
 Create `$artifacts/plan.json` with this shape and replace every placeholder.
-Use the donor `lantern-0`'s Member ID as `donor_member_id`. For OIDC use
-`receipt` as `format` and add `receipt_policy_sha256` from the common
-Receipt status. For OFF GraphOnly omit that field. Choose RFC3339 UTC
+Use the donor `lantern-0`'s Member ID as `donor_member_id`. For the OIDC Receipt
+layout, set `format` to `receipt` and add a `receipt` object containing the exact
+`epoch`, `retention`, `max_entries` and `max_bytes` from the serving configuration.
+The donor verifies that these inputs produce the epoch and fingerprint reported
+by the stopped ledger. The OFF GraphOnly layout uses the plan below. Choose RFC3339 UTC
 bounds with `starts` inside the copied roster's signed lease. The whole
 qualified observation must fall inside the planned interval when activating.
 Choose `ends` within the intended operating window and the configured Delete
@@ -111,12 +113,20 @@ selected Server source with the original data membership signing key. For
 generated OIDC this key is `operator/custody/data-signing-key.pem`. Set
 `data_operator_key` to its absolute operator-host path. The
 command verifies the donor proposal against the exact reviewed plan and
-signed roster. Transfer only the certificate back to the artifact directory.
+signed roster. For Receipt, set `data_receipt_issuance` to an existing `0700`
+directory in offline operator custody, outside serving mounts and Graph backups.
+Retain it for later rotations. Transfer the certificate back to the artifact directory.
 
 ```sh
-(umask 077; set -C; lantern data-author sign-genesis \
+(umask 077; set -C
+ format=$(jq -er '.format' "$artifacts/plan.json") || exit
+ set --
+ if [ "$format" = receipt ]; then
+   set -- --issuance-directory "${data_receipt_issuance:?set the offline receipt issuance directory}"
+ fi
+ lantern data-author sign-genesis \
   --plan "$artifacts/plan.json" --roster "$artifacts/data-roster.json" \
-  --proposal "$artifacts/proposal.bin" --operator-key-file "$data_operator_key" \
+  --proposal "$artifacts/proposal.bin" --operator-key-file "$data_operator_key" "$@" \
   > "$artifacts/certificate.bin")
 ```
 

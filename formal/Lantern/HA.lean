@@ -739,6 +739,7 @@ structure StoppedReceiptDonorBinding where
   predecessor : ReceiptEpochPolicy
   successor : ReceiptEpochPolicy
   frozen : D4NativeSelectionPoint
+  /-- Source Graph coordinates and the digest of the canonical staged rows. -/
   staged : D4NativeSelectionPoint
   member : Nat
   fences : List StoppedReceiptFence
@@ -787,6 +788,7 @@ structure StoppedReceiptEvidence where
   frozen : Bool
   pendingOriginal : Option Nat
   currentAuthority : Bool
+  qualifiedLower : Nat
   prepared : Option StoppedReceiptPlan
   configured : ReceiptEpochPolicy
   /-- Exact durable reservation and the allocator's issuance state before it. -/
@@ -804,6 +806,8 @@ structure CanSelectStoppedReceiptEpoch (plan : StoppedReceiptPlan) (e : StoppedR
   donor : e.authenticatedDonor = some plan.donor
   donorFrozen : e.donorFrozen.native = plan.donor.frozen
   donorStaged : e.donorStaged.native = plan.donor.staged
+  donorGeneration : plan.donor.frozen.generation = plan.donor.staged.generation
+  donorRevision : plan.donor.frozen.revision = plan.donor.staged.revision
   donorPredecessor : e.donorFrozen.profile = plan.donor.predecessor
   donorSuccessor : e.donorStaged.profile = plan.donor.successor
   frozen : e.frozen = true
@@ -822,6 +826,7 @@ structure CanSelectStoppedReceiptEpoch (plan : StoppedReceiptPlan) (e : StoppedR
   oneFencePerAuthor : e.predecessorAuthors.Nodup
   allFences : ∀ fence ∈ plan.donor.fences,
     fence.profile = plan.donor.predecessor ∧ fence.highWater ≤ plan.highWater
+  qualifiedClock : plan.highWater ≤ e.qualifiedLower
   prepared : e.prepared = some plan
   configured : e.configured = plan.donor.successor
   reserved : e.reservedEpoch = some plan.donor.successor.epoch
@@ -834,6 +839,15 @@ structure CanSelectStoppedReceiptEpoch (plan : StoppedReceiptPlan) (e : StoppedR
   receiverEmptyActive : e.localStaged.active = []
   donorRetires : exactRetiredReceiptProjection plan.highWater e.donorStaged.retired e.donorFrozen.originals
   receiverRetires : exactRetiredReceiptProjection plan.highWater e.localStaged.retired e.predecessorOriginals
+
+theorem stopped_receipt_handoff_anchors_donor_to_source
+    (plan : StoppedReceiptPlan) (e : StoppedReceiptEvidence)
+    (selected : CanSelectStoppedReceiptEpoch plan e) :
+    e.donorFrozen.native.generation = e.donorStaged.native.generation ∧
+      e.donorFrozen.native.revision = e.donorStaged.native.revision ∧
+      e.donorStaged.highWater ≤ e.qualifiedLower := by
+  rw [selected.donorFrozen, selected.donorStaged, selected.donorHighWater]
+  exact ⟨selected.donorGeneration, selected.donorRevision, selected.qualifiedClock⟩
 
 theorem stopped_receipt_handoff_binds_profiles_and_conserves_original
     (plan : StoppedReceiptPlan) (e : StoppedReceiptEvidence)
@@ -1241,6 +1255,27 @@ theorem d4_genesis_retry_requires_same_selected_certificate (cut : D4GenesisNati
     (first second : Nat) (signed : Bool)
     (allowed : canActivateD4Genesis cut second (some first) signed) : first = second :=
   Option.some.inj allowed.2.1
+
+def canSignD4ReceiptGenesis (profile : ReceiptEpochPolicy) (candidate : Nat)
+    (initialIssuance : Option (ReceiptEpochPolicy × Nat)) (verifiedDonor : Bool) : Prop :=
+  initialIssuance = some (profile, candidate) ∧ verifiedDonor = true
+
+theorem d4_receipt_genesis_signs_the_exact_reserved_candidate
+    (profile issued : ReceiptEpochPolicy) (candidate reserved : Nat) (donor : Bool)
+    (signed : canSignD4ReceiptGenesis profile candidate (some (issued, reserved)) donor) :
+    issued = profile ∧ reserved = candidate := by
+  exact Prod.mk.inj (Option.some.inj signed.1)
+
+def canActivateD4ReceiptGenesis (cut : D4GenesisNativeCut) (certificate : Nat)
+    (selected : Option Nat) (signedWholeCohort : Bool)
+    (signed configured native : ReceiptEpochPolicy) : Prop :=
+  canActivateD4Genesis cut certificate selected signedWholeCohort ∧ signed = configured ∧ configured = native
+
+theorem d4_receipt_genesis_activation_binds_the_exact_profile
+    (cut : D4GenesisNativeCut) (certificate : Nat) (selected : Option Nat) (authority : Bool)
+    (signed configured native : ReceiptEpochPolicy)
+    (activated : canActivateD4ReceiptGenesis cut certificate selected authority signed configured native) :
+    signed = native := activated.2.1.trans activated.2.2
 
 theorem reconciled_d4_replay_keeps_predecessor_and_current_origin (configured : List D4Author)
     (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Option Nat)

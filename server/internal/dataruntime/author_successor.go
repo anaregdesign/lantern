@@ -28,15 +28,24 @@ type AuthorSuccessorSnapshot struct {
 	Stream           *AuthorSnapshotArtifactReader
 	Observe          func() (time.Time, time.Time, error)
 	CheckSource      func(context.Context) error
+	// PredecessorReceipt is supplied only for a stopped Receipt handoff. The
+	// runtime opens the frozen pin with it and installs using the next config.
+	PredecessorReceipt *mutationreceipt.Config
 }
 
 type stoppedAuthorSelection struct {
-	options         AuthorSuccessorSnapshot
-	before          authorcustody.Cut
-	actual          historycoverage.Cut
-	applicationTime time.Time
-	newAuthor       bool
-	prepared        bool
+	options          AuthorSuccessorSnapshot
+	before           authorcustody.Cut
+	actual           historycoverage.Cut
+	applicationTime  time.Time
+	newAuthor        bool
+	prepared         bool
+	successorReceipt *mutationreceipt.Config
+	receiptWitness   historycoverage.ReceiptHandoffWitness
+}
+
+func (p *stoppedAuthorSelection) receiptHandoff() bool {
+	return p.options.Successor.Transition().ReceiptHandoff.IsRotation()
 }
 
 type stoppedAuthorSelectionKey struct{}
@@ -67,7 +76,8 @@ func (s *Executor) stoppedAuthorSelection(ctx context.Context) *stoppedAuthorSel
 
 func (p *stoppedAuthorSelection) sample() (time.Time, time.Time, error) {
 	lower, upper, err := p.options.Observe()
-	if err == nil && !p.options.Successor.ValidAt(lower, upper) {
+	if err == nil && (!p.options.Successor.ValidAt(lower, upper) ||
+		p.receiptHandoff() && p.options.Successor.ReceiptCandidate().HighWaterMillis > lower.UnixMilli()) {
 		err = authorcustody.ErrConflict
 	}
 	return lower, upper, err
@@ -80,8 +90,19 @@ func (p *stoppedAuthorSelection) prove(ctx context.Context) error {
 	if err != nil || cut != p.options.Successor.Cut() {
 		return errors.Join(errAuthorHistoryProof, err)
 	}
-	if err := p.options.Successor.CheckCut(cut, p.options.Stream.OriginPoint); err != nil {
-		return err
+	if p.receiptHandoff() {
+		witness, err := p.options.Stream.ReceiptHandoffWitness()
+		if err != nil {
+			return err
+		}
+		if err := p.options.Successor.CheckReceiptHandoff(cut, witness, p.options.Stream.OriginPoint); err != nil {
+			return err
+		}
+		p.receiptWitness = witness
+	} else {
+		if err := p.options.Successor.CheckCut(cut, p.options.Stream.OriginPoint); err != nil {
+			return err
+		}
 	}
 	if err := p.checkSource(ctx); err != nil {
 		return err
@@ -163,7 +184,12 @@ func (p *stoppedAuthorSelection) selector(ctx context.Context, db *graphstore.DB
 		if _, _, err := p.sample(); err != nil {
 			return err
 		}
-		if err := p.options.Owner.BeginSelection(p.options.Successor, p.actual, p.options.Stream.OriginPoint, beforeCut, afterCut); err != nil {
+		if p.receiptHandoff() {
+			err = p.options.Owner.BeginReceiptHandoffSelection(p.options.Successor, p.actual, p.receiptWitness, p.options.Stream.OriginPoint, beforeCut, afterCut)
+		} else {
+			err = p.options.Owner.BeginSelection(p.options.Successor, p.actual, p.options.Stream.OriginPoint, beforeCut, afterCut)
+		}
+		if err != nil {
 			return err
 		}
 		p.prepared = true
@@ -200,6 +226,29 @@ func InstallStoppedAuthorSuccessor(ctx context.Context, db *graphstore.DB, graph
 		policy = &receipt.Receipt
 	}
 	selected := &stoppedAuthorSelection{options: options}
+	predecessor := receipt
+	predecessorPolicy := policy
+	if handoff := options.Successor.Transition().ReceiptHandoff; handoff.IsRotation() {
+		if state.Phase != authorcustody.Frozen || policy == nil || options.PredecessorReceipt == nil {
+			return authorcustody.ErrConflict
+		}
+		prior := *receipt
+		prior.Receipt = clearReceiptClockHighWater(*options.PredecessorReceipt)
+		priorPair, err := stoppedReceiptProfile(&prior.Receipt)
+		if err != nil {
+			return err
+		}
+		nextPair, err := stoppedReceiptProfile(policy)
+		if err != nil {
+			return err
+		}
+		if priorPair != handoff.Predecessor || nextPair != handoff.Successor {
+			return authorcustody.ErrConflict
+		}
+		predecessor, predecessorPolicy, selected.successorReceipt = &prior, &prior.Receipt, policy
+	} else if options.PredecessorReceipt != nil {
+		return authorcustody.ErrConflict
+	}
 	switch state.Phase {
 	case authorcustody.Frozen:
 		if options.Successor.Transition() != state.Transition {
@@ -208,7 +257,7 @@ func InstallStoppedAuthorSuccessor(ctx context.Context, db *graphstore.DB, graph
 		if err := CheckAuthorCoverageEpoch(options.Prior, state.Identity, state.Epoch); err != nil {
 			return err
 		}
-		selected.before, err = VerifyStoppedAuthorCut(ctx, db, namespace, options.Prior, policy, false)
+		selected.before, err = VerifyStoppedAuthorCut(ctx, db, namespace, options.Prior, predecessorPolicy, false)
 		if err != nil {
 			return err
 		}
@@ -233,7 +282,7 @@ func InstallStoppedAuthorSuccessor(ctx context.Context, db *graphstore.DB, graph
 	if _, _, err := selected.sample(); err != nil {
 		return err
 	}
-	runtime, err := newStoppedAuthorRuntime(ctx, db, graph, namespace, receipt, trackSearch, selected)
+	runtime, err := newStoppedAuthorRuntime(ctx, db, graph, namespace, predecessor, trackSearch, selected)
 	if err != nil {
 		return err
 	}
@@ -475,17 +524,11 @@ func SelectStoppedAuthorPrepared(ctx context.Context, db *graphstore.DB, owner *
 		return authorcustody.ErrConflict
 	}
 	plan := state.Selection
-	var receiptEpoch mutationreceipt.Epoch
-	var receiptFingerprint [32]byte
-	if receipt != nil {
-		policy := clearReceiptClockHighWater(*receipt)
-		validator, err := mutationreceipt.New(policy)
-		if err != nil {
-			return err
-		}
-		receiptEpoch, receiptFingerprint = policy.Epoch, validator.PolicyFingerprint()
+	profile, err := stoppedReceiptProfile(receipt)
+	if err != nil {
+		return err
 	}
-	if receiptEpoch != plan.After.Receipt.Epoch {
+	if profile != plan.After.Receipt.Profile() {
 		return authorcustody.ErrConflict
 	}
 	point := func(cut authorcustody.Cut) graphstore.GenerationSelectionPoint {
@@ -515,7 +558,7 @@ func SelectStoppedAuthorPrepared(ctx context.Context, db *graphstore.DB, owner *
 			if err := CheckAuthorCoverageEpoch(coverage, state.Identity, plan.Epoch); err != nil {
 				return err
 			}
-			if coverage.Cut() != plan.Donor {
+			if !matchesStoppedAuthorSelection(coverage, plan) {
 				return authorcustody.ErrConflict
 			}
 			proof, err := ReadTarpBackupWitness(ctx, db.NodeID(), staged, snap, namespace)
@@ -530,22 +573,39 @@ func SelectStoppedAuthorPrepared(ctx context.Context, db *graphstore.DB, owner *
 			if cut != plan.After {
 				return authorcustody.ErrConflict
 			}
-			if receipt != nil {
-				ledger, err := readTarpReceiptCutContext(ctx, snap, staged)
-				if err != nil {
-					return err
-				}
-				if ledger.policy != receiptFingerprint {
-					return authorcustody.ErrConflict
-				}
-			}
 			if err := owner.CheckPreparedSelection(*plan); err != nil {
 				return err
 			}
 			lower, upper, err := observe(ctx, state.Identity, plan.Epoch)
-			if err == nil && !coverage.ValidAt(lower, upper) {
+			if err == nil && (!coverage.ValidAt(lower, upper) ||
+				plan.ReceiptHandoff.Candidate.HighWaterMillis != 0 && plan.ReceiptHandoff.Candidate.HighWaterMillis > lower.UnixMilli()) {
 				err = authorcustody.ErrConflict
 			}
 			return err
 		})
+}
+
+func stoppedReceiptProfile(config *mutationreceipt.Config) (historycoverage.ReceiptEpochPolicy, error) {
+	if config == nil {
+		return historycoverage.ReceiptEpochPolicy{}, nil
+	}
+	policy := clearReceiptClockHighWater(*config)
+	validator, err := mutationreceipt.New(policy)
+	if err != nil {
+		return historycoverage.ReceiptEpochPolicy{}, err
+	}
+	return historycoverage.ReceiptEpochPolicy{Epoch: policy.Epoch, Fingerprint: validator.PolicyFingerprint()}, nil
+}
+
+func matchesStoppedAuthorSelection(coverage *historycoverage.Verified, selection *authorcustody.Selection) bool {
+	if coverage.Cut() != selection.Donor {
+		return false
+	}
+	handoff := coverage.Transition().ReceiptHandoff
+	if !handoff.IsRotation() {
+		return selection.ReceiptHandoff == (historycoverage.ReceiptHandoffWitness{})
+	}
+	return selection.ReceiptHandoff.Policy == handoff.Successor &&
+		selection.ReceiptHandoff.Candidate == coverage.ReceiptCandidate() &&
+		selection.Before.Receipt.Profile() == handoff.Predecessor && selection.After.Receipt.Profile() == handoff.Successor
 }

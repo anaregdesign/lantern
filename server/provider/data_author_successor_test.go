@@ -62,7 +62,7 @@ func TestReviewedAuthorSuccessorPredecessorAdmitsOnlyNewIdentity(t *testing.T) {
 		return binding
 	}
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
-	empty, err := historycoverage.EmptyGenesisCut(format, donorOrigin, [32]byte{})
+	empty, err := historycoverage.EmptyGenesisCut(format, donorOrigin, historycoverage.ReceiptEpochPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}

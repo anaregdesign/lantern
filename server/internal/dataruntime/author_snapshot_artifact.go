@@ -59,6 +59,24 @@ func (l AuthorSnapshotArtifactLimits) valid() bool {
 func WriteAuthorSnapshotArtifact(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner,
 	namespace string, receipt *mutationreceipt.Config, sampledAt time.Time, limits AuthorSnapshotArtifactLimits,
 	output io.Writer,
+) (historycoverage.Cut, error) {
+	return writeAuthorSnapshotArtifact(ctx, db, owner, namespace, receipt, nil, 0, sampledAt, limits, output, nil)
+}
+
+// WriteReceiptHandoffSnapshotArtifact streams the frozen donor Graph and the
+// independently staged successor Receipt ledger into a canonical artifact.
+func WriteReceiptHandoffSnapshotArtifact(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner,
+	namespace string, predecessor, successor mutationreceipt.Config, sampledAt time.Time, highWater int64,
+	limits AuthorSnapshotArtifactLimits, output io.Writer,
+) (historycoverage.Cut, historycoverage.ReceiptHandoffWitness, error) {
+	var witness historycoverage.ReceiptHandoffWitness
+	cut, err := writeAuthorSnapshotArtifact(ctx, db, owner, namespace, &predecessor, &successor, highWater, sampledAt, limits, output, &witness)
+	return cut, witness, err
+}
+
+func writeAuthorSnapshotArtifact(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner,
+	namespace string, receipt, successor *mutationreceipt.Config, highWater int64, sampledAt time.Time,
+	limits AuthorSnapshotArtifactLimits, output io.Writer, proof *historycoverage.ReceiptHandoffWitness,
 ) (result historycoverage.Cut, err error) {
 	if db == nil || owner == nil || output == nil || !limits.valid() || sampledAt.IsZero() || namespace == "" || validateDataFormat(namespace) != nil {
 		return historycoverage.Cut{}, ErrAuthorSnapshotArtifact
@@ -87,6 +105,10 @@ func WriteAuthorSnapshotArtifact(ctx context.Context, db *graphstore.DB, owner *
 	if err != nil || fence.Transition.Donor != state.Identity.Member {
 		return historycoverage.Cut{}, errors.Join(authorcustody.ErrConflict, err)
 	}
+	handoff := fence.Transition.ReceiptHandoff
+	if handoff.IsRotation() != (successor != nil) {
+		return historycoverage.Cut{}, authorcustody.ErrConflict
+	}
 	manifest, err := readTarpRelayCutContext(ctx, view.Snapshot, view.Generation, namespace, db.NodeID())
 	if err != nil {
 		return historycoverage.Cut{}, err
@@ -98,18 +120,35 @@ func WriteAuthorSnapshotArtifact(ctx context.Context, db *graphstore.DB, owner *
 		Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: namespace, CutoffLocalSeq: manifest.last,
 	}
 	var policy mutationreceipt.Config
+	var next *ReceiptWholeStateCapture
+	clock := frozen.Receipt.HighWaterMillis
 	if receipt != nil {
 		policy = clearReceiptClockHighWater(*receipt)
 		header.Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 		header.ReceiptMetadata = &pb.SnapshotReceiptMetadata{}
 		limits.MaxFrameBytes = min(limits.MaxFrameBytes, receiptsnapshot.MaxFrameBytes)
 	}
+	if successor != nil {
+		if !manifest.receipts || highWater < clock || highWater > sampledAt.UnixMilli() {
+			return historycoverage.Cut{}, authorcustody.ErrConflict
+		}
+		capture, err := PrepareStoppedReceiptHandoff(ctx, db, view, policy, *successor, highWater, nil)
+		if err != nil {
+			return historycoverage.Cut{}, err
+		}
+		defer func() { err = errors.Join(err, capture.RetiredSpool.Close()) }()
+		profile := historycoverage.ReceiptEpochPolicy{Epoch: capture.Policy.Epoch, Fingerprint: capture.Receipts.PolicyFingerprint}
+		if profile != handoff.Successor || frozen.Receipt.Profile() != handoff.Predecessor {
+			return historycoverage.Cut{}, authorcustody.ErrConflict
+		}
+		next, clock = &capture, highWater
+	}
 	rows, err := diskRows()
 	if err != nil {
 		return historycoverage.Cut{}, err
 	}
 	section := &tarpSnapshotOriginSection{cut: tarpPublishedOriginCut{view: view}, manifest: manifest, graphOnly: receipt == nil}
-	coveredClock, err := authorSnapshotCoverageClock(ctx, rows, view.Rows(), section, manifest.floor, frozen.Receipt.HighWaterMillis)
+	coveredClock, err := authorSnapshotCoverageClock(ctx, rows, view.Rows(), section, manifest.floor, clock)
 	if err != nil {
 		return historycoverage.Cut{}, err
 	}
@@ -146,7 +185,7 @@ func WriteAuthorSnapshotArtifact(ctx context.Context, db *graphstore.DB, owner *
 		artifact.add(frameSize[:], raw)
 		return nil
 	}
-	if err := emitTarpSnapshot(ctx, rows, view, section, sampledAt, header, policy, limits.MaxFrameBytes, emit); err != nil {
+	if err := emitTarpSnapshot(ctx, rows, view, section, sampledAt, header, policy, next, limits.MaxFrameBytes, emit); err != nil {
 		return historycoverage.Cut{}, err
 	}
 	if db.CommittedRevision() != view.Revision {
@@ -154,6 +193,12 @@ func WriteAuthorSnapshotArtifact(ctx context.Context, db *graphstore.DB, owner *
 	}
 	if _, err := owner.CheckFrozen(state.Epoch, frozen); err != nil {
 		return historycoverage.Cut{}, err
+	}
+	if proof != nil {
+		*proof, err = artifact.receiptHandoffWitness()
+		if err != nil {
+			return historycoverage.Cut{}, err
+		}
 	}
 	return artifact.witness()
 }
@@ -313,6 +358,15 @@ func (r *AuthorSnapshotArtifactReader) Cut() (historycoverage.Cut, error) {
 	return r.state.witness()
 }
 
+// ReceiptHandoffWitness derives the next profile and exact staged row digest
+// from complete canonical bytes. Installation verifies the catalog separately.
+func (r *AuthorSnapshotArtifactReader) ReceiptHandoffWitness() (historycoverage.ReceiptHandoffWitness, error) {
+	if r.err != nil {
+		return historycoverage.ReceiptHandoffWitness{}, r.err
+	}
+	return r.state.receiptHandoffWitness()
+}
+
 func (r *AuthorSnapshotArtifactReader) receive() error {
 	if err := r.ctx.Err(); err != nil {
 		return err
@@ -359,16 +413,19 @@ func (r *AuthorSnapshotArtifactReader) receive() error {
 }
 
 type authorArtifactState struct {
-	limits     AuthorSnapshotArtifactLimits
-	cut        historycoverage.Cut
-	digest     hash.Hash
-	bytes      uint64
-	frames     uint64
-	phase      int
-	origins    *snapshotorigin.Proof
-	originRows uint64
-	retired    *snapshotretirement.Verifier
-	footer     bool
+	limits        AuthorSnapshotArtifactLimits
+	cut           historycoverage.Cut
+	digest        hash.Hash
+	receiptRows   hash.Hash
+	receiptProof  historycoverage.ReceiptHandoffWitness
+	receiptActive bool
+	bytes         uint64
+	frames        uint64
+	phase         int
+	origins       *snapshotorigin.Proof
+	originRows    uint64
+	retired       *snapshotretirement.Verifier
+	footer        bool
 }
 
 func newAuthorArtifactState(prefix []byte, limits AuthorSnapshotArtifactLimits) authorArtifactState {
@@ -391,8 +448,21 @@ func (s *authorArtifactState) canAdd(size uint64) error {
 func (s *authorArtifactState) add(prefix, raw []byte) {
 	_, _ = s.digest.Write(prefix)
 	_, _ = s.digest.Write(raw)
+	if s.receiptRows != nil {
+		_, _ = s.receiptRows.Write(prefix)
+		_, _ = s.receiptRows.Write(raw)
+	}
 	s.frames++
 	s.bytes += uint64(len(prefix) + len(raw))
+}
+
+func (s *authorArtifactState) receiptHandoffWitness() (historycoverage.ReceiptHandoffWitness, error) {
+	if !s.footer || s.receiptRows == nil || s.receiptActive || s.receiptProof.Candidate.HighWaterMillis <= 0 {
+		return historycoverage.ReceiptHandoffWitness{}, ErrAuthorSnapshotArtifact
+	}
+	witness := s.receiptProof
+	s.receiptRows.Sum(witness.Candidate.Rows[:0])
+	return witness, nil
 }
 
 func (s *authorArtifactState) witness() (historycoverage.Cut, error) {
@@ -457,10 +527,20 @@ func (s *authorArtifactState) verifyFrame(frame *pb.SnapshotResponse, points map
 		return ErrAuthorSnapshotArtifact
 	}
 	s.phase = phase
+	if row := frame.GetReceipt(); row != nil {
+		id, err := mutationreceipt.DecodeID(row.GetOperationId())
+		if err != nil {
+			return err
+		}
+		if receiptSnapshotReceiptEpoch(id) == s.receiptProof.Policy.Epoch {
+			s.receiptActive = true
+		}
+	}
 	if footer := frame.GetFooter(); footer != nil {
 		if footer.GetOriginCount() != s.cut.OriginCount {
 			return ErrAuthorSnapshotArtifact
 		}
+		s.receiptActive = s.receiptActive || footer.GetActiveReceiptCount() != 0
 		s.footer = true
 	}
 	return nil
@@ -488,7 +568,16 @@ func (s *authorArtifactState) head(header *pb.SnapshotHeader) error {
 			return ErrAuthorSnapshotArtifact
 		}
 		s.limits.MaxFrameBytes = min(s.limits.MaxFrameBytes, receiptsnapshot.MaxFrameBytes)
-		section = header.GetReceiptMetadata().GetOriginSection()
+		metadata := header.GetReceiptMetadata()
+		policy := metadata.GetActivePolicy()
+		if len(policy.GetDeploymentEpoch()) != len(mutationreceipt.Epoch{}) || len(policy.GetFingerprint()) != sha256.Size ||
+			metadata.GetClockHighWaterUnixMs() > math.MaxInt64 {
+			return ErrAuthorSnapshotArtifact
+		}
+		s.receiptRows = historycoverage.NewReceiptHandoffRowsDigest()
+		s.receiptProof.Policy = historycoverage.ReceiptEpochPolicy{Epoch: [16]byte(policy.GetDeploymentEpoch()), Fingerprint: [32]byte(policy.GetFingerprint())}
+		s.receiptProof.Candidate.HighWaterMillis = int64(metadata.GetClockHighWaterUnixMs())
+		section = metadata.GetOriginSection()
 		s.origins = snapshotorigin.NewProof(s.cut.HLC)
 	default:
 		return ErrAuthorSnapshotArtifact

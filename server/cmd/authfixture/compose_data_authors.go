@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
@@ -153,18 +152,18 @@ func prepareComposeGraphAuthors(ctx context.Context, dir, runner string, nodes [
 func prepareComposeReceiptAuthors(ctx context.Context, dir, runner string, nodes []fixtureNode, manifest peerauth.Manifest, plan *fixtureAuthorPlan) error {
 	plan.Format = "receipt"
 	origins := make(map[hlc.NodeID]bool, len(nodes))
-	firstEpoch := nodes[0].Environment["LANTERN_RECEIPT_EPOCH"]
+	var firstPolicy historycoverage.ReceiptEpochPolicy
 	for i, node := range nodes {
 		service := fmt.Sprintf("lantern-%d", i)
 		env := node.Environment
-		policy, err := composeReceiptPolicy(env)
+		reviewed, policy, err := composeReceiptPlan(env)
 		if err != nil {
 			return err
 		}
 		if i == 0 {
-			plan.ReceiptPolicy = fmt.Sprintf("%x", policy)
+			plan.Receipt, firstPolicy = reviewed, policy
 		}
-		if plan.ReceiptPolicy != fmt.Sprintf("%x", policy) || firstEpoch != env["LANTERN_RECEIPT_EPOCH"] {
+		if firstPolicy != policy {
 			return errors.New("Compose Receipt workloads must share the exact configured Receipt policy and epoch")
 		}
 		raw, err := runComposeAuthor(ctx, dir, runner, service, "status", "--target", composeAuthorGraph, "--json")
@@ -182,8 +181,8 @@ func prepareComposeReceiptAuthors(ctx context.Context, dir, runner string, nodes
 			ReceiptEpoch  string              `json:"receipt_epoch"`
 		}
 		if err := json.Unmarshal(raw, &status); err != nil || status.Phase != authorcustody.Unenrolled ||
-			status.Epoch != 0 || status.Pending || status.Format != plan.Format || status.ReceiptPolicy != plan.ReceiptPolicy ||
-			status.ReceiptEpoch != firstEpoch || !matchesComposeAuthor(node, manifest, status.DataAuthorEnrollment) ||
+			status.Epoch != 0 || status.Pending || status.Format != plan.Format || status.ReceiptPolicy != fmt.Sprintf("%x", policy.Fingerprint) ||
+			status.ReceiptEpoch != reviewed.Epoch || !matchesComposeAuthor(node, manifest, status.DataAuthorEnrollment) ||
 			!addComposeAuthor(plan, origins, status.DataAuthorEnrollment, status.Origin) {
 			return fmt.Errorf("%s does not own a distinct initialized empty Receipt cut with its exact policy, epoch and workload", service)
 		}
@@ -191,20 +190,12 @@ func prepareComposeReceiptAuthors(ctx context.Context, dir, runner string, nodes
 	return nil
 }
 
-func composeReceiptPolicy(env map[string]string) ([32]byte, error) {
+func composeReceiptPlan(env map[string]string) (*provider.DataAuthorReceiptPlan, historycoverage.ReceiptEpochPolicy, error) {
 	settings := make([]string, 0, len(env))
 	for key, value := range env {
 		settings = append(settings, key+"="+value)
 	}
-	config, err := provider.ReadDataAuthorReceiptPolicy(envconfig.NewReader(settings))
-	if err != nil || config == nil {
-		return [32]byte{}, errors.Join(errors.New("invalid Compose Receipt author policy"), err)
-	}
-	receipt, err := mutationreceipt.New(*config)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return receipt.PolicyFingerprint(), nil
+	return fixtureReceiptPlan(settings)
 }
 
 func matchesComposeAuthor(node fixtureNode, manifest peerauth.Manifest, value provider.DataAuthorEnrollment) bool {
@@ -317,7 +308,14 @@ func signComposeAuthorGenesis(ctx context.Context, dir, runner, operatorPath str
 	if err != nil {
 		return err
 	}
-	certificate, err := provider.SignDataAuthorGenesis(planPath, rosterPath, proposalPath, operatorPath)
+	var issuance string
+	if plan.Receipt != nil {
+		issuance = filepath.Join(dir, "receipt-epoch-issuance")
+		if err := os.Mkdir(issuance, 0700); err != nil {
+			return err
+		}
+	}
+	certificate, err := provider.SignDataAuthorGenesis(planPath, rosterPath, proposalPath, operatorPath, issuance)
 	if err != nil {
 		return err
 	}

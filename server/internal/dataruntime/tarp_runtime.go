@@ -207,6 +207,7 @@ type TarpBackupWitness struct {
 	LocalOriginalDigest    [32]byte
 	Clock                  hlc.Timestamp
 	ReceiptEpoch           mutationreceipt.Epoch
+	ReceiptPolicy          [32]byte
 	ReceiptGeneration      [16]byte
 	ReceiptHighWaterMillis int64
 	ReceiptCount           uint64
@@ -272,6 +273,7 @@ func ReadTarpBackupWitness(ctx context.Context, node hlc.NodeID, gen uint64, sna
 
 func (w *TarpBackupWitness) setReceipt(ledger tarpReceiptCut) {
 	w.ReceiptEpoch, w.ReceiptGeneration = ledger.epoch, ledger.endpoint
+	w.ReceiptPolicy = ledger.policy
 	w.ReceiptHighWaterMillis = ledger.highWater
 	w.ReceiptCount, w.ReceiptDigest = ledger.count, ledger.digest
 	w.ReceiptRetiredCount, w.ReceiptRetiredDigest = ledger.retiredCount, ledger.retiredDigest

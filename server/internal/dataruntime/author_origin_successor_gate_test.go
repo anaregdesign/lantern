@@ -85,7 +85,7 @@ func TestStoppedAuthorSuccessorsPreserveDiskBackedOrigins(t *testing.T) {
 	first := newOriginSuccessorEpoch(t, domain, operator, now, members[:historycoverage.MaxAuthors], nil)
 	secondMembers := append([]originSuccessorMember{donor}, members[historycoverage.MaxAuthors:2*historycoverage.MaxAuthors-1]...)
 	thirdMembers := append([]originSuccessorMember{donor}, members[2*historycoverage.MaxAuthors-1:]...)
-	first.cert.Cut, err = historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, donor.identity.Origin, [32]byte{})
+	first.cert.Cut, err = historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, donor.identity.Origin, historycoverage.ReceiptEpochPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}

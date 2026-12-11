@@ -57,16 +57,14 @@ func testAuthorGenesisSelection(t *testing.T, physical bool) {
 			manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain,
 				IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute)}
 			var receipt *mutationreceipt.Config
-			var receiptPolicy [32]byte
-			var receiptEpoch mutationreceipt.Epoch
+			var receiptPolicy historycoverage.ReceiptEpochPolicy
 			if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 				receipt = &mutationreceipt.Config{Epoch: mutationreceipt.Epoch{1}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20}
-				receiptEpoch = receipt.Epoch
 				store, err := mutationreceipt.New(*receipt)
 				if err != nil {
 					t.Fatal(err)
 				}
-				receiptPolicy = store.PolicyFingerprint()
+				receiptPolicy = historycoverage.ReceiptEpochPolicy{Epoch: receipt.Epoch, Fingerprint: store.PolicyFingerprint()}
 			}
 			type node struct {
 				graph, journal string
@@ -219,13 +217,13 @@ func testAuthorGenesisSelection(t *testing.T, physical bool) {
 			other := certificate
 			other.Ends++
 			replacement := sign(other)
-			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, replacement, format, receiptPolicy, receiptEpoch); !errors.Is(err, authorcustody.ErrConflict) {
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, replacement, format, receiptPolicy); !errors.Is(err, authorcustody.ErrConflict) {
 				t.Fatalf("replacement genesis passed preflight with the predecessor selected: %v", err)
 			}
 			if _, err := activate(*first, replacement, observe); !errors.Is(err, authorcustody.ErrConflict) {
 				t.Fatalf("prepared custody admitted a different certificate before native selection: %v", err)
 			}
-			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, signed, format, receiptPolicy, receiptEpoch); err != nil {
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, signed, format, receiptPolicy); err != nil {
 				t.Fatalf("exact prepared genesis failed retry preflight: %v", err)
 			}
 			expired := errors.New("clock unavailable after native preparation")
@@ -248,13 +246,13 @@ func testAuthorGenesisSelection(t *testing.T, physical bool) {
 				t.Fatalf("activation did not preserve the prepared checkpoint before final trusted sample: %+v, %v", pending, err)
 			}
 			reopenFirst()
-			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, replacement, format, receiptPolicy, receiptEpoch); !errors.Is(err, authorcustody.ErrConflict) {
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, replacement, format, receiptPolicy); !errors.Is(err, authorcustody.ErrConflict) {
 				t.Fatalf("replacement genesis passed stopped startup preflight: %v", err)
 			}
 			if _, _, err := ReadAuthorGenesisProfile(ctx, first.db, first.owner, keyspace.Version); !errors.Is(err, authorcustody.ErrConflict) {
 				t.Fatalf("prepared Graph allowed a new donor attestation: %v", err)
 			}
-			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, signed, format, receiptPolicy, receiptEpoch); err != nil {
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, signed, format, receiptPolicy); err != nil {
 				t.Fatalf("exact interrupted selection failed stopped startup preflight: %v", err)
 			}
 			if _, err := activate(nodes[0], replacement, observe); !errors.Is(err, authorcustody.ErrConflict) {

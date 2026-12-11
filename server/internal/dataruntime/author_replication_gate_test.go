@@ -835,14 +835,14 @@ func startEnrolledGraphCohortConfigured(t *testing.T, ctx context.Context, recei
 		t.Fatal(err)
 	}
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
-	var policy [32]byte
+	var policy historycoverage.ReceiptEpochPolicy
 	if receipt != nil {
 		format = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 		configured, err := mutationreceipt.New(*receipt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		policy = configured.PolicyFingerprint()
+		policy = historycoverage.ReceiptEpochPolicy{Epoch: receipt.Epoch, Fingerprint: configured.PolicyFingerprint()}
 	}
 	cut, err := historycoverage.EmptyGenesisCut(format, peers[0].identity.Origin, policy)
 	if err != nil {

@@ -19,7 +19,7 @@ func installDataAuthorSuccessor(ctx context.Context, args []string, out io.Write
 	artifact := flags.String("artifact", "", "absolute file containing the exact certified donor Snapshot")
 	fromPeer := flags.Bool("from-peer", false, "fetch the exact Snapshot from the signed donor over the private workload plane")
 	var prior provider.DataAuthorSuccessorPriorFiles
-	flags.StringVar(&prior.Plan, "plan", "", "absolute file containing the reviewed successor plan for an unenrolled receiver")
+	flags.StringVar(&prior.Plan, "plan", "", "absolute file containing the reviewed successor plan for Receipt rotation or an unenrolled receiver")
 	flags.StringVar(&prior.Certificate, "prior-certificate", "", "absolute file containing the reviewed predecessor certificate")
 	flags.StringVar(&prior.Roster, "prior-roster", "", "absolute file containing the signed predecessor workload roster")
 	if err := flags.Parse(args); err != nil {
@@ -34,7 +34,7 @@ func installDataAuthorSuccessor(ctx context.Context, args []string, out io.Write
 	if *fromPeer == (*artifact != "") {
 		return errors.New("data-author install-successor requires exactly one of --artifact or --from-peer")
 	}
-	if prior != (provider.DataAuthorSuccessorPriorFiles{}) && (prior.Plan == "" || prior.Certificate == "" || prior.Roster == "") {
+	if (prior.Certificate != "" || prior.Roster != "") && (prior.Plan == "" || prior.Certificate == "" || prior.Roster == "") {
 		return errors.New("data-author install-successor requires --plan, --prior-certificate, and --prior-roster together")
 	}
 	cfg, err := provider.NewConfig(environment)

@@ -152,7 +152,7 @@ func TestRetiredBaselineSpoolMatchesCanonicalUnion(t *testing.T) {
 				}
 				return
 			}
-			t.Cleanup(func() { _ = spool.close() })
+			t.Cleanup(func() { _ = spool.Close() })
 			want, err := canonical.Snapshot(effective)
 			if err != nil {
 				t.Fatal(err)

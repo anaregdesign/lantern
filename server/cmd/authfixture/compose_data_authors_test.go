@@ -51,7 +51,7 @@ func TestComposeAuthorPreparationRunsRealStoppedDataCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	signed, err := historycoverage.CheckGenesisArtifact(certificate, metadata.dataMembership.Domain,
-		metadata.dataOperator.Public().(ed25519.PublicKey), roster, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, [32]byte{})
+		metadata.dataOperator.Public().(ed25519.PublicKey), roster, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, historycoverage.ReceiptEpochPolicy{})
 	if err != nil || len(signed.Authors) != 3 ||
 		signed.Ends != metadata.dataMembership.IssuedAt.Add(composeAuthorCoverage).UnixNano() ||
 		signed.Ends <= metadata.dataMembership.ExpiresAt.UnixNano() {
@@ -133,7 +133,7 @@ func TestComposeReceiptAuthorPreparationUsesStoppedNativeProfile(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	policy, err := composeReceiptPolicy(metadata.Nodes[0].Environment)
+	_, policy, err := composeReceiptPlan(metadata.Nodes[0].Environment)
 	if err != nil {
 		t.Fatal(err)
 	}

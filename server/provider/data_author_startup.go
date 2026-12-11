@@ -11,7 +11,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -26,8 +25,7 @@ type dataAuthorGenesisStartup struct {
 	certificateFile, rosterFile string
 	origin                      hlc.NodeID
 	format                      pb.SnapshotFormat
-	policy                      [32]byte
-	receiptEpoch                mutationreceipt.Epoch
+	policy                      historycoverage.ReceiptEpochPolicy
 }
 
 func readDataAuthorGenesisStartup(reader *envconfig.Reader, peer PeerPlaneConfig, custody string) (dataAuthorGenesisStartup, error) {
@@ -68,11 +66,12 @@ func supportsDataAuthorGenesisStartup(peer PeerPlaneConfig) bool {
 func (a *dataAuthorGenesisStartup) setProfile(receipt ReceiptConfig) error {
 	a.format = pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 	if receipt.Mode == ReceiptModeRestart {
-		policy, err := mutationreceipt.New(receipt.receiptConfig(time.Time{}))
+		config := receipt.receiptConfig(time.Time{})
+		policy, err := receiptPolicyPair(&config)
 		if err != nil {
 			return err
 		}
-		a.format, a.policy, a.receiptEpoch = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, policy.PolicyFingerprint(), receipt.Epoch
+		a.format, a.policy = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, policy
 	}
 	return nil
 }
@@ -182,7 +181,7 @@ func prepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerP
 		}
 		return nil, nil, nil
 	}
-	if err := dataruntime.CheckAuthorGenesisPreimage(ctx, db, owner, keyspace.Version, selection, genesis.format, genesis.policy, genesis.receiptEpoch); err != nil {
+	if err := dataruntime.CheckAuthorGenesisPreimage(ctx, db, owner, keyspace.Version, selection, genesis.format, genesis.policy); err != nil {
 		return nil, nil, err
 	}
 	if openPeer == nil {

@@ -200,7 +200,9 @@ predecessor reconciliation.
 An OFF peer or provisioned OIDC peer can explicitly supply the signed genesis
 certificate and its exact signed roster at first Server start. Before acquiring
 time, verify the signed inputs and the exact prepared native cut. For Receipt,
-verify the configured epoch and policy against that cut. Verify live admission
+the offline operator signs the exact epoch and policy fingerprint after recording
+the initial issuance and reviewed proposal in durable custody. Match that signed
+pair against the configured pair and the selected native ledger. Verify live admission
 with the workload time owner that serving will use. OFF opens its own owner.
 OIDC starts its separately provisioned private control authority and borrows
 that authority's existing workload time lease. Public and data-peer listener
@@ -325,11 +327,17 @@ image restore.
 
 Construct the donor Snapshot from the verified frozen Graph and Origin evidence
 and a separately verified next Receipt ledger. Its active catalog is empty.
+The staged donor cut uses the frozen donor Graph generation and revision. Its
+independent row digest covers the ordered canonical length-framed Snapshot
+records. The complete artifact commitment also covers the outer framing.
+Native generation allocation and the local full row digest belong to each
+installer, using its own frozen predecessor and staged successor.
 At one authenticated Receipt high-water, stream the exact union of every
 unexpired active and retired Original from the frozen donor and, at each
 receiver, its frozen local catalog. Compute the maximum frozen high-water from
 all verified fences and require the authenticated high-water to be at least that
-maximum. A row is unexpired when its original deadline is strictly greater than
+maximum and within the qualified lower clock bound. A row is unexpired when its
+original deadline is strictly greater than
 that high-water. Move predecessor Originals into the
 retired catalog under their original epoch and policy. Preserve operation and
 group identities, position and count, contribution identity, resource, intent,
@@ -586,7 +594,8 @@ configured time source.
 - `Lantern.HA.create_original_requires_local_d4_admission` verifies that standalone Create uses ordinary D4 Original admission without a Delete deadline and refuses replicated and peer Create routes.
 - `Lantern.HA.d4_prepared_selector_cannot_substitute_rebuilt_rows`, `Lantern.HA.d4_prepared_predecessor_stays_fenced` and `Lantern.HA.d4_exact_native_selector_still_requires_current_proof` check both sides of interrupted native selection.
 - `Lantern.HA.d4_successor_requires_prepared_checkpoint` checks that even an exact successor needs an independently prepared custody checkpoint to resume selection or activate.
-- `Lantern.HA.stopped_receipt_handoff_binds_profiles_and_conserves_original` and `Lantern.HA.stopped_receipt_handoff_retires_exact_in_horizon_union` verify Receipt identity, monotone time and exact retention. `Lantern.HA.stopped_receipt_handoff_refuses_pending_or_changed_inputs` and `Lantern.HA.stopped_receipt_handoff_requires_exact_settled_successor` verify configuration and custody across the handoff.
+- `Lantern.HA.stopped_receipt_handoff_binds_profiles_and_conserves_original` and `Lantern.HA.stopped_receipt_handoff_retires_exact_in_horizon_union` verify Receipt identity, monotone time and exact retention. `Lantern.HA.stopped_receipt_handoff_anchors_donor_to_source` binds the canonical candidate to the exact frozen source coordinates and qualified sample. `Lantern.HA.stopped_receipt_handoff_refuses_pending_or_changed_inputs` and `Lantern.HA.stopped_receipt_handoff_requires_exact_settled_successor` verify configuration and custody across the handoff.
+- `Lantern.HA.d4_receipt_genesis_signs_the_exact_reserved_candidate` and `Lantern.HA.d4_receipt_genesis_activation_binds_the_exact_profile` tie the initial Receipt pair to its issuance and the native ledger.
 - `Lantern.HA.d4_live_refusal_settles_exact_predecessor` and `Lantern.HA.d4_reopened_predecessor_cannot_settle_refusal` distinguish the live owner's definite outcome from an unresolved reservation on reopen.
 - `Lantern.HA.d4_first_authority_rejects_substituted_predecessor_or_reused_identity` and `Lantern.HA.d4_first_authority_requires_sequence_one_and_absent_donor_origin` check independently pinned predecessor authority and fresh Origin admission.
 - `Lantern.HA.d4_genesis_refuses_existing_history` and `Lantern.HA.d4_genesis_retry_requires_same_selected_certificate` check the empty-history activation and interrupted-retry boundary.

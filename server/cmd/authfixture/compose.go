@@ -145,7 +145,7 @@ func prepareComposeReceiptEnvironment(env map[string]string) error {
 	delete(env, "LANTERN_NODE_ID")
 	env["LANTERN_RECEIPT_MODE"] = "restart"
 	setComposeDataAuthorEnvironment(env)
-	_, err := composeReceiptPolicy(env)
+	_, _, err := composeReceiptPlan(env)
 	return err
 }
 

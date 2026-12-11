@@ -10,11 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/privatefile"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -33,13 +33,13 @@ type fixtureAuthorPlanSlot struct {
 }
 
 type fixtureAuthorPlan struct {
-	Domain        string                  `json:"domain_sha256"`
-	Donor         string                  `json:"donor_member_id"`
-	Format        string                  `json:"format"`
-	ReceiptPolicy string                  `json:"receipt_policy_sha256"`
-	Starts        time.Time               `json:"starts"`
-	Ends          time.Time               `json:"ends"`
-	Authors       []fixtureAuthorPlanSlot `json:"authors"`
+	Domain  string                          `json:"domain_sha256"`
+	Donor   string                          `json:"donor_member_id"`
+	Format  string                          `json:"format"`
+	Receipt *provider.DataAuthorReceiptPlan `json:"receipt,omitempty"`
+	Starts  time.Time                       `json:"starts"`
+	Ends    time.Time                       `json:"ends"`
+	Authors []fixtureAuthorPlanSlot         `json:"authors"`
 }
 
 // initializeFixtureDataAuthors provisions the exact stopped cohort before any
@@ -88,8 +88,7 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	manifest := f.dataMembership
 	domain := manifest.Domain.Digest()
 	plan := fixtureAuthorPlan{Domain: fmt.Sprintf("%x", domain), Starts: manifest.IssuedAt, Ends: manifest.ExpiresAt}
-	expected := historycoverage.Certificate{Domain: domain, Epoch: 1, Starts: plan.Starts.UnixNano(), Ends: plan.Ends.UnixNano()}
-	var receiptPolicy [32]byte
+	var receiptPolicy historycoverage.ReceiptEpochPolicy
 	var priorRoster []byte
 	environments := make([][]string, len(f.Nodes))
 	for i := range f.Nodes {
@@ -147,26 +146,18 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		if identity.Domain != domain || fmt.Sprintf("%x", identity.Member) != enrollment.MemberID || fmt.Sprintf("%x", identity.Key) != enrollment.PublicKey {
 			return errors.New("fixture author checkpoint differs from its enrolled workload")
 		}
-		member := slices.IndexFunc(manifest.Members, func(member peerauth.Member) bool { return member.ID == identity.Member })
-		if member < 0 {
-			return peerauth.ErrMembership
-		}
-		binding, err := historycoverage.BindAuthor(manifest.Cohort(), manifest.Members[member], identity.Origin, identity.Key[:])
-		if err != nil {
-			return err
-		}
-		expected.Authors = append(expected.Authors, historycoverage.Author{Binding: binding, FirstSeq: 1})
-		formatName, policyHex := "graph-only", ""
+		formatName := "graph-only"
+		var reviewed *provider.DataAuthorReceiptPlan
 		if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-			formatName, policyHex = "receipt", fmt.Sprintf("%x", policy)
+			formatName = "receipt"
+			var configured historycoverage.ReceiptEpochPolicy
+			reviewed, configured, err = fixtureReceiptPlan(environment)
+			if err != nil || policy != configured {
+				return errors.Join(errors.New("fixture Receipt author differs from its configured policy"), err)
+			}
 		}
 		if i == 0 {
-			plan.Format, plan.ReceiptPolicy = formatName, policyHex
-			expected.Donor, receiptPolicy = identity.Member, policy
-			expected.Cut, err = historycoverage.EmptyGenesisCut(format, identity.Origin, policy)
-			if err != nil {
-				return err
-			}
+			plan.Format, plan.Receipt, receiptPolicy = formatName, reviewed, policy
 		} else if plan.Format != formatName || policy != receiptPolicy {
 			return errors.New("fixture authors must share one native Graph or Receipt profile")
 		}
@@ -176,10 +167,6 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	if err != nil {
 		return err
 	}
-	expected.ActiveRoster = historycoverage.RosterDigest(priorRoster)
-	slices.SortFunc(expected.Authors, func(a, b historycoverage.Author) int {
-		return bytes.Compare(a.Binding.Member[:], b.Binding.Member[:])
-	})
 	rosterPath, err := writeFile(directory, "data-author-genesis-roster.json", priorRoster)
 	if err != nil {
 		return err
@@ -193,10 +180,18 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	if proposal.Len() == 0 || proposal.Len() > historycoverage.MaxCertificateBytes {
 		return errors.New("fixture donor proposal is missing or oversized")
 	}
-	if _, err := writeFile(directory, "data-author-genesis-proposal.bin", proposal.Bytes()); err != nil {
+	proposalPath, err := writeFile(directory, "data-author-genesis-proposal.bin", proposal.Bytes())
+	if err != nil {
 		return err
 	}
-	certificate, err := historycoverage.SignGenesisProposal(proposal.Bytes(), expected, manifest.Domain, priorRoster, f.dataOperator, receiptPolicy)
+	var issuance string
+	if plan.Receipt != nil {
+		issuance = filepath.Join(directory, "receipt-epoch-issuance")
+		if err := os.Mkdir(issuance, 0700); err != nil {
+			return err
+		}
+	}
+	certificate, err := provider.SignDataAuthorGenesisWithKey(planPath, rosterPath, proposalPath, issuance, f.dataOperator)
 	if err != nil {
 		return err
 	}
@@ -220,25 +215,40 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	return nil
 }
 
-func fixtureInitializedAuthor(ctx context.Context, target, custody string) (_ authorcustody.Identity, _ pb.SnapshotFormat, _ [32]byte, result error) {
+func fixtureReceiptPlan(environment []string) (*provider.DataAuthorReceiptPlan, historycoverage.ReceiptEpochPolicy, error) {
+	config, err := provider.ReadDataAuthorReceiptPolicy(envconfig.NewReader(environment))
+	if err != nil || config == nil {
+		return nil, historycoverage.ReceiptEpochPolicy{}, errors.Join(errors.New("invalid fixture Receipt author policy"), err)
+	}
+	ledger, err := mutationreceipt.New(*config)
+	if err != nil {
+		return nil, historycoverage.ReceiptEpochPolicy{}, err
+	}
+	plan := &provider.DataAuthorReceiptPlan{Epoch: fmt.Sprintf("%x", config.Epoch), Retention: config.Retention.String(),
+		MaxEntries: config.MaxEntries, MaxBytes: int(config.MaxBytes)}
+	return plan, historycoverage.ReceiptEpochPolicy{Epoch: config.Epoch, Fingerprint: ledger.PolicyFingerprint()}, nil
+}
+
+func fixtureInitializedAuthor(ctx context.Context, target, custody string) (_ authorcustody.Identity, _ pb.SnapshotFormat, _ historycoverage.ReceiptEpochPolicy, result error) {
 	var identity authorcustody.Identity
+	var policy historycoverage.ReceiptEpochPolicy
 	db, err := graphstore.OpenExisting(ctx, target, hlc.NodeID{})
 	if err != nil {
-		return identity, 0, [32]byte{}, err
+		return identity, 0, policy, err
 	}
 	defer func() { result = errors.Join(result, db.Close()) }()
 	bound, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, db)
 	if err != nil {
-		return identity, 0, [32]byte{}, err
+		return identity, 0, policy, err
 	}
 	owner, err := authorcustody.OpenBound(custody, bound)
 	if err != nil {
-		return identity, 0, [32]byte{}, err
+		return identity, 0, policy, err
 	}
 	defer func() { result = errors.Join(result, owner.Close()) }()
 	state, err := owner.State()
 	if err != nil {
-		return identity, 0, [32]byte{}, err
+		return identity, 0, policy, err
 	}
 	format, policy, err := dataruntime.ReadAuthorGenesisProfile(ctx, db, owner, keyspace.Version)
 	return state.Identity, format, policy, err

@@ -192,7 +192,7 @@ func testPrepareDataAuthorStartup(t *testing.T, oidc bool) {
 		if _, _, err := PrepareDataAuthorStartup(ctx, cache, peer, backup.Config{}, nil); !errors.Is(err, errDataAuthorUnbound) {
 			t.Fatalf("OIDC handoff accepted no authority owner: %v", err)
 		}
-		cache.authorGenesis.receiptEpoch[0]++
+		cache.authorGenesis.policy.Epoch[0]++
 		if _, _, err := start(); !errors.Is(err, authorcustody.ErrConflict) || opens != 0 {
 			t.Fatalf("another configured Receipt epoch reached workload ownership: %v", err)
 		}

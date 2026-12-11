@@ -139,6 +139,29 @@ func installDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *a
 	if !ok || local.Binding.Origin != state.Identity.Origin || local.Binding.Key != state.Identity.Key {
 		return authorcustody.ErrConflict
 	}
+	transition := successor.Transition()
+	var predecessorReceipt *mutationreceipt.Config
+	if transition.ReceiptHandoff.IsRotation() {
+		if state.Phase != authorcustody.Frozen || priorFiles.Plan == "" || receipts.Mode != ReceiptModeRestart {
+			return errors.Join(authorcustody.ErrConflict, errors.New("Receipt epoch handoff requires frozen custody, a reviewed --plan, and the successor Receipt configuration"))
+		}
+		plan, err := readAuthorSuccessorPlan(priorFiles.Plan)
+		if err != nil {
+			return err
+		}
+		plannedTransition, err := plan.transition()
+		if err != nil || plannedTransition != transition {
+			return errors.Join(authorcustody.ErrConflict, err)
+		}
+		before, after, _, err := plan.receiptPolicies()
+		configured := receipts.receiptConfig(time.Time{})
+		if err != nil || !matchesAuthorReceiptPolicy(after, &configured) {
+			return errors.Join(authorcustody.ErrConflict, err)
+		}
+		predecessorReceipt = before
+	} else if state.Phase == authorcustody.Frozen && priorFiles.Plan != "" {
+		return errors.New("a frozen author uses a reviewed install plan only for a Receipt epoch handoff")
+	}
 	if reviewed != nil {
 		if local.FirstSeq != 1 {
 			return authorcustody.ErrConflict
@@ -156,7 +179,6 @@ func installDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *a
 			return authorcustody.ErrConflict
 		}
 	}
-	transition := successor.Transition()
 	epoch := authorcustody.Epoch{Number: successor.Epoch(), Certificate: successor.Digest(), Roster: successor.ActiveRosterDigest(),
 		Cohort: successor.ActiveCohort(), Starts: transition.Starts, Ends: transition.Ends, Binding: local.Binding}
 	observe := func() (time.Time, time.Time, error) {
@@ -172,7 +194,8 @@ func installDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *a
 	return source(ctx, successor, limits, lease, func(ctx context.Context, stream *dataruntime.AuthorSnapshotArtifactReader, checkSource func(context.Context) error) error {
 		graph := NewGraphCache(cache, withoutSearch)
 		return dataruntime.InstallStoppedAuthorSuccessor(ctx, db, graph, keyspace.Version, receipt, search.Enabled,
-			dataruntime.AuthorSuccessorSnapshot{Owner: owner, Prior: prior, Successor: successor, Roster: roster, Stream: stream, Observe: observe, CheckSource: checkSource},
+			dataruntime.AuthorSuccessorSnapshot{Owner: owner, Prior: prior, Successor: successor, Roster: roster, Stream: stream,
+				Observe: observe, CheckSource: checkSource, PredecessorReceipt: predecessorReceipt},
 			func(rt *dataruntime.ServingRuntime) (replication.SnapshotInstaller, error) {
 				selection, err := newBoundSnapshotInstaller(receipts, cfg.GraphSnapshotSpool, peer, cache, withoutSearch, rt, rt.Executor(), slog.Default())
 				if err != nil {
@@ -188,7 +211,7 @@ func readInstallSuccessorPredecessor(ctx context.Context, db *graphstore.DB, sta
 ) (*historycoverage.Verified, []byte, *successorAuthorPlan, error) {
 	switch state.Phase {
 	case authorcustody.Frozen:
-		if files != (DataAuthorSuccessorPriorFiles{}) {
+		if files.Certificate != "" || files.Roster != "" {
 			return nil, nil, nil, errors.New("a frozen author uses its locally selected predecessor")
 		}
 		prior, err := RestoreDataAuthorCoverage(ctx, db, state, identity)
@@ -274,11 +297,12 @@ func checkReviewedSuccessor(plan successorAuthorPlan, prior, successor *historyc
 		if receipts.Mode != ReceiptModeRestart {
 			return authorcustody.ErrConflict
 		}
-		validator, err := mutationreceipt.New(receipts.receiptConfig(time.Time{}))
+		configured := receipts.receiptConfig(time.Time{})
+		profile, err := receiptPolicyPair(&configured)
 		if err != nil {
 			return err
 		}
-		if validator.PolicyFingerprint() != policy {
+		if profile != policy {
 			return authorcustody.ErrConflict
 		}
 	} else if receipts.Mode != ReceiptModeGraphOnly {

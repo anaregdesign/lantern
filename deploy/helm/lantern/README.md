@@ -90,8 +90,10 @@ changes. Verify private file modes after mount with drivers that apply
 2. Prepare one complete genesis plan for the cohort. On the stopped donor,
    run `data-author propose-genesis`. On the offline operator host, use
    `data-author sign-genesis` with the same plan, signed roster, and exact
-   proposal. Keep the operator's private signing key off Kubernetes workloads
-   and their mounted Secrets.
+   proposal. For Receipt, the plan's `receipt` object carries the exact `epoch`,
+   `retention`, `max_entries`, and `max_bytes`. Supply `--issuance-directory`
+   using a durable private `0700` operator directory. Keep that directory and
+   the private signing key off Kubernetes workloads and their mounted Secrets.
 3. On every stopped node run `data-author activate-genesis` with the exact
    signed certificate and roster. Verify `phase active` and the expected epoch
    on every target with `data-author status`. Release the maintenance mounts

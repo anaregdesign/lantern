@@ -127,3 +127,17 @@ func (f coverageFixture) sign(t *testing.T, certificate Certificate) []byte {
 	}
 	return raw
 }
+
+func (f coverageFixture) donorProposal(t *testing.T, certificate Certificate) []byte {
+	t.Helper()
+	message, err := certificate.DonorSigningMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(certificate.DonorSignature[:], ed25519.Sign(f.keys[certificate.Donor], message))
+	raw, err := certificate.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}

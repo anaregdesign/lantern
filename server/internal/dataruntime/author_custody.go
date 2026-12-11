@@ -116,7 +116,7 @@ func authorCustodyCut(w TarpBackupWitness, revision uint64) (authorcustody.Cut, 
 		Graph: sha256.Sum256(graphEvidence[:]), Relay: w.Digest, Original: w.LocalOriginalDigest,
 		Origin: historycoverage.OriginPoint{LastSeq: w.Author.LastSeq, LastHLC: w.Author.LastHLC},
 		Clock:  w.Clock,
-		Receipt: authorcustody.ReceiptCut{Epoch: w.ReceiptEpoch, Generation: w.ReceiptGeneration,
+		Receipt: authorcustody.ReceiptCut{Epoch: w.ReceiptEpoch, PolicyFingerprint: w.ReceiptPolicy, Generation: w.ReceiptGeneration,
 			HighWaterMillis: w.ReceiptHighWaterMillis, Count: w.ReceiptCount, RetiredCount: w.ReceiptRetiredCount,
 			Digest: w.ReceiptDigest, RetiredDigest: w.ReceiptRetiredDigest, BaselineDigest: w.ReceiptBaselineDigest},
 	}, nil

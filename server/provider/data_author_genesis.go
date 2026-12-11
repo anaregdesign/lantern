@@ -27,13 +27,13 @@ type genesisAuthorPlan struct {
 }
 
 type genesisPlan struct {
-	Domain        string              `json:"domain_sha256"`
-	Donor         string              `json:"donor_member_id"`
-	Format        string              `json:"format"`
-	ReceiptPolicy string              `json:"receipt_policy_sha256"`
-	Starts        time.Time           `json:"starts"`
-	Ends          time.Time           `json:"ends"`
-	Authors       []genesisAuthorPlan `json:"authors"`
+	Domain  string                 `json:"domain_sha256"`
+	Donor   string                 `json:"donor_member_id"`
+	Format  string                 `json:"format"`
+	Receipt *DataAuthorReceiptPlan `json:"receipt,omitempty"`
+	Starts  time.Time              `json:"starts"`
+	Ends    time.Time              `json:"ends"`
+	Authors []genesisAuthorPlan    `json:"authors"`
 }
 
 func readGenesisPlan(path string) (genesisPlan, error) {
@@ -63,9 +63,10 @@ func decodeGenesisHex(raw string, target []byte) bool {
 	return any != 0
 }
 
-func (plan genesisPlan) certificate(manifest peerauth.Manifest, roster []byte) (historycoverage.Certificate, [32]byte, error) {
+func (plan genesisPlan) certificate(manifest peerauth.Manifest, roster []byte) (historycoverage.Certificate, historycoverage.ReceiptEpochPolicy, error) {
 	invalid := errors.New("genesis plan differs from its signed workload roster or empty native profile")
-	var domain, policy [32]byte
+	var domain [32]byte
+	var policy historycoverage.ReceiptEpochPolicy
 	var donor [16]byte
 	if !decodeGenesisHex(plan.Domain, domain[:]) || domain != manifest.Domain.Digest() ||
 		!decodeGenesisHex(plan.Donor, donor[:]) || len(plan.Authors) != len(manifest.Members) {
@@ -74,13 +75,18 @@ func (plan genesisPlan) certificate(manifest peerauth.Manifest, roster []byte) (
 	var format pb.SnapshotFormat
 	switch plan.Format {
 	case "graph-only":
-		if plan.ReceiptPolicy != "" {
+		if plan.Receipt != nil {
 			return historycoverage.Certificate{}, policy, invalid
 		}
 		format = pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 	case "receipt":
-		if !decodeGenesisHex(plan.ReceiptPolicy, policy[:]) {
+		config, err := plan.Receipt.config()
+		if err != nil || config == nil {
 			return historycoverage.Certificate{}, policy, invalid
+		}
+		policy, err = receiptPolicyPair(config)
+		if err != nil {
+			return historycoverage.Certificate{}, policy, err
 		}
 		format = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 	default:
@@ -188,7 +194,21 @@ func ProposeDataAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *aut
 // SignDataAuthorGenesis checks the donor proposal against an independently
 // reviewed plan. This offline command needs no serving environment or
 // workload private key.
-func SignDataAuthorGenesis(planPath, rosterPath, proposalPath, operatorPath string) ([]byte, error) {
+func SignDataAuthorGenesis(planPath, rosterPath, proposalPath, operatorPath, issuanceDirectory string) ([]byte, error) {
+	key, err := ReadDataAuthorSigningKey(operatorPath)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key)
+	return SignDataAuthorGenesisWithKey(planPath, rosterPath, proposalPath, issuanceDirectory, key)
+}
+
+// SignDataAuthorGenesisWithKey uses an operator key already held in offline
+// custody. It enforces the same durable Receipt issuance as the file-key CLI.
+func SignDataAuthorGenesisWithKey(planPath, rosterPath, proposalPath, issuanceDirectory string, key ed25519.PrivateKey) ([]byte, error) {
+	if len(key) != ed25519.PrivateKeySize {
+		return nil, authorcustody.ErrInvalid
+	}
 	plan, err := readGenesisPlan(planPath)
 	if err != nil {
 		return nil, err
@@ -209,11 +229,6 @@ func SignDataAuthorGenesis(planPath, rosterPath, proposalPath, operatorPath stri
 	if !decodeGenesisHex(plan.Domain, expectedDomain[:]) || expectedDomain != untrusted.Payload.Domain.Digest() {
 		return nil, errDataAuthorUnbound
 	}
-	key, err := ReadDataAuthorSigningKey(operatorPath)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(key)
 	manifest, err := peerauth.VerifyManifest(roster, key.Public().(ed25519.PublicKey), untrusted.Payload.Domain)
 	if err != nil {
 		return nil, err
@@ -226,5 +241,13 @@ func SignDataAuthorGenesis(planPath, rosterPath, proposalPath, operatorPath stri
 	if err != nil {
 		return nil, err
 	}
-	return historycoverage.SignGenesisProposal(proposal, expected, manifest.Domain, roster, key, policy)
+	var claim func() error
+	if policy != (historycoverage.ReceiptEpochPolicy{}) {
+		record, err := newReceiptEpochIssuance(expected.Domain, key, plan, historycoverage.ReceiptEpochHandoff{Successor: policy})
+		if err != nil {
+			return nil, err
+		}
+		claim = func() error { return record.claimGenesis(issuanceDirectory, proposal) }
+	}
+	return historycoverage.SignGenesisProposal(proposal, expected, manifest.Domain, roster, key, policy, claim)
 }

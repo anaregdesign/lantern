@@ -664,7 +664,7 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	genesis, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, node, [32]byte{})
+	genesis, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, node, historycoverage.ReceiptEpochPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}

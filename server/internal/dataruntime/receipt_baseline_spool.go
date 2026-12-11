@@ -61,7 +61,7 @@ func materializeRetiredBaselineSpool(ctx context.Context, db *graphstore.DB, hig
 	sealed := false
 	defer func() {
 		if !sealed {
-			err = errors.Join(err, spool.close())
+			err = errors.Join(err, spool.Close())
 		}
 	}()
 	if budget := db.VolumeBudget(); budget != nil {
@@ -104,7 +104,8 @@ func openRetiredBaselineSpoolFile(dir string) (*os.File, error) {
 	return file, nil
 }
 
-func (s *RetiredBaselineSpool) close() error {
+// Close releases the spool file and its volume reservation.
+func (s *RetiredBaselineSpool) Close() error {
 	if s == nil || s.file == nil {
 		return nil
 	}

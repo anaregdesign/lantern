@@ -21,6 +21,10 @@ func TestDataAuthorInstallSuccessorRequiresWholePriorInput(t *testing.T) {
 	if err := installDataAuthorSuccessor(t.Context(), args, &output, nil); err == nil || !strings.Contains(err.Error(), "together") {
 		t.Fatalf("partial prior inputs were not rejected before opening storage: %v", err)
 	}
+	args = []string{"--target", "/graph", "--certificate", "/new", "--roster", "/new-roster", "--artifact", "/snapshot", "--plan", "/plan"}
+	if err := installDataAuthorSuccessor(t.Context(), args, &output, nil); err == nil || strings.Contains(err.Error(), "together") {
+		t.Fatalf("a rotation plan without predecessor artifacts did not reach configuration and storage validation: %v", err)
+	}
 }
 
 func TestDataAuthorInstallSuccessorRequiresOneArtifactSource(t *testing.T) {

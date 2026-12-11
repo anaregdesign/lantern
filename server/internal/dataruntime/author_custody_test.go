@@ -482,14 +482,14 @@ func selectTestAuthorEpochWithReceipt(t *testing.T, ctx context.Context, db *gra
 		t.Fatal(err)
 	}
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
-	var policy [32]byte
+	var policy historycoverage.ReceiptEpochPolicy
 	if receipt != nil {
 		format = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
 		store, err := mutationreceipt.New(*receipt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		policy = store.PolicyFingerprint()
+		policy = historycoverage.ReceiptEpochPolicy{Epoch: receipt.Epoch, Fingerprint: store.PolicyFingerprint()}
 	}
 	cut, err := historycoverage.EmptyGenesisCut(format, db.NodeID(), policy)
 	if err != nil {
