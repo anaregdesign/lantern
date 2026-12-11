@@ -193,6 +193,11 @@ theorem selected_write_requires_exact_lantern_evidence (check : ApplicationCutCh
       releaseFromCommit check state ∧ check.revision = revision := by
   by_cases allowed : releaseFromCommit check state <;> simp [releaseRevision, allowed]
 
+theorem uncommitted_write_cannot_release_revision (check : ApplicationCutCheck) :
+    releaseRevision check (.write .notApplied) = none ∧
+    releaseRevision check (.write .indeterminate) = none := by
+  simp [releaseRevision, releaseFromCommit]
+
 /-- The application chooses which opaque operation to issue. For a fixed
 operation, it independently decides whether to publish the observed result. -/
 def stepWithPublication {S : Type} (engine : S → Operation → S × Observation)

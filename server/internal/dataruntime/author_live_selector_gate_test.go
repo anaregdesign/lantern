@@ -152,8 +152,12 @@ func TestEnrolledReceiptSnapshotPhysicalSelectorENOSPC(t *testing.T) {
 	stop()
 	var abort *mutationlog.DefiniteWALAbort
 	var op *tarp.OpError
+	// At zero free blocks, an append may still fit in the allocated DATA
+	// tail. A failed write of the temporary CURRENT also leaves the
+	// predecessor selected, even after the DATA append was written.
 	if !errors.Is(refused.err, syscall.ENOSPC) || !errors.As(refused.err, &abort) ||
-		!errors.As(refused.err, &op) || op.Operation != "apply" || op.Phase != "data.write" || op.Outcome != tarp.NotApplied ||
+		!errors.As(refused.err, &op) || op.Operation != "apply" || op.Outcome != tarp.NotApplied ||
+		(op.Phase != "data.write" && op.Phase != "current.write") ||
 		refused.result.Header != nil || refused.coverage != receiver.runtime.LiveSnapshotCoverage() || refused.coverage.Digest() != coverage.Digest() || refused.cut.Proof != recovery.Recovery.Proof ||
 		refused.cut.Generation != donorCut.Acknowledged.Generation || refused.cut.Revision != donorCut.Acknowledged.Revision {
 		t.Fatalf("expected a definite kernel ENOSPC for the reserved cut: cut=%v proofMatches=%v coverageMatches=%v: %v",
@@ -209,7 +213,7 @@ func TestEnrolledReceiptSnapshotPhysicalSelectorENOSPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cold verifier: %v\n%s", err, out)
 	}
-	t.Logf("kernel ENOSPC at the native selector settled the prior Receipt cut; cold verifier PID %d:\n%s", child.ProcessState.Pid(), out)
+	t.Logf("kernel ENOSPC in %s at the native selector settled the prior Receipt cut; cold verifier PID %d:\n%s", op.Phase, child.ProcessState.Pid(), out)
 }
 
 func verifyColdPhysicalSelectorPredecessor(t *testing.T, path string) {
