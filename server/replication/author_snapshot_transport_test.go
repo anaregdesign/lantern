@@ -189,6 +189,7 @@ type authorSnapshotTestHandler struct{ http.Handler }
 
 type authorSnapshotTransportFixture struct {
 	approved  *historycoverage.Verified
+	donorKey  ed25519.PrivateKey
 	receiver  peerauth.Member
 	transport *PeerTransport
 	handler   *atomic.Pointer[authorSnapshotTestHandler]
@@ -326,5 +327,5 @@ func newAuthorSnapshotTransportFixture(t *testing.T, artifact []byte) authorSnap
 	if err != nil {
 		t.Fatal(err)
 	}
-	return authorSnapshotTransportFixture{approved: verified, receiver: receiver, transport: transport, handler: handler, elapsed: elapsed}
+	return authorSnapshotTransportFixture{approved: verified, donorKey: donorKey, receiver: receiver, transport: transport, handler: handler, elapsed: elapsed}
 }

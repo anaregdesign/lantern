@@ -31,6 +31,8 @@ type AuthorCustodyRuntime struct {
 	Coverage     *historycoverage.Verified
 	Authorize    func(context.Context, authorcustody.Epoch) error
 	SignOriginal func(context.Context, authorcustody.Epoch, historycoverage.Original) ([]byte, error)
+	SampleSnapshotTime func(context.Context, authorcustody.Epoch) (time.Time, error)
+	SignLiveSnapshot func(context.Context, authorcustody.Epoch, historycoverage.LiveSnapshotCut) (string, error)
 	stopped      *stoppedAuthorSelection
 }
 

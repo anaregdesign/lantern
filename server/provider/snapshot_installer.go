@@ -59,7 +59,7 @@ func newBoundSnapshotInstaller(config ReceiptConfig, graphSpool GraphSnapshotSpo
 		}
 		installer := replication.NewCertifiedGraphOnlySnapshotInstaller(primary,
 			graphSpool, runtime.GraphStore().VolumeBudget())
-		return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
+		return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiverWithLiveCoverage(installer, runtime.LiveSnapshotCoverage())}, nil
 	case ReceiptModeFresh, ReceiptModeRestart:
 		if !runtime.ReceiptsEnabled() {
 			return nil, errors.New("receipt Snapshot installer selection received a graph-only runtime")
@@ -110,7 +110,7 @@ func newBoundSnapshotInstaller(config ReceiptConfig, graphSpool GraphSnapshotSpo
 	if err != nil {
 		return nil, err
 	}
-	return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
+	return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiverWithLiveCoverage(installer, runtime.LiveSnapshotCoverage())}, nil
 }
 
 func (s *SnapshotInstallerSelection) selected() replication.SnapshotInstaller {

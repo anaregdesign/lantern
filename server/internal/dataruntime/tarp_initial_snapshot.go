@@ -256,10 +256,9 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 	if err := source.Check(); err != nil {
 		return false, nil, err
 	}
-	if selection := s.stoppedAuthorSelection(ctx); selection != nil {
-		if err := selection.prove(ctx); err != nil {
-			return false, nil, err
-		}
+	ctx, err = s.admitAuthorSnapshot(ctx)
+	if err != nil {
+		return false, nil, err
 	}
 	if err := s.storageFault(); err != nil {
 		return false, nil, err

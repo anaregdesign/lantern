@@ -41,14 +41,17 @@ type stoppedAuthorSelection struct {
 
 type stoppedAuthorSelectionKey struct{}
 
-// StoppedSnapshotApplicationTime returns the qualified lower bound for a
-// stopped authored transfer. Ordinary peer recovery supplies no such sample.
-func StoppedSnapshotApplicationTime(ctx context.Context) time.Time {
+// AuthoredSnapshotApplicationTime returns the receiver's qualified lower
+// bound for a verified authored Snapshot installation.
+func AuthoredSnapshotApplicationTime(ctx context.Context) time.Time {
 	selection, _ := ctx.Value(stoppedAuthorSelectionKey{}).(*stoppedAuthorSelection)
-	if selection == nil {
-		return time.Time{}
+	if selection != nil {
+		return selection.applicationTime
 	}
-	return selection.applicationTime
+	if live, _ := ctx.Value(liveSnapshotSelectionKey{}).(*liveSnapshotSelection); live != nil {
+		return live.at
+	}
+	return time.Time{}
 }
 
 func (s *Executor) stoppedAuthorSelection(ctx context.Context) *stoppedAuthorSelection {

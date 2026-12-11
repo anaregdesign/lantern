@@ -673,25 +673,30 @@ security recovery each require their original continuity evidence. See §9.4 and
 
 When anti-entropy repeatedly reports a gap, compare the committed origin
 frontiers and retained history on the affected node and its healthy peers.
-The pump requests a Snapshot when retained replay cannot cover the missing
-prefix. Restarting a pod with its existing volume resumes from its durable cut.
+Pump and anti-entropy request a Snapshot when the donor reports
+`RETAINED_HISTORY_MISSING`. An enrolled receiver verifies the donor's signed
+counted Snapshot and reserved same-responder tail under its current D4
+certificate. Receipt mode additionally verifies its `RECEIPT` baseline and
+preserves the Receipt epoch as the local endpoint generation rotates.
 Inspect the signed peer configuration, Snapshot staging capacity and install
-errors if recovery stalls. Receipt mode requires a verified `RECEIPT` Snapshot
-and a contiguous tail. For a lost or damaged volume, use the
+errors if recovery stalls. Expired or changed D4 coverage requires the
+[stopped all-author workflow](#25-select-a-nonempty-d4-successor).
+
+If startup encounters a pending same-epoch recovery, it settles only the exact
+selected native candidate against the independent custody witness and current
+workload membership. Preserve the native directory and independent checkpoint
+if the receiver remains fenced. For a lost or damaged volume, use the
 [private recovery procedure](backup.md#private-recovery-for-tarp-storage).
 
 ### 9.2 Subscribe ring buffer overflow
 
-Symptom: `lantern_subscribe_dropped_total{reason="gapped"}`
-increments; the server replies `FailedPrecondition` (reason
-`gapped`). A closed live subscriber buffer first reconnects from the
-receiver's committed per-origin cursor; if that history is still retained,
-there is **no** Snapshot. A genuinely evicted origin prefix logs a
-`replication pump: peer transition` with `transition="snapshot_start"
-reason="gapped"` and triggers automatic Snapshot repair. After a verified
-Snapshot, the pump resumes from the later of the header and locally
-committed origin cutoffs; a tail evicted during the install can still
-require another repair.
+When `lantern_subscribe_dropped_total{reason="gapped"}` increments, a closed
+subscriber reconnects from the receiver's committed per-Origin cursor. A
+donor that proves the required prefix was evicted returns
+`RETAINED_HISTORY_MISSING`. The pump then logs `transition="snapshot_start"`
+with `reason="gapped"`. After verified selection, it claims the exact
+reserved tail. A lost reservation requires a fresh catch-up attempt from
+the new selected cut.
 
 Graph-only repair first stages the complete source stream in a private disk
 spool, including its EOF and final status, before opening the live install gate.
@@ -757,13 +762,14 @@ are not a whole-process heap guarantee and do not by themselves qualify
 configured-source behavior or sustained-load convergence.
 
 Collection and detached validation leave an existing healthy node serving.
-Live replay then refuses public graph reads and writes while incrementally
-merging the verified image; it does not provide whole-image atomic replacement
-or rollback. A replay read, staging Close, storage or original-admission failure
-after Begin leaves partial effects behind the repair fault until a later
-verified repair. All
-owned payload/index files and owner descriptors must close before the original
-admission/context is checked again and verified finish can reopen serving.
+Managed Snapshot installation builds and checks a hidden generation. It
+selects Graph, Origin, Relay and applicable Receipt state together. For an
+enrolled Author, the selector preserves its exact local Origin and Original
+evidence, verifies the original response admission again and synchronizes a
+separate custody reservation. A refusal before native selection preserves the
+prior cut. An uncertain outcome keeps the affected runtime fenced for exact
+reopen. The installer releases payload and index files before verified finish
+reopens serving.
 
 On Linux/Darwin, active data files are unlinked before writing; process exit
 releases their storage and flock. The next owner may reclaim only exact reserved

@@ -712,10 +712,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 	clockStage := s.clock.BeginSnapshotCut(prepared.origins.stamp)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
-	selection := s.stoppedAuthorSelection(ctx)
 	if err := projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		r.stageSnapshotRelayCut(gen, b, next)
-		return selection.stageAuthority(gen, b)
+		return s.stageSnapshotAuthority(ctx, gen, b)
 	}); err != nil {
 		return nil, err
 	}
@@ -730,7 +729,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		validate, beforeSelect := selection.selector(ctx, r.db, r.namespace, func(active, staged uint64, snap *tarp.Snapshot) error {
+		validate, beforeSelect := s.authorSnapshotSelector(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -767,6 +766,9 @@ func (s *Executor) publishTarpGraphSnapshot(
 			return nil
 		})
 		err := selectedRebuild.publish(ctx, projection.target, d4, validate, beforeSelect)
+		if err == nil {
+			return s.finishAuthorSnapshot(ctx)
+		}
 		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) ||
 			errors.Is(err, graphstore.ErrGenerationServiceUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -1320,12 +1322,11 @@ func (s *Executor) publishTarpReceiptBaseline(
 		localOriginal: base.relay.localOriginal.carry(stage.origins.localSeq)}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
-	selection := s.stoppedAuthorSelection(ctx)
 	err = projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		r.stageSnapshotRelayCut(gen, b, cut)
 		b.Put(tarpServiceKey(gen, tarpReceiptManifest), stage.ledger.encode())
 		b.Put(tarpServiceKey(gen, tarpReceiptBaseline), raw)
-		return selection.stageAuthority(gen, b)
+		return s.stageSnapshotAuthority(ctx, gen, b)
 	})
 	if err != nil {
 		return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -1347,7 +1348,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		validate, beforeSelect := selection.selector(ctx, r.db, r.namespace, func(active, staged uint64, snap *tarp.Snapshot) error {
+		validate, beforeSelect := s.authorSnapshotSelector(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
 			}
@@ -1389,6 +1390,9 @@ func (s *Executor) publishTarpReceiptBaseline(
 			return nil
 		})
 		err := rebuild.publish(ctx, projection.target, d4, validate, beforeSelect)
+		if err == nil {
+			return s.finishAuthorSnapshot(ctx)
+		}
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return &mutationlog.DefiniteWALAbort{Cause: errReceiptBaselineInstallDrift}
 		}

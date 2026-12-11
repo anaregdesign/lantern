@@ -22,6 +22,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -450,7 +451,10 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			s.metrics.OnSubscribeDropped("gapped")
 		}
 		if errors.Is(openErr, mutationlog.ErrGapped) {
-			return connect.NewError(connect.CodeFailedPrecondition,
+			if token != "" {
+				return replicationStreamClosedError()
+			}
+			return replicationstatus.RetainedHistoryMissing(
 				fmt.Errorf("gapped: log truncated below requested local seq %d; snapshot and resubscribe", fromLocalSeq))
 		}
 		if _, ok := openErr.(*connect.Error); ok {

@@ -386,20 +386,25 @@ func (v *Verified) Member(member peerauth.Member) (Author, bool) {
 // The returned slot identifies the hop. Relayed Originals retain their own
 // author signature and can have a different Origin.
 func (v *Verified) CheckAdmission(ctx context.Context, admission *peerauth.Admission) (Author, error) {
+	author, _, _, err := v.admittedAuthor(ctx, admission)
+	return author, err
+}
+
+func (v *Verified) admittedAuthor(ctx context.Context, admission *peerauth.Admission) (Author, time.Time, time.Time, error) {
 	if v == nil || admission == nil || admission.Cohort() != v.cohort {
-		return Author{}, invalid("current admission differs from the active history cohort")
+		return Author{}, time.Time{}, time.Time{}, invalid("current admission differs from the active history cohort")
 	}
 	lower, upper, err := admission.CheckTimeBounds(ctx)
 	if err != nil {
-		return Author{}, err
+		return Author{}, time.Time{}, time.Time{}, err
 	}
 	if !v.ValidAt(lower, upper) {
-		return Author{}, invalid("live admission lies outside the history interval")
+		return Author{}, time.Time{}, time.Time{}, invalid("live admission lies outside the history interval")
 	}
 	if author, found := v.Member(admission.Member()); found {
-		return author, nil
+		return author, lower, upper, nil
 	}
-	return Author{}, invalid("current admission does not match a certified workload")
+	return Author{}, time.Time{}, time.Time{}, invalid("current admission does not match a certified workload")
 }
 
 func (v *Verified) ActiveRosterDigest() [32]byte { return v.certificate.ActiveRoster }

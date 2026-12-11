@@ -29,6 +29,11 @@ type custodyFixture struct {
 
 func newCustodyFixture(t *testing.T) custodyFixture {
 	t.Helper()
+	return newCustodyFixtureFor(t, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT)
+}
+
+func newCustodyFixtureFor(t *testing.T, format pb.SnapshotFormat) custodyFixture {
+	t.Helper()
 	f := custodyFixture{
 		now:      time.Unix(2_000_000_000, 0),
 		path:     filepath.Join(t.TempDir(), "author"),
@@ -63,7 +68,7 @@ func newCustodyFixture(t *testing.T) custodyFixture {
 		Starts: f.now.Add(-time.Second).UnixNano(), Ends: f.now.Add(time.Minute).UnixNano(),
 		Donor: member.ID, Authors: []historycoverage.Author{{Binding: binding, FirstSeq: 1}},
 		Cut: historycoverage.Cut{
-			Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, Generation: 1, Revision: 1,
+			Format: format, Generation: 1, Revision: 1,
 			HLC:          hlc.Timestamp{WallNs: f.now.UnixNano(), NodeID: f.id.Origin},
 			OriginDigest: [32]byte{1}, RetirementDigest: [32]byte{2}, SnapshotDigest: [32]byte{3},
 		},
@@ -71,7 +76,9 @@ func newCustodyFixture(t *testing.T) custodyFixture {
 	f.genesis = f.verify(t, certificate, f.trust)
 	f.empty = Cut{
 		Generation: 1, Revision: 1, Graph: [32]byte{1}, Rows: [32]byte{2}, Clock: certificate.Cut.HLC,
-		Receipt: ReceiptCut{Epoch: mutationreceipt.Epoch{1}, Generation: [16]byte{1}, HighWaterMillis: 1},
+	}
+	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+		f.empty.Receipt = ReceiptCut{Epoch: mutationreceipt.Epoch{1}, Generation: [16]byte{1}, HighWaterMillis: 1}
 	}
 	f.first = f.empty
 	f.first.Generation, f.first.Revision, f.first.Graph, f.first.Rows = 2, 2, [32]byte{2}, [32]byte{3}

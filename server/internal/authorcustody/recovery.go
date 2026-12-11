@@ -1,0 +1,92 @@
+package authorcustody
+
+import (
+	"math"
+
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+)
+
+// Recovery pins the verified same-epoch donor proof and both exact native
+// cuts. The author keeps its selected epoch and cannot write during recovery.
+type Recovery struct {
+	Proof         [32]byte
+	Before, After Cut
+}
+
+func (recovery Recovery) valid(identity Identity) bool {
+	before, after := recovery.Before, recovery.After
+	if recovery.Proof == ([32]byte{}) || !before.recoveryWitness(identity) || !after.recoveryWitness(identity) ||
+		after.Generation <= before.Generation || before.Revision == math.MaxUint64 || after.Revision != before.Revision+1 ||
+		before.LocalSeq == math.MaxUint64 || after.LocalSeq != before.LocalSeq+1 ||
+		after.Origin != before.Origin || after.Original != before.Original || after.Clock.Less(before.Clock) ||
+		!after.Receipt.continuesEpoch(before.Receipt) {
+		return false
+	}
+	if before.Receipt.Epoch == (mutationreceipt.Epoch{}) {
+		return true
+	}
+	return after.Receipt.Generation != before.Receipt.Generation && after.Receipt.BaselineDigest != ([32]byte{})
+}
+
+// BeginRecovery durably reserves one exact same-epoch Snapshot selection.
+// The caller verifies the signed donor proof and supplies the cuts from the
+// same native selector witness before allowing that selector to proceed.
+func (o *Owner) BeginRecovery(epoch Epoch, proof [32]byte, before, after Cut) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.checkActiveLocked(epoch, before); err != nil {
+		return err
+	}
+	recovery := Recovery{Proof: proof, Before: before, After: after}
+	state := o.state
+	if !recovery.valid(state.Identity) {
+		return ErrConflict
+	}
+	state.Phase, state.Acknowledged, state.Recovery = Recovering, before, &recovery
+	if err := o.persistLocked(state); err != nil {
+		return err
+	}
+	o.liveRecovery = true
+	return nil
+}
+
+// FinishRecovery acknowledges the exact durably selected postimage. The
+// caller verifies the selected native certificate and current authorization.
+// It may settle a pending recovery after reopen only with the full postimage.
+func (o *Owner) FinishRecovery(epoch Epoch, observed Cut) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.readyLocked(); err != nil {
+		return err
+	}
+	state := o.state
+	if state.Phase != Recovering || state.Epoch != epoch || state.Recovery.After != observed {
+		return ErrConflict
+	}
+	return o.completeRecoveryLocked(state, observed)
+}
+
+// AbortRecovery clears an exact live reservation only when the native
+// selector definitely did not start. An old image cannot establish that
+// after a crash or uncertain selection.
+func (o *Owner) AbortRecovery(epoch Epoch, observed Cut) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.readyLocked(); err != nil {
+		return err
+	}
+	state := o.state
+	if !o.liveRecovery || state.Phase != Recovering || state.Epoch != epoch || state.Recovery.Before != observed {
+		return ErrConflict
+	}
+	return o.completeRecoveryLocked(state, observed)
+}
+
+func (o *Owner) completeRecoveryLocked(state State, observed Cut) error {
+	state.Phase, state.Acknowledged, state.Recovery = Active, observed, nil
+	if err := o.persistLocked(state); err != nil {
+		return err
+	}
+	o.liveRecovery = false
+	return nil
+}

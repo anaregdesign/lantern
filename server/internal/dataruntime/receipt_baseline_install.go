@@ -64,14 +64,9 @@ func (s *Executor) installReceiptBaseline(
 		s.ledger != s.runtime.receipt.receiptLedger {
 		return errors.New("service: durable baseline install requires the exact certified runtime")
 	}
-	if s.runtime.tarp.author != nil {
-		selection := s.stoppedAuthorSelection(ctx)
-		if selection == nil {
-			return errAuthorHistoryProof
-		}
-		if err := selection.prove(ctx); err != nil {
-			return err
-		}
+	ctx, err := s.admitAuthorSnapshot(ctx)
+	if err != nil {
+		return err
 	}
 	receiptRuntime := s.runtime.receipt
 	releaseAdmission, err := receiptRuntime.operationAdmission.acquireExclusive(ctx)

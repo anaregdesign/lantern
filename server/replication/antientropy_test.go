@@ -241,15 +241,19 @@ func TestAntiEntropyCatchUpTimeoutCancelsOriginCursor(t *testing.T) {
 func TestAntiEntropyTransientPeerGapWaitsForCommittedRetry(t *testing.T) {
 	origin := hlc.NodeID{0x47}
 	key := hex.EncodeToString(origin[:])
-	for _, reason := range []string{
-		replicationstatus.ReasonSubscriberStreamClosed,
-		replicationstatus.ReasonPublicationFault,
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{"subscriber stream closed", replicationstatus.TransientGap(replicationstatus.ReasonSubscriberStreamClosed, errors.New("gapped"))},
+		{"remote publication fault", replicationstatus.TransientGap(replicationstatus.ReasonPublicationFault, errors.New("gapped"))},
+		{"untyped precondition", connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))},
 	} {
-		t.Run(reason, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			peer := &installerTestPeer{
 				requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
 				selfOrigin:     origin, originSeq: 5,
-				firstSubscribeErr: replicationstatus.TransientGap(reason, errors.New("gapped")),
+				firstSubscribeErr: test.err,
 			}
 			server := startInstallerTestPeer(t, peer)
 			state := &cursorTestState{fixedLocalState: fixedLocalState{seq: 2}, cursor: map[string]uint64{key: 2}}

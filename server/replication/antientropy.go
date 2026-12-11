@@ -474,7 +474,7 @@ func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {
 
 // catchUp opens a bounded Subscribe stream and applies mutations
 // until the local tracker for peerNID has reached or exceeded
-// target. FailedPrecondition triggers a Snapshot install (which itself
+// target. A proved retained history gap triggers a Snapshot install (which itself
 // advances the selected format's publication cut) after which catchUp returns
 // — the next tick will re-probe.
 //
@@ -519,14 +519,11 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID
 		})
 	}
 	if err != nil {
-		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
-			transient, classifyErr := replicationstatus.IsTransientGap(err)
-			if classifyErr != nil {
-				return 0, classifyErr
-			}
-			if transient {
-				return 0, err
-			}
+		missing, classifyErr := replicationstatus.IsRetainedHistoryMissing(err)
+		if classifyErr != nil {
+			return 0, classifyErr
+		}
+		if missing {
 			return 0, a.snapshotAfterGap(ctx, addr, err)
 		}
 		return 0, err
@@ -566,14 +563,11 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID
 	if errors.Is(recvErr, io.EOF) {
 		return applied, nil
 	}
-	if connect.CodeOf(recvErr) == connect.CodeFailedPrecondition {
-		transient, classifyErr := replicationstatus.IsTransientGap(recvErr)
-		if classifyErr != nil {
-			return applied, classifyErr
-		}
-		if transient {
-			return applied, recvErr
-		}
+	missing, classifyErr := replicationstatus.IsRetainedHistoryMissing(recvErr)
+	if classifyErr != nil {
+		return applied, classifyErr
+	}
+	if missing {
 		return applied, a.snapshotAfterGap(ctx, addr, recvErr)
 	}
 	// Deadline-exceeded from the subscribe timeout is expected
@@ -613,7 +607,7 @@ func (a *AntiEntropy) snapshotAfterGap(ctx context.Context, addr string, reason 
 }
 
 // snapshotFrom delegates a full peer Snapshot to the selected installer.
-// Triggered by FailedPrecondition on Subscribe. After this returns, the next
+// A proved retained history gap on Subscribe triggers a Snapshot. After it returns, the next
 // anti-entropy tick will re-probe PeerStatus and resume normal catch-up.
 func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
 	var reservation string

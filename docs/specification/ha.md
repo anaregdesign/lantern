@@ -253,6 +253,39 @@ current roster and certificate interval. Lease renewal cannot replace or extend
 that response's admission. The ordinary live catch-up workflow does not initiate
 this operator-approved epoch transition.
 
+### Live gap recovery within a selected D4 epoch
+
+For a proved Relay gap, a live donor can attest to a later native cut under
+the receiver's already selected history certificate. The original private
+response identifies the certified signing workload and cohort. The donor pins
+one certified generation and revision, reserves its responder-local tail, and
+normalizes the image at the qualified lower time bound. The whole time interval
+must fit the selected certificate during capture and signing. The bounded
+terminal proof binds the same certificate, donor cut, normalization time,
+reserved tail and digest of the canonical counted Snapshot records. The digest
+covers the ordered Origin and retired D4 sections and the footer. Accept the
+proof after complete framing and EOF. Recheck the original response admission
+and current D4 interval immediately before selection. A gap under expired or
+changed coverage requires the independently verified all-author workflow.
+
+Stage the image and its proofs through the bounded GraphOnly or Receipt
+installer. Preserve the receiver's exact local Origin sequence, Origin HLC and
+last Original digest even when the donor's frontier is behind. Merge retired D4
+cells from the donor, receiver and normalization by maximum. Keep the selected
+certificate unchanged and bind the exact native predecessor and hidden
+candidate to an independently durable selection record before publishing the
+candidate. A Receipt baseline preserves the Receipt deployment epoch and the
+exact retained Originals while rotating its local endpoint generation. Settle
+custody only from the exact committed selector evidence. After interruption,
+an unchanged active cut remains the predecessor. A selected candidate may be
+settled using its exact witnessed cut and current qualified authority.
+
+The selected all-author certificate establishes the basis for this continuation.
+The prefix certified by the live donor includes only its selected Origin
+frontiers. Keep residual lag for other work and resume the verified reserved
+tail on the same responder. The original response remains bounded by its
+admission even if a lease renews during the attempt.
+
 An Author joining an existing lineage starts stopped with a fresh Graph Origin,
 an initialized empty native cut and its bound independent custody checkpoint
 in `Unenrolled`. The reviewed plan pins the deployment domain, predecessor epoch,
@@ -394,6 +427,8 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.ready_requires_verified_graph_and_workload`, `Lantern.HA.healthy_replication_cannot_replace_oidc_authority`, `Lantern.HA.routing_refuses_excess_lag_or_search_mismatch` and `Lantern.HA.empty_peer_observations_do_not_prove_bootstrap` verify the readiness boundaries.
 - `Lantern.HA.Membership.peerAdmissionBindsExactWorkload`, `Lantern.HA.Membership.renewalCannotExtendOriginalAdmission` and `Lantern.HA.Membership.rejoinedWorkloadCannotReuseAdmission` verify private identity and renewal.
 - `Lantern.HA.Membership.authored_artifact_rejects_replacements_and_incomplete_bytes` and `Lantern.HA.Membership.authored_artifact_selection_retains_original_deadline` check the stopped peer selection boundary.
+- `Lantern.HA.d4_live_snapshot_refuses_unproved_bytes_or_changed_authority` and `Lantern.HA.d4_live_snapshot_retains_coverage_and_response_deadlines` check the complete signed record, response and selected history interval at live selection.
+- `Lantern.HA.d4_live_capture_keeps_current_epoch_delete_floor` and `Lantern.HA.d4_live_repair_requires_same_author_and_exact_persisted_cuts` check qualified normalization, preservation of local Original evidence and independent selection custody.
 - `Lantern.HA.Membership.strictMajoritiesIntersect`, `Lantern.HA.Membership.insufficientFixedVotersCannotAuthorize` and `Lantern.HA.Membership.laterPreparePreservesChosenValue` verify fixed-cohort authority constraints.
 - `Lantern.HA.missing_evidence_cannot_authorize_snapshot`, `Lantern.HA.relay_gap_requires_snapshot`, `Lantern.HA.partial_replay_retains_lag` and `Lantern.HA.contiguous_committed_replay_decreases_distance` check recovery evidence and conditional progress.
 - `Lantern.HA.foreign_or_retired_original_cannot_acknowledge` and `Lantern.HA.indexed_original_ack_requires_exact_selected_evidence` verify the selected Relay witness for acknowledging a duplicate.

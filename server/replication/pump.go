@@ -21,8 +21,9 @@
 // Self-echo suppression: a graph-only receiver with proven committed local
 // history asks the peer to omit its origin. A cold stream reopens once after
 // its first committed self-echo so subsequent frames are filtered at source.
-// Any self-origin frame beyond the local committed prefix requires Snapshot
-// repair. Receipt-WAL streams retain the full origin history.
+// A self-origin frame beyond the local committed prefix signals divergent
+// history. Enrolled authors preserve their independent local authority.
+// Receipt-WAL streams retain the full origin history.
 //
 // LANTERN_PEERS="" (the default) yields a no-op pump: Run returns
 // immediately and no goroutines are spawned. This is single-instance
@@ -1471,17 +1472,11 @@ func (p *Pump) sessionAttempt(ctx context.Context, peer pumpPeerAttempt) error {
 			slog.Any("err", failure))
 		return failure
 	}
-	if connect.CodeOf(err) == connect.CodeFailedPrecondition {
-		var peerErr *peerSubscribeError
-		if errors.As(err, &peerErr) {
-			transient, classifyErr := replicationstatus.IsTransientGap(peerErr.err)
-			if classifyErr != nil {
-				return disconnect(classifyErr)
-			}
-			if transient {
-				return disconnect(err)
-			}
-		}
+	needsSnapshot, classifyErr := p.snapshotNeeded(err)
+	if classifyErr != nil {
+		return disconnect(classifyErr)
+	}
+	if needsSnapshot {
 		if local, ok := p.apply.(interface{ SnapshotInstallActive() bool }); ok && local.SnapshotInstallActive() {
 			return disconnect(err)
 		}
@@ -1598,10 +1593,10 @@ func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pump
 	}
 	if local, ok := p.apply.(interface{ SnapshotRepairRequired() bool }); ok && local.SnapshotRepairRequired() {
 		// A failed local replay may have no missing peer mutation to deliver.
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: local Snapshot install requires verified repair")), nil
+		return &localSnapshotRepair{connect.NewError(connect.CodeFailedPrecondition, errors.New("local Snapshot install requires verified repair"))}, nil
 	}
 	if own.needsSnapshot {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: peer has committed local-origin history beyond this replica's cursor")), nil
+		return p.peerAheadOfLocalOrigin(errors.New("peer has committed local-origin history beyond this replica's cursor")), nil
 	}
 	if resume == nil {
 		return p.subscribe(ctx, baseURL, peer, cursor, 0, own.skip), nil
@@ -1617,8 +1612,37 @@ func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pump
 	return p.applySubscribedMutations(ctx, peer, stream, own.skip, false), nil
 }
 
-// A failed local ApplyMutation may also return FailedPrecondition, but unlike
-// a peer-side stream fault it must still trigger local Snapshot repair.
+// Recovery decisions distinguish an explicit local Snapshot repair from
+// transport statuses and ordinary mutation-application errors.
+type localSnapshotRepair struct{ error }
+
+func (e *localSnapshotRepair) Unwrap() error { return e.error }
+
+func (p *Pump) peerAheadOfLocalOrigin(cause error) error {
+	err := connect.NewError(connect.CodeFailedPrecondition, cause)
+	if peerLiveSnapshotCoverage(p.installer) != nil {
+		return err
+	}
+	return &localSnapshotRepair{err}
+}
+
+func (p *Pump) snapshotNeeded(err error) (bool, error) {
+	var peer *peerSubscribeError
+	if errors.As(err, &peer) {
+		return replicationstatus.IsRetainedHistoryMissing(peer.err)
+	}
+	var repair *localSnapshotRepair
+	if errors.As(err, &repair) {
+		return true, nil
+	}
+	if peerLiveSnapshotCoverage(p.installer) != nil {
+		// Enrolled recovery uses the active installed cut and its independent
+		// author checkpoint. A generic publication fault cannot authorize it.
+		return false, nil
+	}
+	return replicationstatus.IsPublicationFault(err)
+}
+
 type peerSubscribeError struct{ err error }
 
 func (e *peerSubscribeError) Error() string { return e.err.Error() }
@@ -1796,8 +1820,7 @@ func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt
 			return err
 		}
 		if hasLocalSeq && mu.GetSeq() > localSeq {
-			return connect.NewError(connect.CodeFailedPrecondition,
-				fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
+			return p.peerAheadOfLocalOrigin(fmt.Errorf("peer sent uncommitted local-origin seq %d", mu.GetSeq()))
 		}
 		peer.observe.record(func() { p.cfg.Metrics.OnPumpDropSelfEcho(peer.addr) })
 		if !reserved && !skipSelf && hasLocalSeq &&

@@ -30,6 +30,16 @@ type AuthorCoverageSelection struct {
 	Certificate, Roster []byte
 }
 
+// LiveSnapshotCoverage exposes the immutable certificate of a running native
+// runtime to its single shared Pump and anti-entropy receive owner. Stopped
+// recovery has a separate, operator-approved authority.
+func (r *ServingRuntime) LiveSnapshotCoverage() *historycoverage.Verified {
+	if r == nil || r.closed.Load() || r.tarp == nil || r.tarp.author == nil || r.tarp.author.stopped != nil {
+		return nil
+	}
+	return r.tarp.author.Coverage
+}
+
 // ActivatedAuthorCoverage returns the exact eligible successor already
 // selected by this serving runtime's independent author custody.
 func (r *ServingRuntime) ActivatedAuthorCoverage(ctx context.Context) (*historycoverage.Verified, error) {

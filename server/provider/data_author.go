@@ -78,6 +78,30 @@ func (a *dataAuthorStartup) sign(ctx context.Context, epoch authorcustody.Epoch,
 	return a.coverage.SignOriginal(signer, original, observation.cohort, observation.lower, observation.upper)
 }
 
+func (a *dataAuthorStartup) sampleSnapshotTime(ctx context.Context, epoch authorcustody.Epoch) (time.Time, error) {
+	if a == nil || epoch != a.epoch {
+		return time.Time{}, errDataAuthorUnbound
+	}
+	observation, err := checkDataAuthorLease(ctx, a.peer.Load(), a.domain, epoch)
+	return observation.lower, err
+}
+
+func (a *dataAuthorStartup) signLiveSnapshot(ctx context.Context, epoch authorcustody.Epoch, cut historycoverage.LiveSnapshotCut) (string, error) {
+	if a == nil || a.coverage == nil || epoch != a.epoch || cut.Clock.NodeID != epoch.Binding.Origin {
+		return "", errDataAuthorUnbound
+	}
+	peer := a.peer.Load()
+	observation, err := checkDataAuthorLease(ctx, peer, a.domain, epoch)
+	if err != nil {
+		return "", err
+	}
+	signer, ok := peer.certificate.PrivateKey.(crypto.Signer)
+	if !ok {
+		return "", errDataAuthorUnbound
+	}
+	return a.coverage.SignLiveSnapshot(signer, cut, observation.cohort, observation.lower, observation.upper)
+}
+
 // CertifyDataAuthorStartup validates the enrolled author with the same native
 // peer lease used for service readiness. Certify it before acquiring any
 // public or private listener.
@@ -160,6 +184,35 @@ func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig, rec
 		if err == nil {
 			state, err = owner.State()
 		}
+	case authorcustody.Recovering:
+		var policy *mutationreceipt.Config
+		switch receipt.Mode {
+		case ReceiptModeGraphOnly:
+		case ReceiptModeRestart:
+			configured := receipt.receiptConfig(time.Time{})
+			policy = &configured
+		default:
+			return nil, errors.Join(authorcustody.ErrInvalid, owner.Close())
+		}
+		identity := cfg.authorStartup.identityConfig
+		var peer *PeerIdentityRuntime
+		coverage, err = dataruntime.ReconcileAuthorRecovery(ctx, db, owner, keyspace.Version, policy,
+			func(ctx context.Context, author authorcustody.Identity, epoch authorcustody.Epoch) (*historycoverage.Verified, error) {
+				return restoreDataAuthorEpoch(ctx, db, author, epoch, identity)
+			}, func(ctx context.Context, author authorcustody.Identity, epoch authorcustody.Epoch) (time.Time, time.Time, error) {
+				live, err := openDataAuthorRecoveryPeer(ctx, identity, epoch)
+				if err != nil {
+					return time.Time{}, time.Time{}, err
+				}
+				peer = live
+				observation, err := checkDataAuthorLease(ctx, peer, author.Domain, epoch)
+				return observation.lower, observation.upper, err
+			})
+		// Keep the selected membership owner through the custody acknowledgment.
+		err = errors.Join(err, peer.Close())
+		if err == nil {
+			state, err = owner.State()
+		}
 	case authorcustody.Frozen:
 		err = authorcustody.ErrFrozen
 	default:
@@ -170,7 +223,23 @@ func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig, rec
 	}
 	startup := cfg.authorStartup
 	startup.domain, startup.epoch, startup.coverage = state.Identity.Domain, state.Epoch, coverage
-	return &dataruntime.AuthorCustodyRuntime{Owner: owner, Authorize: startup.authorize, Coverage: coverage, SignOriginal: startup.sign}, nil
+	return &dataruntime.AuthorCustodyRuntime{Owner: owner, Authorize: startup.authorize, Coverage: coverage,
+		SignOriginal: startup.sign, SampleSnapshotTime: startup.sampleSnapshotTime, SignLiveSnapshot: startup.signLiveSnapshot}, nil
+}
+
+func openDataAuthorRecoveryPeer(ctx context.Context, identity PeerIdentityConfig, epoch authorcustody.Epoch) (*PeerIdentityRuntime, error) {
+	lease, err := security.OpenWorkloadTime(ctx)
+	if err != nil {
+		return nil, err
+	}
+	identity.StateMode = "resume"
+	identity.Now, identity.TimeBounds, identity.Time = lease.VerificationTime, lease.TimeBounds, lease.Observe
+	peer, _, err := newPeerIdentityRuntime(identity, &epoch.Cohort)
+	if err != nil {
+		return nil, errors.Join(err, lease.Close())
+	}
+	peer.timeLease = lease
+	return peer, nil
 }
 
 // RestoreDataAuthorCoverage verifies the retained certificate and historical

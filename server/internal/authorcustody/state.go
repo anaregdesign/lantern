@@ -200,6 +200,7 @@ const (
 	Active     Phase = "active"
 	Frozen     Phase = "frozen"
 	Selecting  Phase = "selecting"
+	Recovering Phase = "recovering"
 )
 
 // Selection binds an independently verified donor to both exact local cuts.
@@ -224,6 +225,7 @@ type State struct {
 	Transition   historycoverage.Transition
 	Fence        []byte
 	Selection    *Selection
+	Recovery     *Recovery `json:",omitempty"`
 }
 
 func (s State) clone() State {
@@ -236,11 +238,16 @@ func (s State) clone() State {
 		selection := *s.Selection
 		s.Selection = &selection
 	}
+	if s.Recovery != nil {
+		recovery := *s.Recovery
+		s.Recovery = &recovery
+	}
 	return s
 }
 
 func (s State) valid() bool {
-	if s.Version != stateVersion || s.Revision == 0 || !s.Identity.valid() {
+	if s.Version != stateVersion || s.Revision == 0 || !s.Identity.valid() ||
+		(s.Recovery != nil) != (s.Phase == Recovering) {
 		return false
 	}
 	empty := s.Epoch == (Epoch{}) && s.Acknowledged == (Cut{})
@@ -252,6 +259,9 @@ func (s State) valid() bool {
 	case Active:
 		return settled && (s.Pending == nil || s.Pending.valid(s.Identity, s.Acknowledged)) &&
 			unfenced && s.Selection == nil
+	case Recovering:
+		return settled && s.Pending == nil && unfenced && s.Selection == nil &&
+			s.Recovery.Before == s.Acknowledged && s.Recovery.valid(s.Identity)
 	case Frozen:
 		if !settled || s.Acknowledged.Rows == ([32]byte{}) || s.Pending != nil || s.Selection != nil || !transitionFencesEpoch(s.Transition, s.Identity, s.Epoch) {
 			return false

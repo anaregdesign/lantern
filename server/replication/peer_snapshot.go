@@ -13,6 +13,7 @@ import (
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"google.golang.org/protobuf/proto"
 )
@@ -22,12 +23,26 @@ import (
 // the selected installer, including its separate direct-install admission.
 type PeerSnapshotReceiver struct {
 	installer SnapshotInstaller
+	coverage  *historycoverage.Verified
 	active    atomic.Bool
 }
 
 // NewPeerSnapshotReceiver binds the selected installer to one receive slot.
 func NewPeerSnapshotReceiver(installer SnapshotInstaller) *PeerSnapshotReceiver {
-	return &PeerSnapshotReceiver{installer: installer}
+	return NewPeerSnapshotReceiverWithLiveCoverage(installer, nil)
+}
+
+// NewPeerSnapshotReceiverWithLiveCoverage requires live Snapshot evidence
+// under the same immutable certificate selected by the native runtime.
+func NewPeerSnapshotReceiverWithLiveCoverage(installer SnapshotInstaller, coverage *historycoverage.Verified) *PeerSnapshotReceiver {
+	return &PeerSnapshotReceiver{installer: installer, coverage: coverage}
+}
+
+func peerLiveSnapshotCoverage(installer SnapshotInstaller) *historycoverage.Verified {
+	if owner, ok := installer.(*PeerSnapshotReceiver); ok {
+		return owner.coverage
+	}
+	return nil
 }
 
 func (s *PeerSnapshotReceiver) RequiredFormat() pb.SnapshotFormat {
@@ -59,6 +74,7 @@ func receivePeerSnapshot(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	coverage := peerLiveSnapshotCoverage(installer)
 	if owner, ok := installer.(*PeerSnapshotReceiver); ok {
 		if !owner.active.CompareAndSwap(false, true) {
 			return connect.NewError(connect.CodeResourceExhausted, errors.New("peer Snapshot receive already in progress"))
@@ -68,16 +84,25 @@ func receivePeerSnapshot(
 		defer owner.active.Store(false)
 		installer = owner.installer
 	}
-	ctx, open, err := transport.openSnapshot(ctx, addr, standalone, namespace, installer, tailReservation)
+	ctx, open, err := transport.openSnapshot(ctx, addr, standalone, namespace, installer, tailReservation, coverage)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = open.close() }()
+	if coverage != nil {
+		verification := ctx.Value(liveSnapshotVerificationKey{}).(*liveSnapshotVerification)
+		defer verification.sealed.Store(nil)
+	}
 
 	started := time.Now()
 	result, err := installSnapshot(ctx, installer, open.stream)
 	if err != nil {
 		return err
+	}
+	if coverage != nil {
+		if _, _, err := LiveSnapshotVerification(ctx); err != nil {
+			return err
+		}
 	}
 	return afterInstall(ctx, installedPeerSnapshot{SnapshotInstallResult: result, baseURL: open.baseURL, tail: open.tail.token, started: started})
 }
@@ -93,7 +118,7 @@ type openedPeerSnapshot struct {
 // both installation and completion on this exact responder.
 func (t *PeerTransport) openSnapshot(
 	ctx context.Context, addr string, standalone *http.Client, namespace string,
-	installer SnapshotInstaller, tailReservation string,
+	installer SnapshotInstaller, tailReservation string, coverage *historycoverage.Verified,
 ) (context.Context, openedPeerSnapshot, error) {
 	baseURL, err := peerURL(addr, t)
 	if err != nil {
@@ -115,6 +140,10 @@ func (t *PeerTransport) openSnapshot(
 	receiptOrigins := native && namespace != "" && tailReservation != "" &&
 		format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT && limits.ReceiptOriginSection
 	graphOrigins := graphOriginsAllowed && limits.GraphOriginSection
+	if coverage != nil && (!native || !receiptOrigins && !graphOrigins ||
+		tailReservation != rpcwire.SnapshotTailReserveLive && tailReservation != rpcwire.SnapshotTailReserveFinite) {
+		return ctx, openedPeerSnapshot{}, liveSnapshotRefused("counted live Snapshot and reserved tail are required")
+	}
 	if graphOrigins {
 		ctx = context.WithValue(ctx, graphSnapshotOriginRequestKey{}, true)
 	}
@@ -133,12 +162,11 @@ func (t *PeerTransport) openSnapshot(
 		return ctx, openedPeerSnapshot{}, err
 	}
 	tail := &snapshotTailStream{stream: stream, require: tailReservation != ""}
-	return ctx, openedPeerSnapshot{
-		stream: &namespaceSnapshotStream{
-			stream: tail, format: namespace, receiptOriginSection: receiptOrigins, graphOriginSection: graphOrigins,
-		},
-		tail: tail, close: stream.Close, baseURL: baseURL,
-	}, nil
+	namespaced := &namespaceSnapshotStream{
+		stream: tail, format: namespace, receiptOriginSection: receiptOrigins, graphOriginSection: graphOrigins,
+	}
+	ctx, verifiedStream := wrapLiveSnapshotStream(ctx, coverage, limits.MaxFrameBytes, namespaced, tail, stream.ResponseTrailer)
+	return ctx, openedPeerSnapshot{stream: verifiedStream, tail: tail, close: stream.Close, baseURL: baseURL}, nil
 }
 
 func newSnapshotClient(

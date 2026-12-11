@@ -33,6 +33,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -289,7 +290,7 @@ func (p *installerTestPeer) Subscribe(
 	gap := p.gapFirstSubscribe && call == 1
 	p.mu.Unlock()
 	if gap {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))
+		return replicationstatus.RetainedHistoryMissing(errors.New("gapped"))
 	}
 	finite := strings.HasPrefix(req.Header().Get(snapshotTailHeader), rpcwire.SnapshotTailFinitePrefix)
 	if finite {

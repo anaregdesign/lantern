@@ -9,5 +9,6 @@ const (
 	SnapshotTailFinitePrefix    = "finite."
 	SnapshotTailThroughHeader   = "Lantern-Snapshot-Tail-Through"
 	SnapshotTailCompleteTrailer = "Lantern-Snapshot-Tail-Complete"
+	SnapshotAuthorProofTrailer  = "Lantern-Snapshot-Author-Proof"
 	SnapshotTailMaxFiniteSpan   = 4096
 )

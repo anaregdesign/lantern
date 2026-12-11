@@ -127,10 +127,10 @@ func (p retainedPrefix) check(origin hlc.NodeID, last, want uint64) error {
 		return nil
 	}
 	if p.gap != 0 {
-		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d, retained seq %d", origin[:], p.next, p.gap))
+		return replicationstatus.RetainedHistoryMissing(fmt.Errorf("gapped: origin %x needs seq %d, retained seq %d", origin[:], p.next, p.gap))
 	}
 	if p.next != last+1 {
-		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d through %d", origin[:], p.next, last))
+		return replicationstatus.RetainedHistoryMissing(fmt.Errorf("gapped: origin %x needs seq %d through %d", origin[:], p.next, last))
 	}
 	return nil
 }
@@ -189,7 +189,7 @@ func (p *nativeRetainedResumeProof) resume(ctx context.Context, cursor map[strin
 	}
 	switch {
 	case p.needed > p.available:
-		return 0, connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: origin history is not fully retained"))
+		return 0, replicationstatus.RetainedHistoryMissing(errors.New("gapped: origin history is not fully retained"))
 	case p.exhausted != (hlc.NodeID{}):
 		return 0, retainedResumeExhausted(p.exhausted)
 	case p.needed < p.available:
@@ -292,7 +292,7 @@ func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRe
 			s.metrics.OnSubscribeDropped("gapped")
 		}
 		if errors.Is(openErr, mutationlog.ErrGapped) {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: retained log changed while opening identity subscription: %w", openErr))
+			return replicationStreamClosedError()
 		}
 		return openErr
 	}

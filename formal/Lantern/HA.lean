@@ -1,5 +1,6 @@
 import Lantern.Durability
 import Lantern.Graph
+import Lantern.HA.Membership
 
 namespace Lantern.HA
 
@@ -690,6 +691,104 @@ theorem advanced_lease_cannot_roll_back_cohort (prior next : DataLeaseCut)
   rintro ⟨_, sameCohort | newCohort⟩
   · exact (Nat.ne_of_lt rollback) (congrArg DataCohort.revision sameCohort.symm)
   · omega
+
+/-- The bounded trailer binds the donor's actual certified pin, canonical
+records and tail reservation to one current history certificate. -/
+structure D4LiveSnapshotSeal where
+  certificate : Nat
+  cohort : DataCohort
+  signer : Membership.Incarnation
+  generation : Nat
+  revision : Nat
+  normalizedAt : Nat
+  recordsDigest : Nat
+  tail : TailReservation
+  deriving DecidableEq
+
+structure D4LiveSnapshotCoverage where
+  certificate : Nat
+  cohort : DataCohort
+  interval : Membership.Lease
+
+def canNormalizeD4LiveCapture (coverage : D4LiveSnapshotCoverage)
+    (sample : Membership.TimeInterval) (normalizeAt : Nat) : Prop :=
+  coverage.interval.covers sample 0 ∧ normalizeAt = sample.low
+
+theorem d4_live_capture_keeps_current_epoch_delete_floor
+    (coverage : D4LiveSnapshotCoverage) (sample : Membership.TimeInterval)
+    (normalizeAt deadline stamp : Nat) (retained : coverage.interval.expires ≤ deadline)
+    (allowed : canNormalizeD4LiveCapture coverage sample normalizeAt) :
+    visibleDeleteFloor normalizeAt deadline stamp = stamp := by
+  obtain ⟨⟨ordered, _, upper⟩, atLower⟩ := allowed
+  have below : normalizeAt < deadline := by omega
+  simp [visibleDeleteFloor, below]
+
+/-- `capture` comes from the counted image after complete framing and EOF.
+`verified` is the exact claim authenticated by the donor proof. The live
+branch consumes the original admission and continues the selected interval. -/
+def canVerifyD4LiveSnapshot (coverage : D4LiveSnapshotCoverage) (capture : D4LiveSnapshotSeal)
+    (verified : Option D4LiveSnapshotSeal) (response : Membership.Admission) (responseCohort : DataCohort)
+    (current : Membership.SelectedRoster) (time : Membership.TimeInterval) (elapsed : Nat) : Prop :=
+  verified = some capture ∧ capture.signer = response.member ∧
+    capture.certificate = coverage.certificate ∧ capture.cohort = coverage.cohort ∧ responseCohort = coverage.cohort ∧
+    coverage.interval.starts ≤ capture.normalizedAt ∧ capture.normalizedAt ≤ time.high ∧
+    response.canContinue current time elapsed ∧ coverage.interval.covers time 0
+
+theorem d4_live_snapshot_refuses_unproved_bytes_or_changed_authority
+    (coverage : D4LiveSnapshotCoverage) (capture : D4LiveSnapshotSeal) (verified : Option D4LiveSnapshotSeal)
+    (response : Membership.Admission) (responseCohort : DataCohort) (current : Membership.SelectedRoster)
+    (time : Membership.TimeInterval) (elapsed : Nat)
+    (invalid : verified ≠ some capture ∨ capture.signer ≠ response.member ∨
+      capture.certificate ≠ coverage.certificate ∨ capture.cohort ≠ coverage.cohort ∨
+      responseCohort ≠ coverage.cohort ∨ time.high < capture.normalizedAt) :
+    ¬ canVerifyD4LiveSnapshot coverage capture verified response responseCohort current time elapsed := by
+  rintro ⟨exactSeal, sameSigner, sameCertificate, sameCohort, sameResponseCohort, _, sampled, _, _⟩
+  rcases invalid with differentBytes | differentSigner | differentCertificate | differentCohort | movedResponse | futureSample
+  · exact differentBytes exactSeal
+  · exact differentSigner sameSigner
+  · exact differentCertificate sameCertificate
+  · exact differentCohort sameCohort
+  · exact movedResponse sameResponseCohort
+  · exact Nat.not_lt_of_ge sampled futureSample
+
+theorem d4_live_snapshot_retains_coverage_and_response_deadlines
+    (coverage : D4LiveSnapshotCoverage) (capture : D4LiveSnapshotSeal) (verified : Option D4LiveSnapshotSeal)
+    (response : Membership.Admission) (responseCohort : DataCohort) (current : Membership.SelectedRoster)
+    (time : Membership.TimeInterval) (elapsed : Nat)
+    (allowed : canVerifyD4LiveSnapshot coverage capture verified response responseCohort current time elapsed) :
+    time.high < coverage.interval.expires ∧ time.high < response.originalWindow.expires ∧
+      elapsed < response.originalLifetime := by
+  obtain ⟨_, _, _, _, _, _, _, retained, interval⟩ := allowed
+  exact ⟨by simpa using interval.2.2, Membership.renewalCannotExtendOriginalAdmission response current time elapsed retained⟩
+
+structure D4LiveAuthorWitness where
+  origin : Nat
+  lastSequence : Nat
+  lastHLC : Option Nat
+  original : Option Nat
+  receiptEpoch : Option Nat
+  deriving DecidableEq
+
+/-- The independent intent owns both verified native cuts. Capture writes
+and native selection cannot turn a donor frontier into a receiver Original. -/
+def maySelectD4LiveRepair (coverage : D4LiveSnapshotCoverage) (exact : D4PreparedSelection)
+    (persisted : Option D4PreparedSelection) (before after : D4LiveAuthorWitness)
+    (provedCapture : Prop) : Prop :=
+  provedCapture ∧ persisted = some exact ∧ exact.certificate = coverage.certificate ∧
+    exact.predecessor.generation < exact.successor.generation ∧
+    exact.successor.revision = exact.predecessor.revision + 1 ∧ before = after
+
+theorem d4_live_repair_requires_same_author_and_exact_persisted_cuts
+    (coverage : D4LiveSnapshotCoverage) (exact : D4PreparedSelection) (persisted : Option D4PreparedSelection)
+    (before after : D4LiveAuthorWitness) (provedCapture : Prop)
+    (allowed : maySelectD4LiveRepair coverage exact persisted before after provedCapture) :
+    persisted = some exact ∧ exact.certificate = coverage.certificate ∧
+      exact.predecessor.generation < exact.successor.generation ∧ exact.successor.revision = exact.predecessor.revision + 1 ∧
+      before.origin = after.origin ∧ before.lastSequence = after.lastSequence ∧
+      before.lastHLC = after.lastHLC ∧ before.original = after.original ∧ before.receiptEpoch = after.receiptEpoch := by
+  obtain ⟨_, exactCuts, sameCertificate, advancedGeneration, advancedRevision, sameAuthor⟩ := allowed
+  cases sameAuthor
+  exact ⟨exactCuts, sameCertificate, advancedGeneration, advancedRevision, rfl, rfl, rfl, rfl, rfl⟩
 
 structure D4AuthorLease where
   cohort : DataCohort

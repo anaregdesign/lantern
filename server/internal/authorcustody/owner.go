@@ -15,13 +15,14 @@ import (
 // maintenance, and recovery. The caller must keep it through its final native
 // data publication or admission barrier and release it last at shutdown.
 type Owner struct {
-	mu         sync.Mutex
-	lease      *filewal.FileWALLease
-	disk       checkpointIO
-	state      State
-	liveIntent bool
-	faulted    bool
-	closed     bool
+	mu           sync.Mutex
+	lease        *filewal.FileWALLease
+	disk         checkpointIO
+	state        State
+	liveIntent   bool
+	liveRecovery bool
+	faulted      bool
+	closed       bool
 }
 
 // CreateUnenrolled is explicit create-only provisioning. It pins the identity

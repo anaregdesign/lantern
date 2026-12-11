@@ -84,6 +84,10 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	if requestedFrameBytes > 0 {
 		maxFrame = int(min(uint64(maxFrame), uint64(requestedFrameBytes)))
 	}
+	authored, err := newLiveSnapshotExport(ctx, s.runtime.tarp.author, withOriginSection, reserve != nil, maxFrame, stream)
+	if err != nil {
+		return err
+	}
 	frameLimitError := func() error {
 		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
 	}
@@ -125,7 +129,14 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		if err := s.runtime.graph.VerifyStoredEdgeFloorCapture(ctx, view); err != nil {
 			return err
 		}
-		sampledAt = time.Now()
+		if authored == nil {
+			sampledAt = time.Now()
+		} else {
+			sampledAt, err = authored.capture(ctx, view, s.namespaceFormat)
+			if err != nil {
+				return err
+			}
+		}
 		cut := owner.publishedOriginsOn(view)
 		local := cut.relayTip
 		durable, err := cut.manifest(ctx)
@@ -180,7 +191,13 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	if err != nil {
 		return err
 	}
-	return emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, maxFrame, stream.Send)
+	if authored == nil {
+		return emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, maxFrame, stream.Send)
+	}
+	if err := emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, maxFrame, authored.send); err != nil {
+		return err
+	}
+	return authored.finish(ctx, view, hlcFromProto(header.GetCutoffHlc()), sampledAt)
 }
 
 // emitTarpSnapshot emits the certified rows of the caller's existing pin. A

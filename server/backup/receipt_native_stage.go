@@ -21,7 +21,7 @@ func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, 
 	if err != nil {
 		return time.Time{}, err
 	}
-	now := dataruntime.StoppedSnapshotApplicationTime(ctx)
+	now := dataruntime.AuthoredSnapshotApplicationTime(ctx)
 	if now.IsZero() {
 		now = time.Now()
 	}

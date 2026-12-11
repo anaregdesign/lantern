@@ -333,7 +333,8 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 
 func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func() error, initial *initialTarpGraphSnapshot) (func(verified bool) error, error) {
 	selection := s.stoppedAuthorSelection(ctx)
-	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil && selection == nil {
+	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil && selection == nil &&
+		(initial == nil || s.liveAuthorSnapshotSelection(ctx) == nil) {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errAuthorHistoryProof)
 	}
 	if check == nil {
@@ -421,6 +422,8 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 		at := time.Now()
 		if selection != nil {
 			at = selection.applicationTime
+		} else if live := s.liveAuthorSnapshotSelection(ctx); live != nil {
+			at = live.at
 		}
 		if err := initial.begin(ctx, s.runtime.tarp.db, at); err != nil {
 			gate.Unlock()

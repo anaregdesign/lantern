@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -15,8 +16,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +37,9 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/lantern/server/service"
 	"google.golang.org/protobuf/proto"
@@ -137,6 +143,276 @@ func TestEnrolledGraphOriginalSurvivesSignedLiveApplyAndReconnect(t *testing.T) 
 	}
 }
 
+func TestEnrolledGraphSnapshotSignsItsExactPrivateCutAndTail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	author, receiver, coverage := startEnrolledGraphCohort(t, ctx, nil)
+	const key, value = "snapshot-vertex", "signed native Snapshot value"
+	if _, err := author.runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{
+		Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := author.db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	generation, revision := view.Generation, view.Revision
+	if err := view.Close(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := author.custody.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	originRow := snapshotorigin.AppendRow(nil, snapshotorigin.Row{
+		Origin: author.identity.Origin, LastSeq: 1, LastHLC: state.Acknowledged.Origin.LastHLC,
+	})
+
+	client := &enrolledSnapshotClient{Client: receiver.client}
+	request := connect.NewRequest(&pb.SnapshotRequest{
+		RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version,
+		GraphOriginSection: true, MaxFrameBytes: enrolledGraphSendLimit,
+	})
+	request.Header().Set(service.SnapshotTailHeader, rpcwire.SnapshotTailReserveFinite)
+	stream, err := graphv1connect.NewLanternReplicationServiceClient(client, author.member.Origin, connect.WithGRPC()).Snapshot(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	canonical := historycoverage.NewLiveSnapshotAccumulator(enrolledGraphSendLimit)
+	altered := historycoverage.NewLiveSnapshotAccumulator(enrolledGraphSendLimit)
+	var header *pb.SnapshotHeader
+	var footer *pb.SnapshotFooter
+	var sawVertex, sawOrigin bool
+	for stream.Receive() {
+		frame := stream.Msg()
+		if err := canonical.Add(frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame.GetHeader() != nil {
+			header = proto.CloneOf(frame.GetHeader())
+		}
+		if frame.GetFooter() != nil {
+			footer = proto.CloneOf(frame.GetFooter())
+		}
+		if bytes.Equal(frame.GetOriginChunk().GetRows(), originRow) {
+			sawOrigin = true
+		}
+		if vertex := frame.GetVertex().GetVertex(); vertex != nil {
+			logical, err := keyspace.PhysicalKey(vertex.GetKey()).Decode()
+			if err != nil || string(logical) != key || vertex.GetString_() != value {
+				t.Fatalf("native Snapshot changed the accepted Vertex: %v, %v", vertex, err)
+			}
+			sawVertex = true
+			frame = proto.CloneOf(frame)
+			frame.GetVertex().Vertex.Value = &pb.Vertex_String_{String_: "altered Snapshot value"}
+		}
+		if err := altered.Add(frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !sawVertex || !sawOrigin || header.GetGraphOriginSection().GetCount() != 1 ||
+		header.GetRetiredD4Section() == nil || footer.GetOriginCount() != 1 || footer.GetVertexCount() != 1 {
+		t.Fatalf("native Snapshot lost its counted records: header=%v footer=%v vertex=%t origin=%t", header, footer, sawVertex, sawOrigin)
+	}
+	admission := client.admission.Load()
+	if admission == nil || admission.Member() != author.member {
+		t.Fatal("Snapshot response lacked its original TLS workload admission")
+	}
+	proofs := stream.ResponseTrailer().Values(rpcwire.SnapshotAuthorProofTrailer)
+	tokens := stream.ResponseHeader().Values(service.SnapshotTailHeader)
+	var tail [32]byte
+	if len(proofs) != 1 || len(tokens) != 1 || len(tokens[0]) != hex.EncodedLen(len(tail)) {
+		t.Fatalf("want one terminal author proof and a fixed-width reserved tail: observed %d and %d entries", len(proofs), len(tokens))
+	}
+	if _, err := hex.Decode(tail[:], []byte(tokens[0])); err != nil {
+		t.Fatal(err)
+	}
+	wireClock := header.GetCutoffHlc()
+	if !bytes.Equal(wireClock.GetNodeId(), author.identity.Origin[:]) {
+		t.Fatal("Snapshot cutoff clock does not identify its native donor")
+	}
+	clock := hlc.Timestamp{WallNs: wireClock.GetWallNs(), Logical: wireClock.GetLogical(), NodeID: author.identity.Origin}
+	cut, err := coverage.VerifyLiveSnapshot(ctx, admission, canonical.Digest(), tail, clock, proofs[0])
+	if err != nil || cut.Generation != generation || cut.Revision != revision || cut.SampledAt.IsZero() {
+		t.Fatalf("proof cut = %+v, want generation %d and revision %d: %v", cut, generation, revision, err)
+	}
+	if _, err := coverage.VerifyLiveSnapshot(ctx, admission, altered.Digest(), tail, clock, proofs[0]); err == nil {
+		t.Fatal("altered Snapshot payload was admitted")
+	}
+	tail[0] ^= 1
+	if _, err := coverage.VerifyLiveSnapshot(ctx, admission, canonical.Digest(), tail, clock, proofs[0]); err == nil {
+		t.Fatal("a different reserved tail was admitted")
+	}
+}
+
+type enrolledSnapshotClient struct {
+	*http.Client
+	admission atomic.Pointer[peerauth.Admission]
+}
+
+func (c *enrolledSnapshotClient) Do(request *http.Request) (*http.Response, error) {
+	response, err := c.Client.Do(request)
+	if err == nil {
+		admission, _ := peerauth.ResponseAdmission(response)
+		c.admission.Store(admission)
+	}
+	return response, err
+}
+
+func TestEnrolledGraphPumpRepairsRetainedGapAndContinuesSignedTail(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	author, receiver, coverage := startEnrolledGraphCohort(t, ctx, nil)
+	const ownKey, ownValue = "receiver-only", "local acknowledged value"
+	const donorValue, histories = "from donor", 12
+	put := func(peer *enrolledGraphPeer, key, value string) {
+		t.Helper()
+		if _, err := peer.runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(receiver, ownKey, ownValue)
+	before, err := receiver.custody.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range histories {
+		put(author, fmt.Sprintf("donor-%d", i), donorValue)
+	}
+	gap, err := graphv1connect.NewLanternReplicationServiceClient(receiver.client, author.member.Origin).
+		Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{NamespaceFormat: keyspace.Version, FromLocalSeq: 1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gap.Receive() {
+		_ = gap.Close()
+		t.Fatal("fixture unexpectedly retained the first donor Relay position")
+	}
+	missing, gapErr := replicationstatus.IsRetainedHistoryMissing(gap.Err())
+	if closeErr := gap.Close(); closeErr != nil || !missing || gapErr != nil {
+		t.Fatalf("expected a typed retained history gap: missing=%t, match=%v, stream=%v, close=%v", missing, gapErr, gap.Err(), closeErr)
+	}
+
+	spool, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	spoolConfig := replication.GraphSnapshotSpoolConfig{
+		Directory: spool, MaxDiskBytes: 8 << 20, MaxFrameBytes: enrolledGraphSendLimit,
+	}
+	if err := spoolConfig.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	graphInstaller := replication.NewCertifiedGraphOnlySnapshotInstaller(receiver.runtime.Executor(), spoolConfig, receiver.db.VolumeBudget())
+	snapshots := replication.NewPeerSnapshotReceiverWithLiveCoverage(graphInstaller, receiver.runtime.LiveSnapshotCoverage())
+	tailRequests := make(chan string, 1)
+	client := *receiver.client
+	client.Transport = enrolledTailObserver{next: receiver.client.Transport, tails: tailRequests}
+	transport, err := replication.NewVerifiedPeerTransportWithMutationLimit(&client, func(origin string) bool {
+		return origin == author.member.Origin
+	}, enrolledGraphSendLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan enrolledGraphApplyResult, 1)
+	executor := receiver.runtime.Executor()
+	probe := &enrolledGraphApply{Executor: executor, apply: func(applyCtx context.Context, mutation *pb.Mutation) error {
+		admission := peerauth.OriginalResponseAdmission(applyCtx)
+		if admission == nil || admission.Member() != author.member {
+			return errors.New("tail Apply lacked the reserved responder's TLS admission")
+		}
+		err := executor.ApplyMutation(applyCtx, mutation)
+		select {
+		case result <- enrolledGraphApplyResult{original: proto.CloneOf(mutation), err: err}:
+		default:
+		}
+		return err
+	}}
+	boot := &enrolledGraphBootstrap{ready: make(chan struct{})}
+	pump := replication.NewPump(replication.Config{
+		NodeID: receiver.identity.Origin, NamespaceFormat: keyspace.Version,
+		Peers: []string{author.member.Origin}, PeerTransport: transport, Lifecycle: boot,
+	}, probe, snapshots)
+	pumpCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- pump.Run(pumpCtx) }()
+	defer func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("replication pump did not stop")
+		}
+	}()
+	select {
+	case <-tailRequests:
+	case <-ctx.Done():
+		t.Fatal("the ordinary Pump did not repair the gap and claim the same-responder tail")
+	}
+	select {
+	case <-boot.ready:
+	case <-ctx.Done():
+		t.Fatal("the reserved tail did not confirm subscription")
+	}
+	after, err := receiver.custody.State()
+	if err != nil || after.Phase != authorcustody.Active || after.Recovery != nil || after.Epoch != before.Epoch ||
+		after.Acknowledged.Generation <= before.Acknowledged.Generation || after.Acknowledged.Origin != before.Acknowledged.Origin ||
+		after.Acknowledged.Original != before.Acknowledged.Original {
+		t.Fatalf("the live selector did not settle local authority on the repaired cut: before=%+v after=%+v err=%v", before, after, err)
+	}
+	get := func(key, want string) {
+		t.Helper()
+		got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || got.GetVertex().GetString_() != want {
+			t.Fatalf("repaired Vertex %q = %v, %v", key, got, err)
+		}
+	}
+	get("donor-0", donorValue)
+	get(ownKey, ownValue)
+	const tailKey, tailValue = "after-snapshot", "signed tail value"
+	put(author, tailKey, tailValue)
+	select {
+	case applied := <-result:
+		proof, err := historycoverage.ParseOriginalProof(applied.original.GetD4OriginalProof())
+		if applied.err != nil || err != nil || proof.Certificate != coverage.Digest() || proof.Original.Origin != author.identity.Origin ||
+			proof.Original.Sequence != histories+1 || applied.original.GetSeq() != histories+1 {
+			t.Fatalf("reserved tail did not preserve the next exact Original: sequence=%d, proof=%+v, apply=%v, decode=%v",
+				applied.original.GetSeq(), proof, applied.err, err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the reserved tail did not deliver the later signed Original")
+	}
+	get(tailKey, tailValue)
+}
+
+type enrolledTailObserver struct {
+	next  http.RoundTripper
+	tails chan<- string
+}
+
+func (o enrolledTailObserver) RoundTrip(request *http.Request) (*http.Response, error) {
+	if token := request.Header.Get(service.SnapshotTailHeader); request.URL.Path == graphv1connect.LanternReplicationServiceSubscribeProcedure && len(token) == 64 {
+		select {
+		case o.tails <- token:
+		default:
+		}
+	}
+	return o.next.RoundTrip(request)
+}
+
 type enrolledGraphApplyResult struct {
 	original *pb.Mutation
 	err      error
@@ -201,6 +477,9 @@ func startEnrolledGraphCohort(t *testing.T, ctx context.Context, receipt *mutati
 	for i := range peers {
 		peer := &enrolledGraphPeer{listener: httptest.NewUnstartedServer(nil)}
 		t.Cleanup(func() {
+			if peer.runtime != nil {
+				peer.runtime.Replication().CloseSnapshotTails()
+			}
 			peer.listener.Close()
 			if peer.store != nil {
 				_ = peer.store.Close()
@@ -356,6 +635,17 @@ func (p *enrolledGraphPeer) start(t *testing.T, ctx context.Context, verified *h
 				return nil, err
 			}
 			return verified.SignOriginal(p.key, original, cohort, low, high)
+		},
+		SampleSnapshotTime: func(ctx context.Context, epoch authorcustody.Epoch) (time.Time, error) {
+			_, low, _, err := check(ctx, epoch)
+			return low, err
+		},
+		SignLiveSnapshot: func(ctx context.Context, epoch authorcustody.Epoch, cut historycoverage.LiveSnapshotCut) (string, error) {
+			cohort, low, high, err := check(ctx, epoch)
+			if err != nil {
+				return "", err
+			}
+			return verified.SignLiveSnapshot(p.key, cut, cohort, low, high)
 		},
 	}
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
