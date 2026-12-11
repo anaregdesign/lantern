@@ -119,6 +119,67 @@ func TestFunctionalMainCaptureRetainsTerminalLossAndOwnership(t *testing.T) {
 	}
 }
 
+type functionalOFFInventory struct {
+	CAFile string `json:"ca_file"`
+	Nodes  []struct {
+		Name        string            `json:"name"`
+		Public      string            `json:"public_origin"`
+		Peer        string            `json:"peer_origin"`
+		Environment map[string]string `json:"environment"`
+	} `json:"nodes"`
+}
+
+func prepareFunctionalOFFCohort(t *testing.T, binary string) ([]*listenerlaunch.Owner, functionalOFFInventory, string) {
+	t.Helper()
+	var launches []*listenerlaunch.Owner
+	var publicPorts, peerPorts []string
+	for range 3 {
+		launch, err := listenerlaunch.Reserve(t.Context(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(launch.Close)
+		launches = append(launches, launch)
+		public, peer := launch.Addresses()
+		_, publicPort, _ := net.SplitHostPort(public)
+		_, peerPort, _ := net.SplitHostPort(peer)
+		publicPorts, peerPorts = append(publicPorts, publicPort), append(peerPorts, peerPort)
+	}
+	dir := t.TempDir()
+	if binary == "" {
+		binary = filepath.Join(dir, "authfixture")
+		root, err := filepath.Abs("../..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./server/cmd/authfixture")
+		command.Dir = root
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("fixture build: %v\n%s", err, output)
+		}
+	}
+	server, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	material := filepath.Join(dir, "material")
+	command := exec.CommandContext(t.Context(), binary, "-directory", material, "-mode", "off", "-public-ports", strings.Join(publicPorts, ","),
+		"-peer-ports", strings.Join(peerPorts, ","), "-prepare-data-author-startup", server)
+	raw, err := command.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			t.Fatalf("ephemeral OFF provisioning: %v\n%s", err, exit.Stderr)
+		}
+		t.Fatal(err)
+	}
+	var fixture functionalOFFInventory
+	if err := json.Unmarshal(raw, &fixture); err != nil || len(fixture.Nodes) != 3 {
+		t.Fatal("invalid ephemeral OFF fixture", err)
+	}
+	return launches, fixture, material
+}
+
 // Controlled UDP supplies synthetic UTC for this real App lifetime test only.
 // It cannot qualify the separate normal-build configured-source collector.
 func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
@@ -130,68 +191,8 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 		t.Fatal("functional inherited profile controls unavailable")
 	}
 	t.Cleanup(restore)
-	launch, err := listenerlaunch.Reserve(t.Context(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer launch.Close()
-	launches := []*listenerlaunch.Owner{launch}
-	public, peer := launch.Addresses()
-	_, publicPort, _ := net.SplitHostPort(public)
-	_, peerPort, _ := net.SplitHostPort(peer)
-	publicPorts, peerPorts := []string{publicPort}, []string{peerPort}
-	// The manifest has three members so the real private service has its
-	// replication state provider. One App serves; a second supplies the client.
-	for range 2 {
-		reserved, err := listenerlaunch.Reserve(t.Context(), true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer reserved.Close()
-		launches = append(launches, reserved)
-		public, peer := reserved.Addresses()
-		_, publicPort, _ := net.SplitHostPort(public)
-		_, peerPort, _ := net.SplitHostPort(peer)
-		publicPorts, peerPorts = append(publicPorts, publicPort), append(peerPorts, peerPort)
-	}
-	dir := t.TempDir()
-	binary := filepath.Join(dir, "authfixture")
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	command := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./server/cmd/authfixture")
-	command.Dir = root
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("fixture build: %v\n%s", err, output)
-	}
-	material := filepath.Join(dir, "material")
-	server, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	command = exec.CommandContext(t.Context(), binary, "-directory", material, "-mode", "off", "-public-ports", strings.Join(publicPorts, ","),
-		"-peer-ports", strings.Join(peerPorts, ","), "-prepare-data-author-startup", server)
-	raw, err := command.Output()
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			t.Fatalf("ephemeral OFF provisioning: %v\n%s", err, exit.Stderr)
-		}
-		t.Fatal(err)
-	}
-	var fixture struct {
-		CAFile string `json:"ca_file"`
-		Nodes  []struct {
-			Name        string            `json:"name"`
-			Public      string            `json:"public_origin"`
-			Peer        string            `json:"peer_origin"`
-			Environment map[string]string `json:"environment"`
-		} `json:"nodes"`
-	}
-	if json.Unmarshal(raw, &fixture) != nil || len(fixture.Nodes) != 3 {
-		t.Fatal("invalid ephemeral OFF fixture", err)
-	}
+	launches, fixture, material := prepareFunctionalOFFCohort(t, "")
+	launch := launches[0]
 	certificatePath := filepath.Join(material, "data-author-genesis-certificate.bin")
 	rosterPath := filepath.Join(material, "data-author-genesis-roster.json")
 	certificate, err := os.ReadFile(certificatePath)
