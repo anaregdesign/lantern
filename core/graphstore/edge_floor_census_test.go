@@ -20,7 +20,7 @@ func TestEdgeFloorCensusTracksIndependentD3AndD4Writers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options.BTreeMemoryBudgetBytes, true)
+			db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options, true)
 			if err != nil {
 				_ = raw.Close()
 				t.Fatal(err)
@@ -161,8 +161,8 @@ func TestCertifiedEdgeFloorCensusRefusesMissingOrCorruptRow(t *testing.T) {
 					before := db.raw.Stats().ValueCache
 					_, err := readEdgeFloorCensus(ctx, view.Snapshot, view.Generation, edge.revision)
 					after := db.raw.Stats().ValueCache
-					if !errors.Is(err, ErrInvalidRow) || after.Hits != before.Hits || after.Misses != before.Misses {
-						t.Errorf("wrong-width census reached DATA: before=%+v after=%+v err=%v", before, after, err)
+					if reads := after.Hits - before.Hits + after.Misses - before.Misses; !errors.Is(err, ErrInvalidRow) || reads != 1 {
+						t.Errorf("wrong-width census used %d lookups: %v", reads, err)
 					}
 				}
 				if name == "changed barrier count" {

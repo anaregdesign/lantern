@@ -22,6 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -1586,7 +1587,7 @@ func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 func TestStoredGraphFirstAddRepairsImplicitEndpointsWithoutSearchAdmission(t *testing.T) {
 	ctx := t.Context()
 	rt, service := newStagedGraphFirstVertexRuntime(t, t.TempDir())
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

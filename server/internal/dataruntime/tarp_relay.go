@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
 )
@@ -162,7 +163,7 @@ func readTarpRelayCutContext(ctx context.Context, snap *tarp.Snapshot, gen uint6
 }
 
 func readTarpRelayManifest(ctx context.Context, snap *tarp.Snapshot, gen uint64) ([]byte, error) {
-	return snap.GetContextWithAdmission(ctx, tarpServiceKey(gen, tarpRelayManifest), admitTarpRelayManifest)
+	return tarpstorage.GraphRecords.Read(ctx, snap, tarpServiceKey(gen, tarpRelayManifest), admitTarpRelayManifest)
 }
 
 func admitTarpRelayManifest(width int64) error {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -42,7 +43,7 @@ func edgeFloorCensusKey(gen uint64) []byte {
 }
 
 func readEdgeFloorCensus(ctx context.Context, snap *tarp.Snapshot, gen, revision uint64) (EdgeFloorCensus, error) {
-	value, err := snap.GetContextWithAdmission(ctx, edgeFloorCensusKey(gen),
+	value, err := tarpstorage.GraphRecords.Read(ctx, snap, edgeFloorCensusKey(gen),
 		rowcodec.RequireValueWidth(edgeFloorCensusBytes, "Edge floor census"))
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) && !errors.Is(err, ErrInvalidRow) {
 		return EdgeFloorCensus{}, err

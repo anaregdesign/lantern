@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -18,7 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
-	"github.com/anaregdesign/lantern/core/storage/tarp"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -50,7 +51,7 @@ func (m manifest) encode() []byte {
 }
 
 func readManifest(ctx context.Context, snap *tarp.Snapshot) (manifest, error) {
-	b, err := snap.GetContextWithAdmission(ctx, []byte(manifestKey), func(width int64) error {
+	b, err := tarpstorage.GraphRecords.Read(ctx, snap, []byte(manifestKey), func(width int64) error {
 		if width != int64(manifestSize) {
 			return ErrInvalidManifest
 		}
@@ -92,6 +93,8 @@ type DB struct {
 	raw           *tarp.DB
 	btreeBudget   int64
 	planDir       string // absolute, resolved database directory
+	planIdentity  os.FileInfo
+	segmentTarget uint64
 	node          hlc.NodeID
 	head          manifest
 	revision      atomic.Uint64 // selected GraphStore revision after a successful commit
@@ -157,7 +160,7 @@ func OpenWithBudgets(ctx context.Context, dir string, expected hlc.NodeID, budge
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(ctx, raw, dir, expected, options.BTreeMemoryBudgetBytes, true)
+	db, err := openDB(ctx, raw, dir, expected, options, true)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
@@ -180,19 +183,23 @@ func OpenExistingWithBudgets(ctx context.Context, dir string, expected hlc.NodeI
 	if err != nil {
 		return nil, err
 	}
-	db, err := openDB(ctx, raw, dir, expected, options.BTreeMemoryBudgetBytes, false)
+	db, err := openDB(ctx, raw, dir, expected, options, false)
 	if err != nil {
 		return nil, errors.Join(err, raw.Close())
 	}
 	return db, nil
 }
 
-func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.NodeID, btreeBudget int64, initialize bool) (*DB, error) {
+func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.NodeID, options tarp.Options, initialize bool) (*DB, error) {
 	path, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
 	}
 	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	identity, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +232,7 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	} else if err != nil {
 		return nil, err
 	} else {
-		_, err := snap.GetContextWithAdmission(ctx, generationMarker(head.active), func(width int64) error {
+		_, err := tarpstorage.GraphRecords.Read(ctx, snap, generationMarker(head.active), func(width int64) error {
 			if width != 0 {
 				return ErrInvalidManifest
 			}
@@ -263,8 +270,14 @@ func openDB(ctx context.Context, raw *tarp.DB, directory string, expected hlc.No
 	// other sorter's sealed run, a fresh flush and the merge output can
 	// coexist with the level inputs.
 	rowRunLevels := bits.Len(uint(tarp.MaxStagedApplyEntries))
+	target := options.TargetSegmentBytes
+	if target == 0 {
+		target = tarpstorage.GraphTargetSegmentBytes
+	}
 	db := &DB{
-		raw: raw, btreeBudget: btreeBudget, planDir: path, node: head.node, head: head, recovered: recovered,
+		raw: raw, btreeBudget: options.BTreeMemoryBudgetBytes,
+		planDir: path, planIdentity: identity, segmentTarget: uint64(target),
+		node: head.node, head: head, recovered: recovered,
 		rowRunFiles:            rowrun.NewWorkspace(rowRunLevels, uint64(rowRunLevels)+4),
 		acknowledgedGeneration: head.active, lineage: head.active, pins: make(map[uint64]generationReadPins),
 		retiredPins: make(map[uint64]bool), reclaimSignal: make(chan struct{}, 1),

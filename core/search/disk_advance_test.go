@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -35,7 +37,7 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 		{Key: "z", Document: Text(strings.Repeat("fresh ", 1050) + "engine"), Expiration: deadline.Add(time.Hour), Version: []byte{5}},
 	}
 	dir := t.TempDir()
-	db, err := tarp.Open(dir, tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), dir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +113,7 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = tarp.Open(dir, tarp.Options{})
+	db, err = tarpstorage.OpenSearch(context.Background(), dir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +162,7 @@ func TestAdvanceDiskBasePublishesOneCompleteCut(t *testing.T) {
 
 func TestAdvanceDiskBaseWorkspaceChargesPlanAndBatchTogether(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +233,7 @@ func TestAdvanceDiskBaseWorkspaceChargesPlanAndBatchTogether(t *testing.T) {
 
 func TestAdvanceDiskBaseWorkspaceChargesPostingRewrite(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +380,7 @@ func TestAdvanceDiskBaseWorkspaceChargesPostingRewrite(t *testing.T) {
 
 func TestAdvanceDiskBaseAdmitsExistingPostingAndForwardRows(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,9 +522,9 @@ func TestAdvanceDiskBaseAdmitsDerivedPublication(t *testing.T) {
 		changes = append(changes, DiskDocument{Key: key, Document: Text("alpha distant beta")})
 	}
 	changes = append(changes, DiskDocument{Key: oldKey, Document: Text("alpha beta new"), Version: []byte{1}})
-	open := func(t *testing.T) (*tarp.DB, *DiskIndex) {
+	open := func(t *testing.T) (*tarpstorage.SearchDB, *DiskIndex) {
 		t.Helper()
-		db, err := tarp.Open(t.TempDir(), tarp.Options{})
+		db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -541,7 +543,7 @@ func TestAdvanceDiskBaseAdmitsDerivedPublication(t *testing.T) {
 		return db, old
 	}
 	db, old := open(t)
-	pin := func(t *testing.T, db *tarp.DB) *tarp.Snapshot {
+	pin := func(t *testing.T, db *tarpstorage.SearchDB) *tarp.Snapshot {
 		t.Helper()
 		snap, err := db.Snapshot()
 		if err != nil {
@@ -685,7 +687,7 @@ func TestAdvanceDiskBaseAdmitsDerivedPublication(t *testing.T) {
 
 func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,7 +732,7 @@ func TestAdvanceDiskBaseBoundsSharedPostingBlockMemory(t *testing.T) {
 
 func TestAdvanceDiskBaseStreamsForwardDeletes(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -928,7 +929,7 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 		{name: "local durable topology", durable: true},
 		{name: "peer durable topology", replicated: true, durable: true},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		run := func(t *testing.T) {
 			ctx := t.Context()
 			node, dir := hlc.NodeID{1}, t.TempDir()
 			db, err := graphstore.Open(ctx, dir, node)
@@ -1171,6 +1172,11 @@ func TestStoredMixedMutationChecksPermanentConnectedVertices(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+		}
+		t.Run(test.name, func(t *testing.T) {
+			// Exercise the scratch and topology bounds without wall-clock
+			// scheduling delays consuming the mixed lock budget.
+			synctest.Test(t, run)
 		})
 	}
 }

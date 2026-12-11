@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -147,8 +148,11 @@ func (p *expiryDiscoveryPage) admit(width int64) error {
 }
 
 func (p *expiryDiscoveryPage) readValue(ctx context.Context, snap *tarp.Snapshot, key []byte, family byte) ([]byte, error) {
-	checkWidth := expiryValueWidth(family)
-	return snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+	minWidth, checkWidth := expiryValueWidth(family)
+	if p.visited != 0 && minWidth > p.remaining {
+		return nil, errExpiryPageFull
+	}
+	return tarpstorage.GraphRecords.Verify(ctx, snap, key, func(width int64) error {
 		if err := p.admit(width); err != nil {
 			return err
 		}
@@ -156,16 +160,16 @@ func (p *expiryDiscoveryPage) readValue(ctx context.Context, snap *tarp.Snapshot
 	})
 }
 
-func expiryValueWidth(family byte) func(int64) error {
+func expiryValueWidth(family byte) (int64, func(int64) error) {
 	switch family {
 	case rowcodec.VertexMetadataFamily:
-		return checkVertexHeaderSize
+		return vertexHeaderSize, checkVertexHeaderSize
 	case rowcodec.SourceFamily:
-		return checkSourceValueWidth
+		return sourceSize, checkSourceValueWidth
 	case rowcodec.EdgeFamily:
-		return checkEdgeValueWidth
+		return logicalEdgeValueBytes, checkEdgeValueWidth
 	default:
-		return checkFloorWidth
+		return rowcodec.MetadataSize, checkFloorWidth
 	}
 }
 
@@ -345,7 +349,7 @@ func (r *Rows[K, V]) discoverExpiryRows(ctx context.Context, snap *tarp.Snapshot
 		if err != nil {
 			return expiryDiscoveryError(ctx, err)
 		}
-		for key, err := range snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
+		for key, err := range tarpstorage.GraphRecords.Keys(ctx, snap, bounds.lower, bounds.upper, func(width int) error {
 			return page.admit(int64(width))
 		}) {
 			if err != nil {
@@ -472,9 +476,9 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 			return nil
 		}
 		var reclaimedDeadline time.Time
-		checkWidth := expiryValueWidth(plan.family)
+		_, checkWidth := expiryValueWidth(plan.family)
 		for _, row := range plan.rows {
-			value, err := snap.GetContextWithAdmission(ctx, row.Key, checkWidth)
+			value, err := tarpstorage.GraphRecords.Read(ctx, snap, row.Key, checkWidth)
 			if errors.Is(err, tarp.ErrNotFound) {
 				continue
 			}
@@ -534,7 +538,7 @@ func startupExpiryCutoffKey(gen uint64) []byte {
 // expiry page. A completed sweep on an unchanged cut can reuse this cutoff.
 // Once a different application write commits, its revision invalidates it.
 func (v *ReadView) StartupExpiryCutoff(ctx context.Context) (time.Time, error) {
-	value, err := v.Snapshot.GetContextWithAdmission(ctx, startupExpiryCutoffKey(v.Generation),
+	value, err := tarpstorage.GraphRecords.Read(ctx, v.Snapshot, startupExpiryCutoffKey(v.Generation),
 		rowcodec.RequireValueWidth(startupExpiryCutoffSize, "startup expiry cutoff"))
 	if errors.Is(err, tarp.ErrNotFound) {
 		return time.Time{}, nil
@@ -828,7 +832,7 @@ func expiryEdgeHasSources(ctx context.Context, snap *tarp.Snapshot, edgeKey []by
 	}
 	lower, upper := tarp.PrefixRange(prefix)
 	// Indexed presence is enough; do not reconstruct the first Source key.
-	for _, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(int) error {
+	for _, err := range tarpstorage.GraphRecords.Keys(ctx, snap, lower, upper, func(int) error {
 		return errExpirySourcePresent
 	}) {
 		if err != nil && !errors.Is(err, errExpirySourcePresent) {
@@ -858,7 +862,7 @@ func VertexExpiryWatermark(ctx context.Context, snap *tarp.Snapshot, generation 
 	if err != nil {
 		return time.Time{}, err
 	}
-	value, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+	value, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
 		if width != vertexDeadlineTimeBytes {
 			return ErrInvalidRow
 		}

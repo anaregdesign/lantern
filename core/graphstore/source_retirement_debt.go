@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -131,7 +132,7 @@ func readSourceRetirementLedger(ctx context.Context, snap *tarp.Snapshot, head m
 			return sourceRetirementLedger{}, err
 		}
 		lower, upper := tarp.PrefixRange(activeKey)
-		for _, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, retireDescriptorKeyAdmission) {
+		for _, err := range tarpstorage.GraphRecords.Keys(ctx, snap, lower, upper, retireDescriptorKeyAdmission) {
 			if err != nil {
 				return sourceRetirementLedger{}, err
 			}
@@ -141,7 +142,7 @@ func readSourceRetirementLedger(ctx context.Context, snap *tarp.Snapshot, head m
 	if head.sourceRetirement == 0 {
 		return sourceRetirementLedger{}, nil
 	}
-	_, err := snap.GetContextWithAdmission(ctx, generationMarker(head.sourceRetirement), func(width int64) error {
+	_, err := tarpstorage.GraphRecords.Read(ctx, snap, generationMarker(head.sourceRetirement), func(width int64) error {
 		if width != 0 {
 			return ErrInvalidManifest
 		}
@@ -157,7 +158,7 @@ func readSourceRetirementLedger(ctx context.Context, snap *tarp.Snapshot, head m
 	if err != nil {
 		return sourceRetirementLedger{}, err
 	}
-	raw, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+	raw, err := tarpstorage.GraphRecords.Read(ctx, snap, key, retirementRecordAdmission)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return sourceRetirementLedger{}, fmt.Errorf("%w: missing Source retirement ledger", ErrInvalidManifest)
 	}
@@ -255,7 +256,7 @@ func (p *sourceRetirementPreparation) prepareDebt(debt sourceRetirementDebt) (ta
 		return tarp.Entry{}, fmt.Errorf("%w: Source retirement scope staged twice", ErrInvalidManifest)
 	}
 	if p.head.sourceRetirement != 0 {
-		_, err := p.snapshot.GetContextWithAdmission(p.ctx, row.Key, retirementRecordAdmission)
+		_, err := tarpstorage.GraphRecords.Read(p.ctx, p.snapshot, row.Key, retirementRecordAdmission)
 		if err == nil {
 			return tarp.Entry{}, fmt.Errorf("%w: Source retirement scope already owned", ErrInvalidManifest)
 		}
@@ -303,7 +304,7 @@ func (p *sourceRetirementPreparation) prepareCandidateSelection(db *DB, scope *s
 		p.ledger.scopes == 0 || p.ledger.pairs < debt.pairs || p.ledger.encodedBytes < debt.encodedBytes {
 		return nil, ErrInvalidManifest
 	}
-	actual, err := p.snapshot.GetContextWithAdmission(p.ctx, row.Key, retirementRecordAdmission)
+	actual, err := tarpstorage.GraphRecords.Read(p.ctx, p.snapshot, row.Key, retirementRecordAdmission)
 	if err != nil {
 		return nil, err
 	}
@@ -422,12 +423,12 @@ func (l sourceRetirementLedger) records(ctx context.Context, snap *tarp.Snapshot
 		}
 		_, upper := tarp.PrefixRange(prefix)
 		remaining := l
-		for key, err := range snap.KeysRangeWithAdmission(ctx, append(prefix, 0), upper, retireDescriptorKeyAdmission) {
+		for key, err := range tarpstorage.GraphRecords.Keys(ctx, snap, append(prefix, 0), upper, retireDescriptorKeyAdmission) {
 			if err != nil {
 				yield(sourceRetirementRecord{}, err)
 				return
 			}
-			value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+			value, err := tarpstorage.GraphRecords.Read(ctx, snap, key, retirementRecordAdmission)
 			if err != nil {
 				yield(sourceRetirementRecord{}, err)
 				return
@@ -487,7 +488,7 @@ func (l sourceRetirementLedger) ownsScope(ctx context.Context, snap *tarp.Snapsh
 	if err != nil {
 		return false, err
 	}
-	value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+	value, err := tarpstorage.GraphRecords.Read(ctx, snap, key, retirementRecordAdmission)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return false, nil
 	}
@@ -591,7 +592,7 @@ func (s retiredSourceRows) pairsAt(ctx context.Context, snap *tarp.Snapshot, lim
 		var zero retiredSourcePair
 		var read uint64
 		lower, upper := tarp.PrefixRange(s.primary)
-		for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+		for key, err := range tarpstorage.GraphRecords.Keys(ctx, snap, lower, upper, func(width int) error {
 			if read == s.debt.pairs {
 				return fmt.Errorf("%w: unexpected retired Source primary row", ErrInvalidManifest)
 			}
@@ -630,7 +631,7 @@ func (s retiredSourceRows) readPair(ctx context.Context, snap *tarp.Snapshot, ke
 	if id.Ordinal > s.debt.lastOrdinal {
 		return retiredSourcePair{}, fmt.Errorf("%w: retired Source exceeds the former Edge ordinal", ErrInvalidManifest)
 	}
-	raw, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+	raw, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, func(width int64) error {
 		if width != sourceSize {
 			return fmt.Errorf("%w: invalid retired Source width", ErrInvalidManifest)
 		}
@@ -646,7 +647,7 @@ func (s retiredSourceRows) readPair(ctx context.Context, snap *tarp.Snapshot, ke
 	orderKey := make([]byte, 0, s.orderKeyBytes())
 	orderKey = append(orderKey, s.order...)
 	orderKey = append(rowcodec.AppendSourceOrderStamp(orderKey, source.HLC), identity...)
-	_, err = snap.GetDataWithAdmission(ctx, orderKey, func(width int64) error {
+	_, err = tarpstorage.GraphRecords.Verify(ctx, snap, orderKey, func(width int64) error {
 		if width != 0 {
 			return fmt.Errorf("%w: invalid retired Source order row", ErrInvalidManifest)
 		}
@@ -683,7 +684,7 @@ func (d sourceRetirementDebt) visitRows(ctx context.Context, snap *tarp.Snapshot
 func (s retiredSourceRows) visitOrder(ctx context.Context, snap *tarp.Snapshot, visit func(tarp.Entry)) error {
 	var ordered uint64
 	lower, upper := tarp.PrefixRange(s.order)
-	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+	for key, err := range tarpstorage.GraphRecords.Keys(ctx, snap, lower, upper, func(width int) error {
 		if ordered == s.debt.pairs {
 			return fmt.Errorf("%w: unexpected retired Source order row", ErrInvalidManifest)
 		}

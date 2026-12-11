@@ -11,6 +11,7 @@ import (
 	"github.com/anaregdesign/lantern/core/cache"
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -221,7 +222,7 @@ func (r *Rows[K, V]) scanEdgeSourceRetirementPage(
 		return nil
 	}
 	scanned, limit := 0, sourceRetirementProofLimit(rowBytes)
-	keys := view.Snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(keyBytes int) error {
+	keys := tarpstorage.GraphRecords.Keys(ctx, view.Snapshot, bounds.lower, bounds.upper, func(keyBytes int) error {
 		if scanned == limit {
 			return errExpiryPageFull
 		}

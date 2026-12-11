@@ -91,28 +91,28 @@ func TestVerifyTopologyAdmitsControlWidths(t *testing.T) {
 		name, widthError string
 		key, valid       []byte
 		check            func(GenerationRows) error
-		beforeWidth      uint64
+		pointReads       uint64
 	}{
 		{"incoming marker", "", incomingMarker, nil, func(cut GenerationRows) error {
 			_, err := rows.HasIncomingEdgeIndex(cut.snapshot, gen)
 			return err
-		}, 0},
+		}, 1},
 		{"Source order marker", "", orderMarker, nil, func(cut GenerationRows) error {
 			_, err := cut.hasSourceOrder()
 			return err
-		}, 0},
+		}, 1},
 		{"incoming pair", "", incoming, nil, func(cut GenerationRows) error {
 			return rows.CheckIncomingEdge(cut.snapshot, gen, edge)
-		}, 0},
-		{"certified incoming pair", "", incoming, nil, verify, 1},
+		}, 1},
+		{"certified incoming pair", "", incoming, nil, verify, 2},
 		{"topology totals", "", totals, topology.EncodeCounts(1, 1), func(cut GenerationRows) error {
 			_, _, err := rows.GetTopologyStats(cut.snapshot, gen)
 			return err
-		}, 0},
+		}, 1},
 		{"point degree", "", tailDegree, topology.EncodeCounts(0, 1), func(cut GenerationRows) error {
 			_, err := rows.GetTopologyDegree(cut.snapshot, gen, edge.Tail)
 			return err
-		}, 0},
+		}, 1},
 		{"certified degree", "invalid topology degree size", tailDegree, topology.EncodeCounts(0, 1), verify, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,9 +122,9 @@ func TestVerifyTopologyAdmitsControlWidths(t *testing.T) {
 			cut := pin(t)
 			before := pointReads()
 			err := tc.check(cut)
-			if reads := pointReads() - before; !errors.Is(err, ErrInvalidRow) || reads != tc.beforeWidth ||
+			if reads := pointReads() - before; !errors.Is(err, ErrInvalidRow) || reads != tc.pointReads ||
 				tc.widthError != "" && !strings.Contains(err.Error(), tc.widthError) {
-				t.Errorf("wrong width returned %v after %d DATA lookups, want %q after %d", err, reads, tc.widthError, tc.beforeWidth)
+				t.Errorf("wrong width returned %v after %d DATA lookups, want %q after %d", err, reads, tc.widthError, tc.pointReads)
 			}
 			checkHealthy(t, old)
 			if err := db.Put(tc.key, tc.valid); err != nil {

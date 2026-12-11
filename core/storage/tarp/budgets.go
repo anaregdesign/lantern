@@ -10,6 +10,10 @@ import (
 // GraphMaxRecordBytes includes room for a 32-MiB relay frame and its framing.
 const GraphMaxRecordBytes = 33 << 20
 
+// GraphTargetSegmentBytes fixes the DATA packing limit used to size a
+// staged Graph publication. It is also Tarp's default segment target.
+const GraphTargetSegmentBytes = 256 << 20
+
 const (
 	searchMaxRecordBytes = 4 << 20
 	minimumBTreeBytes    = 1 << 20
@@ -27,7 +31,9 @@ type Budgets struct {
 
 // GraphOptions keeps Full validation and the existing Graph record limit.
 func (b Budgets) GraphOptions() (tarp.Options, error) {
-	return b.options(tarp.Full, GraphMaxRecordBytes)
+	opts, err := b.options(tarp.Full, GraphMaxRecordBytes)
+	opts.TargetSegmentBytes = GraphTargetSegmentBytes
+	return opts, err
 }
 
 // SearchOptions keeps Indexed validation and the existing Search record limit.

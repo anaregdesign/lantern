@@ -33,7 +33,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func TestNewConfigEnablesStorageVolumeBudgetForGraphOnlyBackup(t *testing.T) {
+func TestNewConfigSharesStorageVolumeBudgetAcrossGraphOnlyReopen(t *testing.T) {
 	ctx := t.Context()
 	const key = "LANTERN_STORAGE_VOLUME_BUDGET_BYTES"
 	for _, test := range []struct {
@@ -82,16 +82,28 @@ func TestNewConfigEnablesStorageVolumeBudgetForGraphOnlyBackup(t *testing.T) {
 				t.Fatalf("configured budget did not admit its own cap: %v", err)
 			}
 			defer lease.Release()
+			admit := func(size uint64) error {
+				attempt, err := owner.Reserve(ctx, file, size, 1)
+				if attempt != nil {
+					attempt.Release()
+					t.Fatal("configured owner admitted an image while its cap was occupied")
+				}
+				return err
+			}
 			inspect := func(uint64, uint64, *tarp.Snapshot) error {
-				t.Fatal("backup passed admission while the quota was occupied")
+				t.Fatal("native Backup copied while its shared cap was occupied")
 				return nil
 			}
-			if _, err := db.Backup(ctx, filepath.Join(destination, "image"), inspect); !errors.Is(err, scratch.ErrVolumeBudget) {
+			image := filepath.Join(destination, "image")
+			if _, err := db.Backup(ctx, image, admit, inspect); !errors.Is(err, scratch.ErrVolumeBudget) {
 				t.Fatalf("GraphOnly backup bypassed the configured storage volume owner: %v", err)
+			}
+			if _, err := os.Stat(image); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refused native Backup created an image: %v", err)
 			}
 			if sample := db.StorageObservation(); sample.GraphScratchVolumeAccountedBytes != 1<<20 ||
 				sample.GraphScratchVolumeRefusals != 1 {
-				t.Fatalf("startup owner did not expose its reservation and refusal: %+v", sample)
+				t.Fatalf("shared quota did not record the refusal without releasing competing work: %+v", sample)
 			}
 			closeRuntime()
 			reopened, closeReopened, err := NewServingRuntime(config.Receipts, NewCacheConfig(config), config.Search,

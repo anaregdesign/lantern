@@ -11,6 +11,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -86,7 +87,7 @@ func readTarpSearchBaseRefAt(ctx context.Context, snap *tarp.Snapshot, generatio
 }
 
 func readTarpSearchSelector(ctx context.Context, snap *tarp.Snapshot, generation uint64) ([]byte, error) {
-	return snap.GetContextWithAdmission(ctx, tarpServiceKey(generation, tarpSearchBase), func(width int64) error {
+	return tarpstorage.GraphRecords.Read(ctx, snap, tarpServiceKey(generation, tarpSearchBase), func(width int64) error {
 		if width > searchSelectorMaxBytes {
 			return errTarpSearchCut
 		}
@@ -97,7 +98,7 @@ func readTarpSearchSelector(ctx context.Context, snap *tarp.Snapshot, generation
 // selectTarpSearchBase publishes an already durable derived base reference
 // after verifying its identity and all intervening Graph changes. The graph
 // head remains authoritative even if the detached index cannot reopen.
-func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
+func selectTarpSearchBase(ctx context.Context, graph *graphstore.DB, derived *tarpstorage.SearchDB, ref tarpSearchBaseRef, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
 	return selectTarpSearchBaseWithRetry(ctx, graph, derived, ref, nil, nil, analyzer, scorer, maxBytes, maxKeys, options...)
 }
 
@@ -114,7 +115,7 @@ func tarpSearchSelectorContextError(ctx context.Context) error {
 	return nil
 }
 
-func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, ref tarpSearchBaseRef, retry *tarpSearchAdvanceSelection, commit tarpSearchGraphCommit, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
+func selectTarpSearchBaseWithRetry(ctx context.Context, graph *graphstore.DB, derived *tarpstorage.SearchDB, ref tarpSearchBaseRef, retry *tarpSearchAdvanceSelection, commit tarpSearchGraphCommit, analyzer search.Analyzer, scorer search.Scorer, maxBytes, maxKeys int, options ...search.IndexOption) error {
 	if err := tarpSearchSelectorContextError(ctx); err != nil {
 		return err
 	}
@@ -200,7 +201,7 @@ func (pending *tarpSearchAdvanceSelection) checkGraph(ctx context.Context, gen, 
 	return false, nil
 }
 
-func openSelectedTarpSearchBase(ctx context.Context, graph *graphstore.ReadView, derived *tarp.DB, analyzer search.Analyzer, scorer search.Scorer, options ...search.IndexOption) (*search.DiskIndex, error) {
+func openSelectedTarpSearchBase(ctx context.Context, graph *graphstore.ReadView, derived *tarpstorage.SearchDB, analyzer search.Analyzer, scorer search.Scorer, options ...search.IndexOption) (*search.DiskIndex, error) {
 	ref, err := readTarpSearchBaseRef(ctx, graph)
 	if err != nil {
 		return nil, errors.Join(search.ErrIndexIncomplete, err)

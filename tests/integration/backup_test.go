@@ -17,6 +17,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	client "github.com/anaregdesign/lantern/sdks/go"
@@ -452,6 +453,7 @@ func TestBackupper_ProductionOFF_FinalDumpRestart_RealConnectWire(t *testing.T) 
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
 		dir := t.TempDir()
+		t.Setenv("LANTERN_STORAGE_VOLUME_BUDGET_BYTES", "67108864")
 		cfg := productionOFFBackupConfig(t, dir)
 		var logs bytes.Buffer
 		runtime, svc, producer := productionOFFBackupper(t, cfg, &logs)
@@ -548,6 +550,68 @@ func TestBackupper_ProductionOFF_FinalDumpRestart_RealConnectWire(t *testing.T) 
 		}
 		if _, err := os.Stat(cfg.Cache.DataDir); !os.IsNotExist(err) {
 			t.Fatalf("restore created target: %v", err)
+		}
+	})
+
+	t.Run("VolumeUnderfitPreservesExistingPointAndPublicExport", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		dir := t.TempDir()
+		t.Setenv("LANTERN_STORAGE_VOLUME_BUDGET_BYTES", "67108864")
+		cfg := productionOFFBackupConfig(t, dir)
+		runtime, svc, producer := productionOFFBackupper(t, cfg, io.Discard)
+		srv := newConnectTestServer(t, svc, nil)
+		sdk := newConnectClientFor(t, srv.url)
+		if _, err := sdk.PutVertex(ctx, "persisted", "prior", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if prior, err := producer.BackupNow(ctx); err != nil || prior.PointID == 0 || prior.RetentionError != nil {
+			t.Fatalf("fitted native recovery point = %+v, %v", prior, err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("fitted native copy files: %v, %v", entries, err)
+		}
+		name := entries[0].Name()
+		if _, err := sdk.PutVertex(ctx, "persisted", "later", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		volume := runtime.GraphStore().VolumeBudget()
+		leaseDir, err := os.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = leaseDir.Close() })
+		connection, err := leaseDir.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := volume.ReserveConnection(ctx, connection, 64<<20, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		if got, err := producer.BackupNow(ctx); got != (backup.Stats{}) || !errors.Is(err, scratch.ErrVolumeBudget) {
+			t.Fatalf("native copy = %+v, %v", got, err)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != name ||
+			volume.Observe() != (scratch.VolumeObservation{AccountedBytes: 64 << 20, Refusals: 1}) {
+			t.Fatalf("refused copy changed point or competing reservation: %v, %v, %+v", entries, err, volume.Observe())
+		}
+		raw := graphv1connect.NewLanternServiceClient(h2cClient(), srv.url)
+		vertices, edges := drainBackup(t, ctx, raw, &pb.BackupSnapshotRequest{})
+		if len(vertices) != 1 || vertices["persisted"].GetString_() != "later" || len(edges) != 0 {
+			t.Fatalf("refused native copy changed the live graph: %v, %v", vertices, edges)
+		}
+		lease.Release()
+		srv.srv.Close()
+		if err := runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, restored, _ := productionOFFBackupper(t, productionOFFBackupConfig(t, dir), io.Discard)
+		fresh := newConnectTestServer(t, restored, nil)
+		if row, err := newConnectClientFor(t, fresh.url).GetVertex(ctx, "persisted"); err != nil || row.GetString_() != "prior" {
+			t.Fatalf("restored fitted point did not preserve the prior cut: %v, %v", row, err)
 		}
 	})
 }

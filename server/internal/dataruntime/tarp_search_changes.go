@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -90,7 +91,7 @@ func (c tarpSearchCut) encode() []byte {
 }
 
 func readTarpSearchCut(ctx context.Context, snap *tarp.Snapshot, gen uint64) (tarpSearchCut, error) {
-	b, err := snap.GetContextWithAdmission(ctx, tarpServiceKey(gen, tarpSearchSource), func(width int64) error {
+	b, err := tarpstorage.GraphRecords.Read(ctx, snap, tarpServiceKey(gen, tarpSearchSource), func(width int64) error {
 		if width != searchSourceCutBytes {
 			return errTarpSearchCut
 		}
@@ -159,7 +160,7 @@ func (f tarpSearchChangeFooter) encode() []byte {
 
 func readTarpSearchChangeFooter(ctx context.Context, snap *tarp.Snapshot, gen, seq uint64) (tarpSearchChangeFooter, error) {
 	key := tarpSearchChangeKey(gen, seq, 0)
-	b, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+	b, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
 		if width != searchChangeFooterBytes {
 			return errTarpSearchCut
 		}
@@ -302,7 +303,7 @@ func visitTarpSearchChangeKeys(ctx context.Context, snap *tarp.Snapshot, gen uin
 		encodedBytes := keyBytes + searchChangeFooterBytes
 		var prev []byte
 		for chunk := uint32(1); chunk <= footer.chunks; chunk++ {
-			data, err := snap.GetContextWithAdmission(ctx, tarpSearchChangeKey(gen, seq, chunk), func(width int64) error {
+			data, err := tarpstorage.GraphRecords.Read(ctx, snap, tarpSearchChangeKey(gen, seq, chunk), func(width int64) error {
 				if width <= 0 || width > searchChangeMaxKeyBytes+binary.MaxVarintLen64 || width > int64(maxBytes) {
 					return errTarpSearchCut
 				}

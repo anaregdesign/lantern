@@ -188,30 +188,39 @@ projection walk or its payload validation. Ordinary seals, a different
 sample and ordinary read pins do not carry this proof; Full reopen still
 verifies the selected rows independently.
 
-`LANTERN_STORAGE_VOLUME_BUDGET_BYTES` gives the serving workflow one optional limit per actual filesystem. Cooperating owners reserve before writing GraphOnly and Receipt Snapshot receive spools and the encoded native Graph Backup image. Fresh prepared Graph and Receipt publication also reserves GraphStore sort runs, Tarp staged input and candidate DATA. When a native writer rotates its independent Origin image for a new local or peer operation, it charges the extra image until the prior file is cleaned up. A fresh operation that can proceed while another Original awaits repair uses the same admission. Fresh native Snapshot selection uses the same volume owner when it builds an independent replacement image. Startup and accepted Original repair, including a Snapshot proved to supersede an accepted Add, use the separate Origin recovery accounting. A definite capacity refusal leaves the selected cut and any previously accepted Original intact. If staged DATA publication or cleanup remains unresolved, the owner retains the charge across Close until Tarp recovers and GraphStore verifies the same actual directory and NodeID. Normal serving reopens made with the same configuration share this process-local owner. The `lantern_tarp_graph_scratch_volume_accounted_bytes` and `lantern_tarp_graph_scratch_volume_refusals_total` metrics cover these reservations. Retained database and index growth, archives and the capacity needed to repair an already accepted Original still require their own admission and recovery evidence.
+`LANTERN_STORAGE_VOLUME_BUDGET_BYTES` gives the serving workflow one optional limit per actual filesystem. Cooperating owners reserve before writing GraphOnly and Receipt Snapshot receive spools. Fresh prepared Graph and Receipt publication reserves GraphStore sort runs and pre-admits their overlapping sealed input and candidate DATA, including output segment headers and file allowances. The reservation is logical, not physical allocation. Index pages, catalog/selector writes, existing pins and published DATA need ordinary headroom. When a native writer rotates its independent Origin image for a new local or peer operation, it charges the extra image until the prior file is cleaned up. A fresh operation that can proceed while another Original awaits repair uses the same admission. Fresh native Snapshot selection uses the same volume owner when it builds an independent replacement image. Startup and accepted Original repair, including a Snapshot proved to supersede an accepted Add, use the separate Origin recovery accounting. A definite capacity refusal leaves the selected cut and any previously accepted Original intact. If staged publication or cleanup remains unresolved, the owner retains the charge across Close until Full recovery and GraphStore verification of the same actual directory and NodeID. Normal serving reopens made with the same configuration share this process-local owner. The `lantern_tarp_graph_scratch_volume_accounted_bytes` and `lantern_tarp_graph_scratch_volume_refusals_total` metrics cover these reservations.
 
-**Physical Backup stage.** The serialized Server backup attempt owns the native
-copy until the outer point is renamed or the private stage has been removed.
-Tarp's inner rename transfers the same encoded image, not a second copy.
-With filesystem block size `B` and encoded image size `I`, the charge is
-`B * (ceil((I + 8192) / B) + 2)`: one rounded payload plus a file allowance
-for `cut.json`. A same-size Tarp retry may reuse this charge only after the
-previous inner attempt left the pinned outer directory empty and the next
-candidate is on the same filesystem. Failed outer cleanup retains one exact
-stage and its charge, and blocks further production until cleanup succeeds.
-An outer rename followed by a sync error leaves the reported point in place.
-Directory and per-image-file overhead, verification workspace, retained
-published images, and restart-persistent reservation are outside this charge.
+**Native read materialization.** Lantern admits transient engine reads against
+the explicit 33 MiB Graph and 4 MiB derived Search encoded record limits.
+The shared read profiles bound the number of point reads (two Graph, four
+Search) and ordered cursors (sixteen each) before calling Tarp. A point can
+own engine DATA and an independent output or cache copy. A cursor can own
+bounds, one overflow key or the fixed inline key group, and a yielded row.
+The checked width charges consumer retention and decoding separately; it is
+not the pre-DATA predicate of the previous engine API. Physical validation
+still verifies checksum and key on the same pin. These are live work
+boundaries, not measurements of heap, RSS, or engine maintenance.
+
+**Physical Backup stage.** Lantern charges the exact encoded byte count
+of the prepared Tarp image on the destination filesystem before copying
+that same cut. For allocation unit `B` and encoded image size `I`, the
+charge is `B * (ceil((I + 8192) / B) + 2)` (the payload plus the file
+allowance for `cut.json`). A native retry uses the same capture without
+overlapping a prior private copy. The reservation spans copy, verification
+and publication or verified cleanup of the owned stage. Failed cleanup
+retains the pinned stage and its charge; a sync failure after rename
+retains the published point for inspection. This does not preallocate
+physical blocks or cover verification/repair scratch, image file overhead,
+or retained points.
 
 **Backup retention catalog.** The single directory census for production or
 retention retry sorts canonical point IDs with the GraphStore scratch owner.
 A resident catalog has no volume charge. When keys spill, each anonymous
 run reserves its rounded encoded bytes plus one file allowance before
 writing. Merge input reservations remain until their files close, alongside
-the output reservation. Only the sealed run remains when production starts
-the image; its charge overlaps the image on a shared filesystem and remains
-through retention. A refusal before publication selects no point and prunes
-nothing. A later retention failure leaves the published point in place.
+the output reservation. The sealed run remains charged through retention.
+A refusal before publication selects no point and prunes nothing. A later
+retention failure leaves the published point in place.
 
 The native Receipt Snapshot receiver reserves the combined canonical stream and counted Origin payload once. An inline cut needs one file allowance; a counted header needs a second allowance on the same filesystem before Origin rows are accepted. With shared admission, both files are unlinked before data is written, and their reservations follow their open descriptors through collection and candidate use. This does not account for a restart-persistent index.
 
@@ -257,12 +266,12 @@ resident candidate or opening a new file. Retirement failure does not undo
 a selected cut or its witness. Old Graph pins retain their independent Tarp
 view, not the Origin delta or the retired recovery file.
 
-The fixed 155-byte Relay manifest is admitted against the indexed width on
-startup, writer, Snapshot selection and pinned Origin cuts before reading
-DATA. The optional retirement cursor admits exactly eight bytes. The Full
-startup Relay scan walks the pinned keys once: it admits the fixed key width
-before copying, checks the next position against the cut, then admits the
-indexed value width before fetching DATA. That value is a 32-byte predecessor
+Startup, writer, Snapshot selection and pinned Origin cuts validate the
+fixed 155-byte Relay manifest and the optional eight-byte retirement
+cursor before decoding them. The Full startup Relay scan walks the pinned
+keys once: it validates the fixed key width and checks the next position
+against the cut before reading DATA, then checks the value width before
+decoding. That value is a 32-byte predecessor
 digest plus the WAL envelope (16 bytes through 32 MiB, including its header).
 Obsolete rows still contribute their raw bytes to the chain but never enter
 the WAL decoder. Count any separate typed decoder allocations apart from
@@ -293,9 +302,9 @@ Origin point proofs admit 98-byte forks and 36-byte leaves;
 an unexpected primary invalidates nonmembership without reading its DATA.
 Namespace, the acknowledged root and the authenticated row contents are still
 verified on the same cut. The ordered Origin scans for startup, the exported
-frontier and native Snapshot selection admit the exact primary key width
-before reconstructing the key, then require 36 bytes before verifying physical
-DATA. Before writing a hidden chunk, the Snapshot union releases the
+frontier and native Snapshot selection validate the exact primary key
+width before reading DATA, then require a checksum-verified 36-byte value
+before decoding it. Before writing a hidden chunk, the Snapshot union releases the
 iterator and keeps at most 256 decoded Origin rows. Retained relay terminal
 checks and Snapshot causal point reads also admit the 36-byte primary width.
 These Origin checks bound individual rows, not recovery images or Tarp internals.
@@ -304,9 +313,9 @@ Certified serving cuts keep settled Contribution D4 HLCs and deadlines in Tarp. 
 
 An Edge D4 floor has a certified ordered deadline row. Stored admission reads D3 and D4 on the same cut as the bucket HLC. Expiry revalidates the exact header and floors before committing. Certified namespaced GraphOnly serving and selected replay derive their Edge causal census from ordered durable rows. Detached restoration without the ordered proof can retain the compatibility floor projection.
 
-Structural expiry discovery admits up to 128 Edge headers per turn. Its 1 MiB and monotonic time targets are shared by the header scan and the synchronous Source checks on an owned, Source-order-verified cut. The charge includes encoded header keys and maximum header widths, the Source scope lookup and seek bounds, ordered Source keys with their canonical key and fixed DATA width, and the local-ordinal lookahead. Admission precedes reconstruction of the next charged input, including after a retirement commit. The first Edge can finish its independently bounded check even if wide. A later refusal leaves that Edge unclassified at the same sweep cutoff, with no retirement or cursor advancement for it. This is not a bound on endpoint or marker probes, compatibility folds, continuation cursor encoding, writer rechecks or WAL, Tarp internals, or RSS.
+Structural expiry discovery admits up to 128 Edge headers per turn. Its 1 MiB and monotonic time targets are shared by the header scan and the synchronous Source checks on an owned, Source-order-verified cut. The charge includes encoded header keys and maximum header widths, the Source scope lookup and seek bounds, ordered Source keys with their canonical key and fixed DATA width, and the local-ordinal lookahead. Each input must fit before application processing, including after a retirement commit. The first Edge can finish its independently bounded check even if wide. A later refusal leaves that Edge unclassified at the same sweep cutoff, with no retirement or cursor advancement for it. This is not a bound on endpoint or marker probes, compatibility folds, continuation cursor encoding, writer rechecks or WAL, Tarp internals, or RSS.
 
-Ordinary expiry checks each candidate's value width on the writer cut before comparing its captured bytes. A malformed replacement refuses the page; a valid changed preimage is skipped. Startup checks the 20-byte cutoff before reading its DATA.
+Ordinary expiry checks each candidate's value width on the writer cut before comparing its captured bytes. A malformed replacement refuses the page; a valid changed preimage is skipped. Startup validates the 20-byte cutoff before decoding it.
 
 **Online finite Vertex expiry writer workspace.** In certified namespaced
 GraphOnly and Receipt serving, the [online sweep](../core/graphcache/storage_gc.go)
@@ -323,8 +332,8 @@ Let `K` be the widest encoded Vertex key in the page, and `Q` the staged
 key/value payload. Each effect emits at most two deletes and one D3 upsert,
 so `Q <= 3P` plus the fixed watermark and manifest. Header, degree (16 bytes)
 and witness reads check their fixed widths. The attachment point proof checks
-only key presence. The OUT and IN checks admit one key at a time against `R`
-before the B+tree reconstructs it. Neither direction loads Edge DATA or keeps
+only key presence. The OUT and IN checks admit one encoded key at a time
+before decoding it. Neither direction loads Edge DATA or keeps
 the result after checking presence against the degree. One active direction
 needs up to `6K` for prefix construction, seek bounds and their copies, and up
 to `3R` for the owned key, decoded endpoint strings and unescape scratch.
@@ -518,7 +527,7 @@ the synchronous writer charges `3K + 149` bytes per pair for the order
 key, primary and fixed DATA read, and primary coverage. It admits at most
 128 pairs within 1 MiB or one legal wide pair, even if the bucket grew
 between discovery and the writer. The width/count gate refuses continuation
-before reconstructing another key. The fold reuses a primary key buffer and
+before retaining or decoding another key. The fold reuses a primary key buffer and
 checks the exact primary's HLC. Only the writer accumulates `SourceEntry`
 slots, not encoded keys or value backing. After coverage, it emits one
 primary delete and one exact order delete for each entry. Their combined
@@ -611,7 +620,7 @@ workspace, allocator retention, heap peaks and RSS remain separate. Neither
 this allowance nor the framed input charge proves physical capacity for
 publication or recovery.
 
-Source-order rebuild and verification admit the fixed canonical Source width and empty locator width before reading DATA. Recovery folds also require the scoped Edge header width before DATA, while general folds still allow both supported header shapes. The scans verify admitted rows on their pinned cuts, then perform the existing order, ownership and census checks. These checks bound individual value reads, not reconstructed keys, general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
+Source-order rebuild and verification check the fixed canonical Source and empty locator widths before application decoding and use. Recovery folds also require the scoped Edge header width, while general folds still allow both supported header shapes. The scans verify physical rows on their pinned cuts, then perform the existing order, ownership and census checks. These shape checks do not size general bucket scratch, aggregate startup work or Tarp's own reopen workspace.
 
 **Startup Edge census on a certified cut.** The causal merge holds one raw
 header, D3 and D4 key when all three cursors have a row. A nonmatching floor is
@@ -673,14 +682,14 @@ Edge census, still follow the exact data rows. Independent pins, Tarp
 backing, other recovery phases and allocator retention are separate.
 
 Native Graph Backup, restore and Snapshot image reads match each Vertex
-attachment to its ordered header and admit its exact indexed width before
-reading DATA. Complete Vertex pair scans use the same width proof, including
+attachment to its ordered header and check the exact width of its verified
+DATA before use. Complete Vertex pair scans use the same width proof, including
 both cuts of Snapshot descriptor reuse, full recovery, selective recovery and
 full-value Vertex ranges. Rows excluded by the applied overlay still verify
 their physical DATA without needing a matching partner or Graph shape.
 Physical hashing and logical Graph comparison also check the known fixed
 widths of Graph headers, Source, causal floors, adjacency, topology, deadline
-and retirement rows before DATA.
+and retirement rows before comparing or hashing those bytes.
 Physical image readers also admit only the exact GraphStore service keys and
 widths for the three D4 revisions and the Edge floor census; opaque service
 records retain their existing scan. Backup requires scoped Edge headers for
@@ -727,7 +736,7 @@ and Tarp buffers have separate lifetimes.
 | State | Current owner and bound | Lifetime and remaining work |
 | --- | --- | --- |
 | Storage caching | [Graph and Search Tarp budgets](../server/README.md#tarp-storage-budgets) apply per handle. Graph uses Full reopen and a 33 MiB record limit. Search is derived, uses indexed reopen and has a 4 MiB record limit. | The handle owns its Value LRU, B+tree cache/workspace, maintenance capacity and file handles. Effective options also affect row admission. Count both stores, record bytes outside these logical budgets and keep each configured bound consistent across open, restore and maintenance commands. |
-| Graph queries | Public [read capture](../server/internal/dataruntime/graph_read.go) and [publication retry](../server/internal/dataruntime/committed_view.go) own admitted reads. GraphStore attributes ordinary query views and the retired generation subset to the same pin registry. | Point reads may borrow a separately certified prior cut during eligible publication. Scan uses the normal certified path. OFF and OIDC admit stored Vertex attachments, Edge point plans, projected key and Edge pages, and stored traversal work through the request pool. Stored Vertex reads return fetch and decode workspace after the cut closes and the response is assembled. Detached results and cursors stay charged through encoding. Each retry owns its attempt results. Charged point reads and full Vertex scans check encoded value width before allocation. Scans verify the captured DATA directly and admit both physical keys before reconstruction. Ordered Source iteration and Vertex key-only scans also admit raw key reconstruction. Unrestricted ScanEdges admits the actual encoded Tail and Head keys before reconstructing them. Scoped scans reserve fixed workspace for the Tail seek and Head candidates before the full pair check. Authorized Source folds admit their encoded work before loading it. The response owner returns the transient reservation after the cut closes. Traversal and degree check the remaining raw adjacency allowance before reconstructing a key, then charge its exact logical width once, including denied candidates. |
+| Graph queries | Public [read capture](../server/internal/dataruntime/graph_read.go) and [publication retry](../server/internal/dataruntime/committed_view.go) own admitted reads. GraphStore attributes ordinary query views and the retired generation subset to the same pin registry. | Point reads may borrow a separately certified prior cut during eligible publication. Scan uses the normal certified path. OFF and OIDC admit stored Vertex attachments, Edge point plans, projected key and Edge pages, and stored traversal work through the request pool. Stored Vertex reads return fetch and decode workspace after the cut closes and the response is assembled. Detached results and cursors stay charged through encoding. Each retry owns its attempt results. Vertex reads charge from the matched header and verify the actual attachment width and DATA. Ordered scans use the separate bounded engine workspace while reading encoded keys and admit each charged key before application use. Scoped Edge scans reserve fixed workspace for the Tail seek and Head candidates before the full pair check. Authorized Source folds admit their encoded work before decoding. The response owner returns transient request credit after the cut closes. Traversal and degree charge the exact logical adjacency width once, including denied candidates. |
 | Search query and cursor state | [Search limits](../server/internal/query/config.go) cover query/work/concurrency and session TTL, entries, hits and bytes. [Search session storage](../server/internal/query/search_session.go) takes ownership of the detached continuation suffix without copying its payloads. | Charge the admitted ranked window, page clones, in-flight holders and old Search-policy instances. Add the [stored Vertex decode allowance](data-runtime-ownership.md#stored-vertex-decode-workspace) once across public queries, status and the native Search owners. A key-and-score Search reserves the ranked projection without reserving or loading a Vertex attachment. The first page and previously cloned continuation pages pass across the namespace boundary as owned responses. Preserve scoped, endpoint-bound cursor semantics and expiry. Treat any derived shared cache as evictable based on the consumer's certified index revision and time. |
 | Authorization and OIDC | A [scope cache](../server/internal/authz/scope_cache.go) belongs to one immutable compiled policy. [OIDC key caching](../server/internal/oidc/key_cache.go) limits retained trust configurations and concurrent refreshes and uses trust revision and expiry. Login, registration and rate-control have their own owners. | Account for retained and borrowed scopes, concurrently live policies, fresh and pending identity work and their failures. An identity cache's refresh and verified lifetime remain consumer-owned if it shares eviction mechanics. |
 | Native Snapshot and Backup | The [Snapshot tail manager](../server/internal/dataruntime/snapshot_tail.go) caps active tails, observed origins and queued plus borrowed entries and bytes. [Logical Backup](../server/internal/dataruntime/backup.go) has a pinned streaming path. [Physical Backup](../server/backup/graph_store.go) and [Receipt baseline archives](../server/backup/whole_state_archive.go) are distinct. | Each workflow owns network/IO wait, pin, spool and retained-read lifetime through its completion/cancellation path. Trace full Receipt and origin materialization through supported capture and restore. Keep active and candidate generations and old-reader debt in the same aggregate accounting. |
@@ -763,13 +772,13 @@ generation writer enforces the same per-record limit. Internal handles
 can have different Tarp limits; reclaim imposes no new record cap.
 
 One Tarp snapshot supplies the sequential Graph and Service key ranges.
-The iterator admits the encoded width before reconstructing a key. The
-shared budget is 256 rows and a 1 MiB target (`K + 48` per delete).
-A legal wide first key occupies a page by itself; the next position can
-prove that more work remains without copying its key. There are no DATA
-values or decoded rows. The copying `WriteBatch` keeps at most 257 slots,
-including the marker delete on a completed page. For ordinary pages,
-count one yielded key (at most 1 MiB) plus up to `2.25Q` for old and new
+The native cursor can construct one bounded lookahead key before the
+iterator admits it into the delete batch. The shared budget is 256 rows
+and a 1 MiB target (`K + 48` per delete). A legal wide first key occupies
+a page by itself. There are no DATA values or decoded rows. The copying
+`WriteBatch` keeps at most 257 slots, including the marker delete on a
+completed page. Apart from the native cursor, count one yielded key
+(at most 1 MiB) plus up to `2.25Q` for old and new
 arena backing during growth, with `Q = 1 MiB + 9` and fixed rounding
 slack. A wide page copies its only yielded key into an empty arena.
 Marker append can grow that arena with `Q = K + 9`, but the yielded key
@@ -810,7 +819,7 @@ backing bounds and reservation limits, not measured heap or RSS.
 | Graph and derived Search handles | One Graph and, when enabled, one Search handle, each with its own B+tree and value-cache budgets (128 MiB each by default). Each live ReadView owns a pin; the registry counts them by physical generation. A pin can keep an old version after selection without allocating a second handle or resident Graph projection. The request, exporter, or worker owns the pin until release. Engine history and reclamation attributed to active and retired pins are separate. |
 | Public Data and Search | Count the shared 2 GiB OFF reservation (Data and WatchChanges) or the shared 2 GiB OIDC CurrentOutput reservation (at most eight admitted requests), not both. Browser and API share the chosen pool for admitted input, Graph assembly and detached output through encoding. Search also has separate limits for ranking, retained cursor suffixes and in-flight publications. A detached page uses public credit; a continuation does not open another Graph or Search pin. Point, scan, traversal and Search's final Vertex projection already cover the storage decoder. For the other Search reads and status, add at most `2 GiB/3` in OFF or `8R` in OIDC for the concurrent codec backing in the [decoder ledger](data-runtime-ownership.md#stored-vertex-decode-workspace). Outside that pool add up to `3R` for one metrics owner, one refresh and one local validator. Advance excludes Search readers and the local validator during its decode, so use the maximum in that interval. Rebuild can decode before selector admission while those owners are active. |
 | Peer receive and relay | Count the finite-frame wire and decoded receive budgets above once across Pump and anti-entropy, including both Snapshot tails. An owned pending clone can coexist with its receive frame until Apply returns. The pending input and structure credits follow the Original through promotion and repair. The relay ring holds compact references; besides the writer, one queued and one dispatching full Original can be live. Count them only if they do not alias an already-owned Original. Count the ticketed replay/live-queue credits and [relay delivery pool](../server/internal/dataruntime/relay_delivery_budget.go) once: up to two raw workspaces of `3R + 8 KiB`, the checked decoded pool and one complex/dense fallback slot. Decode/send credit can outlive a resolved ticket's Graph pin. The sender's projected Snapshot tails are separate (up to 64 MiB and 4,096 entries across eight tails). |
-| Receipt rows and clock | The active and retired catalog is durable, not a resident copy. Status uses public credit for one reusable `4R` row workspace, request-indexed observations, and only the retired-policy epochs looked up for that request (at most 10,000 IDs). Clock-only persistence is a fixed control write. A foreground reservation holds input and reserved results across pressure turns before taking the Graph stage. Within the writer, a prune turn retains up to 256 fixed-width effects and their group, reverse and deadline index edits. Only the current admitted primary owns raw (up to `R`) and decoded backing. The next ID and indexed width come from the same pin; a value that does not fit the 4 MiB cumulative target is not fetched or copied. It is reconsidered next turn, when the first expired row can exceed that target. Background and foreground pruning share the Store and GraphStore writer, not separate prune workspaces. Independent old pins retain their own engine history. |
+| Receipt rows and clock | The active and retired catalog is durable, not a resident copy. Status uses public credit for one reusable `4R` row workspace, request-indexed observations, and only the retired-policy epochs looked up for that request (at most 10,000 IDs). Clock-only persistence is a fixed control write. A foreground reservation holds input and reserved results across pressure turns before taking the Graph stage. Within the writer, a prune turn retains up to 256 fixed-width effects and their group, reverse and deadline index edits. Each candidate reread has bounded engine backing; a row that does not fit the 4 MiB cumulative target is not decoded or added to the page. It is reconsidered next turn, when the first expired row can exceed that target. Background and foreground pruning share the Store and GraphStore writer, not separate prune workspaces. Independent old pins retain their own engine history. |
 | Logical and physical exports | For logical Backup and native Snapshot senders, let `B` and `S` be the respective [export work charges](../server/internal/dataruntime/export_work.go). Their joint bound is `2*max(B,S)+min(B,S)`; do not add it again for a Backup HTTP request that holds the same credit through output cleanup. Pins can remain during a blocked send. Tail, wire and pinned engine history have separate owners. The physical Backupper has one separate attempt, including the opaque service digest phase above. |
 | Cold selected Snapshot receiver | The staged Source correction batch is flushed before streamed frozen verification. Selected rebuild releases the old serving projection and streams a verified Vertex pair, its decoded backing and codec scratch from the selected pin. Include the raw D3 lookahead as described above, not a decoded copy of an unconsumed key. GraphOnly clears descriptor reuse eligibility when there is a durable Edge partition, and Receipt bypasses `reusableReceiptGraph` when selected rebuild is required. Do not add the descriptor comparison planner to this path. The receive candidate and any independently surviving export/read pin still have separate lifetimes. |
 

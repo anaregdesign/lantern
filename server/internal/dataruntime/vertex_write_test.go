@@ -2857,7 +2857,7 @@ func checkRejectedLocalD3PutWithFloor(t *testing.T, keys, wireKeys []string, liv
 	t.Helper()
 	ctx, dir := t.Context(), t.TempDir()
 	rt, s := newStagedGraphFirstVertexRuntime(t, dir)
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

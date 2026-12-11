@@ -12,7 +12,7 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-func TestEnsureSourceOrderChecksWidthBeforeDATA(t *testing.T) {
+func TestEnsureSourceOrderRejectsWrongWidthRows(t *testing.T) {
 	for _, marked := range []bool{false, true} {
 		name := "primary during build"
 		if marked {
@@ -69,14 +69,13 @@ func TestEnsureSourceOrderChecksWidthBeforeDATA(t *testing.T) {
 			if err := db.raw.Put(target, invalid); err != nil {
 				t.Fatal(err)
 			}
-			restore := corruptDATAValue(t, dir, invalid)
 			before := db.raw.Stats().ValueCache
 			build := rows.BuildSourceOrder
 			if marked {
 				build = rows.EnsureSourceOrder
 			}
 			if err := build(ctx, db); !errors.Is(err, ErrInvalidRow) {
-				t.Fatalf("wrong width reached DATA: %v", err)
+				t.Fatalf("wrong width did not fail as an invalid row: %v", err)
 			}
 			if marked {
 				after := db.raw.Stats().ValueCache
@@ -84,7 +83,6 @@ func TestEnsureSourceOrderChecksWidthBeforeDATA(t *testing.T) {
 					t.Errorf("verification queried %d cached values, want the marker only", reads)
 				}
 			}
-			restore()
 			checkMarker := func(cut *ReadView, want bool) {
 				t.Helper()
 				ready, err := hasSourceOrder(cut.Snapshot, cut.Generation)

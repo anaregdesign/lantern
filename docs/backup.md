@@ -84,7 +84,7 @@ Keep the original `LOCK` file in each initialized data directory. Tarp
 requires it when reopening the database. If an older direct Tarp restore
 produced a directory that was never opened and has no `LOCK`, restore the
 original backup into a fresh directory using the current version of Tarp.
-See the [Tarp restore contract](https://github.com/anaregdesign/tarp/blob/v0.17.0/docs/durability.md#maintenance-capacity-and-backup).
+See the [Tarp backup and restore contract](https://github.com/anaregdesign/tarp/blob/v0.23.0/docs/durability.md#maintenance-capacity-and-backup).
 
 Before upgrading a node from a Lantern binary built with Tarp v0.16.0, take
 and verify a private recovery point. Tarp v0.17.0 can select a new MANIFEST
@@ -101,26 +101,24 @@ digest. A separate SHA-256 covers the ordered active graph and service records,
 including contribution identities, absolute expiration and causal metadata.
 The producer obtains those witnesses from the pinned cut used by the native
 copy. It verifies the backup's storage sequence before publishing both members
-together. With the storage volume budget enabled, the attempt reserves the
-encoded image plus 8 KiB and one file allowance for `cut.json` on the
-destination filesystem. It holds that charge through verification and
-publication. A retention catalog too large to sort in memory charges its
-temporary runs to the GraphStore filesystem until the retention pass ends.
-If both use the same filesystem, the budget must fit the sealed catalog
-and the staged image at the same time. A smaller budget can refuse the
-attempt before publishing or pruning any recovery point. Size the volume
-separately for retained points and filesystem overhead outside these
-allowances.
+together. With nonzero `LANTERN_STORAGE_VOLUME_BUDGET_BYTES`, the attempt
+reserves the encoded image size of that exact cut plus 8 KiB and one file
+allowance for `cut.json` on the destination filesystem before copying.
+If the allowance is too small, the attempt refuses without copying or
+pruning. When temporary retention catalog runs share that filesystem,
+their charge overlaps the image reservation. The cap accounts for logical
+scratch, not physical allocation. Size the filesystem separately for
+per-image file overhead, verification/repair workspace and retained points.
 
 Before publishing a private point, a failed attempt removes only its own
-staging directory. A missing staging name does not release the reservation:
+staging directory. A missing staging name does not establish cleanup:
 the producer checks the pinned directory before considering it reclaimed.
 If removal also fails, the error reports both failures.
-The producer retains that stage and any reservation, and retries its cleanup
-before a later backup can create another stage, even with volume admission
-disabled. This ownership is process-local. A parent-directory sync failure
-after rename is different: inspect the returned backup point ID or restore
-target before retrying. The attempt does not remove the renamed data.
+The producer retains that stage and its reservation and retries cleanup
+before a later backup can create another stage. This ownership is process-local. A
+parent-directory sync failure after rename is different: inspect the
+returned backup point ID or restore target before retrying. The attempt
+does not remove the renamed data.
 
 One physical backup or retention operation runs at a time. Manual production,
 retention cleanup retries and retention previews can share one waiting slot.

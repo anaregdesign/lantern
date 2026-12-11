@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -124,7 +125,7 @@ func tarpOriginForkKey(gen uint64, ref tarpOriginProofRef) []byte {
 }
 
 func readTarpOriginFork(ctx context.Context, snap *tarp.Snapshot, gen uint64, ref tarpOriginProofRef) (tarpOriginFork, error) {
-	raw, err := snap.GetContextWithAdmission(ctx, tarpOriginForkKey(gen, ref), func(width int64) error {
+	raw, err := tarpstorage.GraphRecords.Read(ctx, snap, tarpOriginForkKey(gen, ref), func(width int64) error {
 		if width != int64(tarpOriginForkBytes) {
 			return errInvalidTarpOriginProof
 		}
@@ -180,16 +181,22 @@ func readTarpOriginProof(
 	if path != nil {
 		path.terminal = terminal
 	}
-	found := terminal.bits == tarpOriginBits && terminal.prefix == id
-	raw, err := snap.GetContextWithAdmission(ctx, tarpOriginKey(gen, id), func(width int64) error {
-		if !found || width != int64(tarpOriginValueBytes) {
+	key := tarpOriginKey(gen, id)
+	if terminal.bits != tarpOriginBits || terminal.prefix != id {
+		for _, err := range tarpstorage.GraphRecords.Keys(ctx, snap, key, append(key, 0), nil) {
+			if err != nil {
+				return OriginState{}, err
+			}
+			return OriginState{}, errInvalidTarpOriginProof
+		}
+		return OriginState{}, nil
+	}
+	raw, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
+		if width != int64(tarpOriginValueBytes) {
 			return errInvalidTarpOriginProof
 		}
 		return nil
 	})
-	if errors.Is(err, tarp.ErrNotFound) && !found {
-		return OriginState{}, nil
-	}
 	if errors.Is(err, tarp.ErrNotFound) || err == nil && tarpOriginLeaf(id, raw) != terminal {
 		return OriginState{}, errInvalidTarpOriginProof
 	}
@@ -297,7 +304,7 @@ func scanTarpOriginPrimaries(ctx context.Context, snap *tarp.Snapshot, gen uint6
 	if after != (hlc.NodeID{}) {
 		lower = append(tarpOriginKey(gen, after), 0)
 	}
-	keys := snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+	keys := tarpstorage.GraphRecords.Keys(ctx, snap, lower, upper, func(width int) error {
 		if width != prefixLen+len(hlc.NodeID{}) {
 			return fmt.Errorf("%w: invalid Tarp origin key", errInvalidTarpOriginPrimary)
 		}
@@ -310,7 +317,7 @@ func scanTarpOriginPrimaries(ctx context.Context, snap *tarp.Snapshot, gen uint6
 				return
 			}
 			id := hlc.NodeID(key[prefixLen:])
-			data, err := snap.GetDataWithAdmission(ctx, key, admitTarpOriginPrimaryWidth)
+			data, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, admitTarpOriginPrimaryWidth)
 			if err != nil {
 				yield(tarpOriginPrimary{}, err)
 				return

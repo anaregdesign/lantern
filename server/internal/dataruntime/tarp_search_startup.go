@@ -10,6 +10,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
 )
@@ -30,7 +31,7 @@ type tarpSearchStartup struct {
 
 // openDiskSearch selects the currently certified derived base or constructs a
 // new base from a pinned validated source. Call before admitting requests.
-func (r *tarpRelay) openDiskSearch(ctx context.Context, derived *tarp.DB, config tarpSearchStartup) (uint64, error) {
+func (r *tarpRelay) openDiskSearch(ctx context.Context, derived *tarpstorage.SearchDB, config tarpSearchStartup) (uint64, error) {
 	if r.diskSearch != nil || derived == nil || config.project == nil || config.analyzer == nil ||
 		config.corpus == "" || config.fingerprint == "" || config.maxChangeBytes <= 0 || config.maxChangeKeys <= 0 {
 		return 0, errTarpSearchCut
@@ -76,7 +77,7 @@ func (r *tarpRelay) openDiskSearch(ctx context.Context, derived *tarp.DB, config
 	return id, nil
 }
 
-func reusableTarpSearchBase(ctx context.Context, view *graphstore.ReadView, input tarpDiskSearchInput, derived *tarp.DB, config tarpSearchStartup) (uint64, *search.DiskIndex, error) {
+func reusableTarpSearchBase(ctx context.Context, view *graphstore.ReadView, input tarpDiskSearchInput, derived *tarpstorage.SearchDB, config tarpSearchStartup) (uint64, *search.DiskIndex, error) {
 	ref, err := readTarpSearchBaseRef(ctx, view)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return 0, nil, nil
@@ -98,7 +99,7 @@ func reusableTarpSearchBase(ctx context.Context, view *graphstore.ReadView, inpu
 	return ref.ID, idx, err
 }
 
-func (r *tarpRelay) buildTarpSearchBase(ctx context.Context, input tarpDiskSearchInput, derived *tarp.DB, config tarpSearchStartup, selectedID uint64) (uint64, *search.DiskIndex, error) {
+func (r *tarpRelay) buildTarpSearchBase(ctx context.Context, input tarpDiskSearchInput, derived *tarpstorage.SearchDB, config tarpSearchStartup, selectedID uint64) (uint64, *search.DiskIndex, error) {
 	id, err := reserveTarpSearchBase(ctx, derived, selectedID)
 	if err != nil {
 		return 0, nil, err
@@ -116,7 +117,7 @@ func (r *tarpRelay) buildTarpSearchBase(ctx context.Context, input tarpDiskSearc
 
 // reserveTarpSearchBase allocates monotonically within this sidecar. After
 // sidecar loss, only Graph's currently persisted selector reserves an old ID.
-func reserveTarpSearchBase(ctx context.Context, derived *tarp.DB, selectedID uint64) (uint64, error) {
+func reserveTarpSearchBase(ctx context.Context, derived *tarpstorage.SearchDB, selectedID uint64) (uint64, error) {
 	id, err := readTarpSearchBaseCounter(ctx, derived)
 	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 		return 0, err
@@ -134,7 +135,7 @@ func reserveTarpSearchBase(ctx context.Context, derived *tarp.DB, selectedID uin
 	return id, derived.Put([]byte(diskSearchBaseCounter), binary.BigEndian.AppendUint64(nil, id))
 }
 
-func readTarpSearchBaseCounter(ctx context.Context, derived *tarp.DB) (uint64, error) {
+func readTarpSearchBaseCounter(ctx context.Context, derived *tarpstorage.SearchDB) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -143,7 +144,7 @@ func readTarpSearchBaseCounter(ctx context.Context, derived *tarp.DB) (uint64, e
 		return 0, err
 	}
 	defer func() { _ = snap.Close() }()
-	raw, err := snap.GetContextWithAdmission(ctx, []byte(diskSearchBaseCounter), func(width int64) error {
+	raw, err := tarpstorage.SearchRecords.Read(ctx, snap, []byte(diskSearchBaseCounter), func(width int64) error {
 		if width != 8 {
 			return errTarpSearchCut
 		}

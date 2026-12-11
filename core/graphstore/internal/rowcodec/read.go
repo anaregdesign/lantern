@@ -7,15 +7,15 @@ import (
 	"iter"
 	"math"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
-// ReadSized checks the indexed width before Tarp allocates the value. A
-// caller's refusal still takes precedence over decoding an invalid row.
+// ReadSized admits the encoded row into caller work before decoding it.
 func ReadSized[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, decode func([]byte) (T, error), charge func(int) error, checkSize func(int64) error) (T, bool, error) {
 	var zero T
 	var admissionErr error
-	value, err := snap.GetContextWithAdmission(ctx, key, func(valueBytes int64) error {
+	value, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(valueBytes int64) error {
 		if charge != nil {
 			if valueBytes > int64(math.MaxInt-len(key)) {
 				admissionErr = errors.New("graphstore: encoded row exceeds the read charge range")
@@ -49,7 +49,7 @@ func ReadSized[T any](ctx context.Context, snap *tarp.Snapshot, key []byte, deco
 	return result, true, nil
 }
 
-// ScanSized verifies the captured DATA without loading wrong-width values.
+// ScanSized verifies the captured DATA and hands off only valid-width rows.
 func ScanSized(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], checkSize func(int64) error) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
 		for key, err := range keys {
@@ -57,7 +57,7 @@ func ScanSized(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, 
 				yield(tarp.Entry{}, err)
 				return
 			}
-			value, err := snap.GetDataWithAdmission(ctx, key, checkSize)
+			value, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, checkSize)
 			if !yield(tarp.Entry{Key: key, Value: value}, err) || err != nil {
 				return
 			}
@@ -74,10 +74,9 @@ func RequireValueWidth(want int64, row string) func(int64) error {
 	}
 }
 
-// ReadEmpty distinguishes an absent projection row from a malformed one
-// without materializing any unexpected value.
+// ReadEmpty distinguishes an absent projection row from a malformed one.
 func ReadEmpty(ctx context.Context, snap *tarp.Snapshot, key []byte, row string) (bool, error) {
-	_, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+	_, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
 		if width != 0 {
 			return fmt.Errorf("%w: nonempty %s", ErrInvalidRow, row)
 		}

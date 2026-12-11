@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"syscall"
 
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
@@ -17,11 +16,7 @@ type graphBackupStage struct {
 	path     string
 	identity os.FileInfo
 	root     *os.Root
-	budget   *scratch.VolumeBudget
 	lease    *scratch.VolumeLease
-
-	imageBytes uint64
-	retryErr   error
 }
 
 func (s *graphBackupStage) pin() error {
@@ -56,6 +51,24 @@ func (s *graphBackupStage) checkName() error {
 	return nil
 }
 
+func (s *graphBackupStage) reserveImage(ctx context.Context, budget *scratch.VolumeBudget, imageBytes uint64) error {
+	if err := s.checkName(); err != nil {
+		return err
+	}
+	if budget == nil {
+		return nil
+	}
+	if imageBytes == 0 || imageBytes > math.MaxUint64-maxGraphCutBytes {
+		return errors.New("backup: invalid encoded image size")
+	}
+	dir, err := s.root.Open(".")
+	if err != nil {
+		return err
+	}
+	s.lease, err = budget.Reserve(ctx, dir, imageBytes+maxGraphCutBytes, 1)
+	return errors.Join(err, dir.Close())
+}
+
 func (s *graphBackupStage) requireEmpty(reclaimIdentity os.FileInfo) error {
 	dir, err := s.root.Open(".")
 	if err != nil {
@@ -78,43 +91,6 @@ func (s *graphBackupStage) requireEmpty(reclaimIdentity os.FileInfo) error {
 		}
 	}
 	return errors.Join(readErr, dir.Close())
-}
-
-func (s *graphBackupStage) acquireImage(ctx context.Context, dir syscall.RawConn, imageBytes uint64) (func(), error) {
-	if err := s.checkName(); err != nil {
-		return nil, err
-	}
-	if s.imageBytes == 0 {
-		if imageBytes == 0 || imageBytes > math.MaxUint64-maxGraphCutBytes {
-			return nil, errors.New("backup: invalid encoded image size")
-		}
-		if s.budget != nil {
-			lease, err := s.budget.ReserveConnection(ctx, dir, imageBytes+maxGraphCutBytes, 1)
-			if err != nil {
-				return nil, err
-			}
-			s.lease = lease
-		}
-		s.imageBytes = imageBytes
-	} else {
-		if s.retryErr != nil {
-			return nil, s.retryErr
-		}
-		if s.imageBytes != imageBytes {
-			return nil, errors.New("backup: native retry changed encoded image size")
-		}
-		if s.lease != nil {
-			if err := s.lease.CheckConnection(dir); err != nil {
-				return nil, err
-			}
-		}
-	}
-	s.retryErr = errors.New("backup: native image attempt has not finished")
-	return func() {
-		// Tarp may retry a source repair on the same capture. Reuse the
-		// charge only after the last inner directory and any image are gone.
-		s.retryErr = s.requireEmpty(nil)
-	}, nil
 }
 
 func (b *Backupper) reclaimGraphStage() error {

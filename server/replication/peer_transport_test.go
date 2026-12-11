@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -303,22 +304,40 @@ func TestVerifiedPeerStatusBoundsUnaryBody(t *testing.T) {
 				}
 				data = encoded.Bytes()
 			}
-			sent, closed := make(chan struct{}), make(chan struct{})
+			closed := make(chan struct{})
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				defer close(closed)
 				w.Header().Set("Content-Type", "application/proto")
 				if tc.gzip {
 					w.Header().Set("Content-Encoding", "gzip")
 				}
+				if tc.cancel {
+					// Cancellation may let the handler return before the
+					// client finishes reading. That must not complete the message.
+					w.Header().Set("Content-Length", strconv.Itoa(len(data)+1))
+				}
 				_, _ = w.Write(data)
 				w.(http.Flusher).Flush()
-				close(sent)
 				if tc.keepOpen {
 					<-req.Context().Done()
 				}
 			}))
 			t.Cleanup(server.Close)
-			transport, err := NewVerifiedPeerTransportWithMutationLimit(server.Client(), func(addr string) bool { return addr == server.URL }, limit)
+			client := server.Client()
+			reading := make(chan struct{})
+			body := peerStatusReadProbe{reading: reading}
+			if tc.cancel {
+				next := client.Transport
+				client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					resp, err := next.RoundTrip(req)
+					if err != nil {
+						return nil, err
+					}
+					body.ReadCloser, resp.Body = resp.Body, &body
+					return resp, nil
+				})
+			}
+			transport, err := NewVerifiedPeerTransportWithMutationLimit(client, func(addr string) bool { return addr == server.URL }, limit)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -333,14 +352,17 @@ func TestVerifiedPeerStatusBoundsUnaryBody(t *testing.T) {
 			}()
 			if tc.cancel {
 				select {
-				case <-sent:
+				case <-reading:
 					cancel()
 				case <-deadline.Done():
-					t.Fatal("response did not start")
+					t.Fatal("PeerStatus did not read the partial response")
 				}
 			}
 			if err := <-result; connect.CodeOf(err) != tc.want {
 				t.Fatalf("PeerStatus = %v, want %v", err, tc.want)
+			}
+			if tc.cancel && !body.closed {
+				t.Fatal("PeerStatus did not close the response body")
 			}
 			select {
 			case <-closed:
@@ -349,6 +371,29 @@ func TestVerifiedPeerStatusBoundsUnaryBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+type peerStatusReadProbe struct {
+	io.ReadCloser
+	reading chan struct{}
+	partial bool
+	closed  bool
+}
+
+func (b *peerStatusReadProbe) Read(p []byte) (int, error) {
+	if b.partial && b.reading != nil {
+		close(b.reading)
+		b.reading = nil
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.partial = b.partial || n > 0
+	return n, err
+}
+
+func (b *peerStatusReadProbe) Close() error {
+	err := b.ReadCloser.Close()
+	b.closed = true
+	return err
 }
 
 type mutationLimitPeer struct {

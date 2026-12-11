@@ -286,7 +286,7 @@ func TestCompareGraphVertexReplacementShape(t *testing.T) {
 	}
 }
 
-func TestCompareGraphVertexReplacementAdmitsPairsBeforeDATA(t *testing.T) {
+func TestCompareGraphVertexReplacementRejectsWrongWidthPairs(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		family byte
@@ -361,11 +361,9 @@ func TestCompareGraphVertexReplacementAdmitsPairsBeforeDATA(t *testing.T) {
 				return plan, err
 			}
 			revision := db.CommittedRevision()
-			restore := corruptDATAValue(t, db.Directory(), malformed)
 			plan, refused := compare()
-			restore()
 			if plan != nil || !errors.Is(refused, ErrInvalidRow) || !strings.Contains(refused.Error(), tc.width) {
-				t.Fatalf("malformed pair reached DATA: plan=%v err=%v", plan, refused)
+				t.Fatalf("malformed pair was not rejected: plan=%v err=%v", plan, refused)
 			}
 			if db.CommittedRevision() != revision {
 				t.Fatal("refused proof changed the selected revision")

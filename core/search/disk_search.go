@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -237,7 +238,7 @@ func (q *diskQuery) read(key []byte) ([]byte, error) {
 	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
 		return nil, err
 	}
-	value, err := q.snap.GetContext(q.work.ctx, key)
+	value, err := tarpstorage.SearchRecords.Read(q.work.ctx, q.snap, key, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +260,7 @@ func (q *diskQuery) readAdmittedValue(key []byte, keyBacking uint64, admit func(
 	if err := admit(keyBacking + lookup); err != nil {
 		return nil, err
 	}
-	value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+	value, err := tarpstorage.SearchRecords.Read(q.work.ctx, q.snap, key, func(width int64) error {
 		return admit(keyBacking + 2*lookup + 2*uint64(width))
 	})
 	if err != nil {
@@ -392,7 +393,7 @@ func (c *diskPostingCursor) nextBlock(q *diskQuery) (tarp.Entry, error, bool) {
 	if q.reserveWorkspace != nil {
 		return c.nextAdmittedBlock(q)
 	}
-	for row, err := range q.snap.ScanRange(q.work.ctx, c.lower, c.upper) {
+	for row, err := range tarpstorage.SearchRecords.Scan(q.work.ctx, q.snap, c.lower, c.upper) {
 		if err != nil {
 			return tarp.Entry{}, err, false
 		}
@@ -403,7 +404,7 @@ func (c *diskPostingCursor) nextBlock(q *diskQuery) (tarp.Entry, error, bool) {
 }
 
 func (c *diskPostingCursor) nextAdmittedBlock(q *diskQuery) (tarp.Entry, error, bool) {
-	keys := q.snap.KeysRangeWithAdmission(q.work.ctx, c.lower, c.upper, func(width int) error {
+	keys := tarpstorage.SearchRecords.Keys(q.work.ctx, q.snap, c.lower, c.upper, func(width int) error {
 		// The admitted cursor already owns the prefix, next encoded key
 		// and range bounds. An ordered DocID adds exactly eight bytes.
 		if width != len(c.prefix)+8 {
@@ -415,7 +416,7 @@ func (c *diskPostingCursor) nextAdmittedBlock(q *diskQuery) (tarp.Entry, error, 
 		if err != nil {
 			return tarp.Entry{}, err, false
 		}
-		value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+		value, err := tarpstorage.SearchRecords.Read(q.work.ctx, q.snap, key, func(width int64) error {
 			if err := q.checkBlockSize(len(key), width); err != nil {
 				return err
 			}
@@ -879,7 +880,7 @@ func (q *diskQuery) readPositionChunk(key []byte, count uint64) ([]byte, error) 
 	if err := q.work.visit(WorkDiskReadBytes, int64(len(key))); err != nil {
 		return nil, err
 	}
-	value, err := q.snap.GetContextWithAdmission(q.work.ctx, key, func(width int64) error {
+	value, err := tarpstorage.SearchRecords.Read(q.work.ctx, q.snap, key, func(width int64) error {
 		if err := q.work.visit(WorkDiskReadBytes, width); err != nil {
 			return err
 		}

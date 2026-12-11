@@ -32,7 +32,7 @@ func (r *Rows[K, V]) LiveVertexRange(ctx context.Context, cut GenerationRows, lo
 }
 
 // LiveVertexRangeWithReadCharge produces full values in the same order as
-// LiveVertexRange. admitKey runs before reconstructing each physical key,
+// LiveVertexRange. admitKey runs before decoding each physical key,
 // including both keys of elapsed rows. Before fetching an attachment, charge
 // receives its matched header and encoded key width from the same cut.
 // Successful reads verify the pair before evaluating liveness or decoding.
@@ -43,7 +43,7 @@ func (r *Rows[K, V]) LiveVertexRangeWithReadCharge(ctx context.Context, cut Gene
 }
 
 // LiveVertexKeyRangeWithReadAdmission visits live keys on one cut and admits
-// the encoded key before reconstruction. It charges every visited key, even
+// the encoded key before decoding. It charges every visited key, even
 // when the fixed-size header later proves the Vertex has expired.
 func (r *Rows[K, V]) LiveVertexKeyRangeWithReadAdmission(ctx context.Context, cut GenerationRows,
 	lower, upper string, after *K, reverse bool, now time.Time, admit func(int) error,

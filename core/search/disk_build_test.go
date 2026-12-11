@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -37,7 +38,7 @@ func (d diskBuildProjectionProbe) SearchFieldsWithWorkspace(reserve func(uint64)
 
 func TestDiskBuildWorkspaceCountsStagedRows(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{MaxRecordBytes: 4 << 10, TargetSegmentBytes: 8 << 10})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{MaxRecordBytes: 4 << 10, TargetSegmentBytes: 8 << 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +108,7 @@ func TestDiskBuildWorkspaceCountsStagedRows(t *testing.T) {
 
 func TestDiskBuildWorkspaceCountsPostingAssembly(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +233,7 @@ func TestDiskBuildWorkspaceCountsPostingAssembly(t *testing.T) {
 
 func TestDiskBuildWorkspaceAdmitsWideRowsThroughSeal(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +336,7 @@ func TestDiskBuildWorkspaceAdmitsWideRowsThroughSeal(t *testing.T) {
 
 func TestDiskBuildSealsOnlyCompleteFreshBases(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +378,7 @@ func TestDiskBuildSealsOnlyCompleteFreshBases(t *testing.T) {
 
 func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +424,7 @@ func TestDiskBuildRetiresRowsWithoutReusingAnID(t *testing.T) {
 
 type diskRetirementCancelContext struct {
 	context.Context
-	db      *tarp.DB
+	db      *tarpstorage.SearchDB
 	commits uint64
 	cancel  context.CancelFunc
 }
@@ -441,7 +442,7 @@ func TestDiskBuildRetirementResumesAfterCommittedPage(t *testing.T) {
 		IndexMode: tarp.IndexBTree, OpenValidation: tarp.Indexed,
 		MaxRecordBytes: 2 << 10, TargetSegmentBytes: 4 << 10,
 	}
-	db, err := tarp.Open(dir, options)
+	db, err := tarpstorage.OpenSearch(context.Background(), dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +510,7 @@ func TestDiskBuildRetirementResumesAfterCommittedPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	options.OpenValidation = tarp.Full
-	reopened, err := tarp.OpenExisting(ctx, dir, options)
+	reopened, err := tarpstorage.OpenExistingSearch(ctx, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +547,7 @@ func TestDiskBuildRetirementResumesAfterCommittedPage(t *testing.T) {
 
 func TestDiskBuildBoundsAllocationRows(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -573,7 +574,7 @@ func TestDiskBuildBoundsAllocationRows(t *testing.T) {
 	}
 	oversized := make([]byte, 64<<10)
 	put(diskRetiredBaseFloorKey, oversized)
-	checkRefusal(0, func() error { return build(2) })
+	checkRefusal(1, func() error { return build(2) })
 	put(diskRetiredBaseFloorKey, binary.BigEndian.AppendUint64(nil, 1))
 	checkRefusal(1, func() error { return build(1) })
 	if err := build(2); err != nil {
@@ -582,8 +583,8 @@ func TestDiskBuildBoundsAllocationRows(t *testing.T) {
 
 	marker := diskKey(2, diskMarker)
 	put(marker, oversized)
-	checkRefusal(1, func() error { return build(2) }) // Only the floor is read.
-	checkRefusal(0, func() error { return RetireDiskBase(ctx, db, 2) })
+	checkRefusal(2, func() error { return build(2) }) // Only the floor and marker are read.
+	checkRefusal(1, func() error { return RetireDiskBase(ctx, db, 2) })
 	if _, err := OpenDiskIndex(ctx, db, 2, source, analyzer, nil); err != nil {
 		t.Fatalf("refused retirement withdrew a sealed base: %v", err)
 	}
@@ -602,7 +603,7 @@ func TestDiskBuildBoundsAllocationRows(t *testing.T) {
 func TestDiskBuildRetirementKeepsOneReservationAcrossReplacements(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
 	options := tarp.Options{IndexMode: tarp.IndexBTree, OpenValidation: tarp.Indexed}
-	db, err := tarp.Open(dir, options)
+	db, err := tarpstorage.OpenSearch(context.Background(), dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +634,7 @@ func TestDiskBuildRetirementKeepsOneReservationAcrossReplacements(t *testing.T) 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := tarp.OpenExisting(ctx, dir, options)
+	reopened, err := tarpstorage.OpenExistingSearch(ctx, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +654,7 @@ func TestDiskBuildRetirementKeepsOneReservationAcrossReplacements(t *testing.T) 
 
 func TestDiskBuildSweepStopsAtProtectedMarker(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,7 +678,7 @@ func TestDiskBuildSweepStopsAtProtectedMarker(t *testing.T) {
 
 func TestDiskBuildSweepFitsTarpBatch(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 512})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 512})
 	if err != nil {
 		t.Fatal(err)
 	}

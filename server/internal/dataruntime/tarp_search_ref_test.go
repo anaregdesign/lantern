@@ -65,21 +65,17 @@ func TestTarpSearchControlWidthsPreservePinnedCut(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		ref, source []byte
-		wantReads   uint64
 	}{
-		{"oversized selector and short cut", append(bytes.Clone(selector), ' '), source[:len(source)-1], 0},
-		{"wrong contents within both widths", []byte(`{"ID":0}`), append([]byte("bad!"), source[4:]...), 2},
+		{"oversized selector and short cut", append(bytes.Clone(selector), ' '), source[:len(source)-1]},
+		{"wrong contents within both widths", []byte(`{"ID":0}`), append([]byte("bad!"), source[4:]...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			write(tc.ref, tc.source)
 			view := pin(t)
-			before := db.StorageObservation().Engine.ValueCache
 			_, refErr := readTarpSearchBaseRef(ctx, view)
 			_, cutErr := readTarpSearchCut(ctx, view.Snapshot, view.Generation)
-			after := db.StorageObservation().Engine.ValueCache
-			reads := after.Hits + after.Misses - before.Hits - before.Misses
-			if !errors.Is(refErr, errTarpSearchCut) || !errors.Is(cutErr, errTarpSearchCut) || reads != tc.wantReads {
-				t.Fatalf("invalid controls: materialized %d values, selector %v, source %v", reads, refErr, cutErr)
+			if !errors.Is(refErr, errTarpSearchCut) || !errors.Is(cutErr, errTarpSearchCut) {
+				t.Fatalf("invalid controls: selector %v, source %v", refErr, cutErr)
 			}
 			readable(t, old)
 		})

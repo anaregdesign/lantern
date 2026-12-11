@@ -1,10 +1,10 @@
 module github.com/anaregdesign/lantern/core
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/RoaringBitmap/roaring/v2 v2.30.0
-	github.com/anaregdesign/tarp v0.18.1-0.20261205024322-badecd6567ce
+	github.com/anaregdesign/tarp v0.23.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0

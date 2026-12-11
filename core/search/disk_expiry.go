@@ -7,6 +7,7 @@ import (
 	"iter"
 	"math"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -39,7 +40,7 @@ type diskQueryOverlay struct {
 
 func (q *diskQuery) overlayInputRows(lower, upper []byte) iter.Seq2[tarp.Entry, error] {
 	if q.reserveWorkspace == nil {
-		return q.snap.ScanRange(q.work.ctx, lower, upper)
+		return tarpstorage.SearchRecords.Scan(q.work.ctx, q.snap, lower, upper)
 	}
 	return func(yield func(tarp.Entry, error) bool) {
 		outer := q.overlayReadBytes

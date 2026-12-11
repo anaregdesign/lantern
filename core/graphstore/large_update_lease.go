@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math/bits"
-	"syscall"
+	"os"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
@@ -47,20 +48,78 @@ func (db *DB) VolumeBudget() *scratch.VolumeBudget {
 	return db.volumeBudget.Load()
 }
 
-// stagedDataLease wires Tarp's publication outcome to the shared owner. Fence
-// admission even after a definite rollback when candidate cleanup is pending.
-func (db *DB) stagedDataLease(ctx context.Context, file syscall.RawConn, bytes, files uint64) (func(bool), error) {
-	finish, err := db.volumeBudget.Load().ReserveRecoverableDirectory(ctx, file, db.planDir, db.node, bytes, files)
+// applyStaged charges the sealed input and candidate DATA together. The
+// engine still needs ordinary space for index pages, the catalog and CURRENT.
+func (db *DB) applyStaged(ctx context.Context, mutations iter.Seq2[tarp.StagedMutation, error]) error {
+	if db.volumeBudget.Load() == nil {
+		return db.observeWrite(db.raw.ApplyStaged(ctx, mutations))
+	}
+	shape, err := measureStagedInput(mutations, db.segmentTarget)
+	if err != nil {
+		return err
+	}
+	segments := min(shape.segments, uint64(tarp.MaxStagedApplySegments))
+	finish, err := db.reserveStaged(ctx, 2*shape.bytes+segments*stagedSegmentHeaderBytes, 1+segments)
+	if err != nil {
+		return &tarp.OpError{Operation: "apply staged", Phase: "workspace", Outcome: tarp.NotApplied, Err: err}
+	}
+	// Both production streams replay immutable edits on the same writer
+	// cut. Still prevent a changed producer from exceeding the reservation.
+	bounded := func(yield func(tarp.StagedMutation, error) bool) {
+		var actual stagedShape
+		for row, err := range mutations {
+			if err == nil {
+				err = actual.add(row, db.segmentTarget)
+			}
+			if err == nil && (actual.bytes > shape.bytes || actual.segments > shape.segments) {
+				err = errors.New("graphstore: staged row plan grew after admission")
+			}
+			if !yield(row, err) || err != nil {
+				return
+			}
+		}
+		if actual != shape {
+			yield(tarp.StagedMutation{}, errors.New("graphstore: staged row plan changed after admission"))
+		}
+	}
+	err = db.raw.ApplyStaged(ctx, bounded)
+	finish(err)
+	return db.observeWrite(err)
+}
+
+func (db *DB) reserveStaged(ctx context.Context, bytes, files uint64) (func(error), error) {
+	dir, err := os.Open(db.planDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	info, err := dir.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, db.planIdentity) {
+		return nil, errors.New("graphstore: staged write directory no longer matches the opened store")
+	}
+	connection, err := dir.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	finish, err := db.volumeBudget.Load().ReserveRecoverableDirectory(ctx, connection, db.planDir, db.node, bytes, files)
 	if err != nil {
 		if errors.Is(err, scratch.ErrVolumeBudget) {
 			err = errors.Join(ErrRowRunScratchBudget, err)
 		}
 		return nil, err
 	}
-	return func(resolved bool) {
+	return func(err error) {
+		// In this release a standalone cleanup failure has phase "cleanup";
+		// failed cleanup after another failure joins it at the top level.
+		op, single := err.(*tarp.OpError)
+		resolved := err == nil || single && op.Outcome == tarp.NotApplied && op.Phase != "cleanup" &&
+			!errors.Is(err, tarp.ErrCommitUncertain) && !errors.Is(err, tarp.ErrUnhealthy)
 		finish(resolved)
 		if !resolved {
-			db.fault.CompareAndSwap(nil, &admissionFailure{fmt.Errorf("%w: staged DATA reservation requires reopen", tarp.ErrUnhealthy)})
+			db.fault.CompareAndSwap(nil, &admissionFailure{fmt.Errorf("%w: staged write workspace requires reopen", tarp.ErrUnhealthy)})
 		}
 	}, nil
 }

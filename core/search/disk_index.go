@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -127,7 +128,7 @@ var ErrDiskIndex = errors.New("search: invalid disk index")
 // DiskIndex is a read-only fixed-cut index. The caller owns the database and
 // must keep the base reachable for as long as this handle can start queries.
 type DiskIndex struct {
-	db      *tarp.DB
+	db      *tarpstorage.SearchDB
 	base    uint64
 	footer  diskFooter
 	config  *analysisConfig
@@ -236,7 +237,7 @@ func diskBasePrefix(base uint64) []byte {
 
 func diskRange(ctx context.Context, snap *tarp.Snapshot, prefix []byte) iter.Seq2[tarp.Entry, error] {
 	lower, upper := tarp.PrefixRange(prefix)
-	return snap.ScanRange(ctx, lower, upper)
+	return tarpstorage.SearchRecords.Scan(ctx, snap, lower, upper)
 }
 
 type diskAdmittedInput struct {
@@ -251,7 +252,7 @@ func diskAdmittedInputs(ctx context.Context, snap *tarp.Snapshot, lower, upper [
 			yield(diskAdmittedInput{}, err)
 			return
 		}
-		keys := snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+		keys := tarpstorage.SearchRecords.Keys(ctx, snap, lower, upper, func(width int) error {
 			// Cover key reconstruction and the lookup that precedes value admission.
 			return admit(bounds + 2*uint64(width))
 		}, opts...)
@@ -261,7 +262,7 @@ func diskAdmittedInputs(ctx context.Context, snap *tarp.Snapshot, lower, upper [
 				return
 			}
 			keyBytes := bounds + diskSliceBytes(key)
-			value, err := snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+			value, err := tarpstorage.SearchRecords.Verify(ctx, snap, key, func(width int64) error {
 				// The read holds the lookup string and may verify a separate DATA key.
 				return admit(keyBytes + 2*uint64(len(key)) + 2*uint64(width))
 			})
@@ -329,7 +330,7 @@ var errDiskFooterWidth = diskInvalid("incompatible commit footer")
 // tuple key and read copies. Query and admission discard this comparison
 // copy; Open keeps it as the seal.
 func readDiskFooter(ctx context.Context, snap *tarp.Snapshot, key []byte) ([]byte, error) {
-	return snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+	return tarpstorage.SearchRecords.Read(ctx, snap, key, func(width int64) error {
 		if width > diskMaxFooterBytes {
 			return errDiskFooterWidth
 		}
@@ -339,7 +340,7 @@ func readDiskFooter(ctx context.Context, snap *tarp.Snapshot, key []byte) ([]byt
 
 // OpenDiskIndex opens a completed base at an exact source cut. Query snapshots
 // independently verify the chosen footer before reading other rows.
-func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, analyzer Analyzer, scorer Scorer, opts ...IndexOption) (*DiskIndex, error) {
+func OpenDiskIndex(ctx context.Context, db *tarpstorage.SearchDB, base uint64, source DiskSource, analyzer Analyzer, scorer Scorer, opts ...IndexOption) (*DiskIndex, error) {
 	if db == nil || analyzer == nil || base == 0 || !validDiskSource(source) {
 		return nil, diskInvalid("missing database, Analyzer, base or source")
 	}
@@ -372,7 +373,7 @@ func OpenDiskIndex(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 				(field.Count == 0) != (field.Length == 0) {
 				return nil, diskInvalid("invalid corpus statistics")
 			}
-			value, err := snap.GetContextWithAdmission(ctx, diskKey(base, diskStatsRow, uint8(class), uint8(fieldID)), func(bytes int64) error {
+			value, err := tarpstorage.SearchRecords.Read(ctx, snap, diskKey(base, diskStatsRow, uint8(class), uint8(fieldID)), func(bytes int64) error {
 				// Even a noncanonical encoding of two uint64 varints fits.
 				if bytes < 2 || bytes > diskStatsRowMaxBytes {
 					return diskInvalid("statistics disagree with commit footer")

@@ -79,8 +79,7 @@ func (b *VolumeBudget) Reserve(ctx context.Context, file *os.File, payloadBytes,
 }
 
 // ReserveConnection borrows the connection only for filesystem inspection.
-// A zero file count accounts for the rounded aggregate encoded bytes when
-// the provider supplies no per-file dimensions, as with a Tarp backup image.
+// A zero file count accounts only for the rounded aggregate payload bytes.
 func (b *VolumeBudget) ReserveConnection(ctx context.Context, raw syscall.RawConn, payloadBytes, files uint64) (*VolumeLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
@@ -44,7 +45,7 @@ func TestTarpSearchAdmissionUsesStagedGraphTimeAndDoesNotPublishRejectedRows(t *
 	}
 	defer func() { _ = runtime.Close() }()
 	r := runtime.tarp
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +152,7 @@ func TestTarpSearchAdmissionWorkspaceGuardsBothPostimages(t *testing.T) {
 		return string(encoded)
 	}
 	put(&pb.Vertex{Key: "base", Value: &pb.Vertex_String_{String_: "old phrase"}})
-	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +312,7 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 		options: []search.IndexOption{search.WithAnalysisLimits(search.SearchAnalysisLimits{MaxLiveTerms: 1})},
 	}
 	runtime, executor := openTarpReceiptTestRuntime(t, graphDir, cfg, true)
-	derived, err := tarp.Open(searchDir, tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), searchDir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +429,7 @@ func TestTarpSearchAdmissionPreservesReceiptPutRejectionAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime, executor = openTarpReceiptTestRuntime(t, graphDir, cfg, false)
-	derived, err = tarp.OpenExisting(ctx, searchDir, tarp.Options{})
+	derived, err = tarpstorage.OpenExistingSearch(ctx, searchDir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +494,7 @@ type searchJournalPublication struct {
 func TestTarpSearchJournalsStagedImplicitPutEndpointsDuringSidecarOutage(t *testing.T) {
 	ctx := t.Context()
 	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -621,7 +622,7 @@ func TestTarpSearchAdmissionWaitsForTheSelectedRefreshBeforeStaging(t *testing.T
 	}
 	defer func() { _ = runtime.Close() }()
 	executor := runtime.Executor()
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -554,7 +555,9 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 		return false, err
 	}
 	var batch tarp.WriteBatch
-	complete, err := collectGenerationReclaimChunk(ctx, id, &batch, snapshot.KeysRangeWithAdmission)
+	complete, err := collectGenerationReclaimChunk(ctx, id, &batch, func(ctx context.Context, lower, upper []byte, check func(int) error) iter.Seq2[[]byte, error] {
+		return tarpstorage.GraphRecords.Keys(ctx, snapshot, lower, upper, check)
+	})
 	// Release the index and DATA pin before applying deletes. The writer
 	// gate still owns the chunk.
 	if err := errors.Join(err, snapshot.Close()); err != nil {
@@ -576,7 +579,7 @@ func (db *DB) reclaimChunk(ctx context.Context, id uint64) (bool, error) {
 var errGenerationReclaimPageFull = errors.New("graphstore: generation reclaim page full")
 
 func collectGenerationReclaimChunk(ctx context.Context, id uint64, batch *tarp.WriteBatch,
-	keysRange func(context.Context, []byte, []byte, func(int) error, ...tarp.ScanOption) iter.Seq2[[]byte, error],
+	keysRange func(context.Context, []byte, []byte, func(int) error) iter.Seq2[[]byte, error],
 ) (bool, error) {
 	var total uint64
 	admit := func(width int) error {

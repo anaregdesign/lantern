@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"log/slog"
 	"path/filepath"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
 // fakeService satisfies the backup Service: BackupSnapshot emits a fixed
@@ -32,38 +35,75 @@ func TestBackupperUsesExactExecutorIdentity(t *testing.T) {
 
 type cancelPeriodicBackupAudit struct {
 	bytes.Buffer
-	cancel context.CancelFunc
-	starts int
+	cancel       context.CancelFunc
+	afterCopy    bool
+	starts       int
+	publications int
 }
 
 func (a *cancelPeriodicBackupAudit) Write(record []byte) (int, error) {
 	if bytes.Contains(record, []byte(`"msg":"backup: private graph storage backup started"`)) {
 		a.starts++
-		a.cancel()
+		if !a.afterCopy {
+			a.cancel()
+		}
+	}
+	if bytes.Contains(record, []byte(`"msg":"backup: wrote private graph storage recovery point","source":"periodic"`)) {
+		a.publications++
+		if a.afterCopy {
+			a.cancel()
+		}
 	}
 	return a.Buffer.Write(record)
 }
 
-func TestBackupperRunWritesShutdownPointAfterPeriodicCancel(t *testing.T) {
-	cfg := testConfig(t.TempDir())
-	cfg.Interval = 10 * time.Millisecond
-	b := testBackupper(t, cfg)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	audit := &cancelPeriodicBackupAudit{cancel: cancel}
-	b.logger = slog.New(slog.NewJSONHandler(audit, nil))
-	if err := b.Run(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if audit.starts != 1 || !bytes.Contains(audit.Bytes(), []byte(`"msg":"backup: wrote private graph storage recovery point","source":"shutdown"`)) {
-		t.Fatalf("periodic cancellation did not leave a shutdown witness:\n%s", audit.String())
-	}
-	points, err := b.graphPoints(t.Context())
-	if err != nil || len(points) != 1 {
-		t.Fatalf("expected one shutdown point: %v, %v", points, err)
-	}
-	if _, _, _, err := loadGraphPoint(t.Context(), filepath.Join(cfg.Dir, points[0].name), cfg.InstanceID, points[0].id, cfg.NamespaceFormat); err != nil {
-		t.Fatalf("shutdown point cannot be verified: %v", err)
+func TestBackupperRunBudgetedPeriodicAndShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		publications int
+	}{
+		{name: "cancel periodic"},
+		{name: "publish periodic", publications: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t.TempDir())
+			cfg.Interval = 10 * time.Millisecond
+			cfg.NamespaceFormat = keyspace.Version
+			b := testBackupper(t, cfg)
+			budget := scratch.NewVolumeBudget(1 << 20)
+			if err := b.graphStore.SetVolumeBudget(budget); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.svc.Public().PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "scheduled"}}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			audit := &cancelPeriodicBackupAudit{cancel: cancel, afterCopy: tc.publications != 0}
+			b.logger = slog.New(slog.NewJSONHandler(audit, nil))
+			if err := b.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if audit.starts != 1 || audit.publications != tc.publications ||
+				!bytes.Contains(audit.Bytes(), []byte(`"msg":"backup: wrote private graph storage recovery point","source":"shutdown"`)) {
+				t.Fatalf("scheduled backup did not leave the expected witnesses:\n%s", audit.String())
+			}
+			points, err := b.graphPoints(t.Context())
+			if err != nil || len(points) != tc.publications+1 || budget.Observe() != (scratch.VolumeObservation{}) {
+				t.Fatalf("scheduled points = %v, %v, budget %+v", points, err, budget.Observe())
+			}
+			for _, point := range points {
+				path := filepath.Join(cfg.Dir, point.name)
+				cut, raw, _, err := loadGraphPoint(t.Context(), path, cfg.InstanceID, point.id, cfg.NamespaceFormat)
+				if err != nil || cut.Application.LocalSeq != 1 {
+					t.Fatalf("scheduled point missed the accepted cut: %+v, %v", cut, err)
+				}
+				target := filepath.Join(t.TempDir(), "restored")
+				if err := RestoreGraphStore(t.Context(), path, target, cfg.InstanceID, b.graphStore.NodeID(), sha256.Sum256(raw)); err != nil {
+					t.Fatalf("restore scheduled point: %v", err)
+				}
+			}
+		})
 	}
 }
 

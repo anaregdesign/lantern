@@ -12,6 +12,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -135,16 +136,16 @@ func matchVertexHeader(attachmentKey []byte, header tarp.Entry, prefixBytes int)
 // projectedEntries fetches narrow headers on the same cut as the ordered keys.
 func projectedEntries(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[]byte, error], verifyData bool) iter.Seq2[tarp.Entry, error] {
 	return func(yield func(tarp.Entry, error) bool) {
-		read := snap.GetContextWithAdmission
+		read := tarpstorage.GraphRecords.Read
 		if verifyData {
-			read = snap.GetDataWithAdmission
+			read = tarpstorage.GraphRecords.Verify
 		}
 		for k, err := range keys {
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
 			}
-			value, err := read(ctx, k, checkVertexHeaderSize)
+			value, err := read(ctx, snap, k, checkVertexHeaderSize)
 			if err != nil {
 				if errors.Is(err, tarp.ErrNotFound) {
 					err = fmt.Errorf("%w: missing indexed vertex metadata", ErrInvalidRow)
@@ -161,10 +162,7 @@ func projectedEntries(ctx context.Context, snap *tarp.Snapshot, keys iter.Seq2[[
 
 func keysInBounds(ctx context.Context, snap *tarp.Snapshot, bounds scanBounds, reverse bool, admit func(int) error) iter.Seq2[[]byte, error] {
 	options := scanOptions(reverse)
-	if admit != nil {
-		return snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, admit, options...)
-	}
-	return snap.KeysRange(ctx, bounds.lower, bounds.upper, options...)
+	return tarpstorage.GraphRecords.Keys(ctx, snap, bounds.lower, bounds.upper, admit, options...)
 }
 
 // VerifiedVertexBytes checks the ordered headers and attachments, yielding
@@ -183,8 +181,8 @@ func (r *Rows[K, V]) VerifiedVertexBytesMatching(ctx context.Context, snap *tarp
 }
 
 // VerifiedVertexBytesWithReadCharge is the complete, ordered pair traversal,
-// including elapsed rows. Admit each encoded key before reconstruction and
-// charge the matched attachment before materializing its verified DATA.
+// including elapsed rows. Admit each encoded key before decoding and charge
+// the matched attachment before materializing its verified DATA.
 func (r *Rows[K, V]) VerifiedVertexBytesWithReadCharge(ctx context.Context, snap *tarp.Snapshot, gen uint64, admitKey func(int) error, charge func(K, VertexHeader, int) error) iter.Seq2[VertexEntry[K, []byte], error] {
 	return r.verifiedVertexBytes(ctx, snap, gen, nil, admitKey, charge)
 }
@@ -323,10 +321,10 @@ func (r *Rows[K, V]) vertexPairsInBounds(ctx context.Context, snap *tarp.Snapsho
 	}
 }
 
-// Reject any indexed width that differs from the header's exact admitted
-// width before allocating and verifying the raw DATA record.
+// Verify the physical attachment and reject any width that differs from
+// the exact width already admitted from its header.
 func readAdmittedVertexAttachment(ctx context.Context, snap *tarp.Snapshot, key []byte, payloadBytes uint64) ([]byte, error) {
-	value, err := snap.GetDataWithAdmission(ctx, key, func(bytes int64) error {
+	value, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, func(bytes int64) error {
 		if bytes < rowcodec.MetadataSize || uint64(bytes-rowcodec.MetadataSize) != payloadBytes {
 			return fmt.Errorf("%w: indexed Vertex attachment size differs from its header", ErrInvalidRow)
 		}
@@ -367,7 +365,7 @@ func (r *Rows[K, V]) selectVertexProjectionKeys(ctx context.Context, snap *tarp.
 // The applied overlay owns this identity. Check Tarp's indexed record bounds
 // and physical DATA integrity without requiring a Graph pair or payload shape.
 func verifyDiscardedVertexDATA(ctx context.Context, snap *tarp.Snapshot, key []byte) error {
-	_, err := snap.GetDataWithAdmission(ctx, key, func(int64) error { return nil })
+	_, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, func(int64) error { return nil })
 	return err
 }
 

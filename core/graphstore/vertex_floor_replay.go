@@ -11,6 +11,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -135,7 +136,7 @@ func (o *VertexFloorReplayOverlay[K, V]) getFloor(ctx context.Context, key Floor
 		return floor, err
 	}
 	err = o.read(ctx, func(view *ReadView) error {
-		raw, err := view.Snapshot.GetContextWithAdmission(ctx, overlayKey, checkReplayFloorWidth)
+		raw, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, overlayKey, checkReplayFloorWidth)
 		if errors.Is(err, tarp.ErrNotFound) {
 			if key.Kind == VertexTombstone {
 				floor, _, err = o.rows.CertifiedVertexTombstone(ctx, view.Rows(), key.Key)
@@ -186,7 +187,7 @@ func (o *VertexFloorReplayOverlay[K, V]) putFloor(ctx context.Context, key Floor
 		encoded = rowcodec.AppendMetadata(nil, floor.Expiration, floor.HLC)
 	}
 	return o.read(ctx, func(view *ReadView) error {
-		previous, err := view.Snapshot.GetContextWithAdmission(ctx, primary, checkReplayFloorWidth)
+		previous, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, primary, checkReplayFloorWidth)
 		if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 			return err
 		}

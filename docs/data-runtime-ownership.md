@@ -5,6 +5,13 @@ The Server runtime owns one recovered graph and its serving surfaces (#1987, #19
 The [durable memory inventory](durable-memory-ownership.md) lists the current
 owners, lifetimes, and accounting gaps for the #2415 and #2416 migration.
 
+Native recovery on Tarp v0.23.0 uses ordinary filesystem headroom. An exact
+Full open is not public readiness: Lantern still persists owed expiry and
+Receipt Clock/H and certifies the selected Relay, Origin and Search cuts
+before exposing the corresponding serving surfaces. Inability to finish
+recovery leaves startup unavailable. The shared scratch quota does not
+fund these writes at zero free blocks or inodes.
+
 ## Boundary
 
 `internal/dataruntime` owns the in-process data executor and replication
@@ -198,8 +205,8 @@ A disjoint ordinary Add can also revive an expired endpoint for a selected
 Edge. It retains a compact predecessor consisting of the selected Vertex
 header, causal floors and payload identity. Count one maximum encoded Vertex
 row in the process budget for the exclusive writer's raw verification.
-GraphStore checks the indexed attachment size before loading it, and the
-operation retains only the checked identity across publication or repair.
+GraphStore checks the exact attachment size against its header, and the
+operation retains only the verified identity across publication or repair.
 The revived Vertex remains part of that Original if an independent
 Contribution Delete retires its accepted Sources first.
 
@@ -678,12 +685,12 @@ original cutoff, keeping the effects and counts of already committed
 chunks. The writer rechecks the candidate's topology and Sources before
 selection; a clock rollback or generation change invalidates the scan cut.
 
-Ordinary expiry discovery admits encoded row keys and values before obtaining
-owned bytes from Tarp. The indexed tombstone scan also admits the projected
+Ordinary expiry discovery admits encoded row keys and values before retaining
+them in the page. The indexed tombstone scan also admits the projected
 and reconstructed primary keys together; the primary still proves the exact
 deadline. Source discovery shares its 128-item, 1 MiB page between primary
 rows and checked retirement scopes. It admits the descriptor key, record and
-range bounds before reconstructing the descriptor key. Before checking that
+range bounds before using the descriptor. Before checking that
 the current Edge no longer selects those Sources, it also reserves the derived
 Edge key and scoped header. A verified skip resumes at the inclusive end of the
 detached range without visiting its Sources; a resumed primary key still
@@ -734,11 +741,11 @@ their allocations against that same workspace before allocating. The
 prepared position backing transfers to the overlay without a second copy;
 temporary backing is released from the live quote when it is no longer
 needed. Expiry and replacement overlays admit deadline, old-document and
-forward inputs before reading DATA. Outer inputs remain charged through
+forward inputs before decoding or retaining them. Outer inputs remain charged through
 nested reads, term decoding and overlay growth. A retained term key transfers
 to the overlay without a second scratch charge.
 
-Public ranking admits stored candidate DATA before reading it, even for
+Public ranking admits stored candidate DATA before using it, even for
 candidates later excluded by prefix, authorization or rank. A detached
 candidate key stays charged alongside live cursors, positions and rank
 backing until it is dropped or transferred to the rank window. Ranking
@@ -781,8 +788,8 @@ Advance and rebuild can share an explicit quote with derived work. Their
 default limits bound native input separately from the existing derived
 ceiling, so legal Graph values need not fit the searchable document limit.
 
-Search control reads use fixed scratch outside the live query or proposal
-quote. Before reading DATA, they bound footers to 16 KiB, selectors to 8 KiB,
+Search control reads use bounded engine scratch outside the live query or
+proposal quote. Before decoding or retaining values, they bound footers to 16 KiB, selectors to 8 KiB,
 the LNS2 source cut to its exact encoded width, allocator counters and
 retired floors to eight bytes, and base markers to the supported empty or
 one-byte widths. The existing format and seal comparisons still apply
@@ -791,9 +798,9 @@ to check at most the first verified document. A retained expired row is
 not an empty cut, and a legal wide Binary row can defer startup without
 reserving a sidecar base.
 
-GraphStore bounds the fixed-width LGS6 manifest, Vertex expiry watermark
-and each D4 deadline completion marker and revision before reading their
-DATA. The selected generation marker must be empty, and the managed
+GraphStore checks the fixed widths of the LGS6 manifest, Vertex expiry
+watermark and each D4 deadline completion marker and revision before using
+them. The selected generation marker must be empty, and the managed
 Snapshot scan admits only empty or one-byte marker values before checking
 their contents and identity. GraphStore also checks the empty incoming-Edge
 and Source-order markers and exact incoming pair rows, and the 16-byte
@@ -805,11 +812,11 @@ Edge floor census. Ordered deadline verification and minimum scans read
 admitted DATA on the pinned cut. Only replay scratch floor rows can use an
 empty deletion mask; a projected deadline always needs its full primary.
 Ordered Edge causal and barrier walks and the hidden Source census use the
-same width-first DATA verification. Source scope and writer census probes
+same physical verification and shape checks. Source scope and writer census probes
 admit the supported logical or scoped Edge header; certified scoped
 selection still requires the scoped header. Exact Source absence probes
-admit the primary width and empty order row without fetching oversized
-values. Width-valid rows still need the same content proof. These bounds
+require the canonical primary width and empty order row rather than treating
+wrong widths as absence. Width-valid rows still need the same content proof. These bounds
 do not cover aggregate Graph key reconstruction or maintenance work,
 generic Snapshot and Backup scans, or Tarp's verification during open.
 
@@ -820,16 +827,16 @@ The default rebuild ceiling allows one maximum-width escaped output key
 independently of the searchable text limit; the advance ceiling is unchanged.
 Sorted posting input, term decoding and the growing block share the build
 budget with queued Deletes and Puts. After flushing the batch, final
-verification admits each key and DATA value before reading it and checks the
+verification admits each key and DATA value before use and checks the
 row count and digest. Footer encoding is bounded separately on that same
 workspace, which must settle before the candidate is sealed. On cold open,
-footer and corpus-statistics widths are checked before reading DATA.
+footer and corpus-statistics widths are checked before decoding them.
 Incremental advance uses the same maintenance ceiling for live document
 preparation, the TTL overlay, the rewrite plan and queued writes. New posting
 runs borrow the overlay. Tail growth admits both posting arrays while they
 overlap, and packed positions, rewritten blocks and new forward rows reserve
 their encoded buffers before allocation. Ordered predecessor and forward
-scans admit reconstructed keys and verified DATA before reading the values.
+scans admit reconstructed keys and verified DATA before retaining the values.
 The plan takes ownership of the encoded forward value without copying it.
 Advance admits the initial seal before it consumes the Graph suffix. The
 same budget covers derived document and term reads, the first-deadline scan,
@@ -954,7 +961,7 @@ request and keeps only the positional shell allowance through namespace
 mapping and encoding. A failed read retains no output credit.
 
 Both OFF and OIDC also lend the existing public read workspace to prefix counts.
-Vertex counts admit each encoded key before reconstruction, including keys
+Vertex counts admit each encoded key before use, including keys
 whose metadata proves they have expired. They never fetch value attachments.
 Edge dry runs reuse the ordered Edge page's Tail/Head and Source-fold
 allowances, including the fixed Tail/Head allowance under a scoped view so

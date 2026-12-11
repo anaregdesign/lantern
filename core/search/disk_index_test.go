@@ -2,10 +2,12 @@ package search
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -39,7 +41,7 @@ func TestDiskSearchConfigLimits(t *testing.T) {
 
 func TestOpenDiskIndexAdmitsOnlyFooterAndStats(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,9 +78,9 @@ func TestOpenDiskIndexAdmitsOnlyFooterAndStats(t *testing.T) {
 		stats       []byte
 		wantLookups uint64
 	}{
-		{"oversized footer", append(bytes.Clone(footer), ' '), []byte{0, 0}, 0},
-		{"oversized stats", footer, make([]byte, 64<<10), 1},
-		{"short stats", footer, []byte{0}, 1},
+		{"oversized footer", append(bytes.Clone(footer), ' '), []byte{0, 0}, 1},
+		{"oversized stats", footer, make([]byte, 64<<10), 2},
+		{"short stats", footer, []byte{0}, 2},
 		{"malformed stats", footer, []byte{0, 0, 0}, 2},
 		{"missing stats", footer, nil, 1},
 	} {
@@ -113,7 +115,7 @@ func TestOpenDiskIndexAdmitsOnlyFooterAndStats(t *testing.T) {
 
 func TestDiskIndexConsumersVerifyBoundedSeal(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{ValueCacheBudgetBytes: 128 << 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,12 +150,12 @@ func TestDiskIndexConsumersVerifyBoundedSeal(t *testing.T) {
 		return cache.Hits + cache.Misses
 	}
 	for _, tc := range []struct {
-		name  string
-		value []byte
-		read  uint64
+		name      string
+		value     []byte
+		valueWork int
 	}{
 		{"oversized", append(bytes.Clone(seal), ' '), 0},
-		{"same width but different seal", append(bytes.Clone(seal[:len(seal)-1]), '\n'), 1},
+		{"same width but different seal", append(bytes.Clone(seal[:len(seal)-1]), '\n'), len(seal)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := db.Put(key, tc.value); err != nil {
@@ -164,13 +166,13 @@ func TestDiskIndexConsumersVerifyBoundedSeal(t *testing.T) {
 			if pin != nil {
 				_ = pin.Close()
 			}
-			if pin != nil || !errors.Is(err, ErrIndexIncomplete) || errors.Is(err, ErrDiskIndex) || reads()-before != tc.read {
+			if pin != nil || !errors.Is(err, ErrIndexIncomplete) || errors.Is(err, ErrDiskIndex) || reads()-before != 1 {
 				t.Errorf("pin admitted an invalid seal or changed its classification: reads=%d err=%v", reads()-before, err)
 			}
 			before = reads()
 			result, stats, err := index.Search(ctx, "alpha beta", 1, nil, MatchOptions{}, true, Budget{})
-			if result != nil || !errors.Is(err, ErrDiskIndex) || reads()-before != tc.read ||
-				stats.DiskReadBytes != int64(len(key))+int64(tc.read)*int64(len(tc.value)) {
+			if result != nil || !errors.Is(err, ErrDiskIndex) || reads()-before != 1 ||
+				stats.DiskReadBytes != int64(len(key)+tc.valueWork) {
 				t.Errorf("fresh phrase read the wrong seal: reads=%d work=%d err=%v", reads()-before, stats.DiskReadBytes, err)
 			}
 			if pinned, err := old.snapshot.GetContext(ctx, key); err != nil || !bytes.Equal(pinned, seal) {
@@ -188,7 +190,7 @@ func TestDiskIndexConsumersVerifyBoundedSeal(t *testing.T) {
 }
 
 func BenchmarkOpenDiskIndex(b *testing.B) {
-	db, err := tarp.Open(b.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), b.TempDir(), tarp.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}

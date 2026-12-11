@@ -1,12 +1,14 @@
 package search
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -101,7 +103,7 @@ func TestDiskSearchChangedPostimagesMatchDirectIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +164,7 @@ func TestDiskSearchChangedPostimagesMatchDirectIndex(t *testing.T) {
 
 func TestDiskChangedPositionBackingTransfersIntoOverlay(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

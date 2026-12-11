@@ -241,7 +241,7 @@ func assertNativeBackupRetainsDebt(t *testing.T, ctx context.Context, db *DB, wa
 	t.Helper()
 	image := filepath.Join(t.TempDir(), "image")
 	var checksum [32]byte
-	if _, err := db.Backup(ctx, image, func(gen, _ uint64, snap *tarp.Snapshot) (err error) {
+	if _, err := db.Backup(ctx, image, nil, func(gen, _ uint64, snap *tarp.Snapshot) (err error) {
 		checksum, err = StateDigest(ctx, gen, snap)
 		return err
 	}); err != nil {

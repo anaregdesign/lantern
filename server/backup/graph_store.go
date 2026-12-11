@@ -260,7 +260,7 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 	if err != nil {
 		return stats, err
 	}
-	stage := &graphBackupStage{path: path, budget: b.graphStore.VolumeBudget()}
+	stage := &graphBackupStage{path: path}
 	b.stage = stage
 	var renamed bool
 	defer func() {
@@ -274,6 +274,9 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 		return stats, err
 	}
 	image := filepath.Join(path, nativeImage)
+	admit := func(imageBytes uint64) error {
+		return stage.reserveImage(ctx, b.graphStore.VolumeBudget(), imageBytes)
+	}
 	bind := func(gen, rev uint64, s *tarp.Snapshot) error {
 		app, err := dataruntime.ReadTarpBackupWitness(b.graphStore.NodeID(), gen, s, cut.Namespace)
 		if err != nil {
@@ -286,7 +289,7 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 		cut.Revision, cut.Application, cut.Rows = rev, app, checksum
 		return nil
 	}
-	info, err := b.graphStore.BackupWithDestinationLease(ctx, image, bind, stage.acquireImage)
+	info, err := b.graphStore.Backup(ctx, image, admit, bind)
 	if err != nil {
 		return stats, err
 	}

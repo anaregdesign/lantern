@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptsnapshot"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
@@ -53,7 +54,7 @@ func (s *tarpSnapshotOriginSection) bounds(ctx context.Context, cutoff hlc.Times
 			return previous.LastHLC, true
 		}
 		view := s.cut.view
-		raw, err := view.Snapshot.GetContextWithAdmission(ctx, tarpOriginKey(view.Generation, id), admitTarpOriginPrimaryWidth)
+		raw, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, tarpOriginKey(view.Generation, id), admitTarpOriginPrimaryWidth)
 		if err != nil {
 			if errors.Is(err, errInvalidTarpOriginPrimary) {
 				s.lookupErr = err

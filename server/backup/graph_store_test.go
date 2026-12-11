@@ -46,6 +46,10 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
+	budget := scratch.NewVolumeBudget(1 << 20)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
 	svc := rt.Executor()
 	cfg := Config{NamespaceFormat: keyspace.Version, Dir: t.TempDir(), InstanceID: "nodeA", Interval: time.Hour, Retain: 2, RestoreOnStart: true, RestoreRequired: true}
 	b := NewGraphStore(svc, db, cfg, nil, nil)
@@ -59,8 +63,8 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	point := func() (string, [32]byte) {
 		t.Helper()
 		stats, err := b.BackupNow(ctx)
-		if err != nil || stats.Bytes <= 0 {
-			t.Fatalf("backup %+v %v", stats, err)
+		if err != nil || stats.Bytes <= 0 || budget.Observe() != (scratch.VolumeObservation{}) {
+			t.Fatalf("budgeted backup %+v %v, volume %+v", stats, err, budget.Observe())
 		}
 		points, err := b.graphPoints(ctx)
 		if err != nil || len(points) == 0 {
@@ -206,7 +210,7 @@ func TestGraphStorePublicationAndRetentionOutcomes(t *testing.T) {
 		{failure: "stage sync"},
 		{failure: "stage sync", cleanupFails: true, budgeted: true},
 		{failure: "stage cancellation", budgeted: true},
-		{failure: "stage cancellation", cleanupFails: true},
+		{failure: "stage cancellation", cleanupFails: true, budgeted: true},
 		{failure: "publication sync", budgeted: true},
 		{failure: "prune"},
 		{failure: "prune sync"},
@@ -425,17 +429,17 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 	cfg := testConfig(t.TempDir())
 	cfg.Retain = 0
 	b := testBackupper(t, cfg)
-	budget := scratch.NewVolumeBudget(1 << 20)
-	if err := b.graphStore.SetVolumeBudget(budget); err != nil {
-		t.Fatal(err)
-	}
 	prefix := graphPointPrefix(cfg.InstanceID)
 	name := func(id uint64) string { return prefix + graphPointID(id) }
-	for _, id := range []uint64{10, 20, 30, 40, 50} {
+	for _, id := range []uint64{10, 20, 30, 40, 50, 61} {
 		b.now = func() time.Time { return time.Unix(0, int64(id)) }
 		if stats, err := b.BackupNow(ctx); err != nil || stats.PointID != id {
 			t.Fatalf("create recovery point %d = %+v, %v", id, stats, err)
 		}
+	}
+	budget := scratch.NewVolumeBudget(1 << 20)
+	if err := b.graphStore.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
 	}
 	foreignDir := filepath.Join(cfg.Dir, name(50))
 	foreign, _, _, err := loadGraphPoint(ctx, foreignDir, cfg.InstanceID, 50, cfg.NamespaceFormat)
@@ -475,7 +479,7 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 	for range 4_096 {
 		entries = append(entries, malformed)
 	}
-	entries = append(entries, entry(20), entry(50), entry(30))
+	entries = append(entries, entry(20), entry(50), entry(30), entry(61))
 	fs := b.fs
 	scans := 0
 	b.fs.openDir = func(string) (receiptBackupReadDir, error) {
@@ -494,10 +498,10 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 		}
 		return fs.removePoint(path)
 	}
-	stats, err := b.BackupNow(ctx)
-	if err != nil || stats.PointID != 61 || !errors.Is(stats.RetentionError, interrupted) || scans != 1 ||
+	err = b.RetryRetention(ctx)
+	if !errors.Is(err, interrupted) || scans != 1 ||
 		!slices.Equal(removed, []string{name(30), name(20)}) || budget.Observe() != (scratch.VolumeObservation{}) {
-		t.Fatalf("retention across runs = %+v, %v, scans %d, removals %v", stats, err, scans, removed)
+		t.Fatalf("retention across runs = %v, scans %d, removals %v", err, scans, removed)
 	}
 	if _, err := os.Stat(filepath.Join(cfg.Dir, name(10))); err != nil {
 		t.Fatalf("retention continued after its first failure: %v", err)
@@ -519,7 +523,7 @@ func TestGraphStoreRetentionAcrossScratchRuns(t *testing.T) {
 func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 	ctx := t.Context()
 	cfg := testConfig(t.TempDir())
-	cfg.NamespaceFormat = keyspace.Version
+	cfg.NamespaceFormat, cfg.Retain = keyspace.Version, 0
 	graphDir := filepath.Join(t.TempDir(), "graph")
 	node, foreign := hlc.NodeID{7}, hlc.NodeID{8}
 	open := func(dir string, id hlc.NodeID, budget *scratch.VolumeBudget) (*Backupper, func() error) {
@@ -547,7 +551,7 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 	pointPath := func(id uint64) string {
 		return filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(id))
 	}
-	verify := func(id uint64, owner hlc.NodeID) []byte {
+	verify := func(t *testing.T, id uint64, owner hlc.NodeID) []byte {
 		t.Helper()
 		cut, raw, _, err := loadGraphPoint(ctx, pointPath(id), cfg.InstanceID, id, cfg.NamespaceFormat)
 		if err != nil || cut.Application.NodeID != owner {
@@ -563,7 +567,6 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cfg.Retain = 0
 	probe := scratch.NewVolumeBudget(4 << 20)
 	b, closeGraph := open(graphDir, node, probe)
 	if _, err := b.svc.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
@@ -579,31 +582,34 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 	if err := closeOther(); err != nil {
 		t.Fatal(err)
 	}
-	prior, foreignCut := verify(30, node), verify(50, foreign)
+	prior, foreignCut := verify(t, 30, node), verify(t, 50, foreign)
 	for id := uint64(firstInvalid); id < lastInvalid; id++ {
 		addInvalid(id)
 	}
 
-	// Read the rounding unit from the actual filesystem without keeping a
-	// competing lease during any backup attempt.
+	// Measure the allocation unit on the same filesystem as both stages.
 	dir, err := os.Open(cfg.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	connection, err := dir.SyscallConn()
+	unit, err := probe.Reserve(ctx, dir, 1, 1)
 	if err != nil {
 		t.Fatal(errors.Join(err, dir.Close()))
 	}
-	unit, err := probe.ReserveConnection(ctx, connection, 1, 0)
-	if err != nil {
-		t.Fatal(errors.Join(err, dir.Close()))
-	}
-	block := probe.Observe().AccountedBytes
+	block := probe.Observe().AccountedBytes / 3
 	unit.Release()
 	if err := dir.Close(); err != nil {
 		t.Fatal(err)
 	}
 	charge := func(payload uint64) uint64 { return ((payload+block-1)/block + 2) * block }
+	imageCharge := func(t *testing.T, path string) uint64 {
+		t.Helper()
+		size, err := graphPointBytes(ctx, filepath.Join(path, nativeImage))
+		if err != nil || size == 0 {
+			t.Fatalf("copied image size = %d, %v", size, err)
+		}
+		return charge(uint64(size) + maxGraphCutBytes)
+	}
 	cfg.Retain = 2
 	if err := b.ApplyProduction(ProductionSnapshot{Generation: 1, Config: ProductionConfig{
 		Enabled: true, Interval: time.Hour, Retain: cfg.Retain,
@@ -616,12 +622,9 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 	realFS := b.fs
 	b.fs.syncPointDir = func(path string) error {
 		if path != cfg.Dir {
-			image = charge(b.stage.imageBytes + maxGraphCutBytes)
-			got := probe.Observe().AccountedBytes
-			t.Logf("resident: candidates=%d block=%d encoded image=%d image charge=%d total=%d",
-				resident, block, b.stage.imageBytes, image, got)
-			if got != image {
-				t.Errorf("resident catalog acquired a lease: got %d, want image only %d", got, image)
+			image = imageCharge(t, path)
+			if got := probe.Observe().AccountedBytes; got != image {
+				t.Errorf("resident catalog acquired a lease or image charge drifted: got %d, want image only %d", got, image)
 			}
 			return stop
 		}
@@ -644,6 +647,7 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 	if merge > tight || image > tight {
 		t.Fatalf("catalog and image must each fit the refusal allowance: merge=%d image=%d max=%d", merge, image, tight)
 	}
+	t.Logf("same-filesystem charges: image=%d sealed catalog=%d exact cap=%d insufficient cap=%d", image, catalog, tight+1, tight)
 	for _, tc := range []struct {
 		name string
 		max  uint64
@@ -669,9 +673,7 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 			b.fs.syncPointDir = func(path string) error {
 				if path != cfg.Dir {
 					copying = budget.Observe().AccountedBytes
-					t.Logf("image before rename: limit=%d encoded image=%d expected image=%d expected catalog=%d accounted=%d",
-						tc.max, b.stage.imageBytes, image, catalog, copying)
-					if size := charge(b.stage.imageBytes + maxGraphCutBytes); size != image {
+					if size := imageCharge(t, path); size != image {
 						t.Errorf("unchanged cut changed its image charge: %d, want %d", size, image)
 					}
 				}
@@ -680,15 +682,18 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 			var removed []string
 			b.fs.removePoint = func(path string) error {
 				removed = append(removed, path)
-				got := budget.Observe().AccountedBytes
-				t.Logf("prune %s: accounted=%d", filepath.Base(path), got)
-				if got != catalog {
+				if got := budget.Observe().AccountedBytes; got != catalog {
 					t.Errorf("retention after image handoff accounted %d, want catalog %d", got, catalog)
 				}
 				return realFS.removePoint(path)
 			}
 			b.fs.removeStage = func(path string) error {
 				cleanup = budget.Observe().AccountedBytes
+				if tc.max == tight {
+					if entries, err := os.ReadDir(path); err != nil || len(entries) != 0 {
+						t.Errorf("underfit wrote into its private stage: %v, %v", entries, err)
+					}
+				}
 				return realFS.removeStage(path)
 			}
 			stats, err := b.BackupNow(ctx)
@@ -696,8 +701,6 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 				t.Fatalf("backup scans=%d stage=%v active attempts=%d", scans, b.stage, len(b.attempt))
 			}
 			if tc.max == tight {
-				t.Logf("one byte short: limit=%d merge=%d image=%d catalog=%d cleanup=%d final=%+v",
-					tc.max, merge, image, catalog, cleanup, budget.Observe())
 				if !errors.Is(err, scratch.ErrVolumeBudget) || stats != (Stats{}) || copying != 0 ||
 					cleanup != catalog || len(removed) != 0 || budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
 					t.Fatalf("copy with unmetered catalog or incomplete refusal: %+v/%v, copied=%d cleanup=%d pruned=%v",
@@ -706,8 +709,8 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 				if _, err := os.Lstat(pointPath(pointID)); !errors.Is(err, fs.ErrNotExist) {
 					t.Fatalf("refused copy selected point %d: %v", pointID, err)
 				}
-				verify(10, node)
-				verify(20, node)
+				verify(t, 10, node)
+				verify(t, 20, node)
 				retentionCtx, cancel := context.WithCancel(ctx)
 				defer cancel()
 				var beforeCancel uint64
@@ -723,7 +726,6 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 					t.Fatalf("canceled retention held %d then %+v, scanned %d times, pruned %v: %v",
 						beforeCancel, budget.Observe(), scans, removed, err)
 				}
-				t.Logf("canceled retention after scan: accounted=%d then %+v", beforeCancel, budget.Observe())
 			} else {
 				if err != nil || stats.PointID != pointID || stats.RetentionError != nil ||
 					copying != tc.max || cleanup != 0 || !slices.Equal(removed, []string{pointPath(20), pointPath(10)}) ||
@@ -731,9 +733,9 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 					t.Fatalf("shared-volume backup = %+v/%v, copied=%d cleanup=%d pruned=%v volume=%+v",
 						stats, err, copying, cleanup, removed, budget.Observe())
 				}
-				verify(pointID, node)
+				verify(t, pointID, node)
 			}
-			if !bytes.Equal(verify(30, node), prior) || !bytes.Equal(verify(50, foreign), foreignCut) {
+			if !bytes.Equal(verify(t, 30, node), prior) || !bytes.Equal(verify(t, 50, foreign), foreignCut) {
 				t.Fatal("retention changed a protected point")
 			}
 			if info, err := os.Lstat(pointPath(lastInvalid)); err != nil || !info.Mode().IsRegular() {

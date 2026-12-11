@@ -26,6 +26,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
 	storagescratch "github.com/anaregdesign/lantern/core/storage/scratch"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
@@ -2144,7 +2145,7 @@ func TestTarpNamespacedSnapshotRetriesUntouchedDetachedCutAfterCancellation(t *t
 			var worker *tarpSearchRefresh
 			var covered tarpSearchBaseRef
 			if tc.search {
-				derived, err := tarp.OpenContext(ctx, t.TempDir(), searchStorageOptions(t))
+				derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), searchStorageOptions(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -5262,7 +5263,7 @@ func TestTarpNativeGraphOnlyReusesSingleProtectedReset(t *testing.T) {
 			}
 			startSearch := func(runtime *ServingRuntime) {
 				t.Helper()
-				derived, err := tarp.Open(indexDirectory, tarp.Options{})
+				derived, err := tarpstorage.OpenSearch(ctx, indexDirectory, tarp.Options{})
 				if err != nil {
 					t.Fatal(err)
 				}

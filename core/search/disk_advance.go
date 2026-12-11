@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search/internal/analysis"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -290,7 +291,7 @@ func (p *diskAdvancePlan) addDocument(id uint64, doc diskDocValue) error {
 func (p *diskAdvancePlan) inputRows(lower, upper []byte, opts ...tarp.ScanOption) iter.Seq2[tarp.Entry, error] {
 	q := p.query
 	if q.reserveWorkspace == nil {
-		return q.snap.ScanRange(q.work.ctx, lower, upper, opts...)
+		return tarpstorage.SearchRecords.Scan(q.work.ctx, q.snap, lower, upper, opts...)
 	}
 	return func(yield func(tarp.Entry, error) bool) {
 		outer := p.inputBytes

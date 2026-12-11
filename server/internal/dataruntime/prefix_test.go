@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
@@ -444,7 +445,7 @@ func TestStagedGraphOnlyPrefixDeletePublishesWhileSearchSidecarIsUnavailable(t *
 	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
 	executor.WithTombstoneTTL(time.Hour)
 	public := executor.Public()
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +590,7 @@ func checkOwnedPrefixDeletePublishesDiskSearchRemoval(t *testing.T, causal bool)
 	t.Helper()
 	ctx := t.Context()
 	runtime, svc := openStoredPrefixRuntime(t, t.TempDir())
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

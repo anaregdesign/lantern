@@ -8,49 +8,52 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"syscall"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
-	"github.com/anaregdesign/lantern/core/storage/tarp"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
-// Backup copies this node's native Tarp image into a new destination. Bind
-// borrows the exact validated image cut during the callback. Writes and
-// generation switches can proceed during the copy and callback.
-// If a volume budget is bound, it accounts for the encoded destination image
-// during Tarp's copy. Verification workspace and later retention are separate.
-func (db *DB) Backup(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error) (tarp.BackupInfo, error) {
-	return db.backup(ctx, destination, bind, nil)
-}
+var errBackupAdmissionRequired = errors.New("graphstore: budgeted backup requires destination admission")
 
-// BackupWithDestinationLease is Backup with caller-owned destination admission.
-// Tarp calls acquire before writing each inner candidate. Its completion
-// callback signals the end of that attempt, not confirmed destination cleanup.
-// The caller owns the reservation beyond this call when it still owns the image.
-func (db *DB) BackupWithDestinationLease(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error,
-	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
-) (tarp.BackupInfo, error) {
-	if acquire == nil {
-		return tarp.BackupInfo{}, errors.New("graphstore: backup destination admission callback is required")
-	}
-	return db.backup(ctx, destination, bind, acquire)
-}
-
-func (db *DB) backup(ctx context.Context, destination string, bind func(generation, revision uint64, s *tarp.Snapshot) error,
-	acquire func(context.Context, syscall.RawConn, uint64) (func(), error),
-) (tarp.BackupInfo, error) {
+// Backup copies this node's native Tarp image into a new destination. Admit
+// receives the exact encoded size before copy and owns any reservation
+// through publication or cleanup. It may be nil only without a volume budget.
+// Bind borrows the exact validated image cut; writes can proceed throughout.
+func (db *DB) Backup(ctx context.Context, destination string, admit func(uint64) error, bind func(generation, revision uint64, s *tarp.Snapshot) error) (info tarp.BackupInfo, err error) {
 	if err := ctx.Err(); err != nil {
 		return tarp.BackupInfo{}, err
+	}
+	if bind == nil {
+		return tarp.BackupInfo{}, errors.New("graphstore: backup cut binding is required")
 	}
 	db.mu.Lock()
 	if err := db.available(); err != nil {
 		db.mu.Unlock()
 		return tarp.BackupInfo{}, err
 	}
+	if db.VolumeBudget() != nil && admit == nil {
+		db.mu.Unlock()
+		return tarp.BackupInfo{}, errBackupAdmissionRequired
+	}
 	db.interruptKeyOrder()
-	volume := db.volumeBudget.Load()
 	db.mu.Unlock()
+
+	prepared, err := db.raw.PrepareBackup(ctx)
+	if err != nil {
+		return tarp.BackupInfo{}, err
+	}
+	defer func() {
+		if closeErr := prepared.Close(); closeErr != nil {
+			info = tarp.BackupInfo{}
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if admit != nil {
+		if err := admit(prepared.EncodedBytes()); err != nil {
+			return tarp.BackupInfo{}, err
+		}
+	}
 
 	var sequence uint64
 	inspect := func(s *tarp.Snapshot) error {
@@ -65,25 +68,10 @@ func (db *DB) backup(ctx context.Context, destination string, bind func(generati
 		sequence = s.Sequence()
 		return bind(head.active, head.revision, s)
 	}
-	if acquire == nil && volume != nil {
-		acquire = func(ctx context.Context, directory syscall.RawConn, bytes uint64) (func(), error) {
-			lease, err := volume.ReserveConnection(ctx, directory, bytes, 0)
-			if err != nil {
-				return nil, err
-			}
-			return lease.Release, nil
-		}
-	}
-	var err error
-	if acquire != nil {
-		err = db.raw.BackupWithDestinationLease(ctx, destination, inspect, acquire)
-	} else {
-		err = db.raw.BackupWithSnapshot(ctx, destination, inspect)
-	}
-	if err != nil {
+	if err := prepared.CopyTo(ctx, destination, inspect); err != nil {
 		return tarp.BackupInfo{}, err
 	}
-	info, err := tarp.VerifyBackup(ctx, destination)
+	info, err = tarp.VerifyBackup(ctx, destination)
 	if err != nil {
 		return tarp.BackupInfo{}, err
 	}
