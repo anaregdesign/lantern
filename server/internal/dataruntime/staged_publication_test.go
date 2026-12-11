@@ -1694,6 +1694,40 @@ func TestStagedPublicationKeepsOriginalAcrossPhysicalSpaceRefusal(t *testing.T) 
 // TestNativeTarpPhysicalENOSPC expects an already-mounted, disposable volume.
 // It never creates or mounts a filesystem and is skipped by the normal suite.
 func TestNativeTarpPhysicalENOSPC(t *testing.T) {
+	volume := requirePhysicalENOSPCVolume(t)
+	if oracle, child := os.LookupEnv(physicalReceiptOriginChildOracle); child {
+		testPhysicalENOSPCReceiptOriginChild(t, volume, oracle)
+		return
+	}
+	volume.requireEmpty(t)
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, physicalENOSPCVolume, string)
+	}{
+		{"StartupExpiry", testPhysicalENOSPCStartupExpiry},
+		{"ReceiptClockHighWater", testPhysicalENOSPCReceiptClockHighWater},
+		{"RetainedPeerOriginal", testPhysicalENOSPCRetainedPeerOriginal},
+		{"PinnedGenerationRetirement", testPhysicalENOSPCPinnedGenerationRetirement},
+		{"ReceiptOriginRebuild", testPhysicalENOSPCReceiptOriginRebuild},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.run(t, volume, volume.workspace(t))
+		})
+	}
+}
+
+// PhysicalENOSPCWorkspace shares the guarded disposable-volume setup with the
+// external native peer tests. Only their receiver spool belongs in this directory.
+func PhysicalENOSPCWorkspace(t *testing.T) (string, func() func()) {
+	t.Helper()
+	volume := requirePhysicalENOSPCVolume(t)
+	volume.requireEmpty(t)
+	workspace := volume.workspace(t)
+	return workspace, func() func() { return volume.exhaust(t, workspace) }
+}
+
+func requirePhysicalENOSPCVolume(t *testing.T) physicalENOSPCVolume {
+	t.Helper()
 	root := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_DIR")
 	confirmation := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_CONFIRM")
 	if root == "" && confirmation == "" {
@@ -1719,12 +1753,18 @@ func TestNativeTarpPhysicalENOSPC(t *testing.T) {
 		block > 1<<20 || fs.Blocks == 0 || uint64(fs.Blocks) > maxVolume/block {
 		t.Fatal("test requires a separate mount and device with a filesystem of at most 256 MiB")
 	}
-	volume := physicalENOSPCVolume{root: root, fs: fs, bytes: int64(uint64(fs.Blocks) * block)}
-	if oracle, child := os.LookupEnv(physicalReceiptOriginChildOracle); child {
-		testPhysicalENOSPCReceiptOriginChild(t, volume, oracle)
-		return
-	}
-	entries, err := os.ReadDir(root)
+	return physicalENOSPCVolume{root: root, fs: fs, bytes: int64(uint64(fs.Blocks) * block)}
+}
+
+type physicalENOSPCVolume struct {
+	root  string
+	fs    unix.Statfs_t
+	bytes int64
+}
+
+func (v physicalENOSPCVolume) requireEmpty(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir(v.root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1736,36 +1776,21 @@ func TestNativeTarpPhysicalENOSPC(t *testing.T) {
 			t.Fatal("disposable mount root contains existing files")
 		}
 	}
-	t.Logf("disposable filesystem: %d bytes, %d-byte blocks", volume.bytes, block)
-	for _, tc := range []struct {
-		name string
-		run  func(*testing.T, physicalENOSPCVolume, string)
-	}{
-		{"StartupExpiry", testPhysicalENOSPCStartupExpiry},
-		{"ReceiptClockHighWater", testPhysicalENOSPCReceiptClockHighWater},
-		{"RetainedPeerOriginal", testPhysicalENOSPCRetainedPeerOriginal},
-		{"PinnedGenerationRetirement", testPhysicalENOSPCPinnedGenerationRetirement},
-		{"ReceiptOriginRebuild", testPhysicalENOSPCReceiptOriginRebuild},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			workspace, err := os.MkdirTemp(volume.root, "lantern-enospc-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := os.RemoveAll(workspace); err != nil {
-					t.Error(err)
-				}
-			})
-			tc.run(t, volume, workspace)
-		})
-	}
+	t.Logf("disposable filesystem: %d bytes, %d-byte blocks", v.bytes, v.fs.Bsize)
 }
 
-type physicalENOSPCVolume struct {
-	root  string
-	fs    unix.Statfs_t
-	bytes int64
+func (v physicalENOSPCVolume) workspace(t *testing.T) string {
+	t.Helper()
+	workspace, err := os.MkdirTemp(v.root, "lantern-enospc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(workspace); err != nil {
+			t.Error(err)
+		}
+	})
+	return workspace
 }
 
 func (v physicalENOSPCVolume) exhaust(t *testing.T, workspace string) func() {

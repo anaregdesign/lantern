@@ -18,8 +18,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/backup"
@@ -396,6 +399,242 @@ func TestEnrolledGraphPumpRepairsRetainedGapAndContinuesSignedTail(t *testing.T)
 		t.Fatal("the reserved tail did not deliver the later signed Original")
 	}
 	get(tailKey, tailValue)
+}
+
+func TestEnrolledGraphSnapshotPhysicalSpoolENOSPC(t *testing.T) {
+	workspace, exhaust := dataruntime.PhysicalENOSPCWorkspace(t)
+	spool := filepath.Join(workspace, "spool")
+	if err := os.Mkdir(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	author, receiver, coverage := startEnrolledGraphCohort(t, ctx, nil)
+	const ancestryKey, ancestryValue, histories = "receiver-local", "acknowledged predecessor", 12
+	const spoolBytes = 8 << 20
+	budget := scratch.NewVolumeBudget(spoolBytes)
+	if err := receiver.db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	put := func(peer *enrolledGraphPeer, key, value string) {
+		t.Helper()
+		if _, err := peer.runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(receiver, ancestryKey, ancestryValue)
+	var donorKeys [histories]string
+	for i := range donorKeys {
+		donorKeys[i] = fmt.Sprintf("donor-%02d", i)
+		put(author, donorKeys[i], strings.Repeat(donorKeys[i], 1024))
+	}
+	donor, err := author.custody.State()
+	if err != nil || donor.Acknowledged.LocalSeq != histories {
+		t.Fatalf("donor selected cut: %+v, %v", donor.Acknowledged, err)
+	}
+	before, err := receiver.custody.State()
+	if err != nil || before.Acknowledged.Origin.LastSeq != 1 || before.Acknowledged.Original == ([32]byte{}) {
+		t.Fatalf("receiver selected predecessor: %+v, %v", before.Acknowledged, err)
+	}
+	old, err := receiver.db.ReadForQuery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	digest := func(view *graphstore.ReadView) [32]byte {
+		t.Helper()
+		value, err := graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	predecessorDigest := digest(old)
+	transport, err := replication.NewVerifiedPeerTransportWithMutationLimit(receiver.client, func(origin string) bool {
+		return origin == author.member.Origin
+	}, enrolledGraphSendLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(receiver.runtime.Executor(), replication.GraphSnapshotSpoolConfig{
+		Directory: spool, MaxDiskBytes: spoolBytes, MaxFrameBytes: enrolledGraphSendLimit,
+	}, receiver.db.VolumeBudget())
+	bounded, ok := installer.(boundedEnrolledSnapshotInstaller)
+	if !ok {
+		t.Fatal("native installer has no bounded Snapshot wire profile")
+	}
+	observed := &physicalSpoolInstaller{boundedEnrolledSnapshotInstaller: bounded, attempts: make(chan physicalSpoolAttempt, 2)}
+	receiverOwner := replication.NewPeerSnapshotReceiverWithLiveCoverage(observed, receiver.runtime.LiveSnapshotCoverage())
+	executor := receiver.runtime.Executor()
+	startPump := func(attemptCtx context.Context) (ready <-chan struct{}, stop func()) {
+		t.Helper()
+		life := &enrolledGraphBootstrap{ready: make(chan struct{})}
+		pump := replication.NewPump(replication.Config{
+			NodeID: receiver.identity.Origin, NamespaceFormat: keyspace.Version,
+			Peers: []string{author.member.Origin}, PeerTransport: transport, Lifecycle: life,
+			BackoffMin: time.Minute, BackoffMax: time.Minute,
+		}, executor, receiverOwner)
+		pumpCtx, cancel := context.WithCancel(attemptCtx)
+		done := make(chan error, 1)
+		go func() { done <- pump.Run(pumpCtx) }()
+		stop = sync.OnceFunc(func() {
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("Snapshot Pump did not stop")
+			}
+		})
+		t.Cleanup(stop)
+		return life.ready, stop
+	}
+	awaitInstall := func(attemptCtx context.Context) physicalSpoolAttempt {
+		t.Helper()
+		select {
+		case attempt := <-observed.attempts:
+			return attempt
+		case <-attemptCtx.Done():
+			t.Fatalf("native Snapshot did not reach the detached installer: %v", attemptCtx.Err())
+			return physicalSpoolAttempt{}
+		}
+	}
+	assertCleanSpool := func() {
+		t.Helper()
+		if got := budget.Observe(); got != (scratch.VolumeObservation{}) {
+			t.Fatalf("Snapshot stranded logical capacity or hit its logical limit: %+v", got)
+		}
+		names, err := os.ReadDir(spool)
+		if err != nil || len(names) != 1 || names[0].Name() != ".lantern-snapshot-owner" {
+			t.Fatalf("Snapshot stranded staging files: %v, %v", names, err)
+		}
+	}
+
+	release := exhaust()
+	// A response that fully left the donor can retain an unclaimed tail up to
+	// its original deadline. Allow that deadline to pass before retrying.
+	refusalCtx, cancelRefusal := context.WithTimeout(ctx, 8*time.Second)
+	defer cancelRefusal()
+	_, stopRefusal := startPump(refusalCtx)
+	failed := awaitInstall(refusalCtx)
+	stopRefusal()
+	var write *os.PathError
+	if failed.result.Header != nil || !errors.Is(failed.err, syscall.ENOSPC) || !errors.As(failed.err, &write) ||
+		write.Op != "write" || write.Path != "Snapshot scratch slot" {
+		t.Fatalf("expected kernel ENOSPC writing the detached native Snapshot spool: %v", failed.err)
+	}
+	assertCleanSpool()
+	if got := receiver.db.StorageObservation(); got.GraphReadViews != 1 || got.GraphSnapshotGenerationReservations != 0 ||
+		got.GraphRetiredPinnedGenerations != 0 || got.GraphRowRunOpenFiles != 0 {
+		t.Fatalf("capacity refusal disturbed the predecessor pin or acquired a hidden generation: %+v", got)
+	}
+	if current, err := receiver.custody.State(); err != nil || current.Revision != before.Revision || current.Acknowledged != before.Acknowledged ||
+		current.Phase != authorcustody.Active || current.Pending != nil || current.Selection != nil || current.Recovery != nil {
+		t.Fatalf("capacity refusal changed the independent selected cut: %+v, %v", current, err)
+	}
+	if err := receiver.db.WithReadView(func(view *graphstore.ReadView) error {
+		if view.Generation != old.Generation || view.Revision != old.Revision || digest(view) != predecessorDigest || digest(old) != predecessorDigest {
+			return errors.New("capacity refusal changed the selected or pinned predecessor")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: ancestryKey}); err != nil || got.GetVertex().GetString_() != ancestryValue {
+		t.Fatalf("predecessor was not public during capacity refusal: %v, %v", got, err)
+	}
+	if got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: donorKeys[0]}); got != nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("refused donor image was visible: %v, %v", got, err)
+	}
+	t.Logf("kernel ENOSPC left predecessor generation=%d revision=%d readable and released detached Snapshot capacity", old.Generation, old.Revision)
+	release()
+	wait, stopWait := context.WithTimeout(ctx, 10*time.Second)
+	defer stopWait()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		slots, entries, reserved, _ := author.runtime.Replication().SnapshotTailSample()
+		if slots == 0 && entries == 0 && reserved == 0 && author.db.StorageObservation().GraphReadViews == 0 {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-wait.Done():
+			t.Fatalf("donor retained the aborted Snapshot pin or tail: slots=%d entries=%d bytes=%d", slots, entries, reserved)
+		}
+	}
+
+	ready, stopRetry := startPump(ctx)
+	retried := awaitInstall(ctx)
+	if retried.err != nil || retried.coverage != receiver.runtime.LiveSnapshotCoverage() || retried.coverage.Digest() != coverage.Digest() ||
+		retried.cut.Generation != donor.Acknowledged.Generation || retried.cut.Revision != donor.Acknowledged.Revision ||
+		retried.cut.Digest == ([32]byte{}) || retried.cut.Tail == ([32]byte{}) || retried.result.Header.GetCutoffLocalSeq() != histories {
+		t.Fatalf("retry did not select the exact signed donor cut: %+v, %v", retried.cut, retried.err)
+	}
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("retry did not claim the signed donor's reserved tail")
+	}
+	stopRetry()
+	assertCleanSpool()
+	after, err := receiver.custody.State()
+	if err != nil || after.Phase != authorcustody.Active || after.Recovery != nil || after.Epoch != before.Epoch ||
+		after.Acknowledged.Generation <= before.Acknowledged.Generation || after.Acknowledged.Origin != before.Acknowledged.Origin ||
+		after.Acknowledged.Original != before.Acknowledged.Original || digest(old) != predecessorDigest {
+		t.Fatalf("verified retry did not preserve the receiver's Original and pinned predecessor: %+v, %v", after, err)
+	}
+	if got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: ancestryKey}); err != nil || got.GetVertex().GetString_() != ancestryValue {
+		t.Fatalf("retry changed the receiver-local Vertex: %v, %v", got, err)
+	}
+	for _, key := range donorKeys {
+		want, donorErr := author.runtime.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+		if err != nil || donorErr != nil || !proto.Equal(got, want) {
+			t.Fatalf("retry changed donor Vertex %s: receiver=%v donor=%v", key, err, donorErr)
+		}
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.db.PrepareSnapshotGeneration(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := receiver.db.StorageObservation(); got.GraphReadViews != 0 || got.GraphRetiredPinnedGenerations != 0 || got.GraphSnapshotGenerationReservations != 0 {
+		t.Fatalf("release left a Snapshot pin or hidden reservation: %+v", got)
+	}
+	t.Logf("verified retry selected donor generation=%d revision=%d at Relay position=%d and released the retired pin", retried.cut.Generation, retried.cut.Revision, histories)
+}
+
+type boundedEnrolledSnapshotInstaller interface {
+	replication.SnapshotInstaller
+	SnapshotTransportLimits() replication.SnapshotTransportLimits
+}
+
+type physicalSpoolAttempt struct {
+	result   replication.SnapshotInstallResult
+	coverage *historycoverage.Verified
+	cut      historycoverage.LiveSnapshotCut
+	err      error
+}
+
+type physicalSpoolInstaller struct {
+	boundedEnrolledSnapshotInstaller
+	attempts chan physicalSpoolAttempt
+}
+
+func (i *physicalSpoolInstaller) Install(ctx context.Context, stream replication.SnapshotStream) (replication.SnapshotInstallResult, error) {
+	result, err := i.boundedEnrolledSnapshotInstaller.Install(ctx, stream)
+	attempt := physicalSpoolAttempt{result: result, err: err}
+	if err == nil {
+		attempt.coverage, attempt.cut, attempt.err = replication.LiveSnapshotVerification(ctx)
+	}
+	i.attempts <- attempt
+	return result, attempt.err
 }
 
 type enrolledTailObserver struct {
