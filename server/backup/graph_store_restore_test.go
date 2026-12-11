@@ -8,7 +8,9 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -117,14 +120,19 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 		{name: "target renamed before sync failure", point: prior, afterRename: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := t.TempDir()
+			parent, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			target := filepath.Join(parent, "restored")
 			unrelated := filepath.Join(parent, ".graph-restore-unrelated")
 			if err := os.Mkdir(unrelated, 0700); err != nil {
 				t.Fatal(err)
 			}
 			files := newReceiptBackupFS()
+			volume := scratch.NewVolumeBudget(64 << 20)
 			var stage string
+			var detachedCharge uint64
 			files.removeStage = func(path string) error {
 				if stage != "" || filepath.Dir(path) != parent || !strings.HasPrefix(filepath.Base(path), ".graph-restore-") || path == unrelated {
 					t.Fatalf("removeStage attempted to remove unowned path %q", path)
@@ -134,6 +142,18 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 				if tc.afterRename && !errors.Is(err, fs.ErrNotExist) || !tc.afterRename && err != nil {
 					t.Fatalf("staged image after rename=%t: %v", tc.afterRename, err)
 				}
+				detachedCharge = volume.Observe().AccountedBytes
+				image := target
+				if !tc.afterRename {
+					image = filepath.Join(stage, nativeImage)
+				}
+				var payload uint64
+				for _, member := range graphRestorePointBytes(t, image) {
+					payload += uint64(member.size)
+				}
+				if payload == 0 || detachedCharge < payload {
+					t.Errorf("restore charged %d bytes for %d staged image bytes before clearing its stage", detachedCharge, payload)
+				}
 				return &os.PathError{Op: "remove", Path: path, Err: fs.ErrPermission}
 			}
 			syncs := 0
@@ -142,10 +162,13 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 				if path != parent {
 					t.Fatalf("synced %q instead of target parent %q", path, parent)
 				}
+				if charge := volume.Observe().AccountedBytes; charge == 0 {
+					t.Error("restore released its image charge before publication finished")
+				}
 				return syncErr
 			}
 			ctx := t.Context()
-			err := restoreGraphPoint(ctx, tc.point.path, target, cfg.InstanceID, tc.point.cut.ID, cfg.NamespaceFormat, node, tc.point.digest, tarpstorage.Budgets{}, files, "")
+			err = restoreGraphPoint(ctx, tc.point.path, target, cfg.InstanceID, tc.point.cut.ID, cfg.NamespaceFormat, node, tc.point.digest, tarpstorage.Budgets{}, files, "", volume)
 			if tc.afterRename {
 				if !errors.Is(err, ErrPublicationUncertain) || !errors.Is(err, syncErr) ||
 					errors.Is(err, ErrStagingCleanup) || errors.Is(err, fs.ErrPermission) || syncs != 1 {
@@ -160,21 +183,76 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 				if _, err := os.Lstat(target); !errors.Is(err, fs.ErrNotExist) {
 					t.Fatalf("rejected restore changed target: %v", err)
 				}
-				if err := RestoreGraphStore(ctx, prior.path, target, cfg.InstanceID, node, prior.digest); err != nil {
+				if got := volume.Observe().AccountedBytes; got == 0 || got != detachedCharge {
+					t.Fatalf("cleanup failure lost the exact detached image charge: got %d, want %d", got, detachedCharge)
+				}
+				if _, err := os.Stat(filepath.Join(stage, nativeImage)); err != nil {
+					t.Fatalf("failed cleanup did not retain its exact staged image: %v", err)
+				}
+				if err := RestoreGraphStoreWithAuthorCustody(ctx, prior.path, target, cfg.InstanceID, node, prior.digest, tarpstorage.Budgets{}, "", volume); err != nil {
 					t.Fatalf("correct prior recovery point was not restorable: %v", err)
 				}
+				if _, err := os.Lstat(stage); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("same-target retry retained the prior stage %q: %v", stage, err)
+				}
+			}
+			if observed := volume.Observe(); observed.AccountedBytes != 0 {
+				t.Fatalf("selected restore retained private workspace capacity: %+v", observed)
 			}
 			if err := RestoreGraphStore(ctx, refused.path, target, cfg.InstanceID, node, refused.digest); !errors.Is(err, fs.ErrExist) || errors.Is(err, ErrPublicationUncertain) {
 				t.Fatalf("restore was not refused for the existing target: %v", err)
 			}
 			checkPrior(t, target)
-			for _, path := range []string{stage, unrelated} {
+			untouched := []string{unrelated}
+			if tc.afterRename {
+				untouched = append(untouched, stage)
+			}
+			for _, path := range untouched {
 				if _, err := os.Stat(path); path == "" || err != nil {
 					t.Fatalf("restore attempted another cleanup of %q: %v", path, err)
 				}
 			}
 		})
 	}
+	t.Run("cold unowned stage", func(t *testing.T) {
+		parent, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(parent, "restored")
+		stage, err := graphRestoreStagePath(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(stage, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "unowned-partial-image"), []byte("retained stage"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		original := graphRestorePointBytes(t, stage)
+		volume := scratch.NewVolumeBudget(64 << 20)
+		err = RestoreGraphStoreWithAuthorCustody(t.Context(), prior.path, target, cfg.InstanceID, node, prior.digest, tarpstorage.Budgets{}, "", volume)
+		if !errors.Is(err, ErrStagingCleanup) || errors.Is(err, ErrPublicationUncertain) {
+			t.Fatalf("an unowned same-target stage did not block restore: %v", err)
+		}
+		startup := cfg
+		startup.Dir = filepath.Join(parent, "absent-catalog")
+		startup.RestoreOnStart, startup.RestoreRequired = true, false
+		err = RestoreGraphStoreOnStartupWithBudgets(t.Context(), target, node, startup, tarpstorage.Budgets{}, volume)
+		if !errors.Is(err, ErrStagingCleanup) || errors.Is(err, ErrPublicationUncertain) {
+			t.Fatalf("optional startup with no recovery point bypassed an unowned same-target stage: %v", err)
+		}
+		if names, err := os.ReadDir(parent); err != nil || len(names) != 1 || names[0].Name() != filepath.Base(stage) {
+			t.Fatalf("restore created a target or another stage beside unowned work: %v %v", names, err)
+		}
+		if observed := volume.Observe(); observed != (scratch.VolumeObservation{}) {
+			t.Fatalf("restore admitted work for an unowned stage: %+v", observed)
+		}
+		if actual := graphRestorePointBytes(t, stage); !maps.Equal(actual, original) {
+			t.Fatal("restore changed the unowned stage")
+		}
+	})
 }
 
 const physicalBackupChildEnv = "LANTERN_TEST_PHYSICAL_BACKUP_REOPEN"
@@ -281,6 +359,39 @@ func testPhysicalBackupRestoreENOSPC(t *testing.T, receipt bool) {
 		t.Fatalf("receipt recovery points lack their exact seeded state: prior=%+v source=%+v", priorCut.Application, currentApplication)
 	}
 	target := filepath.Join(workspace, "restored")
+	sourceFiles := graphRestorePointBytes(t, priorPath)
+	const volumeCap = 32 << 20
+	volume := scratch.NewVolumeBudget(volumeCap)
+	restore := func() error {
+		return RestoreGraphStoreWithAuthorCustody(ctx, priorPath, target, cfg.InstanceID, node, priorDigest, tarpstorage.Budgets{}, "", volume)
+	}
+	competing := occupyGraphRestoreVolume(t, workspace, volume, volumeCap)
+	if err := restore(); !errors.Is(err, scratch.ErrVolumeBudget) || errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("restore did not refuse the fully charged shared scratch volume: %v", err)
+	}
+	refusals := uint64(1)
+	if !receipt {
+		startup := cfg
+		startup.RestoreOnStart, startup.RestoreRequired = true, true
+		if err := RestoreGraphStoreOnStartupWithBudgets(ctx, target, node, startup, tarpstorage.Budgets{}, volume); !errors.Is(err, scratch.ErrVolumeBudget) {
+			t.Fatalf("automatic GraphOnly startup bypassed the shared scratch volume: %v", err)
+		}
+		refusals++
+	}
+	if observed := volume.Observe(); observed.AccountedBytes != volumeCap || observed.Refusals != refusals {
+		t.Fatalf("shared capacity refusal changed the competing lease or its accounting: %+v", observed)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("shared capacity refusal created a target: %v", err)
+	}
+	if names, err := os.ReadDir(workspace); err != nil || len(names) != 1 || names[0].Name() != "archive" {
+		t.Fatalf("shared capacity refusal retained staging files: %v %v", names, err)
+	}
+	if actual := graphRestorePointBytes(t, priorPath); !maps.Equal(actual, sourceFiles) {
+		t.Fatal("shared capacity refusal changed the exact exported source")
+	}
+	competing.Release()
+	t.Logf("production Restore refused a full %d-byte shared workspace before native publication", volumeCap)
 
 	release := exhaustPhysicalBackupVolume(t, workspace, root, size)
 	refused, err := b.BackupNow(ctx)
@@ -292,8 +403,11 @@ func testPhysicalBackupRestoreENOSPC(t *testing.T, receipt bool) {
 	if names, err := os.ReadDir(cfg.Dir); err != nil || len(names) != 1 || names[0].Name() != filepath.Base(priorPath) {
 		t.Fatalf("refused Backup altered the recovery catalog: %v %v", names, err)
 	}
-	err = RestoreGraphStore(ctx, priorPath, target, cfg.InstanceID, node, priorDigest)
+	err = restore()
 	requirePhysicalBackupENOSPC(t, err, "restore", "validation/copy", filepath.Join(workspace, ".graph-restore-"))
+	if observed := volume.Observe(); observed.AccountedBytes != 0 || observed.Refusals != refusals {
+		t.Fatalf("kernel ENOSPC did not unwind the admitted workspace: %+v", observed)
+	}
 	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refused Restore created a target: %v", err)
 	}
@@ -303,10 +417,19 @@ func testPhysicalBackupRestoreENOSPC(t *testing.T, receipt bool) {
 	if _, cut, digest := point(first.PointID); cut != priorCut || digest != priorDigest {
 		t.Fatal("capacity refusal changed the prior recovery point")
 	}
+	if actual := graphRestorePointBytes(t, priorPath); !maps.Equal(actual, sourceFiles) {
+		t.Fatal("kernel ENOSPC changed the exact exported source")
+	}
 	release()
 
-	if err := RestoreGraphStore(ctx, priorPath, target, cfg.InstanceID, node, priorDigest); err != nil {
+	if err := restore(); err != nil {
 		t.Fatal(err)
+	}
+	if observed := volume.Observe(); observed.AccountedBytes != 0 || observed.Refusals != refusals {
+		t.Fatalf("successful restore did not settle its workspace accounting: %+v", observed)
+	}
+	if actual := graphRestorePointBytes(t, priorPath); !maps.Equal(actual, sourceFiles) {
+		t.Fatal("successful restore changed the exact exported source")
 	}
 	assertPhysicalBackupReopen(t, physicalBackupReopen{Workspace: filepath.Base(workspace), Cut: priorCut, Receipt: receiptOracle})
 	next, err := b.BackupNow(ctx)
@@ -320,6 +443,70 @@ func testPhysicalBackupRestoreENOSPC(t *testing.T, receipt bool) {
 	if _, err := os.Lstat(priorPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("completed Backup did not apply retention: %v", err)
 	}
+}
+
+func occupyGraphRestoreVolume(t *testing.T, workspace string, volume *scratch.VolumeBudget, capacity uint64) *scratch.VolumeLease {
+	t.Helper()
+	anchor, err := os.Open(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = anchor.Close() })
+	connection, err := anchor.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := volume.ReserveConnection(t.Context(), connection, capacity, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(lease.Release)
+	return lease
+}
+
+type graphRestorePointMember struct {
+	mode   fs.FileMode
+	size   int64
+	digest [sha256.Size]byte
+}
+
+func graphRestorePointBytes(t *testing.T, directory string) map[string]graphRestorePointMember {
+	t.Helper()
+	members := make(map[string]graphRestorePointMember)
+	if err := filepath.WalkDir(directory, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(directory, path)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		member := graphRestorePointMember{mode: info.Mode()}
+		if !entry.IsDir() {
+			if !info.Mode().IsRegular() {
+				return errors.New("unexpected non-regular member in exported point")
+			}
+			file, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			digest := sha256.New()
+			member.size, err = io.Copy(digest, file)
+			if err := errors.Join(err, file.Close()); err != nil {
+				return err
+			}
+			digest.Sum(member.digest[:0])
+		}
+		members[name] = member
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return members
 }
 
 func physicalBackupVolume(t *testing.T, selector, path string, ext4 bool) (device string, size, available int64) {
@@ -759,8 +946,25 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
+	frozenJournal, err := os.ReadFile(journalFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	target := filepath.Join(root, "restored")
+	const capacity = 32 << 20
+	volume := scratch.NewVolumeBudget(capacity)
+	restore := func() error {
+		return RestoreGraphStoreWithAuthorCustody(ctx, frozen, target, cfg.InstanceID, node, frozenDigest, tarpstorage.Budgets{}, journalFile, volume)
+	}
+	competing := occupyGraphRestoreVolume(t, root, volume, capacity)
+	if err := restore(); !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("enrolled restore did not honor shared volume admission: %v", err)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("capacity-refused enrolled restore selected a target: %v", err)
+	}
+	competing.Release()
 	for _, test := range []struct {
 		name string
 		run  func() error
@@ -771,10 +975,10 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 		{"automatic startup", func() error {
 			cfg := cfg
 			cfg.RestoreOnStart = true
-			return RestoreGraphStoreOnStartup(ctx, target, node, cfg)
+			return RestoreGraphStoreOnStartupWithBudgets(ctx, target, node, cfg, tarpstorage.Budgets{}, volume)
 		}},
 		{"different cut with same Origin", func() error {
-			return RestoreGraphStoreWithAuthorCustody(ctx, older, target, cfg.InstanceID, node, olderDigest, tarpstorage.Budgets{}, journalFile)
+			return RestoreGraphStoreWithAuthorCustody(ctx, older, target, cfg.InstanceID, node, olderDigest, tarpstorage.Budgets{}, journalFile, volume)
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -786,8 +990,14 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 			}
 		})
 	}
-	if err := RestoreGraphStoreWithAuthorCustody(ctx, frozen, target, cfg.InstanceID, node, frozenDigest, tarpstorage.Budgets{}, journalFile); err != nil {
+	if err := restore(); err != nil {
 		t.Fatal(err)
+	}
+	if current, err := os.ReadFile(journalFile); err != nil || !bytes.Equal(current, frozenJournal) {
+		t.Fatalf("restore changed the independent frozen journal: %v", err)
+	}
+	if observed := volume.Observe(); observed.AccountedBytes != 0 || observed.Refusals != 1 {
+		t.Fatalf("enrolled restore did not settle its workspace accounting: %+v", observed)
 	}
 	restored, err := graphstore.OpenExisting(ctx, target, node)
 	if err != nil {

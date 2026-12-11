@@ -254,6 +254,23 @@ quiesced cut with every in-horizon acknowledged Original. A public logical
 Backup exports the authorized live graph at a fixed cut and does not carry
 Receipt/Origin continuity or authority for private recovery.
 
+At standalone GraphOnly startup and during explicit stopped-node restore,
+verify the native Backup catalog and required application witness before
+staging. Admit the detached image against the destination filesystem's shared
+scratch budget before copying it. Count the native image members and the
+staging entries with bounded catalog inspection. Keep the charge through
+Tarp copy, verification of the restored Lantern rows and custody, publication
+by exclusive rename, and verification of staging disposition. Release the
+charge after proving removal of the staged image or proving that the exact
+image moved to the target and left an empty stage. Definite admission or
+verification refusal preserves the source and any existing destination.
+Uncertain image disposition retains ownership until its outcome is verified.
+After process loss, an unresolved stage blocks a new restore to the same
+destination until the operator confirms its disposition. A failed parent sync
+after rename requires verification of the target before another attempt.
+The configured quota covers the detached image. Generic Tarp verification,
+rebuild and other engine workspace still require filesystem headroom.
+
 A cooperating logical quota is not a filesystem reservation. Ordinary Tarp
 open, rebuild, verification and maintenance can require actual filesystem
 headroom. The target is acceptance with a verified durable recovery allowance
@@ -350,5 +367,8 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.receiptEpochRequiresIndependentlyWitnessedCut` rules out retaining an epoch from an unwitnessed physical recovery point.
 - `Lantern.Durability.advancing_and_pruning_relay_preserves_local_original` and `Lantern.Durability.unknown_local_original_cannot_resume_author` check the independent local author witness.
 - `Lantern.Durability.underfitBackupLeavesRetentionUnchanged` preserves every prior recovery point on capacity refusal.
+- `Lantern.Durability.underfitRestoreDoesNotStage` checks restore image admission against the destination's existing charges.
+- `Lantern.Durability.restoreSelectionRequiresExactVerifiedCut` requires the staged image to match the exact source cut before certified selection.
+- `Lantern.Durability.uncertainRestoreCleanupKeepsCharge` preserves ownership when staging cleanup lacks evidence.
 
 [Lean model](../../formal/Lantern/Durability.lean)

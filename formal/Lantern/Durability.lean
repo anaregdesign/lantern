@@ -535,6 +535,42 @@ theorem underfitBackupLeavesRetentionUnchanged (old : List Backup) (candidate : 
     produceBackup old candidate required limit retain = old := by
   simp [produceBackup, Nat.not_le.mpr underfit]
 
+/-- The restore image is detached while the destination's volume owns its charge.
+The immutable source remains available independently of this staging state. -/
+structure RestoreImage where
+  source : Cut
+  charge : Nat
+  verified : Bool
+
+def admitRestoreImage (source : Cut) (limit owned required : Nat) : Option RestoreImage :=
+  (admitFreshVolume limit owned required).map fun _ => ⟨source, required, false⟩
+
+theorem underfitRestoreDoesNotStage (source : Cut) (limit owned required : Nat)
+    (underfit : limit < owned + required) :
+    admitRestoreImage source limit owned required = none := by
+  simp [admitRestoreImage, admitFreshVolume, Nat.not_le.mpr underfit]
+
+def verifyRestoreImage (stage : RestoreImage) (verifiedCut : Option Cut) : RestoreImage :=
+  { stage with verified := decide (verifiedCut = some stage.source) }
+
+def selectRestoredCut (stage : RestoreImage) (renameCertified : Bool) : Option Cut :=
+  if stage.verified && renameCertified then some stage.source else none
+
+theorem restoreSelectionRequiresExactVerifiedCut (stage : RestoreImage)
+    (verifiedCut : Option Cut) (renameCertified : Bool) (selected : Cut)
+    (published : selectRestoredCut (verifyRestoreImage stage verifiedCut) renameCertified =
+      some selected) : verifiedCut = some selected ∧ renameCertified = true := by
+  by_cases exactCut : verifiedCut = some stage.source <;> cases renameCertified <;>
+    simp [selectRestoredCut, verifyRestoreImage, exactCut] at published ⊢
+  simp [published]
+
+def settleRestoreImage (stage : RestoreImage) (cleaned : Bool) : Option RestoreImage :=
+  if cleaned then none else some stage
+
+theorem uncertainRestoreCleanupKeepsCharge (stage : RestoreImage) :
+    (settleRestoreImage stage false).map RestoreImage.charge = some stage.charge := by
+  rfl
+
 /-- Ordered postings bind the whole group to one count. Exact forward checks
 require every primary to own the posting for its epoch, group and position. -/
 theorem retired_receipt_position_is_unique

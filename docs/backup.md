@@ -171,6 +171,21 @@ security material and state through their separate procedures. Start a
 recovered Receipt node with `LANTERN_RECEIPT_MODE=restart` and its original
 configured epoch.
 
+Set `LANTERN_STORAGE_VOLUME_BUDGET_BYTES` to cap admitted Restore image
+workspace on the destination filesystem. The same setting applies to
+standalone GraphOnly restore on startup. The reservation covers native
+image member bytes and staging entries. Plan physical headroom for the
+engine's own verification and index workspace. If logical admission fails
+or the filesystem fills before selection, restore capacity and retry the
+same independently witnessed source.
+
+After an interrupted process, a remaining stage blocks a new restore to
+that same destination and the error identifies its path. Keep the node
+stopped, verify the source and the intended target, and clear the reported
+stage only after confirming that it belongs to the interrupted attempt.
+When the final rename occurred but syncing its parent failed, verify the
+existing target against the witnessed cut before using it.
+
 For a fresh standalone GraphOnly store, run `lantern init-graph-store --target
 /storage/graph` under the Server's storage owner. The target must be absent
 and its parent must already exist. The command prints the new Graph Origin.

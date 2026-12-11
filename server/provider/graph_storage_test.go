@@ -246,6 +246,23 @@ func TestReplicatedGraphOnlyRequiresExplicitRecovery(t *testing.T) {
 	if err := os.Rename(dir, filepath.Join(root, "fenced")); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("standalone startup shares destination volume budget", func(t *testing.T) {
+		bounded, err := NewConfig(append(environment, "LANTERN_NODE_ID="+hex.EncodeToString(node[:]),
+			"LANTERN_STORAGE_VOLUME_BUDGET_BYTES=1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, closeUnexpected, err := open(bounded)
+		if closeUnexpected != nil {
+			closeUnexpected()
+		}
+		if !errors.Is(err, scratch.ErrVolumeBudget) {
+			t.Fatalf("required restore bypassed the configured volume budget: %v", err)
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused standalone startup published data: %v", err)
+		}
+	})
 	_, closeUnexpected, err := open(peerConfig)
 	if closeUnexpected != nil {
 		closeUnexpected()

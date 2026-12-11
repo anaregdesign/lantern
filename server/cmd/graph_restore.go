@@ -9,6 +9,7 @@ import (
 	"io"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/config"
@@ -45,11 +46,20 @@ func restoreGraphStore(ctx context.Context, args []string, out io.Writer, enviro
 	if err != nil {
 		return err
 	}
-	custodyFile, err := provider.ReadDataAuthorCustodyFile(envconfig.NewReader(environment))
+	reader := envconfig.NewReader(environment)
+	custodyFile, err := provider.ReadDataAuthorCustodyFile(reader)
 	if err != nil {
 		return err
 	}
-	if err := backup.RestoreGraphStoreWithAuthorCustody(ctx, *source, *target, *instance, hlc.NodeID(id), [32]byte(hash), budgets, custodyFile); err != nil {
+	volumeLimit := envconfig.StorageVolumeBudgetBytes.Read(reader)
+	if findings := reader.Findings(); len(findings) != 0 {
+		return fmt.Errorf("%s: %s", findings[0].Key, findings[0].Reason)
+	}
+	var volumeBudget *scratch.VolumeBudget
+	if volumeLimit != 0 {
+		volumeBudget = scratch.NewVolumeBudget(volumeLimit)
+	}
+	if err := backup.RestoreGraphStoreWithAuthorCustody(ctx, *source, *target, *instance, hlc.NodeID(id), [32]byte(hash), budgets, custodyFile, volumeBudget); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(out, "Restored and verified private graph storage.")

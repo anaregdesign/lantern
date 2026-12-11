@@ -35,6 +35,10 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	if replication.nodeIDExplicit {
 		expected = replication.NodeID
 	}
+	volumeBudget := cacheConfig.StorageVolumeBudget
+	if volumeBudget == nil && cacheConfig.StorageVolumeBudgetBytes != 0 {
+		volumeBudget = scratch.NewVolumeBudget(cacheConfig.StorageVolumeBudgetBytes)
+	}
 	open := graphstore.OpenWithBudgets
 	if replication.nativePeerPlane {
 		if err := authorcustody.CheckLocation(cacheConfig.authorCustodyFile, dir, dir+".search", backups.Dir); err != nil {
@@ -54,7 +58,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		open = graphstore.OpenExistingWithBudgets
 	case ReceiptModeGraphOnly:
 		if !replication.nativePeerPlane {
-			if err := backup.RestoreGraphStoreOnStartupWithBudgets(ctx, dir, expected, backups, cacheConfig.TarpBudgets); err != nil {
+			if err := backup.RestoreGraphStoreOnStartupWithBudgets(ctx, dir, expected, backups, cacheConfig.TarpBudgets, volumeBudget); err != nil {
 				return nil, err
 			}
 			if backups.RestoreRequired {
@@ -71,10 +75,6 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 			return nil, fmt.Errorf("open D4-enrolled Graph at %q: %w", dir, err)
 		}
 		return nil, err
-	}
-	volumeBudget := cacheConfig.StorageVolumeBudget
-	if volumeBudget == nil && cacheConfig.StorageVolumeBudgetBytes != 0 {
-		volumeBudget = scratch.NewVolumeBudget(cacheConfig.StorageVolumeBudgetBytes)
 	}
 	if volumeBudget != nil {
 		if err := db.SetVolumeBudget(volumeBudget); err != nil {
