@@ -268,6 +268,30 @@ canonical16 and short Search contain no such scenario. The bounded mechanism's
 negative restart reads the new process's actual native-time refusal, rather than
 inferring refusal from a relay connection failure.
 
+To check a healthy ordinary restart with the source still running, select the
+OFF/GraphOnly `search_qualification` topology and enable the local mechanism.
+Run from the repository root with the full commit, tree and immutable ID of the
+already built normal Server image and choose an unused Compose project and a new
+file under a physical absolute directory.
+
+```bash
+COMPOSE_PROJECT_NAME=lantern-off-restart \
+LANTERN_IMAGE="$image_id" EXPECTED_LANTERN_IMAGE_ID="$image_id" \
+EXPECTED_LANTERN_COMMIT="$commit" EXPECTED_LANTERN_TREE="$tree" \
+LANTERN_BENCH_LOCAL_TIME_MECHANISM=1 \
+LANTERN_BENCH_LOCAL_TIME_RESULT=/private/tmp/lantern-off-restart.json \
+bash testbed/bench/run.sh search_qualification
+```
+
+This controlled diagnostic stops and recreates only `lantern-0` in resume mode.
+It checks the existing mounts, the same native Origin, strict public Health,
+the value written before shutdown and continued responses from the same UDP
+fixture. The post-restart public Connect checks run on the replacement
+container's loopback because the host relay pins the original addresses. The
+result carries `qualification: false` and the harness exits before Search load.
+The OIDC `receipt_admission_lookup` mechanism independently checks a cold resume
+after source loss.
+
 Formal load runs require explicit `LANTERN_BENCH_CPUSET=0-3` and at least five
 Docker CPUs: all three Servers share CPUs 0–3; the fixture (0.25 CPU, 64 MiB,
 64 PIDs) and relay (1 CPU, 512 MiB, 128 PIDs) use CPU 4. The

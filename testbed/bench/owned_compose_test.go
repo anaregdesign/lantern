@@ -2862,6 +2862,136 @@ local_time_validate_relay "$state" < "$OUTDIR/relay-profile.json"
 	}
 }
 
+func TestOwnedComposeLocalTimeOFFRestart(t *testing.T) {
+	helper, err := filepath.Abs("local_time_off_restart.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"same-state", "new-mount", "new-origin", "new-fixture", "no-udp-reply"} {
+		t.Run(name, func(t *testing.T) {
+			script := `set -euo pipefail
+source "$1"
+case_name="$2"
+export LANTERN_BENCH_LOCAL_TIME_MECHANISM=1 LANTERN_BENCH_LOCAL_TIME_RESULT="$OUTDIR/result.json"
+SCENARIO_NAME=search_qualification receipt_driver=0 retained_heap=0 KEEP_UP=0 SKIP_UP=0
+COMPOSE_PROJECT_NAME=owned-off runtime_owner=501:20 COMPOSE_FILES=(-f owned.yml) PEER_TLS_DIR="$OUTDIR"
+receipt_image_id="sha256:$(printf '%064d' 6)" receipt_image_ref="$receipt_image_id"
+receipt_image_commit="$(printf '%040d' 7)" EXPECTED_LANTERN_TREE="$(printf '%040d' 8)"
+fixture_original="$(printf '%064d' 1)" fixture_replacement="$(printf '%064d' 2)" LOCAL_TIME_FIXTURE_ID="$(printf '%064d' 3)"
+receipt_container_ids=("$fixture_original" "$(printf '%064d' 4)" "$(printf '%064d' 5)")
+mkdir "$OUTDIR/time-source-evidence"
+printf 'server time.asia.apple.com\n' > "$OUTDIR/time-source-evidence/ntp.conf"
+printf '{"certificate_sha256":"fixture","roster_sha256":"fixture"}\n' > "$OUTDIR/native_author_genesis.json"
+owned_compose_author_genesis() { cat "$OUTDIR/native_author_genesis.json"; }
+local_time_capture() { [[ "$*" == pre ]]; }
+local_time_assert_route() { jq -e --arg image "$receipt_image_id" '.Image==$image' >/dev/null; }
+local_time_validate_fixture() { [[ "$*" == running ]] && jq -e '.State.Running' >/dev/null; }
+local_time_network() { :; }
+local_time_write_new() { (set -o noclobber; cat > "$1"); }
+local_time_status() {
+ [[ "$*" == "$LOCAL_TIME_FIXTURE_ID status" ]] || return 1
+ local nonce requests responses
+ nonce="$(printf '%064d' 7)"; requests=10; responses=10
+ if [[ -e "$OUTDIR/started" ]]; then
+   touch "$OUTDIR/observed"
+   requests=11; responses=11
+   [[ "$case_name" != new-fixture ]] || nonce="$(printf '%064d' 8)"
+   [[ "$case_name" != no-udp-reply ]] || responses=10
+ fi
+ jq -cn --arg nonce "$nonce" --argjson req "$requests" --argjson res "$responses" \
+   '{schema:1,protocol:"lantern_bench_ntp_fixture_v1",start_nonce:$nonce,pid:1,clock_failure:0,elapsed_ns:$req,requests:$req,responses:$res,invalid:0}'
+}
+authfixture() {
+ [[ "$*" == "-compose -restart-node lantern-0 -directory $OUTDIR" && -e "$OUTDIR/stopped" ]] || return 1
+ touch "$OUTDIR/prepared"
+}
+AUTHFIXTURE=authfixture
+docker() {
+ case "$1" in
+   compose)
+     [[ "$2 $3" == '-f owned.yml' ]] || return 1
+     case "$4 $5" in
+       'ps -q') case "$6" in
+         lantern-0) printf '%s\n' "$fixture_original" ;;
+         lantern-1) printf '%s\n' "${receipt_container_ids[1]}" ;;
+         lantern-2) printf '%s\n' "${receipt_container_ids[2]}" ;;
+         *) return 1 ;;
+       esac ;;
+       'config --format') printf '{"services":{"lantern-0":{}}}\n' ;;
+       'create --force-recreate') [[ "$6 $7 $8 $9" == '--no-build --pull never lantern-0' && -e "$OUTDIR/prepared" ]] && touch "$OUTDIR/created" ;;
+       'ps -aq') [[ "$6" == lantern-0 && -e "$OUTDIR/created" ]] && printf '%s\n' "$fixture_replacement" ;;
+       *) return 1 ;;
+     esac ;;
+   inspect)
+     local id="$4" service=lantern-0 status=running membership=fresh volume=state-0
+     case "$id" in
+       "$fixture_original") if [[ -e "$OUTDIR/stopped" ]]; then status=exited; fi ;;
+       "$fixture_replacement")
+         membership=resume
+         [[ -e "$OUTDIR/started" ]] || status=created
+         [[ "$case_name" != new-mount ]] || volume=unexpected ;;
+       "$LOCAL_TIME_FIXTURE_ID") : ;;
+       "${receipt_container_ids[1]}") service=lantern-1; volume=state-1 ;;
+       "${receipt_container_ids[2]}") service=lantern-2; volume=state-2 ;;
+       *) return 1 ;;
+     esac
+     if [[ "$3" == '{{.State.Running}}' ]]; then [[ "$status" == running ]] && printf 'true\n'; return; fi
+     jq -cn --arg id "$id" --arg image "$receipt_image_id" --arg service "$service" --arg volume "$volume" \
+       --arg status "$status" --arg membership "$membership" --arg user "$runtime_owner" --arg project "$COMPOSE_PROJECT_NAME" '
+       {Id:$id,Image:$image,RestartCount:0,Mounts:[{Name:$volume,Type:"volume",Destination:"/state",RW:true}],
+        Config:{Image:$image,User:$user,Entrypoint:["/app/lantern"],Env:["LANTERN_AUTH_MODE=off","LANTERN_PEER_MEMBERSHIP_MODE="+$membership],
+          Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":$service,"com.docker.compose.oneoff":"False"}},
+        HostConfig:{CpusetCpus:"",PublishAllPorts:false},State:{Status:$status,Running:($status=="running"),ExitCode:0,OOMKilled:false}}' ;;
+   stop) [[ "$*" == "stop --time 45 $fixture_original" ]] && touch "$OUTDIR/stopped" ;;
+   start) [[ "$*" == "start $fixture_replacement" && -e "$OUTDIR/created" ]] && touch "$OUTDIR/started" ;;
+   exec)
+     if [[ "$3 $4" == 'cat /etc/ntp.conf' && "$2" == "$fixture_replacement" ]]; then
+       cat "$OUTDIR/time-source-evidence/ntp.conf"; return
+     fi
+     local url="${!#}" origin="${2:32}"
+     case "$url" in
+       'http://127.0.0.1:6380/grpc.health.v1.Health/Check') printf '{"status":"SERVING"}\n' ;;
+       'http://127.0.0.1:6380/graph.v1.LanternService/GetReplicationStatus')
+         if [[ "$2" == "$fixture_replacement" && "$case_name" != new-origin ]]; then origin="${fixture_original:32}"; fi
+         printf '{"enabled":true,"nodeId":"%s"}\n' "$origin" ;;
+       'http://127.0.0.1:6380/graph.v1.LanternService/PutVertex')
+         [[ "$2" == "$fixture_original" && ! -e "$OUTDIR/stopped" ]] || return 1
+         touch "$OUTDIR/sentinel"
+         printf '{"outcome":"PUT_OUTCOME_APPLIED_AND_LIVE"}\n' ;;
+       'http://127.0.0.1:6380/graph.v1.LanternService/GetVertex')
+         [[ "$2" == "$fixture_replacement" && -e "$OUTDIR/sentinel" ]] || return 1
+         printf '{"vertex":{"key":"off:compose-restart:sentinel","string":"restart-continuity"}}\n' ;;
+       *) return 1 ;;
+     esac ;;
+   *) return 1 ;;
+ esac
+}
+run_local_time_off_restart
+jq -e '.qualification==false and .verdict=="pass" and .original_container!=.resume_container and
+  .sentinel_read_after_restart and (.unaffected_peers|length)==2' "$LANTERN_BENCH_LOCAL_TIME_RESULT" >/dev/null
+`
+			fixture := runOwnedComposeFixture(t, script, []string{helper, name}, nil, 15*time.Second)
+			if !fixture.controlQualified() {
+				t.Fatalf("OFF restart fixture custody failed: %v %s", fixture.controlErr, fixture.output)
+			}
+			_, resultErr := os.Stat(filepath.Join(fixture.directory, "result.json"))
+			accepted := name == "same-state"
+			if (fixture.commandErr == nil) != accepted || (resultErr == nil) != accepted {
+				t.Fatalf("OFF restart accepted=%t want=%t result=%v command=%v: %s", fixture.commandErr == nil, accepted, resultErr, fixture.commandErr, fixture.output)
+			}
+			stage := "observed"
+			if name == "new-mount" {
+				stage = "created"
+			} else if name == "new-origin" {
+				stage = "started"
+			}
+			if _, err := os.Stat(filepath.Join(fixture.directory, stage)); err != nil {
+				t.Fatalf("OFF restart did not reach %s: %v %s", stage, err, fixture.output)
+			}
+		})
+	}
+}
+
 func TestOwnedComposeLocalTimeFailureDiagnostics(t *testing.T) {
 	helper, err := filepath.Abs("local_time.sh")
 	if err != nil {

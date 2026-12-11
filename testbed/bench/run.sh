@@ -321,7 +321,17 @@ OUTDIR="$HERE/out/${SCENARIO_NAME}/${TS}"
 if [[ "$retained_heap" == "1" ]]; then OUTDIR="$HERE/out/retained/${SCENARIO_NAME}/${TS}"; fi
 mkdir -p "$OUTDIR/prom" "$OUTDIR/pprof"
 if [[ "$local_time_mechanism" == 1 ]]; then
-  [[ "$SCENARIO_NAME" == receipt_admission_lookup && "$retained_heap" == 0 && "${KEEP_UP:-0}" != 1 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 ]] || die "invalid local time mechanism profile"
+  [[ ( "$SCENARIO_NAME" == receipt_admission_lookup || "$SCENARIO_NAME" == search_qualification ) &&
+     "$retained_heap" == 0 && "${KEEP_UP:-0}" != 1 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 ]] || die "invalid local time mechanism profile"
+  if [[ "$SCENARIO_NAME" == search_qualification ]]; then
+    off_restart_result="${LANTERN_BENCH_LOCAL_TIME_RESULT:-}"
+    [[ "${KEEP_UP:-0}" == 0 && "${SKIP_UP:-0}" == 0 && "$off_restart_result" == /* &&
+       "$off_restart_result" != */ && ! -e "$off_restart_result" && ! -L "$off_restart_result" &&
+       "$(cd -- "$(dirname -- "$off_restart_result")" && pwd -P)" == "$(dirname -- "$off_restart_result")" &&
+       "${EXPECTED_LANTERN_COMMIT:-}" =~ ^[0-9a-f]{40}$ && "${EXPECTED_LANTERN_TREE:-}" =~ ^[0-9a-f]{40}$ &&
+       "${EXPECTED_LANTERN_IMAGE_ID:-}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+      die "OFF restart requires an owned fresh project, exact image/source pins, and a new physical result path"
+  fi
 fi
 
 render_report() {
@@ -399,7 +409,7 @@ if [[ "$retained_heap" == "1" ]]; then
   COMPOSE_FILES+=(-f "$HERE/compose.retained-heap.yml")
 fi
 validate_natural_gc_observation
-if [[ "$target_driver" == "ghz" ]]; then
+if [[ "$target_driver" == "ghz" && "$local_time_mechanism" == 0 ]]; then
   need ghz
 fi
 # ghz drives load over gRPC wire, which the server's Connect-Go handlers
@@ -893,6 +903,11 @@ wait_ready() {
 }
 wait_ready
 if [[ "$local_time_mechanism" == 1 ]]; then
+  if [[ "$SCENARIO_NAME" == search_qualification ]]; then
+    source "$HERE/local_time_off_restart.sh"
+    run_local_time_off_restart || die "local time OFF restart mechanism failed"
+    exit 0
+  fi
   [[ "$SCENARIO_NAME" == receipt_admission_lookup && "$receipt_driver" == 1 && "$retained_heap" == 0 &&
      "${KEEP_UP:-0}" != 1 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 ]] || die "local time mechanism requires the one normal receipt admission cohort"
   source "$HERE/local_time_mechanism.sh"
