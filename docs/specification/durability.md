@@ -228,9 +228,11 @@ Managed Graph startup verifies the selected Source order, Edge topology and
 causal witnesses before materializing Graph data. An existing cut with missing
 durable projection evidence is refused before loading Vertex or Edge
 descriptors. The provider may rebuild bounded derived indexes from the selected
-rows before this verification. Revision zero permits only the empty Graph
-bootstrap path. Expiry normalization of a verified cut uses bounded ordered
-passes against that cut.
+rows before taking the recovery pin. A pin for an existing cut requires its
+own certified Source order to recover Edge state. Core can open an unmarked
+active cut only after proving the Edge, Source and Source order families are
+empty. Revision zero permits only the verified empty Graph bootstrap path.
+Expiry normalization uses bounded ordered passes against the verified cut.
 
 Native physical Backup is a Tarp image plus a Lantern witness binding the exact
 pinned cut, scope, node, generation and ordered application evidence. Bind the
@@ -356,6 +358,7 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.postCommitRecoveryPreservesOriginal` retains the selected result and exact Original through post-commit interruption.
 - `Lantern.Durability.openingCannotOfferUnverifiedCut` requires matching cut, replay, Search and authority evidence before renewed visibility.
 - `Lantern.Composition.existing_managed_graph_requires_certified_topology` and `Lantern.Composition.managed_bootstrap_requires_empty_graph` verify the two managed Graph startup admission paths.
+- `Lantern.Composition.unmarked_edge_recovery_requires_empty_active_cut` verifies when Core can recover without a Source order marker.
 - `Lantern.Durability.reclaimCapacityFailureFencesAndKeepsOwnership` preserves the selector, held pins and pending retirement while an unhealthy storage owner fences reads.
 - `Lantern.Durability.originCannotSkipGap` forbids exposing a queued future Origin sequence as committed.
 - `Lantern.Durability.onlyCommittedContiguousOriginAdvances` constrains every Origin advance to the exact authenticated next sequence after a commit.

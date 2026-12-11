@@ -853,11 +853,11 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	legacyView, err := db.Read()
+	unorderedView, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer legacyView.Close()
+	defer unorderedView.Close()
 	if err := rows.BuildSourceOrder(ctx, db); err != nil {
 		t.Fatal(err)
 	}
@@ -866,45 +866,40 @@ func TestRestoreStorageStreamingRetainsColdSummaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer orderedView.Close()
-	if orderedView.Generation != legacyView.Generation || orderedView.Revision != legacyView.Revision {
+	if orderedView.Generation != unorderedView.Generation || orderedView.Revision != unorderedView.Revision {
 		t.Fatal("backfill advanced the application cut")
 	}
-	restore := func(v *graphstore.ReadView) *GraphCache[string, string] {
-		t.Helper()
-		c := NewGraphCacheWithStaging[string, string](time.Hour)
-		c.applicationClock = func() time.Time { return now }
-		if err := c.RestoreStorage(ctx, rows, v); err != nil {
-			t.Fatal(err)
-		}
-		return c
+	unordered := NewGraphCacheWithStaging[string, string](time.Hour)
+	if err := unordered.RestoreStorage(ctx, rows, unorderedView); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("restore accepted a pinned cut that lacks Source order: %v", err)
 	}
-	legacy, ordered := restore(legacyView), restore(orderedView)
-	if legacy.storage.sourceOrderVerified.Load() || !ordered.storage.sourceOrderVerified.Load() || !ordered.storage.recoveryExpired {
-		t.Fatal("legacy and ordered recovery selected the wrong path or missed expiry")
+	ordered := NewGraphCacheWithStaging[string, string](time.Hour)
+	ordered.applicationClock = func() time.Time { return now }
+	if err := ordered.RestoreStorage(ctx, rows, orderedView); err != nil {
+		t.Fatal(err)
+	}
+	if !ordered.storage.sourceOrderVerified.Load() || !ordered.storage.recoveryExpired {
+		t.Fatal("ordered recovery missed the Source projection or expiry")
 	}
 	for _, k := range []graphstore.EdgeKey[string]{zero, nan} {
-		want, got := legacy.edges.bucket(k.Tail, k.Head), ordered.edges.bucket(k.Tail, k.Head)
-		if want == nil || got == nil || !got.cold || got.values != nil || got.reader != nil || want.reader != nil ||
-			got.fold.Count != want.fold.Count || got.fold.Explicit != want.fold.Explicit || got.fold.Permanent != want.fold.Permanent ||
-			got.fold.Earliest != want.fold.Earliest || got.fold.Latest != want.fold.Latest || got.lastOrdinal != want.lastOrdinal ||
-			got.lastHLC != want.lastHLC || math.Float32bits(got.fold.Weight) != math.Float32bits(want.fold.Weight) {
-			t.Fatalf("%+v: streaming summary %+v, legacy %+v", k, got, want)
+		got := ordered.edges.bucket(k.Tail, k.Head)
+		if got == nil || !got.cold || got.values != nil || got.reader != nil {
+			t.Fatalf("%+v was not restored as a cold summary: %+v", k, got)
 		}
-		for _, cache := range []*GraphCache[string, string]{legacy, ordered} {
-			tailID, headID, ok := cache.edges.lookupIDs(k.Tail, k.Head)
-			if !ok {
-				t.Fatalf("missing recovered endpoints for %+v", k)
-			}
-			tail, _ := cache.dict.resolve(tailID)
-			head, _ := cache.dict.resolve(headID)
-			stored := cache.edges.edgeReader(tail, head).load().(*storedEdgeReader[string, string])
-			if stored.key != k || stored.store != cache.storage {
-				t.Fatalf("borrowed reader bound key %+v to the wrong storage: %+v", k, stored.key)
-			}
+		tailID, headID, ok := ordered.edges.lookupIDs(k.Tail, k.Head)
+		if !ok {
+			t.Fatalf("missing recovered endpoints for %+v", k)
+		}
+		tail, _ := ordered.dict.resolve(tailID)
+		head, _ := ordered.dict.resolve(headID)
+		stored := ordered.edges.edgeReader(tail, head).load().(*storedEdgeReader[string, string])
+		if stored.key != k || stored.store != ordered.storage {
+			t.Fatalf("borrowed reader bound key %+v to the wrong storage: %+v", k, stored.key)
 		}
 	}
 	mixed := ordered.edges.bucket(zero.Tail, zero.Head)
-	if !mixed.fold.Permanent || mixed.fold.Weight != 0 || !mixed.fold.Explicit || mixed.fold.Count != largeOrdinal+1 || mixed.fold.Earliest != soon || mixed.fold.Latest != later {
+	if !mixed.fold.Permanent || mixed.fold.Weight != 0 || !mixed.fold.Explicit || mixed.fold.Count != largeOrdinal+1 ||
+		mixed.fold.Earliest != soon || mixed.fold.Latest != later || mixed.lastHLC != floor || mixed.lastOrdinal != largeOrdinal {
 		t.Fatalf("mixed summary %+v", mixed)
 	}
 	if got := ordered.edges.bucket(nan.Tail, nan.Head); math.Float32bits(got.fold.Weight) != 0x7fc12345 {

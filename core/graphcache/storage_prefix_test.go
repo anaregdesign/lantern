@@ -38,6 +38,9 @@ func TestStoredPrefixesReplaceBothRadixIndexes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	view, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

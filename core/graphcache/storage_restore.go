@@ -237,7 +237,7 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	if (connectedStartup || omitEdgeBarriers) && view.Revision != view.Database().CommittedRevision() {
 		return graphstore.ErrGenerationChanged
 	}
-	if mode&restoreStorageOmitStartupEdgeHeaders != 0 && view.Revision == 0 {
+	if view.Revision == 0 {
 		empty, err := view.Rows().EmptyGraph(ctx)
 		if err != nil {
 			return err
@@ -728,7 +728,7 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery gra
 		if omitHeaders {
 			return graphstore.ErrGenerationChanged
 		}
-		return c.restoreLegacyStorageEdges(ctx, recovery, now)
+		return recovery.VerifyEmptyUnorderedEdgeStorage(ctx)
 	}
 	for entry, err := range recovery.Edges(ctx, now) {
 		if err != nil {
@@ -757,34 +757,6 @@ func (c *GraphCache[S, T]) restoreStorageEdges(ctx context.Context, recovery gra
 	}
 	c.storage.sourceOrderVerified.Store(true)
 	return nil
-}
-
-// An already pinned legacy cut cannot observe a new projection. Retain the
-// original recovery path for these callers. Serving builds before pinning.
-func (c *GraphCache[S, T]) restoreLegacyStorageEdges(ctx context.Context, recovery graphstore.RecoveryRows[S, T], now time.Time) error {
-	for entry, err := range recovery.LegacyEdgeBuckets(ctx) {
-		if err != nil {
-			return err
-		}
-		bucket := &weight{lastHLC: entry.Edge.HLC, lastOrdinal: entry.Edge.LastOrdinal, needsSort: true}
-		for _, s := range entry.Sources {
-			v := s.Source
-			if cache.IsLiveAt(v.Expiration, now) {
-				bucket.values = append(bucket.values, weightFromSource(s))
-			} else {
-				c.storage.recoveryExpired = true
-			}
-		}
-		bucket.flushLockedAt(now)
-		if len(bucket.values) == 0 {
-			c.storage.recoveryExpired = true
-			c.recordEdgeCausalBarrierLocked(entry.Key.Tail, entry.Key.Head, bucket.lastHLC)
-			continue
-		}
-		bindWeight(bucket)
-		c.installRecoveredBucket(entry.Key, bucket)
-	}
-	return ctx.Err()
 }
 
 func (c *GraphCache[S, T]) installRecoveredBucket(key graphstore.EdgeKey[S], bucket *weight) {

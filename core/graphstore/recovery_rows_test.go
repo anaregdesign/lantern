@@ -329,18 +329,15 @@ func TestRecoveryRowsRejectHiddenProjectionDrift(t *testing.T) {
 	}
 	if err := target.Inspect(ctx, func(_, staged GenerationRows) error {
 		recovery := rows.Recovery(staged)
-		var vErr, eErr, legacyErr error
+		var vErr, eErr error
 		for _, err := range recovery.Vertices(ctx) {
 			vErr = err
 		}
 		for _, err := range recovery.Edges(ctx, time.Time{}) {
 			eErr = err
 		}
-		for _, err := range recovery.LegacyEdgeBuckets(ctx) {
-			legacyErr = err
-		}
-		if !errors.Is(vErr, ErrInvalidRow) || !errors.Is(eErr, ErrInvalidRow) || !errors.Is(legacyErr, ErrInvalidRow) {
-			t.Fatalf("invalid generation had Vertex error %v, Source error %v, fallback error %v", vErr, eErr, legacyErr)
+		if !errors.Is(vErr, ErrInvalidRow) || !errors.Is(eErr, ErrInvalidRow) {
+			t.Fatalf("invalid generation had Vertex error %v and Source error %v", vErr, eErr)
 		}
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()

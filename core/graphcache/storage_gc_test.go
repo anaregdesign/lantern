@@ -628,6 +628,9 @@ func testExpiryOfOmittedConnectedFiniteVertex(t *testing.T, profile string, reti
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1256,6 +1259,9 @@ func testStorageExpirySurvivesClockRollback(t *testing.T, online bool) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	now := start
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
 	c.applicationClock = func() time.Time { return now }
@@ -1447,6 +1453,9 @@ func TestOnlineStorageStructuralExpiryRechecksEndpoint(t *testing.T) {
 			putTestResetEdge(rows, w, g, dangling, graphstore.Edge{}, graphstore.Source{Weight: 1}),
 		)
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
@@ -1998,6 +2007,9 @@ func TestOnlineStorageStructuralExpiryUsesPinnedTailCensus(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	graph := NewGraphCacheWithStaging[string, string](time.Hour)
 	graph.RetainDanglingEdgeHistory()
 	view, err := db.Read()
@@ -2063,6 +2075,9 @@ func TestOnlineStorageStructuralExpiryYieldsWithinOneTail(t *testing.T) {
 		last := graphstore.EdgeKey[string]{Tail: "z", Head: "last"}
 		return putTestResetEdge(rows, w, gen, last, graphstore.Edge{}, graphstore.Source{Weight: 1})
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	graph := NewGraphCacheWithStaging[string, string](time.Hour)
@@ -3458,6 +3473,9 @@ func TestOnlineStructuralRetirementChecksWriterTopology(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if err := rows.BuildSourceOrder(ctx, db); err != nil {
+				t.Fatal(err)
+			}
 			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -3650,6 +3668,9 @@ func TestOnlineExpiryBatchChecksAggregateWriterTopology(t *testing.T) {
 				}
 				return nil
 			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.BuildSourceOrder(ctx, db); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
@@ -3940,6 +3961,9 @@ func TestOnlineVertexExpiryRefusesUnprovedOmissionBeforeCommit(t *testing.T) {
 				}
 				return nil
 			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rows.BuildSourceOrder(ctx, db); err != nil {
 				t.Fatal(err)
 			}
 			graph := NewGraphCacheWithStaging[string, string](0)

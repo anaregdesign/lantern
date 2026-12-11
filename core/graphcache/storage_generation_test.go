@@ -539,6 +539,9 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

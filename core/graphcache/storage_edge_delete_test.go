@@ -1152,7 +1152,8 @@ func TestStoredEdgeDeleteChecksTouchedDegreeBeforePublishing(t *testing.T) {
 	peer := EdgeKey[string]{Tail: "tail", Head: "other"}
 	write := func(edge EdgeKey[string]) error {
 		return db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
-			return putTestResetEdge(rows, w, gen, edge, graphstore.Edge{}, graphstore.Source{Weight: 3})
+			return errors.Join(putTestResetEdge(rows, w, gen, edge, graphstore.Edge{}, graphstore.Source{Weight: 3}),
+				rows.MarkSourceOrder(w, gen))
 		})
 	}
 	if err := write(key); err != nil {

@@ -78,6 +78,14 @@ theorem managed_bootstrap_requires_empty_graph (verifiedTopology : Bool) :
     managedGraphStartup 0 true verifiedTopology = some .bootstrap := by
   simp [managedGraphStartup]
 
+def edgeStorageRecoveryAllowed (ordered staged empty : Bool) : Bool :=
+  ordered || (!staged && empty)
+
+theorem unmarked_edge_recovery_requires_empty_active_cut (staged empty : Bool) :
+    edgeStorageRecoveryAllowed false staged empty = true ↔
+      staged = false ∧ empty = true := by
+  cases staged <;> cases empty <;> decide
+
 /-- A certified decode supplies the same Vertex at both observation times. Only
 Lantern's evaluation of the deadline changes while the engine preserves bytes. -/
 theorem expiry_changes_logical_visibility_without_removing_storage_row {S : Type}

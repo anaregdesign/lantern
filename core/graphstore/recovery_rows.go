@@ -169,16 +169,25 @@ func (r RecoveryRows[K, V]) Edges(ctx context.Context, now time.Time) iter.Seq2[
 	return r.rows.EdgeRecoverySummaries(ctx, r.cut.snapshot, r.cut.generation, now)
 }
 
-// LegacyEdgeBuckets reads the original per-bucket representation on the
-// active cut that predates its ordered projection. A hidden generation must
-// supply the verifiable Source order and cannot use this unbounded fallback.
-func (r RecoveryRows[K, V]) LegacyEdgeBuckets(ctx context.Context) iter.Seq2[EdgeBucket[K], error] {
+// VerifyEmptyUnorderedEdgeStorage allows an active cut with no Edge state
+// to recover before it has an order marker. A staged cut requires the marker.
+func (r RecoveryRows[K, V]) VerifyEmptyUnorderedEdgeStorage(ctx context.Context) error {
 	if r.cut.hidden {
-		return func(yield func(EdgeBucket[K], error) bool) {
-			yield(EdgeBucket[K]{}, fmt.Errorf("%w: a staged graph requires Source order", ErrInvalidRow))
+		return fmt.Errorf("%w: staged graph requires Source order", ErrInvalidRow)
+	}
+	for _, family := range []byte{rowcodec.EdgeFamily, rowcodec.SourceFamily, rowcodec.SourceOrderFamily} {
+		prefix, err := rowcodec.FamilyPrefix(r.cut.generation, family)
+		if err != nil {
+			return err
+		}
+		for _, err := range r.cut.snapshot.KeysPrefix(ctx, prefix) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: Edge recovery requires certified Source order", ErrInvalidRow)
 		}
 	}
-	return r.rows.EdgeBuckets(ctx, r.cut.snapshot, r.cut.generation, "")
+	return ctx.Err()
 }
 
 // Floors streams all causal barriers and tombstones, including expired rows.

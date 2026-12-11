@@ -129,7 +129,8 @@ func TestImplicitEdgeWritesPreserveConnectedOmittedEndpoints(t *testing.T) {
 	vertex := graphstore.Vertex[string]{Value: "permanent endpoint", HLC: stamp}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		return errors.Join(rows.PutVertex(w, gen, key.Tail, vertex), rows.PutVertex(w, gen, key.Head, vertex),
-			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp}))
+			putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp}),
+			rows.MarkSourceOrder(w, gen))
 	}); err != nil {
 		t.Fatal(err)
 	}
