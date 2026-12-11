@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1665,4 +1666,117 @@ func TestTarpSearchRefreshRebuildsAfterAdvanceOperationRefusal(t *testing.T) {
 	if err := oldDerived.Validate(ctx, originalRef.Source.Watermark, nil, nil, search.Budget{}); err != nil {
 		t.Fatalf("rebuild invalidated the previous derived pin: %v", err)
 	}
+}
+func TestSearchSidecarPhysicalENOSPC(t *testing.T) {
+	volume := requirePhysicalENOSPCVolume(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	const graphEnv = "LANTERN_TEST_PHYSICAL_SEARCH_COLD_GRAPH"
+	const indexEnv = "LANTERN_TEST_PHYSICAL_SEARCH_COLD_INDEX"
+	const key, value = "retained-key", "preserved postimage"
+	project := func(_ string, v *pb.Vertex) search.Document { return search.Text(v.GetString_()) }
+	request := &pb.SearchVerticesRequest{Query: "preserved", Limit: 5, Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX}
+	checkSearch := func(executor *Executor) {
+		t.Helper()
+		got, err := executor.Public().SearchVertices(ctx, request)
+		hits := got.GetHits()
+		if err != nil || len(hits) != 1 || hits[0].GetKey() != key || hits[0].GetVertex().GetString_() != value {
+			t.Fatalf("Search did not publish the exact retained Graph postimage: %v, %v", got, err)
+		}
+	}
+	if graphDir, cold := os.LookupEnv(graphEnv); cold {
+		indexDir := os.Getenv(indexEnv)
+		if !filepath.IsAbs(graphDir) || filepath.Clean(graphDir) != graphDir ||
+			filepath.Dir(filepath.Dir(indexDir)) != volume.root || filepath.Base(indexDir) != "search" {
+			t.Fatal("invalid physical Search reopen paths")
+		}
+		for _, dir := range []string{graphDir, indexDir} {
+			if _, err := os.Stat(filepath.Join(dir, "CURRENT")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runtime, executor := openNamespacedStoredPrefixRuntime(t, graphDir)
+		executor.WithSearchLimits(SearchLimits{Enabled: true})
+		if err := runtime.StartDiskSearch(ctx, indexDir, false, search.SearchAnalysisLimits{}, project); err != nil {
+			t.Fatal(err)
+		}
+		awaitSearchRefresh(t, func() bool { return runtime.tarp.diskSearch.base.Load() != nil })
+		checkSearch(executor)
+		return
+	}
+	volume.requireEmpty(t)
+	workspace := volume.workspace(t)
+	graphDir, indexDir := t.TempDir(), filepath.Join(workspace, "search")
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, graphDir)
+	executor.WithSearchLimits(SearchLimits{Enabled: true})
+	if err := runtime.StartDiskSearch(ctx, indexDir, false, search.SearchAnalysisLimits{}, project); err != nil {
+		t.Fatal(err)
+	}
+	worker := runtime.tarp.searchRefresh
+	worker.stop()
+	old := worker.derived.Load()
+	if old == nil || runtime.tarp.diskSearch.base.Load() == nil {
+		t.Fatal("fresh Search sidecar did not select its initial base")
+	}
+	vertex := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	put, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex})
+	if err != nil || put.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("accept Graph postimage: %v, %v", put, err)
+	}
+	selected := func() tarpSearchBaseRef {
+		t.Helper()
+		view, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		ref, err := readTarpSearchBaseRef(ctx, view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	previous := selected()
+	release := volume.exhaust(t, workspace)
+	failure := requirePhysicalCapacityFailure(t, worker.refreshWithin(ctx, ctx))
+	if failure.Outcome != tarp.NotApplied {
+		t.Fatalf("derived advance outcome: %s", failure.Outcome)
+	}
+	if got := selected(); got.ID != previous.ID || !sameTarpDiskSource(got.Source, previous.Source) {
+		t.Fatalf("sidecar failure changed the selected Search cut: before=%v after=%v", previous, got)
+	}
+	if got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key}); err != nil ||
+		got.GetVertex().GetString_() != value {
+		t.Fatalf("sidecar failure fenced or changed the Graph postimage: %v, %v", got, err)
+	}
+	got, err := executor.Public().SearchVertices(ctx, request)
+	if got != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("want typed Search refusal without hits: %v, %v", got, err)
+	}
+	if worker.derived.Load() != nil || runtime.tarp.diskSearch.base.Load() != nil {
+		t.Fatal("Search retained the unhealthy engine handle or reader base")
+	}
+	release()
+
+	if err := worker.refreshWithin(ctx, ctx); err != nil {
+		t.Fatal("resume Search from the existing sidecar and Graph journal:", err)
+	}
+	if current := worker.derived.Load(); current == nil || current == old {
+		t.Fatal("Search recovery did not open a new storage handle")
+	}
+	checkSearch(executor)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.CommandContext(ctx, executable, "-test.run=^TestSearchSidecarPhysicalENOSPC$", "-test.v")
+	child.Env = append(os.Environ(), graphEnv+"="+graphDir, indexEnv+"="+indexDir)
+	out, err := child.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cold Search reopen: %v\n%s", err, out)
+	}
+	t.Logf("restored the exact Search result in PID %d:\n%s", child.ProcessState.Pid(), out)
 }

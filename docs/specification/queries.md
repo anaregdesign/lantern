@@ -107,6 +107,12 @@ admission leaves the selected write state unchanged. Disabled indexing,
 disabled phrase positions and an incomplete index have distinct typed
 failures. An empty or unanalysable query over a serving index returns no hits.
 
+When the derived store requires reopen, release its old reader ownership and
+return the typed incomplete-index failure until Lantern certifies the base and
+its accepted Graph journal suffix or completes a rebuild. Reopening the derived
+store alone is insufficient evidence to serve Search. Exact Graph reads still
+use their independently certified cut.
+
 Key and value-field indexing, Unicode normalization, language channels,
 field-local BM25, positions and the ranking ties follow the
 [Search reference](../search.md). Membership supports any, all or a minimum
@@ -183,6 +189,7 @@ status preserve the separate resource and authority rules in
 - `Lantern.Query.hidden_rank_does_not_consume_slot`, `Lantern.Query.ranked_page_preserves_relative_order`, `Lantern.Query.hydrated_value_matches_selected_revision` and `Lantern.Query.different_cut_cannot_hydrate` verify filtering before truncation, relative score order and hydration on the exact cut and version.
 - `Lantern.Query.cursor_scope_change_discloses_nothing`, `Lantern.Query.expired_session_cannot_resume` and `Lantern.Query.search_continuation_uses_retained_order` verify the logical cursor and retained-session guards.
 - `Lantern.Query.exhausted_read_cannot_release_partial_page` and `Lantern.Query.uncertified_read_cannot_release_page` verify rejection without leaking a unary response.
+- `Lantern.Query.derived_outage_preserves_certified_graph_reads` and `Lantern.Query.reopened_search_requires_certification` check independent recovery and Search readmission.
 - `Lantern.Query.change_edge_requires_both_reads_even_after_delete` and `Lantern.Query.complete_change_frames_keep_only_final_checkpoint` verify Edge invalidation scope and final-frame checkpoint ownership.
 - `Lantern.Contract.native_relay_requires_signed_peer` and `Lantern.Contract.scoped_watch_requires_verified_binding` check the native workload route and the public stream's admission binding.
 

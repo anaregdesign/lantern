@@ -202,7 +202,7 @@ func (w *tarpSearchRefresh) readGraph(ctx context.Context) (*graphstore.ReadView
 	return w.relay.db.Read()
 }
 
-func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error {
+func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -215,6 +215,11 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		}
 		w.derived.Store(derived)
 	}
+	defer func() {
+		if w.directory != "" && (errors.Is(err, tarp.ErrNoSpace) || errors.Is(err, tarp.ErrUnhealthy)) {
+			err = errors.Join(err, w.releaseUnhealthyDerived(ctx, derived))
+		}
+	}()
 	if retry := w.advanceRetry; retry != nil {
 		err := w.resumeAdvance(ctx, retry)
 		if err == nil {
@@ -235,6 +240,30 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 		w.advanceRetry = nil
 	}
 	return w.refreshSelectedGraph(ctx, rebuildCtx)
+}
+
+func (w *tarpSearchRefresh) releaseUnhealthyDerived(ctx context.Context, derived *tarpstorage.SearchDB) error {
+	// Both databases use Tarp. Only withdraw the derived handle if that
+	// handle requires reopen, and let healthy space refusals retry in place.
+	pin, err := derived.Snapshot()
+	if err == nil {
+		return pin.Close()
+	}
+	if !errors.Is(err, tarp.ErrUnhealthy) {
+		return nil
+	}
+	reader := w.relay.diskSearch
+	return reader.publishBase(ctx, func() error {
+		reader.base.Store(nil)
+		reader.badBase.Store(nil)
+		w.derived.Store(nil)
+		// The next attempt certifies the durable Graph reference and checks
+		// the sidecar inventory again. In-memory proofs held the old handle.
+		w.active, w.pending, w.startupSelected = 0, 0, 0
+		w.advanceRetry = nil
+		w.cleanupAfter, w.cleanupDone = 0, false
+		return derived.Close()
+	})
 }
 
 func (w *tarpSearchRefresh) refreshSelectedGraph(ctx, rebuildCtx context.Context) error {
