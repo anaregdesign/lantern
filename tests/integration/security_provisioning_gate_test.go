@@ -230,6 +230,9 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 					t.Fatal("browser administrator failed to enroll the independent API principal", err)
 				}
 			}
+			var browserControl graphv1connect.LanternSecurityServiceClient
+			var browserPrincipal *pb.GetCurrentPrincipalResponse
+			var sessionCookie string
 			if browser {
 				start := issuer.browserLoginStart(t, nil)
 				response := wireBrowserDo(t, issuer.browserRequest(t, http.MethodGet, issuer.browserCallbackPath(t, start, "admin", false), start.Cookies(), ""))
@@ -237,8 +240,19 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 					t.Fatal("browser-only login failed", response.StatusCode)
 				}
 				cookies := response.Cookies()
+				sessionCookie = browserCookieValue(cookies, "__Host-lantern-session")
 				csrf := browserCookieValue(cookies, "__Host-lantern-csrf")
-				browserControl := graphv1connect.NewLanternSecurityServiceClient(&http.Client{Transport: authWireRoundTripper{next: http.DefaultTransport, cookies: cookies, csrf: csrf}}, issuer.server.URL+"/browser")
+				browserControl = graphv1connect.NewLanternSecurityServiceClient(&http.Client{Transport: authWireRoundTripper{next: http.DefaultTransport, cookies: cookies, csrf: csrf}}, issuer.server.URL+"/browser")
+				principal, err := browserControl.GetCurrentPrincipal(t.Context(), connect.NewRequest(&pb.GetCurrentPrincipalRequest{}))
+				if err != nil {
+					t.Fatal("browser-only session failed real Connect authentication", err)
+				}
+				browserPrincipal = principal.Msg
+				if sessionCookie == "" || csrf == "" || browserPrincipal.GetCsrfToken() != csrf ||
+					browserPrincipal.GetIdentity().GetIssuer() != issuer.provider.URL || browserPrincipal.GetIdentity().GetSubject() != "admin" ||
+					browserPrincipal.GetExpiresAt().CheckValid() != nil || browserPrincipal.GetVersion().GetCurrentProfile() == nil {
+					t.Fatal("browser-only session is missing its cookie, identity, expiry, or authority profile")
+				}
 				roles, err := browserControl.ListRoles(t.Context(), connect.NewRequest(&pb.ListRolesRequest{}))
 				if err != nil {
 					t.Fatal("browser-only session failed real Connect read", err)
@@ -275,7 +289,33 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 			stop()
 			stop = securityProvisioningStart(t, binary, env, issuer.server.URL)
 			assertReady()
-			if !browser {
+			if browser {
+				calls := issuer.fetches.Load()
+				reopened, err := browserControl.GetCurrentPrincipal(t.Context(), connect.NewRequest(&pb.GetCurrentPrincipalRequest{}))
+				if err != nil {
+					t.Fatal("cold App rejected the original browser cookie", err)
+				}
+				principal := reopened.Msg
+				if !proto.Equal(principal.GetIdentity(), browserPrincipal.GetIdentity()) ||
+					!proto.Equal(principal.GetExpiresAt(), browserPrincipal.GetExpiresAt()) ||
+					principal.GetCsrfToken() != browserPrincipal.GetCsrfToken() ||
+					!proto.Equal(principal.GetVersion().GetCurrentProfile(), browserPrincipal.GetVersion().GetCurrentProfile()) ||
+					!slices.EqualFunc(principal.GetRoles(), browserPrincipal.GetRoles(), func(a, b *pb.SecurityRole) bool { return proto.Equal(a, b) }) {
+					t.Fatal("cold App changed the original browser session or its authority")
+				}
+				native := graphv1connect.NewLanternNativeAuthServiceClient(httpClient, issuer.server.URL)
+				request := connect.NewRequest(&pb.GetNativeSessionRequest{})
+				request.Header().Set("Cookie", (&http.Cookie{Name: "__Host-lantern-session", Value: sessionCookie}).String())
+				if _, err := native.GetNativeSession(t.Context(), request); connect.CodeOf(err) != connect.CodeUnauthenticated {
+					t.Fatal("public native route accepted the browser session cookie", err)
+				}
+				if _, err := control.GetCurrentPrincipal(t.Context(), securityWireRequest(sessionCookie, &pb.GetCurrentPrincipalRequest{})); connect.CodeOf(err) != connect.CodeUnauthenticated {
+					t.Fatal("public bearer route accepted the browser session cookie", err)
+				}
+				if issuer.fetches.Load() != calls {
+					t.Fatal("reusing the browser cookie fetched provider trust")
+				}
+			} else {
 				if _, err := control.GetCurrentPrincipal(t.Context(), securityWireRequest(issuer.token(t, "admin", nil), &pb.GetCurrentPrincipalRequest{})); err != nil {
 					t.Fatal("clean restart lost provisioned identity", err)
 				}
