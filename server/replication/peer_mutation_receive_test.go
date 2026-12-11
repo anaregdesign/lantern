@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -167,6 +168,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	mux.Handle(graphv1connect.LanternReplicationServiceSubscribeProcedure, connect.NewServerStreamHandler(
 		graphv1connect.LanternReplicationServiceSubscribeProcedure,
 		func(_ context.Context, _ *connect.Request[pb.SubscribeRequest], stream *connect.ServerStream[pb.SubscribeResponse]) error {
+			stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 			return stream.Send(ordinaryResponse)
 		},
 	))
@@ -191,6 +193,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
+			stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 			return stream.Send(countedResponse)
 		},
 	))
@@ -214,6 +217,8 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	}()
 	select {
 	case <-state.started:
+	case err := <-ordinaryResult:
+		t.Fatalf("ordinary stream ended before Apply: %v", err)
 	case <-ctx.Done():
 		t.Fatal("ordinary frame did not reach Apply")
 	}

@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/proto"
 )
@@ -209,14 +211,25 @@ func TestNativeResumeBoundsResponseFrame(t *testing.T) {
 
 type nativeResumeStatusFixture struct {
 	graphv1connect.UnimplementedLanternReplicationServiceHandler
+	receiver hlc.NodeID
 }
 
-func (nativeResumeStatusFixture) PeerStatus(context.Context, *connect.Request[pb.PeerStatusRequest]) (*connect.Response[pb.PeerStatusResponse], error) {
+func (f nativeResumeStatusFixture) PeerStatus(_ context.Context, request *connect.Request[pb.PeerStatusRequest]) (*connect.Response[pb.PeerStatusResponse], error) {
 	origin := hlc.NodeID{1}
-	return connect.NewResponse(&pb.PeerStatusResponse{SelfOrigin: origin[:],
-		Origins:                []*pb.OriginState{{Origin: origin[:], LastSeq: 42}},
+	response := &pb.PeerStatusResponse{
+		SelfOrigin:             origin[:],
 		RequiredSnapshotFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-		NativeResume:           &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 10}}), nil
+		NativeResume:           &pb.NativeResumeLimits{MaxFrameBytes: 128, MaxOrigins: 10},
+	}
+	switch {
+	case request.Msg.GetResponderOriginOnly():
+		response.Origins = []*pb.OriginState{{Origin: origin[:], LastSeq: 42}}
+	case bytes.Equal(request.Msg.GetOrigin(), f.receiver[:]):
+		// This donor has no committed point for the receiver's Origin.
+	default:
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unexpected PeerStatus Origin scope"))
+	}
+	return connect.NewResponse(response), nil
 }
 
 type nativeResumeWorkerState struct {
@@ -238,8 +251,9 @@ func (s *nativeResumeWorkerState) ApplyMutation(_ context.Context, m *pb.Mutatio
 }
 
 func TestNativeResumeWorkersUseAdvertisedCountedRoute(t *testing.T) {
+	receiver := hlc.NodeID{99}
 	var requests atomic.Int32
-	fixture := resumeStreamFixture(func(ctx context.Context, stream *connect.BidiStream[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]) error {
+	fixture := resumeStreamFixture(func(_ context.Context, stream *connect.BidiStream[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]) error {
 		requests.Add(1)
 		for {
 			if _, err := stream.Receive(); err != nil {
@@ -250,11 +264,12 @@ func TestNativeResumeWorkersUseAdvertisedCountedRoute(t *testing.T) {
 			}
 		}
 		origin := hlc.NodeID{1}
+		stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 		return stream.Send(&pb.SubscribeWithResumeResponse{Mutation: &pb.Mutation{Origin: origin[:], Seq: 42}})
 	})
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.NewLanternNativeResumeServiceHandler(fixture, connect.WithReadMaxBytes(128)))
-	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(nativeResumeStatusFixture{}))
+	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(nativeResumeStatusFixture{receiver: receiver}))
 	server := httptest.NewUnstartedServer(mux)
 	server.EnableHTTP2 = true
 	server.StartTLS()
@@ -271,12 +286,12 @@ func TestNativeResumeWorkersUseAdvertisedCountedRoute(t *testing.T) {
 	installer := &scriptedSnapshotInstaller{required: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	pump := NewPump(Config{PeerTransport: transport, NodeID: hlc.NodeID{99}}, state, installer)
+	pump := NewPump(Config{PeerTransport: transport, NodeID: receiver}, state, installer)
 	if err := pump.session(ctx, server.URL); err != nil || state.seq != 42 || state.legacyCalls != 0 || requests.Load() != 1 {
 		t.Fatal("Pump did not apply the counted stream", state.seq, state.legacyCalls, requests.Load(), err)
 	}
 	state.seq = 2
-	antiEntropy := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NodeID: hlc.NodeID{99}, SubscribeTimeout: time.Second}, state, state, installer)
+	antiEntropy := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, NodeID: receiver, SubscribeTimeout: time.Second}, state, state, installer)
 	antiEntropy.tickPeer(ctx, server.URL)
 	if state.seq != 42 || state.legacyCalls != 0 || requests.Load() != 2 || len(transport.resume.captures) != 0 {
 		t.Fatal("AntiEntropy did not apply and release the counted stream", state.seq, state.legacyCalls, requests.Load())

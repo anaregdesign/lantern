@@ -419,6 +419,7 @@ func (p mutationLimitPeer) Subscribe(_ context.Context, req *connect.Request[pb.
 		stream.ResponseHeader().Set(rpcwire.SnapshotTailThroughHeader, "1")
 		stream.ResponseTrailer().Set(rpcwire.SnapshotTailCompleteTrailer, "1")
 	}
+	stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 	return stream.Send(p.frame)
 }
 

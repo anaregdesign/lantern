@@ -744,6 +744,7 @@ func (p *stagedPublication) commitStoredEdgePrefixDelete(ctx context.Context, st
 }
 
 func (s *Executor) commitStoredEdgePrefixReset(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], candidates []graphcache.EdgeKey[string], ts hlc.Timestamp, expiration time.Time) (int, error) {
+	retainAfterRefusal := !s.requiresNativeGraphStage()
 	s.receiptOriginCutMu.Lock()
 	defer s.receiptOriginCutMu.Unlock()
 	publication := stagedPublication{service: s}
@@ -770,7 +771,7 @@ func (s *Executor) commitStoredEdgePrefixReset(ctx context.Context, graph *graph
 	if err != nil {
 		return 0, err
 	}
-	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, !s.requiresNativeGraphStage())
+	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, retainAfterRefusal)
 	if err != nil {
 		if len(retained) != 0 {
 			effect.ownedReset = retained

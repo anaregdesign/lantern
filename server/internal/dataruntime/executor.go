@@ -1826,7 +1826,10 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 	if result, err := s.tryLocalContributionDeleteOverPending(ctx, keys, mutationOp, ts, tombExp); result != nil || err != nil {
 		return result, err
 	}
-	if s.requiresNativeGraphStage() || s.receiptUsesDurableEdgeTopology() {
+	if s.requiresNativeGraphStage() {
+		return nil, writeError(graphcache.ErrStoredContributionDeletePreimage)
+	}
+	if s.receiptUsesDurableEdgeTopology() {
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
 	}
 	rows, storage, err := s.applyGraphFirstContributionDelete(keys, ts, tombExp, true)
