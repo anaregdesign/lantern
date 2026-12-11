@@ -99,16 +99,19 @@ func initializeOIDCGraphOnlyConfiguredSource() bool {
 // public server entry or a configurable time factory. Its parent owns the pipes,
 // three-child allocation, readiness, wire checks, cancellation and final wait.
 func TestOFFConfiguredSourceChild(t *testing.T) {
-	runConfiguredSourceChild(t, "off", "OFF_SOURCE_CHILD_", "off_source ", 110*time.Second, 115*time.Second)
+	nonce := os.Getenv("OFF_SOURCE_CHILD_NONCE")
+	identityOnly := os.Getenv("OFF_SOURCE_CHILD_IDENTITY") == "1"
+	runConfiguredSourceChild(t, "off", "off_source ", nonce, identityOnly, 110*time.Second, 115*time.Second)
 }
 
 func TestOIDCGraphOnlyConfiguredSourceChild(t *testing.T) {
-	runConfiguredSourceChild(t, "oidc", "OIDC_GRAPH_ONLY_SOURCE_CHILD_", "oidc_graph_only_source ", 170*time.Second, 176*time.Second)
+	nonce := os.Getenv("OIDC_GRAPH_ONLY_SOURCE_CHILD_NONCE")
+	identityOnly := os.Getenv("OIDC_GRAPH_ONLY_SOURCE_CHILD_IDENTITY") == "1"
+	runConfiguredSourceChild(t, "oidc", "oidc_graph_only_source ", nonce, identityOnly, 170*time.Second, 176*time.Second)
 }
 
-func runConfiguredSourceChild(t *testing.T, mode, environment, prefix string, stopAfter, exitAfter time.Duration) {
+func runConfiguredSourceChild(t *testing.T, mode, prefix, nonce string, identityOnly bool, stopAfter, exitAfter time.Duration) {
 	t.Helper()
-	nonce := os.Getenv(environment + "NONCE")
 	if nonce == "" {
 		t.Skip("explicit bounded configured source supervisor only")
 	}
@@ -130,7 +133,7 @@ func runConfiguredSourceChild(t *testing.T, mode, environment, prefix string, st
 			t.Fatal("source child output failed")
 		}
 	}
-	if os.Getenv(environment+"IDENTITY") == "1" {
+	if identityOnly {
 		binary, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)

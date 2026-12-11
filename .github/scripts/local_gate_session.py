@@ -56,13 +56,13 @@ BUILD_OUTPUT_DIRS = (".github/scripts/__pycache__/", "sdks/node/node_modules/", 
                     "testbed/dart-transport-probe/grpc/.dart_tool/")
 
 # Test/campaign controls read by the current-authority, native-time, provisioning
-# export, serving/output child and OFF source-child fixtures, plus test-binary
+# export, serving/output child and configured-source fixtures, plus test-binary
 # selectors. Ordinary local steps cannot inherit these controls. Dedicated runners set their
 # own flags after launch; the standalone configured-source route is unchanged.
 QUALIFICATION_ENV_PREFIXES = ("LANTERN_CURRENT_", "LANTERN_NATIVE_FIXTURE_",
                               "LANTERN_TEST_CURRENT_", "LANTERN_TEST_NATIVE_",
                               "LANTERN_TIME_CHILD_", "LANTERN_PROTECTED_QUERY_",
-                              "LANTERN_CONTAINER_", "OFF_SOURCE_CHILD_",
+                              "LANTERN_CONTAINER_", "OFF_SOURCE_CHILD_", "OIDC_GRAPH_ONLY_SOURCE_CHILD_",
                               "CONTROLLED_GOOGLE_", "CONTROLLED_NATIVE_PROVIDER_")
 QUALIFICATION_ENV_KEYS = frozenset({"LANTERN_TEST_CONFIGURED_TIME_UPSTREAM", "LANTERN_NATIVE_LOGIN_GATE",
                                    "LANTERN_AUTH_FIXTURE_COMPOSE", "LANTERN_MEMBERSHIP_PUBLISHER",
