@@ -100,12 +100,13 @@ type Trust struct {
 // Verified owns an immutable, authenticated certificate. CheckCut still
 // needs to join its advertised image with the actual selected donor rows.
 type Verified struct {
-	certificate Certificate
-	digest      [32]byte
-	raw         []byte
-	cohort      peerauth.Cohort
-	donor       peerauth.Member
-	members     map[[16]byte]peerauth.Member
+	certificate  Certificate
+	digest       [32]byte
+	raw          []byte
+	cohort       peerauth.Cohort
+	donor        peerauth.Member
+	members      map[[16]byte]peerauth.Member
+	emptyGenesis bool
 }
 
 func invalid(reason string) error { return fmt.Errorf("%w: %s", ErrInvalid, reason) }
@@ -141,6 +142,17 @@ func BindAuthor(cohort peerauth.Cohort, member peerauth.Member, origin hlc.NodeI
 // Verify checks a successor against its independently selected predecessor
 // and both signed rosters, then requires the whole trusted interval to be live.
 func Verify(raw []byte, trust Trust, lower, upper time.Time) (*Verified, error) {
+	verified, err := verify(raw, trust, lower, upper)
+	if err != nil {
+		return nil, err
+	}
+	if verified.Cut().emptyGenesisShape() {
+		return nil, invalid("empty genesis requires an exact native policy check")
+	}
+	return verified, nil
+}
+
+func verify(raw []byte, trust Trust, lower, upper time.Time) (*Verified, error) {
 	verified, active, err := verifyAuthorized(raw, trust.Domain, trust.OperatorKey, trust.ActiveRoster)
 	if err != nil {
 		return nil, err

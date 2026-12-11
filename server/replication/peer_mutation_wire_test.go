@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -68,7 +69,7 @@ func TestPeerMutationWireReceiveUnchargedIdleAndTerminalStatus(t *testing.T) {
 	}
 	s := ordinaryMutationStream{stream: raw, ctx: t.Context(), codec: &peerMutationCodec{}, wire: wire}
 	t.Cleanup(func() { _ = s.close() })
-	err, _ = s.receiveMutation(func(*pb.Mutation) error {
+	err, _ = s.receiveMutation(t.Context(), func(context.Context, *pb.Mutation) error {
 		t.Fatal("terminal status reached Apply")
 		return nil
 	})

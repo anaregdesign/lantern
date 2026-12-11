@@ -534,6 +534,13 @@ theorem unsettled_d4_author_intent_cannot_acknowledge (original : Nat) :
     ¬ canAcknowledgeD4AuthorIntent original (some original) none := by
   simp [canAcknowledgeD4AuthorIntent]
 
+def canSignD4AuthorFence (exactCut verifiedRelay settled : Bool) : Prop :=
+  exactCut = true ∧ verifiedRelay = true ∧ settled = true
+
+theorem unverified_relay_refuses_d4_author_fence (settled : Bool) :
+    ¬ canSignD4AuthorFence true false settled := by
+  simp [canSignD4AuthorFence]
+
 structure D4CoveredOriginal where
   author : D4Author
   epoch : Nat
@@ -611,16 +618,16 @@ structure D4AuthorLease where
   deadline : Nat
 
 def canAdmitRelayedD4Original (active : D4CoverageEpoch) (selected : D4ReconciliationCut)
-    (cohort : DataCohort) (lease : D4AuthorLease) (signatureVerified : Bool) (fence : D4AuthorFence)
+    (cohort : DataCohort) (lease : D4AuthorLease) (issuer : D4Author) (signatureVerified : Bool) (fence : D4AuthorFence)
     (low high : Nat) (original : D4CoveredOriginal) : Prop :=
   signatureVerified = true ∧ lease.cohort = cohort ∧ lease.starts ≤ low ∧ high < lease.deadline ∧
-    canAdmitD4EpochOriginal active selected lease.author fence low high original
+    canAdmitD4EpochOriginal active selected issuer fence low high original
 
 theorem unsigned_or_changed_cohort_cannot_relay_d4_original (active : D4CoverageEpoch)
-    (selected : D4ReconciliationCut) (cohort : DataCohort) (lease : D4AuthorLease) (signed : Bool)
+    (selected : D4ReconciliationCut) (cohort : DataCohort) (lease : D4AuthorLease) (issuer : D4Author) (signed : Bool)
     (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal)
     (unverified : signed = false ∨ lease.cohort ≠ cohort) :
-    ¬ canAdmitRelayedD4Original active selected cohort lease signed fence low high original := by
+    ¬ canAdmitRelayedD4Original active selected cohort lease issuer signed fence low high original := by
   rintro ⟨signature, cohortMatches, _⟩
   rcases unverified with unsigned | changed
   · simp [unsigned] at signature
@@ -628,19 +635,64 @@ theorem unsigned_or_changed_cohort_cannot_relay_d4_original (active : D4Coverage
 
 theorem missed_withdrawal_cannot_reuse_prior_data_authority (active : D4CoverageEpoch)
     (selected : D4ReconciliationCut) (prior : DataCohort) (recoveredLease : D4AuthorLease)
-    (signed : Bool) (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal)
+    (issuer : D4Author) (signed : Bool) (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal)
     (readded : prior.revision < recoveredLease.cohort.revision) :
-    ¬ canAdmitRelayedD4Original active selected prior recoveredLease signed fence low high original := by
+    ¬ canAdmitRelayedD4Original active selected prior recoveredLease issuer signed fence low high original := by
   apply unsigned_or_changed_cohort_cannot_relay_d4_original
   exact Or.inr (fun reused => (Nat.ne_of_lt readded) (congrArg DataCohort.revision reused.symm))
 
 theorem current_roster_lease_does_not_extend_d4_coverage (active : D4CoverageEpoch)
-    (selected : D4ReconciliationCut) (cohort : DataCohort) (lease : D4AuthorLease) (signed : Bool)
+    (selected : D4ReconciliationCut) (cohort : DataCohort) (lease : D4AuthorLease) (issuer : D4Author) (signed : Bool)
     (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal) (expired : active.deadline ≤ high) :
-    ¬ canAdmitRelayedD4Original active selected cohort lease signed fence low high original :=
+    ¬ canAdmitRelayedD4Original active selected cohort lease issuer signed fence low high original :=
   fun ⟨_, _, _, _, admitted⟩ =>
-    expired_or_stale_d4_epoch_refuses_original active selected lease.author fence low high original
+    expired_or_stale_d4_epoch_refuses_original active selected issuer fence low high original
       (Or.inl expired) admitted
+
+theorem admitted_relay_binds_issuer_independently_of_hop (active : D4CoverageEpoch)
+    (selected : D4ReconciliationCut) (cohort : DataCohort) (lease : D4AuthorLease)
+    (issuer : D4Author) (signed : Bool) (fence : D4AuthorFence) (low high : Nat)
+    (original : D4CoveredOriginal)
+    (admitted : canAdmitRelayedD4Original active selected cohort lease issuer signed fence low high original) :
+    original.author = issuer ∧ lease.cohort = cohort := by
+  obtain ⟨_, hopCohort, _, _, _, _, signedAuthor, _⟩ := admitted
+  exact ⟨signedAuthor, hopCohort⟩
+
+structure D4RetainedRecord where
+  originalDigest : Nat
+  authorProof : Nat
+  receiverProjection : Nat
+
+/-- A receiver may change its local projection while preserving the exact
+originating evidence used by storage verification and replay. -/
+def reprojectD4Record (record : D4RetainedRecord) (projection : Nat) : D4RetainedRecord :=
+  {record with receiverProjection := projection}
+
+theorem relay_reprojection_preserves_signed_original (record : D4RetainedRecord) (projection : Nat) :
+    (reprojectD4Record record projection).originalDigest = record.originalDigest ∧
+    (reprojectD4Record record projection).authorProof = record.authorProof := by
+  exact ⟨rfl, rfl⟩
+
+structure D4GenesisNativeCut where
+  graphRows : Nat
+  originRows : Nat
+  relayEntries : Nat
+  receiptResults : Nat
+  retiredFloors : Nat
+
+def canActivateD4Genesis (cut : D4GenesisNativeCut) (certificate : Nat)
+    (selected : Option Nat) (signedWholeCohort : Bool) : Prop :=
+  cut = ⟨0, 0, 0, 0, 0⟩ ∧ selected = some certificate ∧ signedWholeCohort = true
+
+theorem d4_genesis_refuses_existing_history (cut : D4GenesisNativeCut) (certificate : Nat)
+    (selected : Option Nat) (signed : Bool) (nonempty : cut ≠ ⟨0, 0, 0, 0, 0⟩) :
+    ¬ canActivateD4Genesis cut certificate selected signed :=
+  fun allowed => nonempty allowed.1
+
+theorem d4_genesis_retry_requires_same_selected_certificate (cut : D4GenesisNativeCut)
+    (first second : Nat) (signed : Bool)
+    (allowed : canActivateD4Genesis cut second (some first) signed) : first = second :=
+  Option.some.inj allowed.2.1
 
 theorem reconciled_d4_replay_keeps_predecessor_and_current_origin (configured : List D4Author)
     (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Option Nat)

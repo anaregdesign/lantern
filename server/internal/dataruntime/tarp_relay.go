@@ -259,6 +259,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins, scratchBytes uint64, plan mutationlog.RetentionPlanner,
 ) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
+	var carrier *nativeRelayOriginal
+	entry.Op, carrier = unwrapNativeRelayOriginal(entry.Op)
+	if (r.author == nil) != (carrier == nil) {
+		return nil, abort(errAuthorHistoryProof)
+	}
 	var contributionDelete *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
 	addOwner, _ := staged.(*graphcache.StoredEdgeAddOwner[string, *pb.Vertex])
 	var resetOwner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
@@ -320,7 +325,13 @@ func (r *tarpRelay) writeWithApplyWindow(
 	if plan == nil && r.retainedByteLimit != 0 {
 		return nil, abort(errors.New("byte-bounded relay requires the published suffix planner"))
 	}
-	record, err := encodeRelayRecord(entry.Op, sha256.Size)
+	var record []byte
+	var err error
+	if carrier == nil {
+		record, err = encodeRelayRecord(entry.Op, sha256.Size)
+	} else {
+		record, err = encodeRelayRecordWithProofSpace(entry.Op, sha256.Size)
+	}
 	if err != nil {
 		return nil, abort(err)
 	}
@@ -391,14 +402,24 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 	}
 	id := hlc.NodeID(m.GetOrigin())
-	var localOriginal tarpLocalOriginal
-	if id == r.db.NodeID() {
-		localOriginal, err = tarpLocalOriginalForRecord(entry.Op, raw, m)
+	var recordOriginal tarpLocalOriginal
+	if id == r.db.NodeID() || carrier != nil {
+		recordOriginal, err = tarpLocalOriginalForRecord(entry.Op, raw, m)
 		if err != nil {
 			return nil, abort(err)
 		}
 	}
-	authorWrite, err := r.localAuthorWrite(id, localOriginal, m)
+	if carrier != nil {
+		if err := r.sealRelayProof(id, m, recordOriginal.digest, carrier); err != nil {
+			return nil, abort(err)
+		}
+		record, err = appendTarpRelayProof(record, sha256.Size, carrier.proof[:])
+		if err != nil {
+			return nil, abort(err)
+		}
+		raw = record[sha256.Size:]
+	}
+	authorWrite, err := r.localAuthorWrite(id, recordOriginal, m)
 	if err != nil {
 		return nil, abort(err)
 	}
@@ -467,7 +488,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return errInvalidTarpOriginProof
 			}
 			localSeq = m.GetSeq()
-			cut.localOriginal = localOriginal
+			cut.localOriginal = recordOriginal
 		}
 		if previous.LastSeq == 0 {
 			if m.GetSeq() != 1 {
@@ -563,6 +584,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 		switch {
 		case authorWrite != nil:
 			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, authorWrite.check)
+		case carrier != nil:
+			check := func(uint64, uint64, *tarp.Snapshot) error {
+				return carrier.remote.check(ctx, r.author.Coverage)
+			}
+			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, check)
 		case scratchBytes != 0:
 			publishedD4, err = r.db.UpdateRowsWithScratchBudget(ctx, prepare, window, expectedD4, scratchBytes)
 		case expectedD4.Certified():
@@ -599,6 +625,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 	}
 	if err == nil {
+		if carrier != nil {
+			carrier.remote = nil
+		}
 		interrupt := func(operation string, cause error) error {
 			return &mutationlog.CommittedWALInterruption{Cause: fmt.Errorf("%s: %w", operation, cause)}
 		}

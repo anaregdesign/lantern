@@ -51,9 +51,10 @@ func snapshotScratchTestConfig(t *testing.T, maxBytes uint64) GraphSnapshotSpool
 	return GraphSnapshotSpoolConfig{Directory: directory, MaxDiskBytes: maxBytes, MaxFrameBytes: int(min(maxBytes, 32<<20))}
 }
 
-func readTestMutation(stream mutationReceiveStream) (*pb.Mutation, error) {
+func readTestMutation(t testing.TB, stream mutationReceiveStream) (*pb.Mutation, error) {
+	t.Helper()
 	var mutation *pb.Mutation
-	recvErr, _ := stream.receiveMutation(func(m *pb.Mutation) error {
+	recvErr, _ := stream.receiveMutation(t.Context(), func(_ context.Context, m *pb.Mutation) error {
 		if m != nil {
 			mutation = proto.Clone(m).(*pb.Mutation)
 		}
@@ -479,7 +480,12 @@ func startTailMetadataPeer(t *testing.T, peer graphv1connect.LanternReplicationS
 	membershipPath := filepath.Join(t.TempDir(), "membership")
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
+	counted, hasCounted := peer.(graphv1connect.LanternNativeResumeServiceHandler)
+	if hasCounted {
+		mux.Handle(graphv1connect.NewLanternNativeResumeServiceHandler(counted))
+	}
 	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = hasCounted
 	var store *peerauth.Store
 	t.Cleanup(func() {
 		server.Close()
@@ -520,7 +526,8 @@ func startTailMetadataPeer(t *testing.T, peer graphv1connect.LanternReplicationS
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, err := NewVerifiedPeerTransport(peerauth.NewHTTPClient(store, clientCertificate, roots), func(origin string) bool {
+	client := peerauth.NewHTTPClient(store, clientCertificate, roots)
+	approved := func(origin string) bool {
 		origins, err := store.Origins()
 		if err != nil || origin != server.URL {
 			return false
@@ -531,7 +538,20 @@ func startTailMetadataPeer(t *testing.T, peer graphv1connect.LanternReplicationS
 			}
 		}
 		return false
-	})
+	}
+	var transport *PeerTransport
+	if hasCounted {
+		resume, err := peerauth.NewHTTP2ClientForProcedure(store, clientCertificate, roots, graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport, err = NewVerifiedPeerTransportWithResume(client, resume, approved, 4096, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return server, transport
+	}
+	transport, err = NewVerifiedPeerTransport(client, approved)
 	if err != nil {
 		t.Fatal(err)
 	}

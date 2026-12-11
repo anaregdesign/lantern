@@ -8,6 +8,7 @@ import (
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"golang.org/x/sync/semaphore"
@@ -19,6 +20,10 @@ var errRelayDeliveryBudget = errors.New("native relay delivery capacity exhauste
 // ceiling for both possible DATA reads (one repair retry) and the cache-to-caller
 // copy. Tarp's small-record scratch adds at most one 8 KiB read buffer at a time.
 const relayRawReadBytes = 3*tarpstorage.GraphMaxRecordBytes + (8 << 10)
+
+// The decoded carrier and its detached protobuf projection can overlap.
+// Include their fixed object and allocation overhead.
+const relayOriginalProofWorkspaceBytes = 2*int64(historycoverage.OriginalProofBytes) + 256
 
 type relayDeliveryBudget struct {
 	raw          *semaphore.Weighted
@@ -65,13 +70,21 @@ func (d *relayDelivery) reserveGraph(shape walwire.GraphDecodeShape, extraBytes 
 	nodes := shape.Messages + shape.Fields + shape.RepeatedElements
 	bytes, certified := protoschema.CheckedBinaryDecodeCharge(&pb.Mutation{}, shape.ProtobufBytes, nodes)
 	bytes += extraBytes // Effect workspace is bounded by the checked WAL record.
-	if !certified || bytes > d.budget.decodedLimit {
+	if !certified || bytes > d.budget.decodedLimit-d.decodedBytes {
 		return d.reserveFallback()
 	}
+	return d.reserveDecoded(bytes)
+}
+
+func (d *relayDelivery) reserveOriginalProof() error {
+	return d.reserveDecoded(relayOriginalProofWorkspaceBytes)
+}
+
+func (d *relayDelivery) reserveDecoded(bytes int64) error {
 	if !d.budget.decoded.TryAcquire(bytes) {
 		return errRelayDeliveryBudget
 	}
-	d.decodedBytes = bytes
+	d.decodedBytes += bytes
 	return nil
 }
 

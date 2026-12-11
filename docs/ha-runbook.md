@@ -108,6 +108,22 @@ Delete have no receipt contract.
 Receipt startup verifies its stored node identity, epoch and policy. A
 receipt peer requires the receipt-preserving Snapshot format.
 
+### 2.4 Enroll an empty D4 history
+
+Use the stopped-node `data-author` commands when creating an enrolled cohort.
+Set each node's absolute `LANTERN_DATA_AUTHOR_CUSTODY_FILE` on an independently
+owned persistent path outside the Graph, Search and Backup trees. Use the node's
+current signed workload configuration throughout. For Receipt, initialize with
+the shared durable `restart` configuration and qualified UTC.
+
+1. Run `data-author init --target PATH --domain-sha256 DIGEST --member-id ID --public-key KEY` on each stopped node. It gives that node a fresh Graph Origin. Run `data-author status --target PATH` to check enrollment and read the initialized Receipt policy fingerprint when applicable.
+2. Review one JSON plan with `domain_sha256`, `donor_member_id`, `format` (`graph-only` or `receipt`), the RFC3339 `starts` and `ends` of the coverage interval, and one `authors` entry per signed roster member. Each entry carries hex `member_id`, `origin`, and raw Ed25519 `public_key`. Set `receipt_policy_sha256` for Receipt and omit it for GraphOnly.
+3. On the stopped donor, use `data-author propose-genesis --target PATH --plan PLAN --roster ROSTER` and save its binary output as a new proposal file. On the offline operator host, run `data-author sign-genesis --proposal PROPOSAL --plan PLAN --roster ROSTER --operator-key-file KEY_FILE` and save its binary output as the certificate. The operator signs the exact independently reviewed plan. Keep the operator's private key in offline custody and the donor workload key with the donor.
+4. While the certificate and workload lease admit activation, run `data-author activate-genesis --target PATH --certificate CERTIFICATE --roster ROSTER` on each stopped node using the same artifacts. After an interrupted activation retry those exact bytes. Start serving only after the matching independent checkpoint reports the active epoch.
+
+Existing or missing history follows the [D4 reconciliation contract](specification/ha.md#cross-publisher-d4-coverage).
+The empty-history commands apply to newly enrolled Origins.
+
 ---
 
 ## 3. Per-platform deployment

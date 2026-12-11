@@ -72,6 +72,8 @@ Keep a verified pre-upgrade physical recovery point and the binary that
 produced it. For an enrolled data author, keep `LANTERN_DATA_AUTHOR_CUSTODY_FILE`
 on a separately owned persistent path outside the data and backup trees.
 `data-author status` checks the stopped node against that checkpoint.
+The [empty D4 enrollment workflow](ha-runbook.md#24-enroll-an-empty-d4-history)
+selects the same signed genesis on every enrolled node.
 `restore-graph-store` can install an enrolled image only with the matching
 frozen checkpoint and exact cut. A native backup image carries the binding,
 while the independent checkpoint stays with its operator. A transfer to fresh storage that must preserve Origin history and

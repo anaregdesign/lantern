@@ -157,6 +157,7 @@ func (attempt *tarpOriginWALAttempt) close() {
 func (attempt *tarpOriginWALAttempt) release(release func(mutationlog.Entry)) func(mutationlog.Entry) {
 	return func(entry mutationlog.Entry) {
 		if release != nil {
+			entry.Op, _ = unwrapNativeRelayOriginal(entry.Op)
 			release(entry)
 		}
 		attempt.publish()

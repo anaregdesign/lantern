@@ -31,13 +31,17 @@ func (original tarpLocalOriginal) carry(localSeq uint64) tarpLocalOriginal {
 // projections are detached by their typed WAL owners and can be reduced in
 // place after the caller has derived its graph keys.
 func tarpLocalOriginalForRecord(op mutationlog.MutationOp, raw []byte, m *pb.Mutation) (tarpLocalOriginal, error) {
-	kind, body, err := walwire.DecodeRecord(raw)
+	kind, body, _, err := walwire.DecodeRecordWithProof(raw)
 	if err != nil {
 		return tarpLocalOriginal{}, err
 	}
-	h := sha256.New()
-	h.Write([]byte("lantern/data/local-original/v1\x00"))
-	if _, receipt := receiptWALEnvelopeInfo(op); receipt && kind != walwire.KindEdgeCreate {
+	op, _ = unwrapNativeRelayOriginal(op)
+	_, receipt := receiptWALEnvelopeInfo(op)
+	receipt = receipt && kind != walwire.KindEdgeCreate
+	if receipt {
+		if len(m.GetD4OriginalProof()) != 0 {
+			m = withoutAuthorProof(m)
+		}
 		if !stripTarpReceiptProjection(m.GetOp()) {
 			return tarpLocalOriginal{}, errInvalidTarpLocalOriginal
 		}
@@ -45,7 +49,6 @@ func tarpLocalOriginalForRecord(op mutationlog.MutationOp, raw []byte, m *pb.Mut
 		if err != nil {
 			return tarpLocalOriginal{}, err
 		}
-		h.Write([]byte{2})
 	} else {
 		switch kind {
 		case walwire.KindGraph, walwire.KindEdgeCreate:
@@ -61,15 +64,8 @@ func tarpLocalOriginalForRecord(op mutationlog.MutationOp, raw []byte, m *pb.Mut
 		if err != nil {
 			return tarpLocalOriginal{}, err
 		}
-		h.Write([]byte{1})
 	}
-	h.Write(body)
-	original := tarpLocalOriginal{seq: m.GetSeq()}
-	h.Sum(original.digest[:0])
-	if original.seq == 0 || original.digest == ([sha256.Size]byte{}) {
-		return tarpLocalOriginal{}, errInvalidTarpLocalOriginal
-	}
-	return original, nil
+	return digestTarpOriginal(m.GetSeq(), receipt, body)
 }
 
 func tarpOriginalGraphBody(body []byte, lengthOffset, headerSize int) ([]byte, error) {

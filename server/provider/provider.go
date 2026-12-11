@@ -197,7 +197,7 @@ func NewObservabilityConfig(c *Config) ObservabilityConfig { return c.Observabil
 func NewCacheConfig(c *Config) CacheConfig {
 	cache := c.Cache
 	if cache.authorCustodyFile != "" {
-		cache.authorStartup = &dataAuthorStartup{}
+		cache.authorStartup = &dataAuthorStartup{identityConfig: c.PeerPlane.Identity}
 	}
 	return cache
 }

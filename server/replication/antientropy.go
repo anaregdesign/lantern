@@ -537,14 +537,14 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID
 	for {
 		before := applied
 		var applyErr error
-		recvErr, applyErr = stream.receiveMutation(func(mu *pb.Mutation) error {
+		recvErr, applyErr = stream.receiveMutation(ctx, func(applyCtx context.Context, mu *pb.Mutation) error {
 			if mu == nil {
 				return nil
 			}
 			if err := validateDataMutation(mu, a.cfg.NamespaceFormat); err != nil {
 				return err
 			}
-			if err := a.apply.ApplyMutation(ctx, mu); err != nil {
+			if err := a.apply.ApplyMutation(applyCtx, mu); err != nil {
 				return err
 			}
 			applied++
@@ -680,7 +680,7 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		through, remaining, rangeKnown = last, last-(from-1), true
 		return nil
 	}
-	apply := func(mutation *pb.Mutation) error {
+	apply := func(applyCtx context.Context, mutation *pb.Mutation) error {
 		if err := readRange(); err != nil {
 			return err
 		}
@@ -691,7 +691,7 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		if err := validateDataMutation(mutation, a.cfg.NamespaceFormat); err != nil {
 			return err
 		}
-		if err := a.apply.ApplyMutation(ctx, mutation); err != nil {
+		if err := a.apply.ApplyMutation(applyCtx, mutation); err != nil {
 			return err
 		}
 		seq, _, err := localOriginSequence(ctx, a.local, hlc.NodeID(mutation.GetOrigin()))
@@ -705,7 +705,7 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		return nil
 	}
 	for {
-		recvErr, applyErr := stream.receiveMutation(apply)
+		recvErr, applyErr := stream.receiveMutation(ctx, apply)
 		if errors.Is(recvErr, io.EOF) {
 			if err := readRange(); err != nil {
 				return err

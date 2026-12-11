@@ -25,6 +25,11 @@ func (s *Executor) verifyLocalHistoryCoverage(ctx context.Context, origin hlc.No
 	if !admitted.owns(origin[:], seq) || admitted.prior.view == nil {
 		return publicationGapError()
 	}
+	if relay := s.authorRelay(); relay != nil {
+		if err := pending.original.check(ctx, relay.author.Coverage); err != nil {
+			return err
+		}
+	}
 	wall := s.remoteValidationWall()
 	if err := checkLocalHistoryCoverage(ctx, admitted.prior.view, pending, wall); err != nil {
 		return err

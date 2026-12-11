@@ -125,7 +125,7 @@ func verifyRelayOriginalIndexCounts(ctx context.Context, view *graphstore.ReadVi
 // The serving cut prevents a publication or generation change between the
 // durable locator and its acknowledged ring reference. The WAL payload is
 // checked against that reference before comparing immutable origin evidence.
-func (s *Executor) checkCommittedRemoteOriginal(ctx context.Context, origin hlc.NodeID, m *pb.Mutation, receipt receiptMutationEnvelope) error {
+func (s *Executor) checkCommittedRemoteOriginal(ctx context.Context, origin hlc.NodeID, m *pb.Mutation, receipt receiptMutationEnvelope, proof *admittedRelayOriginal) error {
 	if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
 		return nil
 	}
@@ -191,7 +191,11 @@ func (s *Executor) checkCommittedRemoteOriginal(ctx context.Context, origin hlc.
 	case err != nil:
 		return graphReadError(err)
 	}
-	matches, err := matchesRemoteOriginal(entry.Op, m, receipt)
+	op, signed := unwrapNativeRelayOriginal(entry.Op)
+	if (proof == nil) != (signed == nil) || proof != nil && proof.proof != signed.proof {
+		return connect.NewError(connect.CodeDataLoss, errors.New("replication: conflicting committed Original proof"))
+	}
+	matches, err := matchesRemoteOriginal(op, m, receipt)
 	if err != nil {
 		return err
 	}

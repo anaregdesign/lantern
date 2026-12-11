@@ -23,17 +23,23 @@ import (
 
 func dataAuthor(ctx context.Context, args []string, out io.Writer, environment []string) error {
 	if len(args) == 0 {
-		return errors.New("data-author requires init, status, or fence")
+		return errors.New("data-author requires init, propose-genesis, sign-genesis, activate-genesis, status, or fence")
 	}
 	switch args[0] {
 	case "init":
 		return initDataAuthor(ctx, args[1:], out, environment)
+	case "propose-genesis":
+		return proposeDataAuthorGenesis(ctx, args[1:], out, environment)
+	case "sign-genesis":
+		return signDataAuthorGenesis(args[1:], out)
+	case "activate-genesis":
+		return activateDataAuthorGenesis(ctx, args[1:], out, environment)
 	case "status":
 		return statusDataAuthor(ctx, args[1:], out, environment)
 	case "fence":
 		return fenceDataAuthor(ctx, args[1:], out, environment)
 	case "--help", "-h", "help":
-		_, err := fmt.Fprintln(out, "Usage: data-author {init|status|fence}")
+		_, err := fmt.Fprintln(out, "Usage: data-author {init|propose-genesis|sign-genesis|activate-genesis|status|fence}")
 		return err
 	default:
 		return errors.New("unknown data-author operation")
@@ -103,6 +109,38 @@ func initDataAuthor(ctx context.Context, args []string, out io.Writer, environme
 	return err
 }
 
+func activateDataAuthorGenesis(ctx context.Context, args []string, out io.Writer, environment []string) (err error) {
+	flags := flag.NewFlagSet("data-author activate-genesis", flag.ContinueOnError)
+	flags.SetOutput(out)
+	target := flags.String("target", "", "newly enrolled stopped Graph directory")
+	certificate := flags.String("certificate", "", "absolute path to the donor- and operator-signed empty genesis certificate")
+	roster := flags.String("roster", "", "absolute path to the certificate's operator-signed workload roster")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() != 0 || *target == "" || *certificate == "" || *roster == "" {
+		return errors.New("data-author activate-genesis requires --target, --certificate, and --roster")
+	}
+	cfg, err := provider.NewConfig(environment)
+	if err != nil {
+		return err
+	}
+	db, owner, err := openStoppedDataAuthor(ctx, *target, environment)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close(), owner.Close()) }()
+	verified, err := provider.ActivateDataAuthorGenesis(ctx, db, owner, provider.NewPeerPlaneConfig(cfg), *certificate, *roster)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Selected data author genesis epoch %d, certificate %x.\n", verified.Epoch(), verified.Digest())
+	return err
+}
+
 func statusDataAuthor(ctx context.Context, args []string, out io.Writer, environment []string) (err error) {
 	flags := flag.NewFlagSet("data-author status", flag.ContinueOnError)
 	flags.SetOutput(out)
@@ -125,7 +163,14 @@ func statusDataAuthor(ctx context.Context, args []string, out io.Writer, environ
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(out, "Origin %x, phase %s, epoch %d, pending publication %t.\n", state.Identity.Origin, state.Phase, state.Epoch.Number, state.Pending != nil)
+	if _, err = fmt.Fprintf(out, "Custody Origin %x, phase %s, epoch %d, pending publication %t.\n", state.Identity.Origin, state.Phase, state.Epoch.Number, state.Pending != nil); err != nil {
+		return err
+	}
+	if state.Phase == authorcustody.Unenrolled {
+		if format, policy, profileErr := dataruntime.ReadAuthorGenesisProfile(ctx, db, owner, keyspace.Version); profileErr == nil {
+			_, err = fmt.Fprintf(out, "Genesis profile %s, receipt policy SHA-256 %x.\n", format, policy)
+		}
+	}
 	return err
 }
 
@@ -165,6 +210,14 @@ func fenceDataAuthor(ctx context.Context, args []string, out io.Writer, environm
 		return errors.New("--ends must be an RFC3339 timestamp after --starts within the supported history interval")
 	}
 	transition.Starts, transition.Ends = lower.UnixNano(), upper.UnixNano()
+	cfg, err := provider.NewConfig(environment)
+	if err != nil {
+		return err
+	}
+	receipt, err := provider.ReadDataAuthorReceiptPolicy(envconfig.NewReader(environment))
+	if err != nil {
+		return err
+	}
 	db, owner, err := openStoppedDataAuthor(ctx, *target, environment)
 	if err != nil {
 		return err
@@ -185,33 +238,28 @@ func fenceDataAuthor(ctx context.Context, args []string, out io.Writer, environm
 		return err
 	}
 	defer clear(key)
-	var fence historycoverage.SignedFence
-	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		cut, err := dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
-		if err != nil {
+	coverage, err := provider.RestoreDataAuthorCoverage(ctx, db, state, provider.NewPeerPlaneConfig(cfg).Identity)
+	if err != nil {
+		return err
+	}
+	cut, err := dataruntime.VerifyStoppedAuthorCut(ctx, db, keyspace.Version, coverage, receipt, state.Pending != nil)
+	if err != nil {
+		return err
+	}
+	if state.Pending != nil {
+		if err := owner.Commit(cut.Original, cut); err != nil {
 			return err
 		}
-		if state.Pending != nil {
-			// A stopped owner can settle only an actual selected original.
-			// An older image leaves this journal pending and refuses a fence.
-			if err := owner.Commit(cut.Original, cut); err != nil {
-				return err
-			}
-		}
-		fence, err = owner.Freeze(state.Epoch, cut, transition, key)
-		return err
-	}); err != nil {
+	}
+	fence, err := owner.Freeze(state.Epoch, cut, transition, key)
+	if err != nil {
 		return err
 	}
 	raw, err := fence.MarshalBinary()
 	if err != nil {
 		return err
 	}
-	n, err := out.Write(raw)
-	if err == nil && n != len(raw) {
-		return io.ErrShortWrite
-	}
-	return err
+	return writeAuthorArtifact(out, raw)
 }
 
 func dataAuthorPath(environment []string) (string, error) {

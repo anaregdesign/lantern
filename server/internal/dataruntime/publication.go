@@ -63,12 +63,16 @@ func (s *Executor) pendingPredecessorBytes() int {
 		maxMixedWire := min(frameBytes, graphMutationMaxBytes-walwire.RecordHeaderSize)
 		frameBytes = max(frameBytes, mixedPendingCharge(maxMixedWire, graphcache.GraphMutationMaxItems))
 	}
-	return frameBytes
+	if s.authorRelay() != nil {
+		frameBytes += pendingRelayProofBytes
+	}
+	return min(frameBytes, maxPendingBytes)
 }
 
 type pendingMutation struct {
 	mutation        *pb.Mutation // graph-only input owned through publication
 	receipt         receiptMutationEnvelope
+	original        *admittedRelayOriginal
 	receiptStamp    hlc.Timestamp           // admitted HLC of the owned receipt envelope
 	localReceipt    receiptMutationEnvelope // receiver-accepted WAL record retained across retries
 	walOp           mutationlog.MutationOp
@@ -1351,17 +1355,26 @@ func (s *Executor) publishRemoteMutation(
 	ctx context.Context,
 	m *pb.Mutation,
 	receipt receiptMutationEnvelope,
+	original *admittedRelayOriginal,
 ) (remotePublicationResult, error) {
+	if relay := s.authorRelay(); relay != nil {
+		if err := original.check(ctx, relay.author.Coverage); err != nil {
+			return remotePublicationResult{}, err
+		}
+	}
 	cut, err := s.checkRemotePublicationAtCut(ctx, m, receipt)
 	if err != nil {
 		return remotePublicationResult{}, err
 	}
 	origin, committed := cut.origin, cut.committed
 	if m.GetSeq() <= committed {
-		if err := s.checkCommittedRemoteOriginal(ctx, origin, m, receipt); err != nil {
+		if err := s.checkCommittedRemoteOriginal(ctx, origin, m, receipt, original); err != nil {
 			return remotePublicationResult{}, err
 		}
 		return remotePublicationResult{delivery: "committed_duplicate"}, nil
+	}
+	if original != nil && origin == s.clock.NodeID() {
+		return remotePublicationResult{}, connect.NewError(connect.CodeFailedPrecondition, errAuthorHistoryProof)
 	}
 	queue := s.pendingMutations[origin]
 	prev, queued := queue[m.GetSeq()]
@@ -1386,11 +1399,16 @@ func (s *Executor) publishRemoteMutation(
 		} else {
 			same = sameReceiptMutationIntent(prev.receipt, receipt)
 		}
-		if !same {
+		if !same || !sameAdmittedRelayProof(prev.original, original) {
 			return result, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("replication: conflicting mutation for origin %x seq %d", origin, m.GetSeq()))
 		}
+		// Exact retransmission can supply fresh authenticated hop authority.
+		prev.original = original
 	} else {
 		size := proto.Size(m)
+		if original != nil {
+			size += pendingRelayProofBytes
+		}
 		mixed, _ := receipt.(*graphMutationEnvelope)
 		if mixed != nil {
 			size = mixedPendingCharge(size, len(mixed.Receipts))
@@ -1399,7 +1417,7 @@ func (s *Executor) publishRemoteMutation(
 		if !s.canAdmitPendingMutation(size, future) {
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
-		pending := &pendingMutation{receipt: receipt, size: size}
+		pending := &pendingMutation{receipt: receipt, original: original, size: size}
 		// Mixed receipts already own a conservative pending byte charge
 		// for their intent, receiver WAL, and ordinal postimages.
 		if mixed == nil {

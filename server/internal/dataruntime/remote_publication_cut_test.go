@@ -44,7 +44,7 @@ func TestNativeCommittedRemoteOriginalEvidence(t *testing.T) {
 	if err := func() error {
 		s.replicationCutMu.Lock()
 		defer s.replicationCutMu.Unlock()
-		_, err := s.publishRemoteMutation(ctx, altered, nil)
+		_, err := s.publishRemoteMutation(ctx, altered, nil, nil)
 		return err
 	}(); connect.CodeOf(err) != connect.CodeDataLoss {
 		t.Fatalf("exclusive publication lost the Original check: %v", err)
@@ -266,7 +266,7 @@ func TestRemotePublicationCutRevalidatesAfterNonduplicateProbe(t *testing.T) {
 			switch transition {
 			case "committed":
 				svc.replicationCutMu.Lock()
-				_, err := svc.publishRemoteMutation(ctx, m, nil)
+				_, err := svc.publishRemoteMutation(ctx, m, nil, nil)
 				svc.replicationCutMu.Unlock()
 				if err != nil {
 					t.Fatal(err)
@@ -495,7 +495,7 @@ func TestTarpRemotePublicationCutRejectsUnprovedOriginBeforeAcceptance(t *testin
 				t.Fatalf("new mutation = %v, want DataLoss", err)
 			}
 			s.replicationCutMu.Lock()
-			_, err := s.publishRemoteMutation(ctx, next, nil)
+			_, err := s.publishRemoteMutation(ctx, next, nil, nil)
 			s.replicationCutMu.Unlock()
 			if connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("exclusive publication = %v, want DataLoss", err)

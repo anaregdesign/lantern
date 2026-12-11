@@ -196,7 +196,8 @@ func decodeCertificate(raw []byte) (Certificate, error) {
 }
 
 func (c Certificate) validateShape() error {
-	if !c.Transition().valid() || !c.Cut.valid() || len(c.Fences) > MaxAuthors ||
+	validCut := c.Cut.valid() || c.PreviousEpoch == 0 && c.Cut.emptyGenesisShape()
+	if !c.Transition().valid() || !validCut || len(c.Fences) > MaxAuthors ||
 		len(c.Authors) == 0 || len(c.Authors) > MaxAuthors || (c.PreviousEpoch == 0) != (len(c.Fences) == 0) {
 		return invalid("certificate transition, donor cut or record count")
 	}

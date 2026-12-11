@@ -201,10 +201,15 @@ func (v *Verified) VerifyOriginal(ctx context.Context, admission *peerauth.Admis
 	if _, err := v.CheckAdmission(ctx, admission); err != nil {
 		return err
 	}
-	return v.verifyOriginal(original, raw)
+	return v.VerifyRetainedOriginal(original, raw)
 }
 
-func (v *Verified) verifyOriginal(original Original, raw []byte) error {
+// VerifyRetainedOriginal proves immutable content under the selected historical
+// certificate. Live publication separately checks a current Admission.
+func (v *Verified) VerifyRetainedOriginal(original Original, raw []byte) error {
+	if v == nil {
+		return invalid("retained Original has no selected certificate")
+	}
 	author, err := v.originalAuthor(original)
 	if err != nil {
 		return err

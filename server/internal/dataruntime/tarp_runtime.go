@@ -69,7 +69,10 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	if err := validateDataFormat(namespace); err != nil {
 		return nil, err
 	}
-	if err := verifyAuthorCustodyStartup(ctx, db, namespace, author, false); err != nil {
+	if author != nil && (namespace == "" || !graph.SupportsMutationStaging()) {
+		return nil, errors.New("enrolled GraphStore requires managed staged publication")
+	}
+	if err := verifyAuthorCustodyStartup(ctx, db, namespace, author, nil); err != nil {
 		return nil, err
 	}
 	capacity := opts.EffectiveCapacity()
@@ -119,7 +122,7 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		if author != nil {
 			// Settle an interrupted independent intent only after validating
 			// the native ledger and restoring its clock from the selected cut.
-			if err := verifyAuthorCustodyStartup(ctx, db, namespace, author, true); err != nil {
+			if err := verifyAuthorCustodyStartup(ctx, db, namespace, author, &resumed); err != nil {
 				return 0, err
 			}
 		}
@@ -142,6 +145,9 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	relay.recoveryOrigins.adoptInitial(resumed.recovery, resumed.recoveryDelta, acknowledged.tarpOriginWitness)
 	resumed.recovery = nil
 	rt.tarp = relay
+	if author != nil {
+		rt.RequireManagedGraphProjection()
+	}
 	rt.owner = &tarpGraphOwner{log: log, db: db, origins: &relay.recoveryOrigins}
 	return rt, nil
 }
@@ -272,12 +278,13 @@ func ReadTarpBackupWitness(ctx context.Context, node hlc.NodeID, gen uint64, sna
 }
 
 type tarpRelayStartup struct {
-	cut           tarpRelayCut
-	origins       *originStateTracker
-	recovery      *originRecoveryImage
-	recoveryDelta []OriginState
-	localSeq      uint64
-	retiring      bool
+	cut                   tarpRelayCut
+	origins               *originStateTracker
+	recovery              *originRecoveryImage
+	recoveryDelta         []OriginState
+	localSeq              uint64
+	localOriginalVerified bool
+	retiring              bool
 }
 
 var errInvalidTarpRelayEntry = errors.New("invalid or noncontiguous Tarp relay entry")
@@ -412,10 +419,14 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 			if pos < cut.first {
 				continue
 			}
-			op, err := decodeReceiptWALUnion(raw[sha256.Size:])
+			wireOp, err := decodeReceiptWALUnion(raw[sha256.Size:])
 			if err != nil {
 				return err
 			}
+			if err := r.verifyRetainedAuthorOriginal(wireOp, raw[sha256.Size:]); err != nil {
+				return err
+			}
+			op, _ := unwrapNativeRelayOriginal(wireOp)
 			m, ok := graphMutationFromLog(op)
 			if !ok || len(m.GetOrigin()) != len(hlc.NodeID{}) || m.GetNamespaceFormat() != r.namespace {
 				return errors.New("invalid restored relay mutation")
@@ -438,6 +449,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				if seq == cut.localOriginal.seq {
 					original, err := tarpLocalOriginalForRecord(op, raw[sha256.Size:], m)
 					invalidLocalOriginal = err != nil || original != cut.localOriginal
+					restored.localOriginalVerified = !invalidLocalOriginal
 				}
 			}
 			if nativeOrigins {
@@ -642,6 +654,10 @@ func (s *Executor) appendGraphLog(op mutationlog.MutationOp, ts hlc.Timestamp) (
 		return nil, err
 	}
 	relay := s.runtime.tarp
+	carried, err := s.carryNativeRelayOriginal(op, ts)
+	if err != nil {
+		return nil, &mutationlog.DefiniteWALAbort{Cause: err}
+	}
 	attempt, err := s.beginNativeOriginWALAttempt(context.Background(), op)
 	if err != nil {
 		return nil, err
@@ -656,7 +672,7 @@ func (s *Executor) appendGraphLog(op mutationlog.MutationOp, ts hlc.Timestamp) (
 			panic(recovered)
 		}
 	}()
-	_, err = s.log.CommitPrepared(op, ts, func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
+	_, err = s.log.CommitPrepared(carried, ts, func(wal mutationlog.WAL, entry mutationlog.Entry, plan mutationlog.RetentionPlanner) (mutationlog.MutationOp, error) {
 		if wal != relay {
 			return nil, &mutationlog.DefiniteWALAbort{Cause: errors.New("graph publication requires the serving Tarp owner")}
 		}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,7 +20,9 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -536,7 +539,7 @@ func TestPeerMutationSubscribeRejectsBeforeProtobufDecode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mutation, err := readTestMutation(stream)
+		mutation, err := readTestMutation(t, stream)
 		_ = stream.close()
 		if mutation != nil || connect.CodeOf(err) != test.want {
 			t.Fatalf("receive limit %d got %v / %v, want %v", test.limit, mutation, err, test.want)
@@ -563,12 +566,12 @@ func TestPeerMutationSubscribeFiniteRejectsLegacyIdentityEnvelope(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		mutation, err := readTestMutation(stream)
+		mutation, err := readTestMutation(t, stream)
 		if mutation != nil || limit > 0 && connect.CodeOf(err) != connect.CodeDataLoss || limit == 0 && err != nil {
 			t.Fatalf("legacy identity at limit %d = %v/%v", limit, mutation, err)
 		}
 		if limit == 0 {
-			if _, err := readTestMutation(stream); !errors.Is(err, io.EOF) {
+			if _, err := readTestMutation(t, stream); !errors.Is(err, io.EOF) {
 				t.Fatalf("uncapped Subscribe did not reach normal completion: %v", err)
 			}
 		} else {
@@ -600,7 +603,7 @@ func TestPeerMutationSubscribeCancellationClosesResponse(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := readTestMutation(stream)
+		_, err := readTestMutation(t, stream)
 		result <- err
 	}()
 	select {
@@ -679,5 +682,162 @@ func TestVerifiedPeerTransportRejectsInvalidOriginsBeforeMembership(t *testing.T
 	}
 	if len(checked) != 0 {
 		t.Fatal("invalid origins reached membership approval", checked)
+	}
+}
+
+type admittedMutationTestPeer struct {
+	*installerTestPeer
+	graphv1connect.UnimplementedLanternNativeResumeServiceHandler
+}
+
+func (p *admittedMutationTestPeer) SubscribeWithResume(_ context.Context, stream *connect.BidiStream[pb.SubscribeWithResumeRequest, pb.SubscribeWithResumeResponse]) error {
+	for {
+		_, err := stream.Receive()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
+	for _, mutation := range p.subscribeMutations {
+		if err := stream.Send(&pb.SubscribeWithResumeResponse{Mutation: mutation}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type admittedMutationTestApplier struct {
+	tailAppliedState
+	directory string
+	check     func(context.Context)
+}
+
+func (a *admittedMutationTestApplier) ApplyMutation(ctx context.Context, m *pb.Mutation) error {
+	a.check(ctx)
+	return a.tailAppliedState.ApplyMutation(ctx, m)
+}
+
+func (a *admittedMutationTestApplier) CaptureSubscribeResumeFrontier(ctx context.Context, maxBytes uint64) (*snapshotorigin.Spool, error) {
+	return snapshotorigin.CaptureGraphOrigins(ctx, a.directory, "mutation-admission-", maxBytes, func(add func(hlc.NodeID, uint64) error, _ func() error) error {
+		return add(a.origin, a.seq.Load())
+	})
+}
+
+func TestPeerMutationResponseAdmissionReachesApply(t *testing.T) {
+	for _, route := range []string{"ordinary Pump", "counted Pump", "ordinary anti-entropy", "counted anti-entropy", "finite tail"} {
+		t.Run(route, func(t *testing.T) {
+			origin := hlc.NodeID{0x41}
+			peer := &installerTestPeer{namespaceFormat: keyspace.Version, selfOrigin: origin, originSeq: 3}
+			for _, seq := range []uint64{2, 3} {
+				peer.subscribeMutations = append(peer.subscribeMutations, &pb.Mutation{
+					NamespaceFormat: keyspace.Version, Origin: origin[:], Seq: seq,
+					Hlc: &pb.HLCTimestamp{WallNs: int64(seq), NodeId: origin[:]},
+					Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+						Vertex: &pb.Vertex{Key: keyspace.DataPrefix + "value"},
+					}}},
+				})
+			}
+			var responder graphv1connect.LanternReplicationServiceHandler = peer
+			caps := nativeResumeCapability{}
+			if strings.HasPrefix(route, "counted") || route == "finite tail" {
+				responder = &admittedMutationTestPeer{installerTestPeer: peer}
+				caps = nativeResumeCapability{present: true, maxFrameBytes: 128, maxOrigins: 1}
+			}
+			server, transport := startTailMetadataPeer(t, responder)
+			directory, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			inherited := new(peerauth.Admission)
+			ctx := peerauth.WithResponseAdmission(parent, inherited)
+			type markerKey struct{}
+			ctx = context.WithValue(ctx, markerKey{}, route)
+			wantDeadline, _ := ctx.Deadline()
+			var original *peerauth.Admission
+			calls := 0
+			applier := &admittedMutationTestApplier{
+				tailAppliedState: tailAppliedState{origin: origin}, directory: directory,
+				check: func(applyCtx context.Context) {
+					t.Helper()
+					got := peerauth.OriginalResponseAdmission(applyCtx)
+					if got == nil || got == inherited || got.Member().Origin != server.URL {
+						t.Fatalf("Apply did not receive the TLS response authority: %v", got)
+					}
+					if deadline, ok := applyCtx.Deadline(); route != "finite tail" && (!ok || deadline != wantDeadline) {
+						t.Fatalf("response authority changed the caller deadline: %v", deadline)
+					}
+					if applyCtx.Value(markerKey{}) != route {
+						t.Fatal("Apply lost the caller context")
+					}
+					if err := got.Check(applyCtx); err != nil {
+						t.Fatalf("captured response authority is unavailable: %v", err)
+					}
+					if original == nil {
+						original = got
+					} else if original != got {
+						t.Fatal("later frame did not retain the exact original response admission")
+					}
+					calls++
+				},
+			}
+			applier.seq.Store(1)
+
+			switch route {
+			case "ordinary Pump":
+				pump := NewPump(Config{NamespaceFormat: keyspace.Version, PeerTransport: transport}, applier, nil)
+				err = pump.subscribe(ctx, server.URL, pump.beginPeerAttempt(server.URL), nil, 0, false)
+			case "counted Pump":
+				pump := NewPump(Config{NamespaceFormat: keyspace.Version, PeerTransport: transport}, applier, nil)
+				resume, captureErr := transport.resume.capture(ctx, applier, caps)
+				if captureErr != nil {
+					t.Fatal(captureErr)
+				}
+				stream, openErr := transport.resume.open(ctx, server.URL, keyspace.Version, false, hlc.NodeID{}, resume)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				err = pump.applySubscribedMutations(ctx, pump.beginPeerAttempt(server.URL), stream, false, false)
+			case "ordinary anti-entropy", "counted anti-entropy":
+				anti := NewAntiEntropy(AntiEntropyConfig{NamespaceFormat: keyspace.Version, PeerTransport: transport, SubscribeTimeout: 2 * time.Second}, applier, applier, nil)
+				_, err = anti.catchUp(ctx, server.URL, server.URL, origin, 2, 3, caps)
+			case "finite tail":
+				anti := NewAntiEntropy(AntiEntropyConfig{NamespaceFormat: keyspace.Version, PeerTransport: transport, SubscribeTimeout: 2 * time.Second}, applier, applier, nil)
+				err = anti.catchUpSnapshotTail(ctx, server.URL, 10, "test-tail")
+			}
+			if err != nil || calls != 2 || applier.seq.Load() != 3 {
+				t.Fatalf("Apply calls=%d, sequence=%d, err=%v", calls, applier.seq.Load(), err)
+			}
+		})
+	}
+}
+
+func TestUnboundMutationResponseErasesInheritedAdmission(t *testing.T) {
+	peer := &installerTestPeer{subscribeMutation: &pb.Mutation{Seq: 1}}
+	mux := http.NewServeMux()
+	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	ctx := peerauth.WithResponseAdmission(t.Context(), new(peerauth.Admission))
+	var standalone *PeerTransport
+	stream, err := standalone.subscribe(ctx, server.URL, server.Client(), peerSubscribeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.close() }()
+	called := false
+	recvErr, applyErr := stream.receiveMutation(ctx, func(applyCtx context.Context, mutation *pb.Mutation) error {
+		called = true
+		if mutation.GetSeq() != 1 || peerauth.OriginalResponseAdmission(applyCtx) != nil {
+			t.Fatal("unbound response inherited another response's admission")
+		}
+		return nil
+	})
+	if !called || recvErr != nil || applyErr != nil {
+		t.Fatalf("unbound stream = %t, %v, %v", called, recvErr, applyErr)
 	}
 }

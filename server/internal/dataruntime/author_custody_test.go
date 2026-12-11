@@ -35,7 +35,7 @@ func TestAuthorCustodyOwnsNativePublicationAndRejectsOldImage(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	now := time.Now().UTC()
-	identity, owner := selectTestAuthorEpoch(t, ctx, db, journal, now)
+	identity, owner, verified, private := selectTestAuthorEpoch(t, ctx, db, journal, now)
 	t.Cleanup(func() { _ = owner.Close() })
 	older := filepath.Join(dir, "old-backup")
 	if _, err := db.Backup(ctx, older, nil, func(uint64, uint64, *tarp.Snapshot) error { return nil }); err != nil {
@@ -69,7 +69,12 @@ func TestAuthorCustodyOwnsNativePublicationAndRejectsOldImage(t *testing.T) {
 		}
 		t.Fatalf("runtime without independent custody accepted marked image: %v", err)
 	}
-	runtime, err := openRuntime(db, &AuthorCustodyRuntime{Owner: owner, Authorize: authorize})
+	author := &AuthorCustodyRuntime{Owner: owner, Coverage: verified, Authorize: authorize,
+		SignOriginal: func(_ context.Context, epoch authorcustody.Epoch, original historycoverage.Original) ([]byte, error) {
+			return verified.SignOriginal(private, original, epoch.Cohort, now, now)
+		},
+	}
+	runtime, err := openRuntime(db, author)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,12 +97,39 @@ func TestAuthorCustodyOwnsNativePublicationAndRejectsOldImage(t *testing.T) {
 		t.Fatalf("definite refusal did not settle the exact intent: %+v %v", state, err)
 	}
 	denyAfterPrep = false
+	live, err := runtime.log.SubscribeTail(1, 4, func(entry mutationlog.Entry) (mutationlog.Entry, error) {
+		frame, err := subscribeMutationFrame(entry.Op)
+		entry.Op = frame.GetMutation()
+		return entry, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
 	if err := put(); err != nil {
 		t.Fatal(err)
 	}
 	state, err = owner.State()
 	if err != nil || state.Pending != nil || state.Acknowledged.Origin.LastSeq != 1 || state.Acknowledged.Original == ([32]byte{}) {
 		t.Fatalf("acknowledged write does not have a settled native intent: %+v %v", state, err)
+	}
+	var proof []byte
+	select {
+	case entry := <-live.Entries():
+		mutation, ok := entry.Op.(*pb.Mutation)
+		if !ok {
+			t.Fatalf("live tail lost the Original: %v", live.Err())
+		}
+		proof = mutation.GetD4OriginalProof()
+		statement, err := incomingOriginalStatement(withoutAuthorProof(mutation), false)
+		if err != nil || verified.VerifyRetainedOriginal(statement, proof) != nil {
+			t.Fatalf("live tail lost the author's exact proof: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("live tail did not release the Original")
+	}
+	if err := live.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
@@ -106,7 +138,7 @@ func TestAuthorCustodyOwnsNativePublicationAndRejectsOldImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	author := &AuthorCustodyRuntime{Owner: owner, Authorize: authorize}
+	author.Owner = owner
 	staleDir := filepath.Join(dir, "old-restored")
 	if err := graphstore.Restore(ctx, older, staleDir); err != nil {
 		t.Fatal(err)
@@ -132,11 +164,54 @@ func TestAuthorCustodyOwnsNativePublicationAndRejectsOldImage(t *testing.T) {
 		t.Fatalf("settled native cut failed to reopen: %v", err)
 	}
 	defer reopened.Close()
+	reader, err := reopened.tarp.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	ref, ok := reopened.log.LookupRetainedReference(1)
+	if !ok {
+		t.Fatal("reopen lost the retained Original reference")
+	}
+	entry, err := reader.Read(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := subscribeMutationFrame(entry.Op)
+	if err != nil || !bytes.Equal(frame.GetMutation().GetD4OriginalProof(), proof) {
+		t.Fatalf("reopened Relay proof differs from live tail: %v", err)
+	}
+	if err := errors.Join(reader.Close(), reopened.Close()); err != nil {
+		t.Fatal(err)
+	}
+	stopped, err := graphstore.OpenExisting(ctx, dataDir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopped.Close()
+	if cut, err := VerifyStoppedAuthorCut(ctx, stopped, keyspace.Version, verified, nil, true); err != nil || cut.Original != state.Acknowledged.Original {
+		t.Fatalf("stopped fence lost settled Original: %+v %v", cut, err)
+	}
+	// Corrupt only the retained signature bytes. The selected manifest and
+	// latest local Origin still report their previous, matching evidence.
+	if err := stopped.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+		key := tarpEntryKey(gen, 1)
+		raw, err := snap.GetContext(ctx, key)
+		if err != nil {
+			return err
+		}
+		raw[len(raw)-1] ^= 1
+		writer.Put(key, raw)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cut, err := VerifyStoppedAuthorCut(ctx, stopped, keyspace.Version, verified, nil, true); err == nil || cut != (authorcustody.Cut{}) {
+		t.Fatalf("stopped fence authorized corrupted retained history: %+v %v", cut, err)
+	}
 }
 
-// The Ed25519 fixture authorizes activation independently of the native store.
-// It supplies the empty cut for testing the local WAL/custody join only.
-func selectTestAuthorEpoch(t *testing.T, ctx context.Context, db *graphstore.DB, journal string, now time.Time) (authorcustody.Identity, *authorcustody.Owner) {
+func selectTestAuthorEpoch(t *testing.T, ctx context.Context, db *graphstore.DB, journal string, now time.Time) (authorcustody.Identity, *authorcustody.Owner, *historycoverage.Verified, ed25519.PrivateKey) {
 	t.Helper()
 	operator, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -170,21 +245,14 @@ func selectTestAuthorEpoch(t *testing.T, ctx context.Context, db *graphstore.DB,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = owner.Close() })
-	var native authorcustody.Cut
-	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		var err error
-		native, err = ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
 	binding, err := historycoverage.BindAuthor(manifest.Cohort(), member, db.NodeID(), public)
 	if err != nil {
 		t.Fatal(err)
 	}
-	empty := sha256.Sum256(nil)
-	cut := historycoverage.Cut{Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, Generation: native.Generation, Revision: native.Revision,
-		HLC: hlc.Timestamp{WallNs: now.UnixNano(), NodeID: db.NodeID()}, OriginDigest: empty, RetirementDigest: empty, SnapshotDigest: native.Rows}
+	cut, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, db.NodeID(), [32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	certificate := historycoverage.Certificate{Domain: domain.Digest(), Epoch: 1, ActiveRoster: historycoverage.RosterDigest(roster),
 		Starts: now.Add(-time.Second).UnixNano(), Ends: now.Add(time.Minute).UnixNano(), Donor: member.ID, Cut: cut,
 		Authors: []historycoverage.Author{{Binding: binding, FirstSeq: 1}}}
@@ -202,20 +270,10 @@ func selectTestAuthorEpoch(t *testing.T, ctx context.Context, db *graphstore.DB,
 	if err != nil {
 		t.Fatal(err)
 	}
-	verified, err := historycoverage.Verify(raw, historycoverage.Trust{Domain: domain, OperatorKey: operator, Genesis: true, ActiveRoster: roster}, now, now)
+	verified, err := SelectAuthorGenesis(ctx, db, owner, keyspace.Version, AuthorCoverageSelection{Certificate: raw, Roster: roster}, domain, operator,
+		func() (time.Time, time.Time, error) { return now, now, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(verified.Bytes(), raw) {
-		t.Fatal("detached authority changed the signed genesis")
-	}
-	if err := owner.BeginSelection(verified, cut, func(hlc.NodeID) (historycoverage.OriginPoint, error) {
-		return historycoverage.OriginPoint{}, nil
-	}, native, native); err != nil {
-		t.Fatal(err)
-	}
-	if err := owner.FinishSelection(verified, native, now, now); err != nil {
-		t.Fatal(err)
-	}
-	return identity, owner
+	return identity, owner, verified, private
 }

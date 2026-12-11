@@ -201,11 +201,10 @@ func (t *PeerTransport) subscribe(ctx context.Context, baseURL string, standalon
 	var wire *peerMutationWireReceive
 	var options []connect.ClientOption
 	if t != nil {
-		client = t.client
+		wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.maxMutationResponseBytes)}
+		client = wire
 		if t.maxMutationResponseBytes > 0 {
 			codec = &peerMutationCodec{budget: t.activeMutationFrames}
-			wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.maxMutationResponseBytes)}
-			client = wire
 			options = append(options, connect.WithReadMaxBytes(t.maxMutationResponseBytes), connect.WithCodec(codec))
 		}
 	}
@@ -233,7 +232,7 @@ type ordinaryMutationStream struct {
 	wire   *peerMutationWireReceive
 }
 
-func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error) (error, error) {
+func (s ordinaryMutationStream) receiveMutation(ctx context.Context, consume func(context.Context, *pb.Mutation) error) (error, error) {
 	if s.codec != nil {
 		conn, err := s.stream.Conn()
 		if err != nil {
@@ -248,10 +247,10 @@ func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error
 		if err != nil {
 			return peerMutationReceiveError(s.ctx, err), nil
 		}
-		return consumePeerMutation(&response, s.codec, consume)
+		return consumePeerMutation(&response, s.codec, s.wire.applicationContext(ctx), consume)
 	}
 	if s.stream.Receive() {
-		return nil, consume(s.stream.Msg().GetMutation())
+		return nil, consume(s.wire.applicationContext(ctx), s.stream.Msg().GetMutation())
 	}
 	if err := s.stream.Err(); err != nil {
 		return peerMutationReceiveError(s.ctx, err), nil

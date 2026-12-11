@@ -170,6 +170,18 @@ final cut can be proved. An explicitly authorized destructive restore enters
 a new lineage and retires the previous Origin authority. A new lineage starts
 from a certified empty or reconciled image.
 
+A new, explicitly enrolled history can select epoch one on a stopped, empty
+native Graph. Every enrolled participant uses the same signed roster and
+certificate. The certificate binds every Graph Origin and author key in the
+roster, the shared empty profile and any immutable Receipt policy. The stopped
+donor signs its verified empty profile. The operator checks the complete plan
+and signs that exact proposal separately. Each node rechecks its own enrolled
+identity, absence of existing Graph, Origin, Relay, Receipt and retirement state,
+and qualified time. The native generation retains the certificate and its exact
+historical roster before the independent custody checkpoint activates. An
+interrupted activation with a prepared artifact can finish with those same bytes
+only. An already populated history follows predecessor reconciliation.
+
 Retain an exclusive author custody record outside the Graph storage and its
 Backup and restore trees. It binds the deployment, workload, Graph Origin and
 previous history epoch. Drain local Graph and Receipt Originals under the
@@ -188,11 +200,13 @@ reopens successfully at the storage layer. For each new Original, flush its
 exact intent to custody and verify live authority again before submitting
 the selecting native write. Confirm the exact selected Original and settle custody
 before acknowledgment. After interruption, resolve only from the validated
-selected native ledger. A committed Tarp effect with unsettled author custody
-keeps publication fenced until resolution.
+selected native ledger. A stopped operator verifies that ledger's Relay chain,
+signed Originals and Origin evidence before settling an intent or signing a
+fence. A committed Tarp effect with unsettled author custody keeps publication
+fenced until resolution.
 
-The portable certificate binds the deployment domain, predecessor and current
-history epochs, cohort, exact donor generation and revision, counted Origin
+A portable successor certificate binds the deployment domain, predecessor and
+current history epochs, cohort, exact donor generation and revision, counted Origin
 digest, canonical Snapshot digest and coverage interval. Verify the authority
 signature and the donor's independent signature before selection. Hash the
 canonical sequence of Snapshot records with length framing, excluding the
@@ -225,9 +239,14 @@ the certified fence and the trusted time interval lies wholly inside coverage.
 Authenticate each Original with the certified author key over the epoch,
 certificate identity, sequence, HLC, effect, and applicable deadline. Preserve
 that evidence through Receipt preparation, the durable Original, and relays.
-The relay workload authenticates the transport hop. The originating workload's
-signature authenticates the data mutation. Retain the existing exact Original
-and contiguous-sequence checks. Require
+The exact TLS response admission authenticates the transport hop. The originating
+workload's signature authenticates the data mutation. Carry that admission with
+the pending Original and recheck it before native publication. Preserve signed
+bytes before and after receiver-local projection, restart, and both live and
+retained Relay delivery. The Relay chain commits the proof bytes along with the
+record. The author signs the immutable Original digest independent of the
+receiver's projection. Retain the existing exact Original and contiguous-sequence
+checks. Require
 post-fence Deletes to carry an absolute D4 deadline at or beyond the end of
 coverage. The deadline remains unelapsed while an Original under the same
 interval is admissible. Renew at a verified
@@ -299,12 +318,13 @@ individual fences, donor and operator signatures, and exact Origin points.
 The independent author custody checkpoint verifies the exact local Original
 intent, durable freeze and successor cut. Enrolled startup and same-Origin
 physical restore check the checkpoint against the image. Enrolled local writes
-reserve an intent and settle it from the selected native cut. The operator’s
-`data-author init` stages a stopped node. Activating a production writer and receiving signed
-history still require binding the verified portable certificate to native
-Snapshot selection and preserving Original proof across authenticated peer
-Apply, the retained Relay and its live stream. The data lease exposes the
-signed cohort and exact admission interval to those checks.
+reserve an intent and settle it from the selected native cut. The stopped-node
+commands prepare and select the signed empty genesis. Ordinary peer Apply and
+Relay retain the exact Original proof while the current cohort lease and
+coverage interval admit publication. Native Snapshot selection still needs the
+verified successor certificate, same-cut predecessor fences and restarted
+custody transition for nonempty reconciliation. Live delivery alone establishes
+no such recovery cut.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -332,6 +352,9 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.restoring_graph_image_preserves_d4_author_fence` and `Lantern.HA.reopening_d4_author_requires_selected_successor` check the independent custody and successor cut requirements.
 - `Lantern.HA.absent_d4_checkpoint_refuses_enrolled_open`, `Lantern.HA.frozen_d4_checkpoint_refuses_enrolled_open` and `Lantern.HA.enrolled_d4_open_requires_matching_checkpoint` verify the bound startup checks.
 - `Lantern.HA.lost_authority_refuses_d4_selection_after_intent` and `Lantern.HA.unsettled_d4_author_intent_cannot_acknowledge` verify the final selection and acknowledgment checks.
+- `Lantern.HA.d4_genesis_refuses_existing_history` and `Lantern.HA.d4_genesis_retry_requires_same_selected_certificate` check the empty-history activation and interrupted-retry boundary.
+- `Lantern.HA.admitted_relay_binds_issuer_independently_of_hop` and `Lantern.HA.relay_reprojection_preserves_signed_original` distinguish the author from the authenticated relay and check unchanged signed evidence across replica projections.
+- `Lantern.HA.unverified_relay_refuses_d4_author_fence` requires verified retained evidence before issuing an author fence.
 - `Lantern.HA.unsigned_or_changed_cohort_cannot_relay_d4_original` and `Lantern.HA.current_roster_lease_does_not_extend_d4_coverage` check the separate Original signature, signed cohort and lease requirements.
 - `Lantern.HA.same_cohort_renewal_preserves_data_authority`, `Lantern.HA.advanced_lease_cannot_roll_back_cohort` and `Lantern.HA.missed_withdrawal_cannot_reuse_prior_data_authority` check the independent version floors and restarted cohort binding.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.

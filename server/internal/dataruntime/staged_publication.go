@@ -348,6 +348,10 @@ func (p *stagedPublication) commitStagedMutationLocked(
 				return publicationNotApplied, err
 			}
 		}
+		carried, proofErr := s.carryNativeRelayOriginal(op, ts)
+		if proofErr != nil {
+			return publicationNotApplied, proofErr
+		}
 		attempt, openErr := s.beginNativeOriginWALAttempt(context.Background(), op)
 		if openErr != nil {
 			return publicationNotApplied, openErr
@@ -366,7 +370,7 @@ func (p *stagedPublication) commitStagedMutationLocked(
 			return relay.writeWithApplyWindow(entry, rows, p.applyWindow, &attempt.prepared, scratchBytes, plan)
 		}
 		p.attempted = true
-		_, err = s.log.CommitPrepared(op, ts, write, attempt.release(release))
+		_, err = s.log.CommitPrepared(carried, ts, write, attempt.release(release))
 	}
 	disposition := classifyPublication(err)
 	if disposition.requiresRecovery() {

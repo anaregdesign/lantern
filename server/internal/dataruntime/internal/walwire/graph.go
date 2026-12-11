@@ -12,7 +12,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 )
 
@@ -254,8 +253,8 @@ func ValidateGraphShape(m *pb.Mutation) error {
 		(hlc.NodeID(m.GetOrigin()) == (hlc.NodeID{})) || !bytes.Equal(m.GetOrigin(), m.GetHlc().GetNodeId()) {
 		return Invalidf("invalid graph origin, sequence, or HLC")
 	}
-	if proof := m.GetD4OriginalProof(); len(proof) != 0 && len(proof) != historycoverage.OriginalProofBytes {
-		return Invalidf("invalid Original D4 proof size")
+	if len(m.GetD4OriginalProof()) != 0 {
+		return Invalidf("Original proof belongs in the relay record tail")
 	}
 	if _, err := graphArm(m); err != nil {
 		return err

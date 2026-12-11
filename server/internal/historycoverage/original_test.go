@@ -42,7 +42,7 @@ func TestOriginalProofBindsAuthorEpochAndExactOriginal(t *testing.T) {
 	if err != nil || !bytes.Equal(reencoded, signed) {
 		t.Fatalf("canonical proof round trip = equal %t, %v", bytes.Equal(reencoded, signed), err)
 	}
-	if err := v.verifyOriginal(o, signed); err != nil {
+	if err := v.VerifyRetainedOriginal(o, signed); err != nil {
 		t.Fatal(err)
 	}
 
@@ -62,7 +62,7 @@ func TestOriginalProofBindsAuthorEpochAndExactOriginal(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			changed := o
 			alter(&changed)
-			if err := v.verifyOriginal(changed, signed); !errors.Is(err, ErrInvalid) {
+			if err := v.VerifyRetainedOriginal(changed, signed); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("changed statement was admitted: %v", err)
 			}
 		})
@@ -74,17 +74,17 @@ func TestOriginalProofBindsAuthorEpochAndExactOriginal(t *testing.T) {
 	}
 	corrupt := bytes.Clone(signed)
 	corrupt[len(corrupt)-1] ^= 1
-	if err := v.verifyOriginal(o, corrupt); !errors.Is(err, ErrInvalid) {
+	if err := v.VerifyRetainedOriginal(o, corrupt); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("corrupt signature was admitted: %v", err)
 	}
 	other := *v
 	other.certificate.Epoch++
-	if err := other.verifyOriginal(o, signed); !errors.Is(err, ErrInvalid) {
+	if err := other.VerifyRetainedOriginal(o, signed); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("proof was reused in another epoch: %v", err)
 	}
 	other = *v
 	other.digest[0] ^= 1
-	if err := other.verifyOriginal(o, signed); !errors.Is(err, ErrInvalid) {
+	if err := other.VerifyRetainedOriginal(o, signed); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("proof was reused with another certificate: %v", err)
 	}
 

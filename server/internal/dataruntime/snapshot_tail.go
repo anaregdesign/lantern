@@ -361,6 +361,9 @@ func (t *snapshotTail) project(entry mutationlog.Entry) (mutationlog.Entry, erro
 func snapshotTailProjectionBudget(op mutationlog.MutationOp) (int, error) {
 	var mutation *pb.Mutation
 	switch value := op.(type) {
+	case *nativeRelayOriginal:
+		size, err := snapshotTailProjectionBudget(value.op)
+		return size + nativeRelayProofFrameBytes, err
 	case *pb.Mutation:
 		mutation = value
 	case *graphMutationEnvelope:

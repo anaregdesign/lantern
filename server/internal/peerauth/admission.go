@@ -205,6 +205,25 @@ func AdmissionFromContext(ctx context.Context) (*Admission, bool) {
 	return a, ok && a != nil
 }
 
+type originalResponseAdmissionKey struct{}
+
+// WithResponseAdmission binds an inbound data response to the evidence captured
+// by its workload HTTP client. A nil admission removes inherited evidence from
+// an unbound response.
+func WithResponseAdmission(ctx context.Context, admission *Admission) context.Context {
+	if admission == nil && OriginalResponseAdmission(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, originalResponseAdmissionKey{}, admission)
+}
+
+// OriginalResponseAdmission returns the original outbound workload admission,
+// independently of any admission for an incoming HTTP request.
+func OriginalResponseAdmission(ctx context.Context) *Admission {
+	admission, _ := ctx.Value(originalResponseAdmissionKey{}).(*Admission)
+	return admission
+}
+
 type expectedResponsePeerKey struct{}
 
 // WithExpectedResponsePeer binds a follow-up request to a previously verified

@@ -383,10 +383,14 @@ func (s *Executor) storedPrefixDeleteAdmission(ts hlc.Timestamp, expiration time
 		requestBytes := retainedBytes + itemBytes
 		opBytes := protowire.SizeTag(arm) + protowire.SizeBytes(requestBytes)
 		mutationBytes := mutationHeader + protowire.SizeTag(4) + protowire.SizeBytes(opBytes)
-		if _, err := graphEffectBodySize("Delete", walwire.GraphHeaderSize+mutationBytes, graphDeleteEffectWALHeaderSize, graphEffectIndexBytes, count+1); err != nil {
+		proofReservation := 0
+		if s.authorRelay() != nil {
+			proofReservation = nativeRelayProofFrameBytes
+		}
+		if _, err := graphEffectBodySize("Delete", walwire.GraphHeaderSize+mutationBytes+proofReservation, graphDeleteEffectWALHeaderSize, graphEffectIndexBytes, count+1); err != nil {
 			return publicationShapeError("Delete", err)
 		}
-		frameBytes := protowire.SizeTag(1) + protowire.SizeBytes(mutationBytes)
+		frameBytes := protowire.SizeTag(1) + protowire.SizeBytes(mutationBytes) + proofReservation
 		if err := checkReplicationFrameSize(frameBytes, limit); err != nil {
 			return publicationShapeError("Delete", s.replicationFrameCapacityError(err))
 		}

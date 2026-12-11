@@ -8,6 +8,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 )
 
 const graphEffectIndexBytes = 4
@@ -73,6 +74,23 @@ func encodeReceiptWALUnion(op mutationlog.MutationOp) ([]byte, error) {
 
 // prefix reserves space for the owning storage record before the envelope.
 func encodeRelayRecord(op mutationlog.MutationOp, prefix int) ([]byte, error) {
+	return encodeRelayRecordWithTail(op, prefix, false)
+}
+
+func encodeRelayRecordWithProofSpace(op mutationlog.MutationOp, prefix int) ([]byte, error) {
+	return encodeRelayRecordWithTail(op, prefix, true)
+}
+
+func appendTarpRelayProof(record []byte, prefix int, proof []byte) ([]byte, error) {
+	return walwire.AppendOriginalProof(record, prefix, proof)
+}
+
+func encodeRelayRecordWithTail(op mutationlog.MutationOp, prefix int, reserveProof bool) ([]byte, error) {
+	op, original := unwrapNativeRelayOriginal(op)
+	var proof []byte
+	if original != nil {
+		proof = original.proof[:]
+	}
 	var kind byte
 	var body []byte
 	var err error
@@ -120,6 +138,13 @@ func encodeRelayRecord(op mutationlog.MutationOp, prefix int) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", walwire.ErrInvalidRecord, err)
 	}
+	if reserveProof || proof != nil {
+		record, err := walwire.EncodeRecordWithProofSpace(kind, body, prefix)
+		if err != nil || proof == nil {
+			return record, err
+		}
+		return appendTarpRelayProof(record, prefix, proof)
+	}
 	return walwire.EncodeRecord(kind, body, prefix)
 }
 
@@ -131,10 +156,26 @@ func decodeReceiptWALUnion(raw []byte) (mutationlog.MutationOp, error) {
 }
 
 func decodeReceiptWALUnionForDelivery(raw []byte, delivery *relayDelivery) (mutationlog.MutationOp, error) {
-	kind, body, err := walwire.DecodeRecord(raw)
+	kind, body, proof, err := walwire.DecodeRecordWithProof(raw)
 	if err != nil {
 		return nil, err
 	}
+	if proof != nil && delivery != nil {
+		if err := delivery.reserveOriginalProof(); err != nil {
+			return nil, err
+		}
+	}
+	op, err := decodeReceiptWALBody(kind, body, delivery)
+	if err != nil {
+		return nil, err
+	}
+	if proof == nil {
+		return op, nil
+	}
+	return &nativeRelayOriginal{op: op, proof: [historycoverage.OriginalProofBytes]byte(proof)}, nil
+}
+
+func decodeReceiptWALBody(kind byte, body []byte, delivery *relayDelivery) (mutationlog.MutationOp, error) {
 	if delivery != nil {
 		switch kind {
 		case walwire.KindGraph, walwire.KindGraphPutEffect, walwire.KindGraphDeleteEffect:
@@ -210,6 +251,7 @@ func validateReceiptWALUnionEntry(entry mutationlog.Entry) error {
 	if entry.Seq == 0 {
 		return walwire.Invalidf("zero relay sequence")
 	}
+	entry.Op, _ = unwrapNativeRelayOriginal(entry.Op)
 	switch value := entry.Op.(type) {
 	case *graphMutationEnvelope:
 		if _, err := encodeGraphMutationWAL(value); err != nil {

@@ -286,7 +286,7 @@ func (s *Executor) remoteOriginAtPublicationCut(ctx context.Context, origin hlc.
 
 // One opportunistic read proof; a miss adds no queued reader and inspects no
 // protected state. A nonduplicate must be revalidated by the writer afterward.
-func (s *Executor) probeCommittedRemoteMutation(ctx context.Context, m *pb.Mutation, receipt receiptMutationEnvelope) (duplicate bool, pending int, err error) {
+func (s *Executor) probeCommittedRemoteMutation(ctx context.Context, m *pb.Mutation, receipt receiptMutationEnvelope, original *admittedRelayOriginal) (duplicate bool, pending int, err error) {
 	if !s.replicationCutMu.TryRLock() {
 		return false, 0, nil
 	}
@@ -296,7 +296,7 @@ func (s *Executor) probeCommittedRemoteMutation(ctx context.Context, m *pb.Mutat
 		return false, 0, err
 	}
 	if m.GetSeq() <= cut.committed {
-		if err := s.checkCommittedRemoteOriginal(ctx, cut.origin, m, receipt); err != nil {
+		if err := s.checkCommittedRemoteOriginal(ctx, cut.origin, m, receipt, original); err != nil {
 			return false, 0, err
 		}
 		return true, s.pendingCount, nil

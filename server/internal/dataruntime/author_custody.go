@@ -27,8 +27,10 @@ var (
 // Both are immutable for this serving runtime. On successful construction the
 // runtime releases Owner only after its native storage and relay close.
 type AuthorCustodyRuntime struct {
-	Owner     *authorcustody.Owner
-	Authorize func(context.Context, authorcustody.Epoch) error
+	Owner        *authorcustody.Owner
+	Coverage     *historycoverage.Verified
+	Authorize    func(context.Context, authorcustody.Epoch) error
+	SignOriginal func(context.Context, authorcustody.Epoch, historycoverage.Original) ([]byte, error)
 }
 
 // EnrollAuthorCustody seals the binding before a freshly allocated Origin is
@@ -131,7 +133,7 @@ func (a *AuthorCustodyRuntime) epoch(ctx context.Context) (authorcustody.Epoch, 
 	return state.Epoch, a.Authorize(ctx, state.Epoch)
 }
 
-func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespace string, a *AuthorCustodyRuntime, settle bool) (result error) {
+func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespace string, a *AuthorCustodyRuntime, verified *tarpRelayStartup) (result error) {
 	view, err := db.Read()
 	if err != nil {
 		return err
@@ -144,7 +146,7 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 	if binding == ([32]byte{}) && a == nil {
 		return nil
 	}
-	if binding == ([32]byte{}) || a == nil || a.Owner == nil || a.Authorize == nil {
+	if binding == ([32]byte{}) || a == nil || a.Owner == nil || a.Authorize == nil || a.Coverage == nil || a.SignOriginal == nil {
 		return ErrAuthorCustodyRequired
 	}
 	state, err := a.Owner.State()
@@ -160,6 +162,12 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 	if state.Phase != authorcustody.Active {
 		return authorcustody.ErrPending
 	}
+	if err := CheckAuthorCoverageEpoch(a.Coverage, state.Identity, state.Epoch); err != nil {
+		return err
+	}
+	if err := checkSelectedAuthorCoverage(ctx, view.Snapshot, view.Generation, a.Coverage); err != nil {
+		return err
+	}
 	cut, err := ReadAuthorCustodyCut(ctx, view, namespace, false)
 	if err != nil {
 		return err
@@ -167,11 +175,14 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 	if state.Pending != nil {
 		// Only the exact next Original certified by the selected native cut
 		// can settle a previous crash. Refusing an old image leaves custody pending.
-		if !settle {
+		if verified == nil {
 			if cut.Original != state.Pending.Digest || cut.Origin != state.Pending.Origin || cut.LocalSeq <= state.Acknowledged.LocalSeq {
 				return authorcustody.ErrConflict
 			}
 			return nil
+		}
+		if !verified.localOriginalVerified {
+			return authorcustody.ErrConflict
 		}
 		if err := a.Owner.Commit(cut.Original, cut); err != nil {
 			return fmt.Errorf("author custody startup reconciliation: %w", err)

@@ -3,7 +3,6 @@ package walwire
 import (
 	"unicode/utf8"
 
-	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -30,7 +29,6 @@ func scanGraphWire(
 	shape.Messages++
 	var oneofs uint64
 	var opCount int
-	var originalProofSeen bool
 	var armCount int
 	var endpointEffectCount int
 	for len(raw) != 0 {
@@ -51,11 +49,7 @@ func scanGraphWire(
 			}
 		}
 		if descriptor.FullName() == "graph.v1.Mutation" && number == 7 {
-			value, n := protowire.ConsumeBytes(raw)
-			if originalProofSeen || wireType != protowire.BytesType || n < 0 || len(value) != historycoverage.OriginalProofBytes {
-				return Invalidf("invalid or duplicate Original D4 proof")
-			}
-			originalProofSeen = true
+			return Invalidf("Original proof belongs in the relay record tail")
 		}
 		if descriptor.FullName() == "graph.v1.MutationOp" && number == 23 {
 			endpointEffectCount++

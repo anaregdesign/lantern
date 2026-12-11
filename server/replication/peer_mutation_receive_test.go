@@ -237,7 +237,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 		return stream
 	}
 	counted := openCounted()
-	if original, err := readTestMutation(counted); original != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+	if original, err := readTestMutation(t, counted); original != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("counted receive bypassed the ordinary lease: %v/%v", original, err)
 	}
 	if err := counted.close(); err != nil {
@@ -251,7 +251,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	}
 	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 1)
 	counted = openCounted()
-	recvErr, applyErr := counted.receiveMutation(func(original *pb.Mutation) error {
+	recvErr, applyErr := counted.receiveMutation(ctx, func(_ context.Context, original *pb.Mutation) error {
 		requirePeerMutationReceiveSample(t, transport, 0, 0, charge, 1)
 		if !proto.Equal(original, m) {
 			t.Fatal("retry changed the original mutation")
@@ -262,7 +262,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	if recvErr != nil || applyErr != nil {
 		t.Fatalf("counted retry failed: %v/%v", recvErr, applyErr)
 	}
-	if _, err := readTestMutation(counted); !errors.Is(err, io.EOF) {
+	if _, err := readTestMutation(t, counted); !errors.Is(err, io.EOF) {
 		t.Fatalf("counted completion = %v", err)
 	}
 	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 1)

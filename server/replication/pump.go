@@ -1736,7 +1736,7 @@ func (p *Pump) applySubscribedMutations(ctx context.Context, peer pumpPeerAttemp
 	// local-Origin coverage. A Snapshot caller has also installed its image.
 	// The private responder must confirm registration even for an idle stream.
 	if p.cfg.PeerTransport != nil {
-		if err := verifyManagedSubscription(stream); err != nil {
+		if err := verifyManagedSubscription(ctx, stream); err != nil {
 			return &peerSubscribeError{err}
 		}
 	}
@@ -1752,8 +1752,8 @@ func (p *Pump) applySubscribedMutations(ctx context.Context, peer pumpPeerAttemp
 		return errUnapprovedWorkloadPeerOrigin
 	}
 	for {
-		recvErr, applyErr := stream.receiveMutation(func(m *pb.Mutation) error {
-			return p.applySubscribedMutation(ctx, peer, m, skipSelf, reserved)
+		recvErr, applyErr := stream.receiveMutation(ctx, func(applyCtx context.Context, m *pb.Mutation) error {
+			return p.applySubscribedMutation(applyCtx, peer, m, skipSelf, reserved)
 		})
 		if errors.Is(recvErr, io.EOF) {
 			return nil
@@ -1767,7 +1767,7 @@ func (p *Pump) applySubscribedMutations(ctx context.Context, peer pumpPeerAttemp
 	}
 }
 
-func verifyManagedSubscription(stream mutationReceiveStream) error {
+func verifyManagedSubscription(ctx context.Context, stream mutationReceiveStream) error {
 	values := stream.ResponseHeader().Values(rpcwire.ReplicationStreamAdmissionHeader)
 	if len(values) == 1 && values[0] == rpcwire.ReplicationStreamAccepted {
 		return nil
@@ -1775,7 +1775,7 @@ func verifyManagedSubscription(stream mutationReceiveStream) error {
 	if len(values) == 0 {
 		// A preflight refusal carries its typed status in the Connect stream
 		// body. Read at most one result, without applying an unadmitted frame.
-		recvErr, _ := stream.receiveMutation(func(*pb.Mutation) error { return nil })
+		recvErr, _ := stream.receiveMutation(ctx, func(context.Context, *pb.Mutation) error { return nil })
 		if recvErr != nil && !errors.Is(recvErr, io.EOF) {
 			return recvErr
 		}
