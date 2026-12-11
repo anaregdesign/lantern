@@ -7,10 +7,10 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
 
-// initializeSecurityPeer creates only the generated data membership custody.
-// The caller retains ownership of the control authority and publishes CLEAN
-// only after both independent state families have completed initialization.
-func initializeSecurityPeer(ctx context.Context, config SecurityConfig, current *security.CurrentAuthority) (err error) {
+// initializeSecurityPeer creates the generated data membership custody. The
+// optional stopped Receipt author uses the same authenticated peer and clock
+// before the caller closes the original control authority with CLEAN.
+func initializeSecurityPeer(ctx context.Context, config SecurityConfig, current *security.CurrentAuthority, author *securityReceiptAuthor) (err error) {
 	if config.ProvisionedPeer == nil {
 		return nil
 	}
@@ -46,5 +46,8 @@ func initializeSecurityPeer(ctx context.Context, config SecurityConfig, current 
 	if err != nil {
 		return err
 	}
-	return errors.Join(ctx.Err(), peer.Close())
+	if author != nil {
+		err = author.initialize(ctx, peer)
+	}
+	return errors.Join(err, ctx.Err(), peer.Close())
 }

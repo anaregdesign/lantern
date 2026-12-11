@@ -36,8 +36,10 @@ func TestAuthorGenesisSelectsOneCertificateAcrossCohortAndRestarts(t *testing.T)
 				IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute)}
 			var receipt *mutationreceipt.Config
 			var receiptPolicy [32]byte
+			var receiptEpoch mutationreceipt.Epoch
 			if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 				receipt = &mutationreceipt.Config{Epoch: mutationreceipt.Epoch{1}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20}
+				receiptEpoch = receipt.Epoch
 				store, err := mutationreceipt.New(*receipt)
 				if err != nil {
 					t.Fatal(err)
@@ -165,7 +167,17 @@ func TestAuthorGenesisSelectsOneCertificateAcrossCohortAndRestarts(t *testing.T)
 			}
 			other := certificate
 			other.Ends++
-			if _, err := activate(nodes[0], sign(other), observe); !errors.Is(err, authorcustody.ErrConflict) {
+			replacement := sign(other)
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, replacement, format, receiptPolicy, receiptEpoch); !errors.Is(err, authorcustody.ErrConflict) {
+				t.Fatalf("replacement genesis passed stopped startup preflight: %v", err)
+			}
+			if _, _, err := ReadAuthorGenesisProfile(ctx, first.db, first.owner, keyspace.Version); !errors.Is(err, authorcustody.ErrConflict) {
+				t.Fatalf("prepared Graph allowed a new donor attestation: %v", err)
+			}
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, signed, format, receiptPolicy, receiptEpoch); err != nil {
+				t.Fatalf("exact interrupted selection failed stopped startup preflight: %v", err)
+			}
+			if _, err := activate(nodes[0], replacement, observe); !errors.Is(err, authorcustody.ErrConflict) {
 				t.Fatalf("prepared Graph accepted replacement genesis: %v", err)
 			}
 			for i := range nodes {

@@ -88,7 +88,9 @@ complete JSON with LANTERN_AUTH_MODE=oidc for provisioning, initialization and e
 startup. material_root locates durable keys and trust; node selects one declared
 member (optional only for a single node). Supplied Issuers are reconciled before
 public serving. Configuration is never loaded from a persisted setup copy.
-init-security accepts no arguments. Never place credentials in command arguments.
+Use init-security --data-author to also enroll a new OIDC Receipt Graph with
+independent author custody. Review and select its signed genesis separately.
+Never place credentials in command arguments.
 `)
 	return err
 }

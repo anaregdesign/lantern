@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -48,7 +50,9 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	if len(os.Args) == 1 || os.Args[1] == listenerlaunch.Argument || os.Args[1] == "init-security" || os.Args[1] == "provision-security" || os.Args[1] == "renew-security" || os.Args[1] == "init-graph-store" || os.Args[1] == "data-author" || os.Args[1] == "restore-graph-store" || os.Args[1] == "compact-graph-store" || os.Args[1] == "--help" || os.Args[1] == "-h" || os.Args[1] == "help" {
-		if err := runFunctionalMain(len(os.Args) == 1, runMain, os.Stderr); err != nil {
+		capture := len(os.Args) == 1 || os.Args[1] == "init-security" && len(os.Args) == 3 && os.Args[2] == "--data-author" ||
+			os.Args[1] == "data-author" && len(os.Args) > 2 && os.Args[2] == "propose-genesis"
+		if err := runFunctionalMain(capture, runMain, os.Stderr); err != nil {
 			decisiontrace.WriteStartupFailure(os.Stderr, err)
 			slog.Error("functional server exited with error", slog.Any("err", err))
 			os.Exit(1)
@@ -58,8 +62,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// Only the controlled serving child owns this bounded passive capture. Normal
-// binaries do not compile this file, and m.Run retains its existing captures.
+// Only the selected controlled commands own this bounded passive capture.
+// Normal binaries do not compile it, and m.Run retains its existing captures.
 // Finalize after runMain returns, before TestMain calls os.Exit. Overflow remains
 // explicit diagnostic loss; neither capture nor its records authorize a request.
 func runFunctionalMain(serving bool, run func() error, output io.Writer) error {
@@ -345,6 +349,248 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	if state.Phase != authorcustody.Active || state.Epoch.Number != 1 || state.Pending != nil {
 		t.Fatal("production OFF startup did not settle independent D4 genesis custody")
 	}
+}
+
+func TestOIDCReceiptGenesisUsesOneOwnerDuringInitAndEachApp(t *testing.T) {
+	if !security.NativeWorkloadTimeTarget() {
+		t.Skip("controlled OIDC Receipt time requires an eligible native target")
+	}
+	restore, err := neutralizeInheritedProfileControls()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restore)
+	launch, err := listenerlaunch.Reserve(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(launch.Close)
+	public, peer := launch.Addresses()
+	_, publicPort, _ := net.SplitHostPort(public)
+	_, peerPort, _ := net.SplitHostPort(peer)
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	fixtureBin := filepath.Join(dir, "authfixture")
+	command := exec.CommandContext(t.Context(), "go", "build", "-o", fixtureBin, "./server/cmd/authfixture")
+	command.Dir = root
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("build the OIDC Receipt fixture: %v\n%s", err, out)
+	}
+	server, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	material := filepath.Join(dir, "material")
+	command = exec.CommandContext(t.Context(), fixtureBin, "-directory", material, "-mode", "oidc", "-receipt",
+		"-public-ports", publicPort, "-peer-ports", peerPort, "-bootstrap-data-authors", server)
+	command.Dir = root
+	raw, err := command.Output()
+	if err != nil {
+		for _, name := range []string{"node-0-init.log", "node-0-author-propose.log"} {
+			if log, readErr := os.ReadFile(filepath.Join(material, name)); readErr == nil {
+				t.Logf("%s: %s", name, log)
+			}
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			t.Fatalf("prepare OIDC Receipt genesis: %v\n%s", err, exit.Stderr)
+		}
+		t.Fatal(err)
+	}
+	var fixture struct {
+		CAFile string `json:"ca_file"`
+		Nodes  []struct {
+			StartupFile string            `json:"startup_file"`
+			Environment map[string]string `json:"environment"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil || len(fixture.Nodes) != 1 {
+		t.Fatal("invalid prepared OIDC Receipt workload inventory", err)
+	}
+	node := fixture.Nodes[0]
+	env := node.Environment
+	certificateKey := envconfig.DataAuthorGenesisCertificateFile.Key()
+	rosterKey := envconfig.DataAuthorGenesisRosterFile.Key()
+	certificate, certErr := os.ReadFile(env[certificateKey])
+	roster, rosterErr := os.ReadFile(env[rosterKey])
+	startup, startupErr := os.ReadFile(node.StartupFile)
+	if certErr != nil || rosterErr != nil || startupErr != nil || env["LANTERN_RECEIPT_MODE"] != "restart" {
+		t.Fatal("first start did not receive an initialized Receipt profile and signed handoff", certErr, rosterErr, startupErr)
+	}
+	if state := readFunctionalAuthorCustody(t, env); state.Phase != authorcustody.Unenrolled || state.Pending != nil || state.Epoch.Number != 0 {
+		t.Fatal("explicit OIDC initialization unexpectedly selected an author epoch", state.Phase)
+	}
+	for _, step := range []string{"node-0-author-init.log", "node-0-author-select.log"} {
+		if _, err := os.Stat(filepath.Join(material, step)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("a separate data command acquired initialization authority", step, err)
+		}
+	}
+	checkFunctionalCommandTimeOwners(t, filepath.Join(material, "node-0-init.log"), 1)
+	checkFunctionalCommandTimeOwners(t, filepath.Join(material, "node-0-author-propose.log"), 0)
+
+	env["LANTERN_SECURITY_CONFIG_JSON"] = string(startup)
+	env["LANTERN_DRAIN_DELAY_SECONDS"] = "0"
+	env["LANTERN_BACKUP_ENABLED"] = "false"
+	env["LANTERN_BACKUP_RESTORE_ON_START"] = "false"
+	for _, entry := range commandenv.Capture() {
+		key, value, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "LANTERN_") {
+			t.Setenv(key, value)
+		}
+	}
+	for key, value := range env {
+		t.Setenv(key, value)
+	}
+	if err := commandenv.ReplaceLantern(commandenv.ForChild(env)); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := os.ReadFile(fixture.CAFile)
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("invalid OIDC public TLS root", err)
+	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: time.Second}
+
+	for _, phase := range []string{"first start", "ordinary restart"} {
+		t.Run(phase, func(t *testing.T) {
+			var owner *listenerlaunch.Owner
+			if phase == "first start" {
+				owner = launch
+			} else {
+				for _, key := range []string{certificateKey, rosterKey} {
+					if err := os.Unsetenv(key); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			capture := decisiontrace.Start(4096)
+			if capture == nil {
+				t.Fatal("startup diagnostics already owned")
+			}
+			app, cleanup, err := initializeAppWithListeners(t.Context(), owner)
+			capture.Stop()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			events, dropped := capture.Drain()
+			if got := functionalTimeOwnerCount(events); dropped != 0 || got != 1 {
+				t.Fatalf("serving App observed %d workload owners and %d dropped events", got, dropped)
+			}
+			runtime := app.security.(*provider.SecurityRuntime)
+			counts := runtime.TimeAcquisitionCounts()
+			if runtime.Mode() != "oidc" || counts.Attempts == 0 || counts.Writes == 0 || counts.Installations == 0 ||
+				!app.runtime.ReceiptsEnabled() || app.runtime.LiveSnapshotCoverage() == nil || app.runtime.LiveSnapshotCoverage().Epoch() != 1 {
+				t.Fatal("App did not certify OIDC, Receipt and D4 on its existing time owner", counts)
+			}
+			selected, err := dataruntime.ReadAuthorCoverageSelection(t.Context(), app.runtime.GraphStore())
+			if err != nil || !bytes.Equal(selected.Certificate, certificate) || !bytes.Equal(selected.Roster, roster) {
+				t.Fatal("App selected a different D4 certificate or roster", err)
+			}
+			if err := app.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				witness, err := app.runtime.TarpBackupWitness(view.Snapshot, view.Generation)
+				if err == nil && (hex.EncodeToString(witness.ReceiptEpoch[:]) != env["LANTERN_RECEIPT_EPOCH"] || witness.ReceiptHighWaterMillis == 0) {
+					err = errors.New("the App did not open the initialized Receipt epoch and clock")
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			serveFunctionalOIDCHealth(t, app, client, "https://localhost:"+publicPort)
+			cleanup()
+			final := runtime.TimeAcquisitionCounts()
+			if final.Installations < counts.Installations || final.InFlight || final.Failed || final.Denied ||
+				final != runtime.TimeAcquisitionCounts() {
+				t.Fatal("OIDC time counters did not remain readable after shutdown", counts, final)
+			}
+			if state := readFunctionalAuthorCustody(t, env); state.Phase != authorcustody.Active || state.Pending != nil || state.Epoch.Number != 1 {
+				t.Fatal("OIDC App did not retain settled independent D4 custody", state.Phase)
+			}
+		})
+	}
+}
+
+func functionalTimeOwnerCount(events []decisiontrace.Event) int {
+	owners := make(map[uint64]bool)
+	for _, event := range events {
+		if (event.Kind == "time_probe" || event.Kind == "time_current") && event.Object != 0 {
+			owners[event.Object] = true
+		}
+	}
+	return len(owners)
+}
+
+func checkFunctionalCommandTimeOwners(t *testing.T, path string, expected int) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		var observation struct {
+			Kind    string                `json:"kind"`
+			Events  []decisiontrace.Event `json:"events"`
+			Dropped uint64                `json:"dropped"`
+		}
+		if json.Unmarshal(line, &observation) != nil || observation.Kind != "controlled_public_trace" {
+			continue
+		}
+		if actual := functionalTimeOwnerCount(observation.Events); found || observation.Dropped != 0 || actual != expected {
+			t.Fatalf("%s observed %d workload owners with %d dropped events, want %d", filepath.Base(path), actual, observation.Dropped, expected)
+		}
+		found = true
+	}
+	if !found {
+		t.Fatal("no final time owner trace from", filepath.Base(path))
+	}
+}
+
+func serveFunctionalOIDCHealth(t *testing.T, app *App, client *http.Client, origin string) {
+	t.Helper()
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- app.Run(ctx) }()
+	defer func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error("OIDC Receipt App shutdown", err)
+			}
+		case <-time.After(7 * time.Second):
+			t.Error("OIDC Receipt App did not shut down within the fixture deadline")
+		}
+	}()
+	probe, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	for probe.Err() == nil {
+		request, err := http.NewRequestWithContext(probe, http.MethodPost, origin+"/grpc.health.v1.Health/Check", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Connect-Protocol-Version", "1")
+		if response, err := client.Do(request); err == nil {
+			var result struct {
+				Status string `json:"status"`
+			}
+			ready := response.StatusCode == http.StatusOK &&
+				json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&result) == nil &&
+				result.Status == "SERVING_STATUS_SERVING"
+			_ = response.Body.Close()
+			if ready {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("OIDC Receipt App did not serve verified public Health")
 }
 
 func readFunctionalAuthorCustody(t *testing.T, environment map[string]string) authorcustody.State {

@@ -9,9 +9,9 @@ import (
 )
 
 // NewWorkloadPeerIdentity composes the private identity with its time lease.
-// A prepared OFF peer keeps its existing owner and the caller's early cleanup.
+// A prepared peer keeps the same time and cleanup owners as its D4 selection.
 func NewWorkloadPeerIdentity(ctx context.Context, cfg PeerPlaneConfig, runtime *SecurityRuntime, prepared *PeerIdentityRuntime) (*PeerIdentityRuntime, func(), error) {
-	if runtime == nil {
+	if runtime == nil || runtime.closed.Load() {
 		return nil, nil, errors.New("missing security runtime")
 	}
 	if err := ctx.Err(); err != nil {
@@ -21,8 +21,9 @@ func NewWorkloadPeerIdentity(ctx context.Context, cfg PeerPlaneConfig, runtime *
 		return nil, nil, err
 	}
 	if prepared != nil {
-		if cfg.ListenAddress == "" || runtime.mode != "off" || cfg.Identity.AuthMode != runtime.mode ||
-			prepared.timeLease == nil || !sameWorkloadIdentityConfig(prepared.config, cfg.Identity) {
+		if cfg.ListenAddress == "" || cfg.Identity.AuthMode != runtime.mode ||
+			!sameWorkloadIdentityConfig(prepared.config, cfg.Identity) || !prepared.timeLease.MatchesOwner(runtime.current) ||
+			runtime.mode == "oidc" && runtime.current == nil {
 			return nil, nil, errDataAuthorUnbound
 		}
 		if err := prepared.CheckWorkload(ctx); err != nil {
@@ -47,6 +48,26 @@ func NewWorkloadPeerIdentity(ctx context.Context, cfg PeerPlaneConfig, runtime *
 		return newPeerIdentityWithWorkloadTime(ctx, cfg, runtime.current.WorkloadTime())
 	}
 	return newOFFWorkloadPeerIdentity(ctx, cfg)
+}
+
+// PrepareOIDCPeer is called only after the Graph and the signed first-start
+// inputs pass the stopped D4 checks. This opens the independently provisioned
+// private control owner, which retains the only workload time source.
+func (r *SecurityRuntime) PrepareOIDCPeer(ctx context.Context, cfg PeerPlaneConfig) (*PeerIdentityRuntime, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if r == nil || r.closed.Load() || r.mode != "oidc" || r.current != nil || r.data != nil ||
+		cfg.Identity.AuthMode != r.mode || cfg.ListenAddress == "" {
+		return nil, nil, errDataAuthorUnbound
+	}
+	if err := validatePeerPlaneConfig(cfg); err != nil {
+		return nil, nil, err
+	}
+	if err := r.openAuthority(ctx); err != nil {
+		return nil, nil, err
+	}
+	return NewWorkloadPeerIdentity(ctx, cfg, r, nil)
 }
 
 func sameWorkloadIdentityConfig(left, right PeerIdentityConfig) bool {

@@ -126,7 +126,7 @@ the shared durable `restart` configuration and qualified UTC.
 3. On the stopped donor, use `data-author propose-genesis --target PATH --plan PLAN --roster ROSTER` and save its binary output as a new proposal file. On the offline operator host, run `data-author sign-genesis --proposal PROPOSAL --plan PLAN --roster ROSTER --operator-key-file KEY_FILE` and save its binary output as the certificate. The operator signs the exact independently reviewed plan. Keep the operator's private key in offline custody and the donor workload key with the donor.
 4. While the certificate and workload lease admit activation, run `data-author activate-genesis --target PATH --certificate CERTIFICATE --roster ROSTER` on each stopped node using the same artifacts. After an interrupted activation retry those exact bytes. Start serving only after the matching independent checkpoint reports the active epoch.
 
-For an OFF peer, step 4 can run during the first Server start. Set both
+For an OFF or provisioned OIDC peer, step 4 can run during the first Server start. Set both
 `LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE` and
 `LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE` to the exact signed artifacts after
 stopped Graph initialization and operator signature. The Server uses its one
@@ -136,6 +136,15 @@ membership already has a selected checkpoint, use its normal `resume` mode.
 Once active, standard restarts use the selected native certificate and custody.
 Omit both artifact settings after activation and retain the files in operator
 custody.
+
+For a new provisioned OIDC Receipt peer, `init-security --data-author` can
+perform step 1. Provide an absolute `LANTERN_DATA_DIR` and independent author
+custody path and set `LANTERN_RECEIPT_MODE=restart` with the selected epoch and
+policy. This initializes the empty ledger using the same qualified workload
+owner as control initialization. Read the generated Origin and policy with
+`data-author status`, complete steps 2 and 3 with the offline operator, then
+pass the signed artifacts to ordinary first startup. The OIDC Server reuses its
+own serving control authority's time lease for selection.
 
 Existing or missing history follows the [D4 reconciliation contract](specification/ha.md#cross-publisher-d4-coverage).
 The empty-history commands apply to newly enrolled Origins.

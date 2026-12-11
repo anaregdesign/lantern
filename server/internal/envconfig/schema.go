@@ -368,6 +368,6 @@ var descriptions = map[string]string{
 	CDCEnabled.Key():                "Exact true or false. Enables public scoped WatchChanges; never enables private Subscribe on the public listener.",
 	CDCCursorKeyRingFile.Key():      "Absolute private JSON key ring with current_version and up to four versioned 32-byte lowercase-hex AEAD keys. Required for protected or HA CDC and shared across its replicas.",
 
-	DataAuthorGenesisCertificateFile.Key(): "Absolute clean path to the signed empty genesis certificate for an explicitly enrolled OFF peer's first start. Requires the roster file. Both settings can be removed after activation. A retry with both settings requires the exact already selected genesis and roster.",
-	DataAuthorGenesisRosterFile.Key():      "Absolute clean path to the exact signed data membership roster named by the OFF peer's first-start genesis certificate. Set both genesis files together.",
+	DataAuthorGenesisCertificateFile.Key(): "Absolute clean path to the signed empty genesis certificate for an explicitly enrolled native peer's first start. OIDC requires initialized provisioned authority. Requires the roster file. Both settings can be removed after activation. A retry with both settings requires the exact already selected genesis and roster.",
+	DataAuthorGenesisRosterFile.Key():      "Absolute clean path to the exact signed data membership roster named by the first-start genesis certificate. Set both genesis files together.",
 }

@@ -45,6 +45,12 @@ func (o *CurrentAuthority) WorkloadTime() *WorkloadTime {
 	return &WorkloadTime{authority: o}
 }
 
+// MatchesOwner distinguishes an independent OFF clock (nil owner) from a
+// borrowed OIDC lease of this exact CurrentAuthority.
+func (w *WorkloadTime) MatchesOwner(owner *CurrentAuthority) bool {
+	return w != nil && !w.closed.Load() && w.authority == owner && (owner != nil || w.clock != nil)
+}
+
 func (w *WorkloadTime) withClock(call func(*authorityTimeOwner) error) error {
 	if w == nil || w.closed.Load() {
 		return ErrAuthorityUnavailable

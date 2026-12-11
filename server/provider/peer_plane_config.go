@@ -22,6 +22,16 @@ type PeerPlaneConfig struct {
 }
 
 func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy PeerConfig) (PeerPlaneConfig, error) {
+	cfg, err := loadPeerPlaneInputs(reader, auth, legacy)
+	if err != nil || cfg.ListenAddress == "" {
+		return cfg, err
+	}
+	return bindPeerPlaneAuthority(auth, cfg)
+}
+
+// loadPeerPlaneInputs selects the operator's peer inputs before control custody
+// is opened. The serving loader joins these inputs to recovered control state.
+func loadPeerPlaneInputs(reader *envconfig.Reader, auth SecurityConfig, legacy PeerConfig) (PeerPlaneConfig, error) {
 	settings := []envconfig.Setting[string]{
 		envconfig.PeerListenAddr, envconfig.PeerDeployment, envconfig.PeerMembershipMode,
 		envconfig.PeerMembershipFile, envconfig.PeerMembershipStateFile, envconfig.PeerOperatorPublicKeyFile,
@@ -59,7 +69,7 @@ func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy P
 		if cfg.ListenAddress == "" || cfg.Identity.Now != nil || cfg.Identity.TimeBounds != nil || cfg.Identity.Time != nil {
 			return PeerPlaneConfig{}, errors.New("invalid provisioned peer trust")
 		}
-		return bindPeerPlaneAuthority(auth, cfg)
+		return cfg, nil
 	}
 	if !configured {
 		if legacyPeerConfigured(legacy) {
@@ -87,7 +97,7 @@ func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy P
 		SelfIdentity: values[envconfig.PeerWorkloadID.Key()], CertFile: values[envconfig.PeerCertFile.Key()], KeyFile: values[envconfig.PeerKeyFile.Key()], CAFile: values[envconfig.PeerTrustCAFile.Key()],
 	}}
 	copy(cfg.Identity.Deployment[:], id)
-	return bindPeerPlaneAuthority(auth, cfg)
+	return cfg, nil
 }
 
 func legacyPeerConfigured(cfg PeerConfig) bool {

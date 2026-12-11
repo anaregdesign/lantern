@@ -9,14 +9,18 @@ When a fixture includes a private data listener, `-serve` initializes each
 native Graph and its independent Author custody checkpoint before the Server
 adopts its listeners. The fixture verifies the original signed workload roster,
 obtains the stopped donor's proposal, signs it in the fixture operator's
-custody and activates the same empty D4 epoch on every member. Native Receipt
-fixtures use restart mode after this explicit initialization. Each serving
-process receives its own workload key and custody path.
+custody and arranges selection of the same empty D4 epoch on every member.
+Each serving process receives its own workload key and custody path.
 
 An external local supervisor can use `-bootstrap-data-authors` with the
 absolute path to its selected Server binary when generating an unsupervised
-fixture. This runs the same stopped data-author commands before emitting the
-fixture metadata.
+fixture. The setup completes stopped preparation before emitting the node
+environments.
+
+For OIDC Receipt, the fixture calls `init-security --data-author` on each
+node with its independent custody directory and established Receipt policy.
+It verifies the stopped state before preparing the signed genesis. The
+ordinary first App selects D4 using its own provisioned OIDC time owner.
 
 For an unsupervised OFF GraphOnly cohort, `-prepare-data-author-startup` serves
 the same metadata handoff without acquiring workload time. It provisions each

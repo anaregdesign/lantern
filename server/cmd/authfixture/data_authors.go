@@ -44,7 +44,8 @@ type fixtureAuthorPlan struct {
 
 // initializeFixtureDataAuthors provisions the exact stopped cohort before any
 // Server adopts a public or peer listener. The fixture process owns the
-// operator key. OFF GraphOnly can defer selection to the first serving owner.
+// operator key. The first serving owner can consume a signed handoff for OFF
+// GraphOnly or for OIDC Receipt after its explicit security initialization.
 func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, directory string, overrides []map[string]string, prepareStartup bool) error {
 	if len(f.dataMembership.Members) == 0 {
 		if prepareStartup {
@@ -59,7 +60,15 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		clear(f.dataOperator)
 		f.dataOperator = nil
 	}()
-	if prepareStartup {
+	preparedReceipts := prepareStartup && f.dataMembership.Domain.AuthMode == "oidc"
+	if preparedReceipts {
+		for _, node := range f.Nodes {
+			if !node.initialized || node.StartupFile == "" || node.Environment["LANTERN_RECEIPT_MODE"] != "restart" ||
+				!filepath.IsAbs(node.Environment[envconfig.DataAuthorCustodyFile.Key()]) {
+				return errors.New("prepared Receipt authors require existing init-security Graph and custody")
+			}
+		}
+	} else if prepareStartup {
 		if f.dataMembership.Domain.AuthMode != "off" || len(overrides) != 0 {
 			return errors.New("prepared first-start authors require the generated OFF data profile")
 		}
@@ -71,8 +80,10 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		}
 	}
 	custodyDir := filepath.Join(directory, "author-custody")
-	if err := os.Mkdir(custodyDir, 0o700); err != nil {
-		return err
+	if !preparedReceipts {
+		if err := os.Mkdir(custodyDir, 0o700); err != nil {
+			return err
+		}
 	}
 	manifest := f.dataMembership
 	domain := manifest.Domain.Digest()
@@ -87,10 +98,12 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		if !filepath.IsAbs(target) {
 			return errors.New("enrolled fixture requires an absolute native Graph target")
 		}
-		node.Environment["LANTERN_NODE_ID"] = ""
-		node.Environment[envconfig.DataAuthorCustodyFile.Key()] = filepath.Join(custodyDir, node.Name+".json")
-		if node.Environment["LANTERN_RECEIPT_MODE"] == "fresh" {
-			node.Environment["LANTERN_RECEIPT_MODE"] = "restart"
+		if !preparedReceipts {
+			if mode := node.Environment["LANTERN_RECEIPT_MODE"]; mode != "" && mode != "graph-only" {
+				return errors.New("OIDC Receipt fixture must enroll its author during explicit security initialization")
+			}
+			node.Environment["LANTERN_NODE_ID"] = ""
+			node.Environment[envconfig.DataAuthorCustodyFile.Key()] = filepath.Join(custodyDir, node.Name+".json")
 		}
 		environment, err := fixtureEnvironment(*node, fixtureNodeOverrides(overrides, i))
 		if err != nil {
@@ -118,13 +131,18 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 			}
 			plan.Donor, priorRoster = enrollment.MemberID, roster
 		}
-		if err := fixtureAuthorCommand(ctx, binary, directory, node.Name+"-author-init", environment, io.Discard,
-			"init", "--target", target, "--domain-sha256", enrollment.DomainSHA256, "--member-id", enrollment.MemberID, "--public-key", enrollment.PublicKey); err != nil {
-			return err
+		if !preparedReceipts {
+			if err := fixtureAuthorCommand(ctx, binary, directory, node.Name+"-author-init", environment, io.Discard,
+				"init", "--target", target, "--domain-sha256", enrollment.DomainSHA256, "--member-id", enrollment.MemberID, "--public-key", enrollment.PublicKey); err != nil {
+				return err
+			}
 		}
 		identity, format, policy, err := fixtureInitializedAuthor(ctx, target, node.Environment[envconfig.DataAuthorCustodyFile.Key()])
 		if err != nil {
 			return fmt.Errorf("verify fixture workload %s empty author history: %w", node.Name, err)
+		}
+		if preparedReceipts && format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+			return errors.New("init-security did not select the initialized empty Receipt profile")
 		}
 		if identity.Domain != domain || fmt.Sprintf("%x", identity.Member) != enrollment.MemberID || fmt.Sprintf("%x", identity.Key) != enrollment.PublicKey {
 			return errors.New("fixture author checkpoint differs from its enrolled workload")

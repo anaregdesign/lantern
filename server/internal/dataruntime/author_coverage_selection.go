@@ -10,6 +10,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -283,6 +284,35 @@ func CheckAuthorCoverageEpoch(verified *historycoverage.Verified, identity autho
 // ReadAuthorGenesisProfile validates the stopped local empty cut for donor
 // attestation. The separate selector remains the only way to activate it.
 func ReadAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string) (pb.SnapshotFormat, [32]byte, error) {
+	return readAuthorGenesisProfile(ctx, db, owner, namespace, nil, mutationreceipt.Epoch{})
+}
+
+// CheckAuthorGenesisPreimage validates the exact stopped profile before opening
+// live workload time. A retry may find the identical native selection already
+// committed while independent custody remains Unenrolled.
+func CheckAuthorGenesisPreimage(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string,
+	selection AuthorCoverageSelection, format pb.SnapshotFormat, policy [32]byte, receiptEpoch mutationreceipt.Epoch,
+) error {
+	if (format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT) != (receiptEpoch != (mutationreceipt.Epoch{})) {
+		return authorcustody.ErrConflict
+	}
+	expected, err := selection.marshal()
+	if err != nil {
+		return err
+	}
+	actualFormat, actualPolicy, err := readAuthorGenesisProfile(ctx, db, owner, namespace, expected, receiptEpoch)
+	if err != nil {
+		return err
+	}
+	if actualFormat != format || actualPolicy != policy {
+		return authorcustody.ErrConflict
+	}
+	return nil
+}
+
+func readAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string,
+	expected []byte, receiptEpoch mutationreceipt.Epoch,
+) (pb.SnapshotFormat, [32]byte, error) {
 	const unspecified = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	state, err := owner.State()
 	if err != nil {
@@ -301,10 +331,19 @@ func ReadAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *aut
 		var existing []byte
 		var err error
 		format, policy, existing, err = readEmptyAuthorGenesis(ctx, view, namespace)
-		if err == nil && len(existing) != 0 {
+		if err != nil {
+			return err
+		}
+		if len(existing) != 0 && !bytes.Equal(existing, expected) {
 			return authorcustody.ErrConflict
 		}
-		return err
+		if receiptEpoch != (mutationreceipt.Epoch{}) {
+			ledger, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+			if err != nil || ledger.epoch != receiptEpoch {
+				return errors.Join(authorcustody.ErrConflict, err)
+			}
+		}
+		return nil
 	})
 	return format, policy, err
 }

@@ -11,7 +11,7 @@ import (
 )
 
 func TestInitializeSecurityPeerRequiresGeneratedOwnedAuthority(t *testing.T) {
-	if err := initializeSecurityPeer(t.Context(), SecurityConfig{Mode: "oidc"}, nil); err != nil {
+	if err := initializeSecurityPeer(t.Context(), SecurityConfig{Mode: "oidc"}, nil, nil); err != nil {
 		t.Fatal("external provisioning acquired generated peer initialization", err)
 	}
 	state := filepath.Join(t.TempDir(), "membership")
@@ -20,13 +20,13 @@ func TestInitializeSecurityPeerRequiresGeneratedOwnedAuthority(t *testing.T) {
 		mode    string
 		current *security.CurrentAuthority
 	}{{"off", nil}, {"oidc", nil}, {"oidc", &security.CurrentAuthority{}}} {
-		if err := initializeSecurityPeer(t.Context(), SecurityConfig{Mode: pair.mode, ProvisionedPeer: peer}, pair.current); err == nil {
+		if err := initializeSecurityPeer(t.Context(), SecurityConfig{Mode: pair.mode, ProvisionedPeer: peer}, pair.current, nil); err == nil {
 			t.Fatal("unowned control authority initialized peer custody")
 		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := initializeSecurityPeer(ctx, SecurityConfig{Mode: "oidc", ProvisionedPeer: peer}, nil); !errors.Is(err, context.Canceled) {
+	if err := initializeSecurityPeer(ctx, SecurityConfig{Mode: "oidc", ProvisionedPeer: peer}, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Fatal("initialization ignored cancellation", err)
 	}
 	if _, err := os.Lstat(state); !errors.Is(err, os.ErrNotExist) {

@@ -518,7 +518,8 @@ theorem enrolled_d4_open_requires_matching_checkpoint (binding foreign epoch : N
     ¬ canOpenD4BoundAuthor binding epoch (some (foreign, .writing epoch)) := by
   simp [canOpenD4BoundAuthor, different]
 
-structure OffGenesisHandoff where
+structure GenesisHandoff where
+  mode : PublicMode
   explicitRequest : Option (Nat × Nat)
   certificate : Nat
   roster : Nat
@@ -531,27 +532,64 @@ structure OffGenesisHandoff where
   ends : Nat
   activationTimeOwner : Nat
   servingTimeOwner : Nat
+  controlTimeOwner : Option Nat
 
-def canSelectPreparedOffGenesis (e : OffGenesisHandoff) : Prop :=
+def canSelectPreparedGenesis (e : GenesisHandoff) : Prop :=
   e.explicitRequest = some (e.certificate, e.roster) ∧
     (∀ cut, e.alreadySelected = some cut → cut = (e.certificate, e.roster)) ∧
     e.signedEmptyCutVerified = true ∧ e.exactWorkloadCurrent = true ∧
-    e.starts ≤ e.low ∧ e.low ≤ e.high ∧ e.high < e.ends
+    e.starts ≤ e.low ∧ e.low ≤ e.high ∧ e.high < e.ends ∧
+    match e.mode with
+    | .off => e.controlTimeOwner = none
+    | .oidc => e.controlTimeOwner = some e.activationTimeOwner
 
-def canAdoptPreparedOffGenesis (e : OffGenesisHandoff) (custodyActive : Bool) : Prop :=
-  canSelectPreparedOffGenesis e ∧ custodyActive = true ∧ e.activationTimeOwner = e.servingTimeOwner
+def canAdoptPreparedGenesis (e : GenesisHandoff) (custodyActive : Bool) : Prop :=
+  canSelectPreparedGenesis e ∧ custodyActive = true ∧ e.activationTimeOwner = e.servingTimeOwner
 
-theorem prepared_off_genesis_requires_exact_request_and_workload (e : OffGenesisHandoff)
-    (selected : canSelectPreparedOffGenesis e) :
+theorem prepared_genesis_requires_exact_request_and_workload (e : GenesisHandoff)
+    (selected : canSelectPreparedGenesis e) :
     e.explicitRequest = some (e.certificate, e.roster) ∧ e.exactWorkloadCurrent = true ∧
       (∀ cut, e.alreadySelected = some cut → cut = (e.certificate, e.roster)) := by
-  obtain ⟨requested, unchanged, _, workload, _, _, _⟩ := selected
+  obtain ⟨requested, unchanged, _, workload, _⟩ := selected
   exact ⟨requested, workload, unchanged⟩
 
-theorem prepared_off_genesis_carries_one_time_owner_into_serving (e : OffGenesisHandoff)
-    (custodyActive : Bool) (adopted : canAdoptPreparedOffGenesis e custodyActive) :
+theorem prepared_genesis_carries_one_time_owner_into_serving (e : GenesisHandoff)
+    (custodyActive : Bool) (adopted : canAdoptPreparedGenesis e custodyActive) :
     custodyActive = true ∧ e.activationTimeOwner = e.servingTimeOwner :=
   adopted.2
+
+theorem prepared_oidc_genesis_reuses_provisioned_control_time (e : GenesisHandoff)
+    (custodyActive : Bool) (mode : e.mode = .oidc)
+    (adopted : canAdoptPreparedGenesis e custodyActive) :
+    e.controlTimeOwner = some e.servingTimeOwner := by
+  obtain ⟨⟨_, _, _, _, _, _, _, owner⟩, _, shared⟩ := adopted
+  rw [mode] at owner
+  exact owner.trans (congrArg some shared)
+
+structure OIDCReceiptPreparation where
+  requested : Bool
+  graphTarget : Nat
+  initializedGraph : Nat
+  expectedReceipt : Nat × Nat
+  initializedReceipt : Nat × Nat
+  qualifiedLow : Nat
+  qualifiedHigh : Nat
+  persistedHighWater : Nat
+  controlTimeOwner : Nat
+  receiptTimeOwner : Nat
+
+def canCompleteOIDCReceiptPreparation (e : OIDCReceiptPreparation) : Prop :=
+  e.requested = true ∧ e.initializedGraph = e.graphTarget ∧
+    e.initializedReceipt = e.expectedReceipt ∧ e.controlTimeOwner = e.receiptTimeOwner ∧
+    0 < e.qualifiedLow ∧ e.qualifiedLow ≤ e.qualifiedHigh ∧ e.persistedHighWater = e.qualifiedHigh
+
+theorem oidc_receipt_preparation_persists_the_same_qualified_upper_bound (e : OIDCReceiptPreparation)
+    (completed : canCompleteOIDCReceiptPreparation e) :
+    e.initializedGraph = e.graphTarget ∧ e.initializedReceipt = e.expectedReceipt ∧
+      e.controlTimeOwner = e.receiptTimeOwner ∧ 0 < e.persistedHighWater ∧
+      e.persistedHighWater = e.qualifiedHigh := by
+  obtain ⟨_, target, receipt, owner, low, interval, high⟩ := completed
+  exact ⟨target, receipt, owner, high.symm ▸ (Nat.lt_of_lt_of_le low interval), high⟩
 
 /-- After the independent intent has been flushed, a second live authority
 check must precede selection. Acknowledgment additionally requires settlement

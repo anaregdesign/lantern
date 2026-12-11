@@ -20,7 +20,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
-	"github.com/anaregdesign/tarp"
 )
 
 type dataAuthorGenesisStartup struct {
@@ -28,6 +27,7 @@ type dataAuthorGenesisStartup struct {
 	origin                      hlc.NodeID
 	format                      pb.SnapshotFormat
 	policy                      [32]byte
+	receiptEpoch                mutationreceipt.Epoch
 }
 
 func readDataAuthorGenesisStartup(reader *envconfig.Reader, peer PeerPlaneConfig, custody string) (dataAuthorGenesisStartup, error) {
@@ -41,10 +41,28 @@ func readDataAuthorGenesisStartup(reader *envconfig.Reader, peer PeerPlaneConfig
 	if !cleanAbsolutePath(certificate) || !cleanAbsolutePath(roster) || certificate == roster {
 		return dataAuthorGenesisStartup{}, errors.New("LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE and LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE require two absolute clean file paths")
 	}
-	if peer.ListenAddress == "" || peer.Identity.AuthMode != "off" || custody == "" {
-		return dataAuthorGenesisStartup{}, errors.New("first-start author genesis requires an OFF native data peer and independent custody")
+	if !supportsDataAuthorGenesisStartup(peer) || custody == "" {
+		return dataAuthorGenesisStartup{}, errors.New("first-start author genesis requires independent custody and an OFF or provisioned OIDC native data peer")
 	}
 	return dataAuthorGenesisStartup{certificateFile: certificate, rosterFile: roster}, nil
+}
+
+func supportsDataAuthorGenesisStartup(peer PeerPlaneConfig) bool {
+	if peer.ListenAddress == "" {
+		return false
+	}
+	identity := peer.Identity
+	switch identity.AuthMode {
+	case "off":
+		return true
+	case "oidc":
+		return identity.StateMode == "resume" && identity.CurrentProfile != "" && identity.SecurityGeneration != [16]byte{} &&
+			identity.ExpectedDomain.AuthMode == "oidc" && identity.ExpectedDomain.CurrentProfile == identity.CurrentProfile &&
+			identity.ExpectedDomain.SecurityGeneration == identity.SecurityGeneration && identity.ExpectedOperatorKey != [32]byte{} &&
+			len(identity.FixedMembers) != 0 && identity.WriterPublicKey == [32]byte{}
+	default:
+		return false
+	}
 }
 
 func (a *dataAuthorGenesisStartup) setProfile(receipt ReceiptConfig) error {
@@ -54,16 +72,23 @@ func (a *dataAuthorGenesisStartup) setProfile(receipt ReceiptConfig) error {
 		if err != nil {
 			return err
 		}
-		a.format, a.policy = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, policy.PolicyFingerprint()
+		a.format, a.policy, a.receiptEpoch = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, policy.PolicyFingerprint(), receipt.Epoch
 	}
 	return nil
 }
 
 // PrepareDataAuthorStartup consumes an explicit first-start genesis handoff
-// before any listener or serving runtime is opened. A successful first start
-// transfers the same authenticated OFF workload owner to normal composition.
-func PrepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerPlaneConfig, backups backup.Config) (*PeerIdentityRuntime, func(), error) {
-	return prepareDataAuthorStartup(ctx, cache, peer, backups, newOFFWorkloadPeerIdentity)
+// before public and data-peer listeners or the serving data runtime are opened.
+// A successful first start transfers its authenticated workload owner to
+// serving. OIDC borrows workload time from the provisioned control authority.
+func PrepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerPlaneConfig, backups backup.Config,
+	openOIDCPeer func(context.Context, PeerPlaneConfig) (*PeerIdentityRuntime, func(), error),
+) (*PeerIdentityRuntime, func(), error) {
+	openPeer := newOFFWorkloadPeerIdentity
+	if peer.Identity.AuthMode == "oidc" {
+		openPeer = openOIDCPeer
+	}
+	return prepareDataAuthorStartup(ctx, cache, peer, backups, openPeer)
 }
 
 func prepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerPlaneConfig, backups backup.Config,
@@ -76,7 +101,7 @@ func prepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerP
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	if err := validatePeerPlaneConfig(peer); err != nil || peer.ListenAddress == "" || peer.Identity.AuthMode != "off" || cache.DataDir == "" {
+	if err := validatePeerPlaneConfig(peer); err != nil || !supportsDataAuthorGenesisStartup(peer) || cache.DataDir == "" {
 		return nil, nil, errors.Join(errDataAuthorUnbound, err)
 	}
 	dir, err := filepath.Abs(cache.DataDir)
@@ -87,8 +112,12 @@ func prepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerP
 		return nil, nil, err
 	}
 	var live *PeerIdentityRuntime
+	var closePeer func()
 	defer func() {
 		if result != nil {
+			if closePeer != nil {
+				closePeer()
+			}
 			result = errors.Join(result, live.Close())
 			selected, cleanup = nil, nil
 		}
@@ -145,26 +174,25 @@ func prepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerP
 	if _, err := dataAuthorSuccessorManifest(peer.Identity, state.Identity, epoch); err != nil {
 		return nil, nil, err
 	}
-	stored, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
-	if err != nil && !errors.Is(err, tarp.ErrNotFound) {
-		return nil, nil, err
-	}
-	if err == nil && (!bytes.Equal(stored.Certificate, selection.Certificate) || !bytes.Equal(stored.Roster, selection.Roster)) {
-		return nil, nil, authorcustody.ErrConflict
-	}
 	if state.Phase == authorcustody.Active {
-		if err != nil || epoch != state.Epoch {
-			return nil, nil, authorcustody.ErrConflict
+		stored, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
+		if err != nil || epoch != state.Epoch || !bytes.Equal(stored.Certificate, selection.Certificate) || !bytes.Equal(stored.Roster, selection.Roster) {
+			return nil, nil, errors.Join(authorcustody.ErrConflict, err)
 		}
 		return nil, nil, nil
 	}
-	format, policy, err := dataruntime.ReadAuthorGenesisProfile(ctx, db, owner, keyspace.Version)
-	if err != nil || format != genesis.format || policy != genesis.policy {
-		return nil, nil, errors.Join(authorcustody.ErrConflict, err)
+	if err := dataruntime.CheckAuthorGenesisPreimage(ctx, db, owner, keyspace.Version, selection, genesis.format, genesis.policy, genesis.receiptEpoch); err != nil {
+		return nil, nil, err
 	}
-	live, closePeer, err := openPeer(ctx, peer)
+	if openPeer == nil {
+		return nil, nil, errDataAuthorUnbound
+	}
+	live, closePeer, err = openPeer(ctx, peer)
 	if err != nil {
 		return nil, nil, err
+	}
+	if live == nil || closePeer == nil || !sameWorkloadIdentityConfig(live.config, peer.Identity) {
+		return nil, nil, errDataAuthorUnbound
 	}
 	if _, err := dataruntime.SelectAuthorGenesis(ctx, db, owner, keyspace.Version, selection, domain, operator,
 		func() (time.Time, time.Time, error) {

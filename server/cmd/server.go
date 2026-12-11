@@ -472,10 +472,7 @@ func runMain() error {
 		return writeServerHelp(os.Stdout)
 	}
 	if len(os.Args) > 1 && os.Args[1] == "init-security" {
-		if len(os.Args) != 2 {
-			return errors.New("init-security does not accept arguments")
-		}
-		return initializeSecurity(ctx)
+		return initializeSecurity(ctx, os.Args[2:])
 	}
 
 	launch, err := prepareListenerLaunch(ctx, stop)

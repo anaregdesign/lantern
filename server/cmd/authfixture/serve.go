@@ -23,6 +23,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/server/cmd/commandenv"
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
 
 // fixtureProcess owns a production child and its private diagnostic log.
@@ -340,6 +341,31 @@ func (p *fixtureReadinessPoll) wait(ctx context.Context) error {
 }
 
 func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir string, overrides []map[string]string) error {
+	receiptGenesis := len(result.Nodes) != 0 && result.Nodes[0].Environment["LANTERN_RECEIPT_MODE"] == "fresh"
+	if receiptGenesis {
+		if len(result.dataMembership.Members) != len(result.Nodes) || result.dataMembership.Domain.AuthMode != "oidc" {
+			return errors.New("first Receipt startup requires the complete original OIDC workload cohort")
+		}
+		for _, node := range result.Nodes {
+			if node.StartupFile == "" || node.initialized || node.Environment["LANTERN_RECEIPT_MODE"] != "fresh" ||
+				!filepath.IsAbs(node.Environment["LANTERN_DATA_DIR"]) {
+				return errors.New("first Receipt startup requires homogeneous uninitialized workloads with native Graph targets")
+			}
+		}
+		custody := filepath.Join(dir, "author-custody")
+		if err := os.Mkdir(custody, 0700); err != nil {
+			return err
+		}
+		for _, node := range result.Nodes {
+			delete(node.Environment, "LANTERN_NODE_ID")
+			node.Environment["LANTERN_RECEIPT_MODE"] = "restart"
+			node.Environment[envconfig.DataAuthorCustodyFile.Key()] = filepath.Join(custody, node.Name+".json")
+		}
+	}
+	args := []string{"init-security"}
+	if receiptGenesis {
+		args = append(args, "--data-author")
+	}
 	// Explicit initialization is a distinct native owner for each original node.
 	// Complete all initializations before opening any serving authority.
 	for i, node := range result.Nodes {
@@ -354,7 +380,7 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 		if err != nil {
 			return err
 		}
-		command := exec.CommandContext(ctx, binary, "init-security")
+		command := exec.CommandContext(ctx, binary, args...)
 		command.Env, command.Stdout, command.Stderr = env, log, log
 		runErr := command.Run()
 		closeErr := log.Close()
@@ -363,7 +389,7 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 		}
 		result.Nodes[i].initialized = true
 	}
-	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides, false)
+	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides, receiptGenesis)
 }
 
 func fixtureNodeOverrides(overrides []map[string]string, i int) map[string]string {

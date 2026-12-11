@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
-	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -22,13 +22,16 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
 
-func TestDataAuthorGenesisStartupRequiresExplicitOFFPair(t *testing.T) {
+func TestDataAuthorGenesisStartupRequiresExplicitNativePair(t *testing.T) {
 	certificate := envconfig.DataAuthorGenesisCertificateFile.Key() + "=/proof/certificate"
 	roster := envconfig.DataAuthorGenesisRosterFile.Key() + "=/proof/roster"
+	oidc, _, _ := generatedPeerIdentityFixture(t, 1)
+	oidc.StateMode = "resume"
 	for _, tc := range []struct {
 		name, mode, custody string
 		env                 []string
 		peer, allow         bool
+		identity            *PeerIdentityConfig
 	}{
 		{name: "ordinary", allow: true},
 		{name: "explicit OFF", mode: "off", custody: "/custody/author", env: []string{certificate, roster}, peer: true, allow: true},
@@ -36,13 +39,17 @@ func TestDataAuthorGenesisStartupRequiresExplicitOFFPair(t *testing.T) {
 		{name: "empty pair", mode: "off", custody: "/custody/author", env: []string{envconfig.DataAuthorGenesisCertificateFile.Key() + "=", envconfig.DataAuthorGenesisRosterFile.Key() + "="}, peer: true},
 		{name: "invalid path", mode: "off", custody: "/custody/author", env: []string{certificate, envconfig.DataAuthorGenesisRosterFile.Key() + "=/proof/../roster"}, peer: true},
 		{name: "standalone OFF", mode: "off", custody: "/custody/author", env: []string{certificate, roster}},
-		{name: "OIDC", mode: "oidc", custody: "/custody/author", env: []string{certificate, roster}, peer: true},
+		{name: "unprovisioned OIDC", mode: "oidc", custody: "/custody/author", env: []string{certificate, roster}, peer: true},
+		{name: "provisioned OIDC", identity: &oidc, custody: "/custody/author", env: []string{certificate, roster}, peer: true, allow: true},
 		{name: "missing custody", mode: "off", env: []string{certificate, roster}, peer: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var peer PeerPlaneConfig
 			if tc.peer {
 				peer = PeerPlaneConfig{ListenAddress: "127.0.0.1:6381", Identity: PeerIdentityConfig{AuthMode: tc.mode}}
+			}
+			if tc.identity != nil {
+				peer.Identity = *tc.identity
 			}
 			got, err := readDataAuthorGenesisStartup(envconfig.NewReader(tc.env), peer, tc.custody)
 			if (err == nil) != tc.allow || err == nil && (got.certificateFile != "") != (len(tc.env) != 0) {
@@ -53,18 +60,48 @@ func TestDataAuthorGenesisStartupRequiresExplicitOFFPair(t *testing.T) {
 }
 
 func TestPrepareDataAuthorStartupTransfersOneQualifiedPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		oidc bool
+	}{
+		{name: "OFF GraphOnly"},
+		{name: "provisioned OIDC Receipt", oidc: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testPrepareDataAuthorStartup(t, tc.oidc) })
+	}
+}
+
+func testPrepareDataAuthorStartup(t *testing.T, oidc bool) {
+	t.Helper()
 	ctx := t.Context()
 	cfg, roster, operator := generatedPeerIdentityFixture(t, 1)
-	cfg.AuthMode, cfg.CurrentProfile = "off", ""
-	cfg.ExpectedDomain, cfg.ExpectedOperatorKey, cfg.FixedMembers = peerauth.Domain{}, [32]byte{}, nil
-	cfg.SecurityGeneration = [16]byte{}
-	roster.Domain.AuthMode, roster.Domain.CurrentProfile, roster.Domain.SecurityGeneration = "off", "", [16]byte{}
+	if !oidc {
+		cfg.AuthMode, cfg.CurrentProfile = "off", ""
+		cfg.ExpectedDomain, cfg.ExpectedOperatorKey, cfg.FixedMembers = peerauth.Domain{}, [32]byte{}, nil
+		cfg.SecurityGeneration = [16]byte{}
+		roster.Domain.AuthMode, roster.Domain.CurrentProfile, roster.Domain.SecurityGeneration = "off", "", [16]byte{}
+	}
 	signedRoster, err := peerauth.SignManifest(roster, operator)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(cfg.ManifestFile, signedRoster, 0600); err != nil {
 		t.Fatal(err)
+	}
+	now := cfg.Now()
+	peer := PeerPlaneConfig{ListenAddress: "127.0.0.1:6381", Identity: cfg}
+	var receipt *mutationreceipt.Config
+	receiptConfig := ReceiptConfig{Mode: ReceiptModeGraphOnly}
+	if oidc {
+		_, cleanup, err := NewConfiguredPeerIdentity(peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanup()
+		peer.Identity.StateMode = "resume"
+		receiptConfig = ReceiptConfig{Mode: ReceiptModeRestart, Epoch: mutationreceipt.Epoch{1}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20}
+		config := receiptConfig.receiptConfig(now)
+		receipt = &config
 	}
 	workload, err := ReadDataAuthorSigningKey(cfg.KeyFile)
 	if err != nil {
@@ -74,7 +111,7 @@ func TestPrepareDataAuthorStartupTransfersOneQualifiedPeer(t *testing.T) {
 	root := t.TempDir()
 	graph, journal := filepath.Join(root, "graph"), filepath.Join(root, "custody")
 	identity := authorcustody.Identity{Domain: roster.Domain.Digest(), Member: roster.Members[0].ID, Key: [32]byte(workload.Public().(ed25519.PublicKey))}
-	identity.Origin, err = backup.InitializeAuthorGraphStore(ctx, graph, tarpstorage.Budgets{}, journal, identity, nil)
+	identity.Origin, err = backup.InitializeAuthorGraphStore(ctx, graph, tarpstorage.Budgets{}, journal, identity, receipt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,12 +119,14 @@ func TestPrepareDataAuthorStartupTransfersOneQualifiedPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
-	cut, err := historycoverage.EmptyGenesisCut(format, identity.Origin, [32]byte{})
+	genesis := dataAuthorGenesisStartup{certificateFile: filepath.Join(root, "genesis.bin"), rosterFile: cfg.ManifestFile}
+	if err := genesis.setProfile(receiptConfig); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := historycoverage.EmptyGenesisCut(genesis.format, identity.Origin, genesis.policy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := cfg.Now()
 	certificate := historycoverage.Certificate{Domain: identity.Domain, Epoch: 1, ActiveRoster: historycoverage.RosterDigest(signedRoster),
 		Donor: identity.Member, Starts: now.Add(-time.Second).UnixNano(), Ends: now.Add(time.Second).UnixNano(),
 		Cut: cut, Authors: []historycoverage.Author{{Binding: binding, FirstSeq: 1}}}
@@ -109,19 +148,16 @@ func TestPrepareDataAuthorStartupTransfersOneQualifiedPeer(t *testing.T) {
 		}
 		return raw
 	}
-	certificatePath := filepath.Join(root, "genesis.bin")
 	write := func(raw []byte) {
 		t.Helper()
-		if err := os.WriteFile(certificatePath, raw, 0600); err != nil {
+		if err := os.WriteFile(genesis.certificateFile, raw, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cache := CacheConfig{authorCustodyFile: journal,
-		authorGenesis: dataAuthorGenesisStartup{certificateFile: certificatePath, rosterFile: cfg.ManifestFile, format: format}}
+	cache := CacheConfig{authorCustodyFile: journal, authorGenesis: genesis}
 	cache.DataDir = graph
-	peer := PeerPlaneConfig{ListenAddress: "127.0.0.1:6381", Identity: cfg}
 	var live *PeerIdentityRuntime
-	var opens int
+	var opens, closes int
 	qualifiedNow := now.Add(2 * time.Second)
 	open := func(_ context.Context, cfg PeerPlaneConfig) (*PeerIdentityRuntime, func(), error) {
 		opens++
@@ -130,12 +166,18 @@ func TestPrepareDataAuthorStartupTransfersOneQualifiedPeer(t *testing.T) {
 		var closePeer func()
 		var err error
 		live, closePeer, err = NewConfiguredPeerIdentity(cfg)
-		return live, closePeer, err
+		if err != nil {
+			return nil, nil, err
+		}
+		return live, func() { closes++; closePeer() }, nil
 	}
 	start := func() (*PeerIdentityRuntime, func(), error) {
+		if oidc {
+			return PrepareDataAuthorStartup(ctx, cache, peer, backup.Config{}, open)
+		}
 		return prepareDataAuthorStartup(ctx, cache, peer, backup.Config{}, open)
 	}
-	if selected, cleanup, err := PrepareDataAuthorStartup(ctx, CacheConfig{}, PeerPlaneConfig{}, backup.Config{}); selected != nil || cleanup != nil || err != nil {
+	if selected, cleanup, err := PrepareDataAuthorStartup(ctx, CacheConfig{}, peer, backup.Config{}, open); selected != nil || cleanup != nil || err != nil || opens != 0 {
 		t.Fatalf("ordinary startup attempted an early handoff: %v", err)
 	}
 	valid := sign(certificate)
@@ -146,7 +188,17 @@ func TestPrepareDataAuthorStartupTransfersOneQualifiedPeer(t *testing.T) {
 		t.Fatalf("invalid signed artifact reached workload ownership: %v", err)
 	}
 	write(valid)
-	if selected, cleanup, err := start(); selected != nil || cleanup != nil || err == nil || opens != 1 {
+	if oidc {
+		if _, _, err := PrepareDataAuthorStartup(ctx, cache, peer, backup.Config{}, nil); !errors.Is(err, errDataAuthorUnbound) {
+			t.Fatalf("OIDC handoff accepted no authority owner: %v", err)
+		}
+		cache.authorGenesis.receiptEpoch[0]++
+		if _, _, err := start(); !errors.Is(err, authorcustody.ErrConflict) || opens != 0 {
+			t.Fatalf("another configured Receipt epoch reached workload ownership: %v", err)
+		}
+		cache.authorGenesis = genesis
+	}
+	if selected, cleanup, err := start(); selected != nil || cleanup != nil || err == nil || opens != 1 || closes != 1 {
 		t.Fatalf("expired live authorization selected genesis: %v", err)
 	}
 	owner, err := authorcustody.Open(journal, identity)

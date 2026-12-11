@@ -194,16 +194,25 @@ historical roster before the independent custody checkpoint activates. An
 interrupted activation with a prepared artifact can finish with those same bytes
 only. An already populated history follows predecessor reconciliation.
 
-An OFF peer can explicitly supply the signed genesis certificate and its exact
-signed roster to the first Server start. The prepared native Graph remains
-unenrolled until that start verifies the exact empty cut and the complete live
-workload identity with qualified bounds. Acquire the workload time owner once
-and reuse it for both genesis selection and the serving process. Listener
-adoption follows native selection and independent custody activation. An
-interruption can retry the same verified artifacts. If the checkpoint is already
-active, exact matching artifacts leave the selected cut unchanged and startup
-uses its ordinary workload owner. OIDC uses its separate stopped activation
-before joining the provisioned control and data runtimes.
+An OFF peer or provisioned OIDC peer can explicitly supply the signed genesis
+certificate and its exact signed roster at first Server start. Before acquiring
+time, verify the signed inputs and the exact prepared native cut. For Receipt,
+verify the configured epoch and policy against that cut. Verify live admission
+with the workload time owner that serving will use. OFF opens its own owner.
+OIDC starts its separately provisioned private control authority and borrows
+that authority's existing workload time lease. Public and data-peer listener
+adoption follow native selection and independent custody activation. An
+interrupted selection can finish only with the same immutable artifact bytes.
+Once active, presenting the exact same pair leaves the cut unchanged and takes
+the ordinary serving startup path.
+
+An explicit OIDC `init-security --data-author` can initialize the provisioned
+control and data membership, a fresh bound Graph, its independent author
+checkpoint and an empty Receipt ledger under the immutable restart policy.
+The Receipt clock starts at the qualified upper UTC bound of that invocation's
+control owner. The initialized author stays unenrolled until the signed
+genesis is selected. The stopped donor and offline signer prepare that artifact
+without acquiring another workload time owner.
 
 Retain an exclusive author custody record outside the Graph storage and its
 Backup and restore trees. It binds the deployment, workload, Graph Origin and
@@ -484,4 +493,5 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
 - `Lantern.HA.native_peer_start_requires_bound_custody` and `Lantern.HA.native_peer_start_refuses_fresh_receipts_and_unverified_graph` verify startup for every cohort size, configured custody, matching Graph identity and certified existing state.
-- `Lantern.HA.prepared_off_genesis_requires_exact_request_and_workload` and `Lantern.HA.prepared_off_genesis_carries_one_time_owner_into_serving` verify the explicit OFF handoff, including exact retry and time-owner reuse.
+- `Lantern.HA.prepared_genesis_requires_exact_request_and_workload`, `Lantern.HA.prepared_genesis_carries_one_time_owner_into_serving` and `Lantern.HA.prepared_oidc_genesis_reuses_provisioned_control_time` verify the exact handoff and the same owner across activation and serving, including OIDC control binding.
+- `Lantern.HA.oidc_receipt_preparation_persists_the_same_qualified_upper_bound` checks the exact Receipt profile and persisted clock from the stopped control owner's qualified interval.
