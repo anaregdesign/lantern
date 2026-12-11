@@ -1,6 +1,6 @@
 module github.com/anaregdesign/lantern/mcp
 
-go 1.27.4
+go 1.27.5
 
 require (
 	connectrpc.com/grpchealth v1.5.0
