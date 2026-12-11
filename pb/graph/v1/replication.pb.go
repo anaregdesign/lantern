@@ -140,7 +140,7 @@ func (IdentityOperation) EnumDescriptor() ([]byte, []int) {
 	return file_graph_v1_replication_proto_rawDescGZIP(), []int{1}
 }
 
-// Snapshot format is an explicit compatibility boundary. A graph-only image
+// Snapshot format selects the exact durable profile. A graph-only image
 // cannot prove mutation-receipt continuity, even when its origin cutoffs are
 // ahead of every retained log entry. RECEIPT carries one atomic graph,
 // active receipt Store, retired receipt catalog, clock, and origin cut. A
@@ -149,6 +149,7 @@ func (IdentityOperation) EnumDescriptor() ([]byte, []int) {
 type SnapshotFormat int32
 
 const (
+	// Invalid for Snapshot requests, headers, and advertised peer status.
 	SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED   SnapshotFormat = 0
 	SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 SnapshotFormat = 1
 	SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT       SnapshotFormat = 3
@@ -2665,9 +2666,10 @@ func (*SubscribeResponse_Checkpoint) isSubscribeResponse_Event() {}
 func (*SubscribeResponse_IdentityChunk) isSubscribeResponse_Event() {}
 
 // SnapshotRequest opens a server-streaming snapshot at a single cutoff.
-// Zero means graph-only while receipt writes are disabled. A durable receiver
-// MUST request RECEIPT and check the first header's format before applying
-// any body frame. The header check remains mandatory.
+// The receiver must explicitly request the donor's durable format and
+// validate the same format in the first header before applying any body frame.
+// An unspecified format is invalid. A different supported format cannot prove
+// continuity of the receiver's selected durable profile.
 type SnapshotRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	RequiredFormat  SnapshotFormat         `protobuf:"varint,1,opt,name=required_format,json=requiredFormat,proto3,enum=graph.v1.SnapshotFormat" json:"required_format,omitempty"`
@@ -2976,8 +2978,8 @@ type SnapshotHeader struct {
 	// separate from the portable per-origin watermarks and only resumes a tail
 	// against the same responder.
 	CutoffLocalSeq uint64 `protobuf:"varint,3,opt,name=cutoff_local_seq,json=cutoffLocalSeq,proto3" json:"cutoff_local_seq,omitempty"`
-	// Zero selects the graph-only default. A receipt-capable receiver must
-	// reject zero or GRAPH_ONLY_V1 before changing any local state.
+	// Required. Reject an unspecified or mismatched format before changing
+	// any local state.
 	Format SnapshotFormat `protobuf:"varint,4,opt,name=format,proto3,enum=graph.v1.SnapshotFormat" json:"format,omitempty"`
 	// Required and complete for RECEIPT; absent for graph-only formats.
 	// Deployment epochs and policy fingerprints are carried inside the active
@@ -4489,9 +4491,9 @@ type PeerStatusResponse struct {
 	// ordered results. Replicas compare this before declaring themselves ready;
 	// empty means the responder cannot prove search-config compatibility.
 	SearchConfigFingerprint string `protobuf:"bytes,3,opt,name=search_config_fingerprint,json=searchConfigFingerprint,proto3" json:"search_config_fingerprint,omitempty"`
-	// The minimum Snapshot format needed to preserve the responder's durable
-	// state. Snapshot rejects an unspecified or graph-only request when
-	// RECEIPT is required.
+	// The explicit Snapshot format required to preserve the responder's
+	// durable state. Graph-only responders advertise GRAPH_ONLY_V1, and
+	// Receipt responders advertise RECEIPT.
 	RequiredSnapshotFormat SnapshotFormat `protobuf:"varint,4,opt,name=required_snapshot_format,json=requiredSnapshotFormat,proto3,enum=graph.v1.SnapshotFormat" json:"required_snapshot_format,omitempty"`
 	// Present on authenticated peer status when the responder accepts counted
 	// Resume requests for the same durable state profile.

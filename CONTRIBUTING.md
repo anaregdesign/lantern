@@ -265,8 +265,9 @@ in tag/publication preflight and record that separate exit as pending until the
 parent has been published and the hosted lockfile regenerated. Do not publish a
 parent early merely to unblock source development.
 
-Fix CI failures in the same PR and repeat the checks affected by the fix.
-When using a formal gate or a release qualification, retain its head/tree verdict,
+Fix mandatory CI failures in the same PR and repeat the checks affected by the fix.
+During the specification-first transition, record any advisory failures with their
+actual status. When using a formal gate or a release qualification, retain its head/tree verdict,
 manifest and raw logs. For ordinary development, a command and its result
 suffice. CI qualifies the synthetic merge.
 
@@ -422,6 +423,22 @@ Dart SDK, offline/SQLite and native Android/iOS conformance remain in
 the probe itself. Dart, Rust, Node and Admin cancel only superseded PR runs. Main
 qualification and release runs remain independent. See the
 [CI inventory and reduction rationale](docs/ci-inventory.md).
+
+## Specification-first merge gate
+
+During the #2415/#2416 specification-first transition, `main` requires the
+`Lean specification` GitHub Actions check. It builds the models, audits their
+axioms, and checks proof references in the [GraphStore specification](docs/specification.md).
+Use the [local verification guide](formal/README.md) when changing either prose
+or model. Both PR and integrated `main` run the check.
+
+The Go `Build & Test`, `Lint`, `Proto (buf)` and `govulncheck` contexts are
+advisory for PR merges during this transition. Existing workflows keep their
+actual outcomes for diagnosing failures. Release/tag and selected-environment
+qualification retain their own requirements. Restore the four Go contexts in
+the `protect-main` ruleset when this transition ends and keep the Lean context
+required. Consult the [CI inventory](docs/ci-inventory.md#support-and-required-checks)
+for scope and the restoration Issue.
 
 ## Local prose eligibility
 
@@ -617,8 +634,8 @@ provisioning-export and serving/output-child activation controls; dedicated
 functional/native-provider runners supply their own explicit flags and build
 tags. Tool/dependency settings and ordinary runtime configuration remain intact.
 This local result qualifies code and controlled mechanisms. Required normal-build
-configured-source-integration stays an independent, blocking selected PR/main,
-release-candidate and selected-environment exit, with its six owners, counters,
+configured-source-integration stays independent on selected PR/main, and a
+blocking release-candidate and selected-environment exit, with its six owners, counters,
 source/path binding and all required bodies unchanged. An external-source timeout
 remains FAIL; this separation adds no retry or failure-to-PASS rule.
 Read timeouts identify a failed acquisition stage; the client, host, path or

@@ -857,19 +857,15 @@ func TestLanternReplicationService_ReceiptSnapshotProducerUsesOneAtomicSourceCut
 		t.Fatalf("receipt PeerStatus = %+v, %v", status, err)
 	}
 
-	for _, format := range []pb.SnapshotFormat{
-		pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED,
-		pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-	} {
-		legacy := &replicationSnapshotRecorder{}
-		if err := f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: format}, legacy); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("receipt producer accepted graph-only format %v: %v", format, err)
-		}
-		if len(legacy.frames) != 0 || calls != 1 {
-			t.Fatalf("graph-only downgrade emitted frames or sampled source: frames=%d calls=%d", len(legacy.frames), calls)
-		}
+	graphOnly := &replicationSnapshotRecorder{}
+	graphRequest := &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	if err := f.replication.Snapshot(context.Background(), graphRequest, graphOnly); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("receipt producer accepted graph-only format: %v", err)
 	}
-	for _, format := range []pb.SnapshotFormat{pb.SnapshotFormat(2), pb.SnapshotFormat(99)} {
+	if len(graphOnly.frames) != 0 || calls != 1 {
+		t.Fatalf("graph-only downgrade emitted frames or sampled source: frames=%d calls=%d", len(graphOnly.frames), calls)
+	}
+	for _, format := range []pb.SnapshotFormat{pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED, pb.SnapshotFormat(2), pb.SnapshotFormat(99)} {
 		unknown := &replicationSnapshotRecorder{}
 		if err := f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: format}, unknown); connect.CodeOf(err) != connect.CodeInvalidArgument {
 			t.Fatalf("unknown receipt Snapshot format %d = %v, want InvalidArgument", format, err)
@@ -894,7 +890,11 @@ func TestLanternReplicationService_ReceiptSnapshotConfigurationFailsClosed(t *te
 		} {
 			recorder := &replicationSnapshotRecorder{}
 			err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: format}, recorder)
-			if connect.CodeOf(err) != connect.CodeFailedPrecondition || len(recorder.frames) != 0 {
+			want := connect.CodeFailedPrecondition
+			if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED {
+				want = connect.CodeInvalidArgument
+			}
+			if connect.CodeOf(err) != want || len(recorder.frames) != 0 {
 				t.Fatalf("failed config format %v = %v, frames=%d", format, err, len(recorder.frames))
 			}
 		}
@@ -1036,7 +1036,7 @@ func TestLanternReplicationService_SnapshotCanonicalizesImplicitVertices(t *test
 	}
 	replication := NewReplication(nil, cache, hlc.New(hlc.NodeID{0x02}, hlc.Options{}))
 	recorder := &replicationSnapshotRecorder{}
-	if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, recorder); err != nil {
+	if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder); err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
 
@@ -1085,7 +1085,7 @@ func TestLanternReplicationService_GraphSnapshotDetachesVerticesBeforeSend(t *te
 		}
 		return nil
 	}}
-	if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, sender); err != nil {
+	if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sender); err != nil {
 		t.Fatal(err)
 	}
 	var seen int
@@ -1135,7 +1135,9 @@ func TestLanternReplicationService_SnapshotCutWaitsForRemoteDeleteCommit(t *test
 
 	recorder := &replicationSnapshotRecorder{}
 	snapshotDone := make(chan error, 1)
-	go func() { snapshotDone <- replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, recorder) }()
+	go func() {
+		snapshotDone <- replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
+	}()
 	var snapshotErr error
 	snapshotCompleted := false
 	select {
@@ -1201,7 +1203,9 @@ func TestLanternReplicationService_SnapshotCutWaitsForLocalAddCommit(t *testing.
 	}
 	recorder := &replicationSnapshotRecorder{}
 	snapshotDone := make(chan error, 1)
-	go func() { snapshotDone <- replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, recorder) }()
+	go func() {
+		snapshotDone <- replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
+	}()
 	var snapshotErr error
 	snapshotCompleted := false
 	select {
@@ -1265,7 +1269,9 @@ func TestLanternReplicationService_SnapshotCutWaitsForLocalPutPublication(t *tes
 	}
 	recorder := &replicationSnapshotRecorder{}
 	snapshotDone := make(chan error, 1)
-	go func() { snapshotDone <- replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, recorder) }()
+	go func() {
+		snapshotDone <- replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
+	}()
 	select {
 	case err := <-snapshotDone:
 		t.Fatalf("Snapshot crossed an in-progress local Put: %v", err)
@@ -1313,7 +1319,7 @@ func BenchmarkLanternReplicationService_SnapshotPutEdges(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		counter := &replicationSnapshotCounter{}
-		if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, counter); err != nil {
+		if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, counter); err != nil {
 			b.Fatal(err)
 		}
 		if counter.frames == 0 {
@@ -1347,7 +1353,7 @@ func BenchmarkLanternReplicationService_SnapshotWithTombstones(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		counter := &replicationSnapshotCounter{}
-		if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, counter); err != nil {
+		if err := replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, counter); err != nil {
 			b.Fatal(err)
 		}
 		if counter.frames != 10003 { // header/footer + 2001 vertices + 2000 edges + 2000 barriers + 4000 tombstones

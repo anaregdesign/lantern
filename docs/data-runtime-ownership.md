@@ -1,6 +1,8 @@
 # Data execution ownership
 
 The Server runtime owns one recovered graph and its serving surfaces (#1987, #1988, #2298).
+This page describes the current code paths. The [GraphStore specification](specification.md)
+defines the target publication and recovery contract for #2415 and #2416.
 
 The [durable memory inventory](durable-memory-ownership.md) lists the current
 owners, lifetimes, and accounting gaps for the #2415 and #2416 migration.

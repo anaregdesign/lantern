@@ -48,7 +48,7 @@ func TestSnapshotTailRejectsUnadmittedOrAmbiguousMetadata(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := &replicationSnapshotRecorder{}
-			err := f.replica.Snapshot(WithReplicationTailMetadata(tc.ctx, tc.values, tc.header), &pb.SnapshotRequest{}, recorder)
+			err := f.replica.Snapshot(WithReplicationTailMetadata(tc.ctx, tc.values, tc.header), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
 			if err == nil || len(recorder.frames) != 0 {
 				t.Fatalf("invalid reservation = %v, sent %d frames", err, len(recorder.frames))
 			}
@@ -134,7 +134,7 @@ func TestSnapshotTailReservationAndOwnedStorageBounds(t *testing.T) {
 			reserveSnapshotTail(t, f.replica, ctx)
 			if i == 0 {
 				recorder := &replicationSnapshotRecorder{}
-				err := f.replica.Snapshot(WithReplicationTailMetadata(ctx, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, recorder)
+				err := f.replica.Snapshot(WithReplicationTailMetadata(ctx, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
 				if connect.CodeOf(err) != connect.CodeResourceExhausted || len(recorder.frames) != 0 {
 					t.Fatalf("second owner for one peer = %v, frames=%d", err, len(recorder.frames))
 				}
@@ -142,14 +142,14 @@ func TestSnapshotTailReservationAndOwnedStorageBounds(t *testing.T) {
 			}
 		}
 		ctx, _ := auth.context(t, maxSnapshotTails, 5*time.Second)
-		err := f.replica.Snapshot(WithReplicationTailMetadata(ctx, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{})
+		err := f.replica.Snapshot(WithReplicationTailMetadata(ctx, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{})
 		if connect.CodeOf(err) != connect.CodeResourceExhausted {
 			t.Fatalf("global reservation bound = %v", err)
 		}
 		assertSnapshotTailSample(t, f.replica, maxSnapshotTails, 0, 0, 2)
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()
-		err = f.replica.Snapshot(WithReplicationTailMetadata(canceled, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{})
+		err = f.replica.Snapshot(WithReplicationTailMetadata(canceled, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{})
 		if connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("canceled Snapshot did not stop before capacity admission: %v", err)
 		}
@@ -251,7 +251,7 @@ func TestSnapshotTailFailureExpiryAndShutdownReleaseOwners(t *testing.T) {
 						}
 						return errors.New("controlled Snapshot send failure")
 					}}
-					err := f.replica.Snapshot(WithReplicationTailMetadata(ctx, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, recorder)
+					err := f.replica.Snapshot(WithReplicationTailMetadata(ctx, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
 					if err == nil {
 						t.Fatal("failed Snapshot returned success")
 					}
@@ -412,7 +412,7 @@ func TestSnapshotTailClaimedSendRetainsCreditsAndSlotUntilOwnerExit(t *testing.T
 	assertSnapshotTailSample(t, f.replica, 1, 1, sender.frameBytes, 0)
 	newContext, _ := auth.context(t, 0, 5*time.Second)
 	recorder := &replicationSnapshotRecorder{}
-	if err := f.replica.Snapshot(WithReplicationTailMetadata(newContext, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, recorder); connect.CodeOf(err) != connect.CodeResourceExhausted || len(recorder.frames) != 0 {
+	if err := f.replica.Snapshot(WithReplicationTailMetadata(newContext, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder); connect.CodeOf(err) != connect.CodeResourceExhausted || len(recorder.frames) != 0 {
 		t.Fatalf("new reservation reused a still-owned peer slot: err=%v frames=%d", err, len(recorder.frames))
 	}
 	assertSnapshotTailSample(t, f.replica, 1, 1, sender.frameBytes, 1)
@@ -443,7 +443,7 @@ func TestSnapshotTailClaimedSendRetainsCreditsAndSlotUntilOwnerExit(t *testing.T
 		t.Fatal("manager shutdown completed while Send still owned its frame")
 	default:
 	}
-	err := f.replica.Snapshot(WithReplicationTailMetadata(newContext, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, recorder)
+	err := f.replica.Snapshot(WithReplicationTailMetadata(newContext, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
 	if connect.CodeOf(err) != connect.CodeResourceExhausted || len(recorder.frames) != 0 {
 		t.Fatalf("shutdown admitted a tail: err=%v frames=%d", err, len(recorder.frames))
 	}
@@ -751,7 +751,7 @@ func TestSnapshotTailDiagnosticDistinguishesOverflowBeforeFinishFromMissingClaim
 					}
 					return nil
 				}}
-				err := f.replica.Snapshot(WithReplicationTailMetadata(original, []string{"reserve"}, responseHeader), &pb.SnapshotRequest{}, recorder)
+				err := f.replica.Snapshot(WithReplicationTailMetadata(original, []string{"reserve"}, responseHeader), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
 				assertSnapshotTailDiagnostic(t, err, "finish", "subscription_terminal", "log_boundary")
 				if len(recorder.frames) == 0 || recorder.frames[len(recorder.frames)-1].GetFooter() == nil {
 					t.Fatal("fixture did not reach the finish guard after sending its footer")

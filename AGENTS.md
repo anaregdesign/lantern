@@ -40,6 +40,11 @@ Tag scheme: `vX.Y.Z` for server+CLI (root module), `sdks/go/vX.Y.Z` for the SDK,
 
 ## Architecture notes
 
+The [GraphStore specification](docs/specification.md) and [Lean models](formal/README.md)
+define the target for #2415/#2416. The notes below include current implementation
+details and historical evidence. Resolve target-contract changes in the
+specification and model together.
+
 - **Declarative OIDC configuration (#1883)**: supply the same human-authored
   `LANTERN_SECURITY_CONFIG_JSON` to provisioning, explicit initialization and
   every start/restart. `material_root` retains identity keys, fixed historical
@@ -264,10 +269,10 @@ The load-bearing always-on essentials:
   preflight required family boundaries and reuse one immutable image/setup.
   Repeat only after relevant changes, invalid evidence or predeclared stability
   checks; never choose a pass or change workload, GC or thresholds to obtain one.
-- **Keep functional-validation/configured-source-integration evidence distinct** (#1748): hosted code CI always requires controlled-source
+- **Keep functional-validation/configured-source-integration evidence distinct** (#1748): hosted code CI still runs controlled-source
   mechanism/application functional-validation and module/coverage. Time/configuration/dependency/proof
   boundary changes and unknown classification require normal-build configured-source-integration
-  before and after merge. Every exact release candidate/selected environment requires configured-source-integration.
+  on selected PR and main source. Every exact release candidate/selected environment requires configured-source-integration.
   functional-validation PASS / configured-source-integration NOT_RUN is not release qualification; executed configured-source-integration failure stays FAIL.
   Whole-interval expiry and native leases remain mandatory. Ordinary affected local
   checks defer exact integration functional-validation/configured-source-integration to hosted CI. Under #1946,
@@ -285,7 +290,8 @@ The load-bearing always-on essentials:
   never `--clean`), and regenerate `docs/env.md` with `make envdoc`.
 - **Link findings where they change an open Issue's scope, acceptance or next
   action.** Keep the evidence in one place and link back to it.
-- Wait for all required CI checks before merging; never use `--admin`/`--no-verify`;
+- Wait for the required [Lean check](CONTRIBUTING.md#specification-first-merge-gate)
+  before merging. Follow the live branch rules; never use `--admin`/`--no-verify`;
   merge `--squash --delete-branch`; never push to `main` directly.
 
 Mirror only the most load-bearing items into `/memories/repo/lantern.md` for

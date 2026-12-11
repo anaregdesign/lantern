@@ -1,6 +1,6 @@
 # Durable data and memory ownership
 
-This inventory records the state owners and the transitions tracked by [#2415] and [#2416]. The operating model starts with a fixed working-set budget, assigns authority and lifetime, and then selects dependency and package boundaries. The memory target applies during startup, repair, Snapshot, Backup, restore and generation replacement as well as steady serving.
+This inventory records current state owners and implementation evidence for [#2415] and [#2416]. The [GraphStore specification](specification.md) defines the target. Its fixed working-set budget applies during startup, repair, Snapshot, Backup, restore and generation replacement as well as steady serving.
 
 [#2415]: https://github.com/anaregdesign/lantern/issues/2415
 [#2416]: https://github.com/anaregdesign/lantern/issues/2416

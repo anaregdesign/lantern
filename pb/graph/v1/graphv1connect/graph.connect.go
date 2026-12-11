@@ -228,13 +228,11 @@ type LanternServiceClient interface {
 	// outcome. The singular form forwards to the plural canonical implementation.
 	GetReceiptStatus(context.Context, *connect.Request[v1.GetReceiptStatusRequest]) (*connect.Response[v1.GetReceiptStatusResponse], error)
 	GetReceiptStatuses(context.Context, *connect.Request[v1.GetReceiptStatusesRequest]) (*connect.Response[v1.GetReceiptStatusesResponse], error)
-	// BackupSnapshot streams a whole-graph, point-in-time backup: every
-	// live vertex and folded edge as a BackupRecord, materialised under a
-	// single GraphCache lock (SnapshotGraph). Unlike the replication
-	// Snapshot RPC it has NO replication gate — it works on a single node.
-	// vertex_prefix optionally scopes the backup to an induced subgraph.
-	// The restore side replays records through PutVertices / PutEdges, so
-	// there is no dedicated restore RPC.
+	// BackupSnapshot streams the readable live vertices and folded edges from
+	// one certified graph cut and expiration instant. An optional prefix
+	// restricts both endpoints. The durable Server pins the selected cut and
+	// streams bounded work. Single-node operation is supported. Logical
+	// restoration uses PutVertices and PutEdges for admissible values.
 	BackupSnapshot(context.Context, *connect.Request[v1.BackupSnapshotRequest]) (*connect.ServerStreamForClient[v1.BackupSnapshotResponse], error)
 }
 
@@ -761,13 +759,11 @@ type LanternServiceHandler interface {
 	// outcome. The singular form forwards to the plural canonical implementation.
 	GetReceiptStatus(context.Context, *connect.Request[v1.GetReceiptStatusRequest]) (*connect.Response[v1.GetReceiptStatusResponse], error)
 	GetReceiptStatuses(context.Context, *connect.Request[v1.GetReceiptStatusesRequest]) (*connect.Response[v1.GetReceiptStatusesResponse], error)
-	// BackupSnapshot streams a whole-graph, point-in-time backup: every
-	// live vertex and folded edge as a BackupRecord, materialised under a
-	// single GraphCache lock (SnapshotGraph). Unlike the replication
-	// Snapshot RPC it has NO replication gate — it works on a single node.
-	// vertex_prefix optionally scopes the backup to an induced subgraph.
-	// The restore side replays records through PutVertices / PutEdges, so
-	// there is no dedicated restore RPC.
+	// BackupSnapshot streams the readable live vertices and folded edges from
+	// one certified graph cut and expiration instant. An optional prefix
+	// restricts both endpoints. The durable Server pins the selected cut and
+	// streams bounded work. Single-node operation is supported. Logical
+	// restoration uses PutVertices and PutEdges for admissible values.
 	BackupSnapshot(context.Context, *connect.Request[v1.BackupSnapshotRequest], *connect.ServerStream[v1.BackupSnapshotResponse]) error
 }
 

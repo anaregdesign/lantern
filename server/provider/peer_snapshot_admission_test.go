@@ -184,7 +184,7 @@ func TestPrivateSnapshotAdmissionBoundsDecodeAndSharesNativeCredits(t *testing.T
 			case <-ctx.Done():
 				t.Fatal("Snapshot did not start reading the admitted body")
 			}
-			req := &pb.SnapshotRequest{NamespaceFormat: keyspace.Version}
+			req := &pb.SnapshotRequest{NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 			sink := &privateSnapshotTestSender{}
 			if err := replication.Snapshot(ctx, req, sink); connect.CodeOf(err) != connect.CodeResourceExhausted || sink.frames != 0 {
 				t.Fatalf("direct Snapshot bypassed the transport's credit: frames=%d, err=%v", sink.frames, err)

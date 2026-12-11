@@ -171,8 +171,7 @@ convenience conversions only, never the sole stored representation.
 `Expiration::Never` emits an absent protobuf expiration, which maps to
 Go's zero-time sentinel and remains permanent. The server's
 reported `LANTERN_DEFAULT_TTL_SECONDS` is **status-only**: it does not create
-an expiration for an RPC write ([env contract](../env.md)); the comment on
-`GetServerStatusResponse.default_ttl` in `graph.proto` is stale. A positive
+an expiration for an RPC write ([env contract](../env.md)). A positive
 relative TTL is converted to one absolute timestamp at the start of a logical
 call, before chunking or retry. Zero/negative relative TTL and time overflow
 are errors, not implicit permanence. `At(Timestamp)` validates the protobuf

@@ -1302,8 +1302,8 @@ export const SearchHitSchema: GenMessage<SearchHit> = /*@__PURE__*/
   messageDesc(file_graph_v1_graph, 33);
 
 /**
- * CountVerticesByPrefixRequest returns the number of live vertex keys with
- * the given prefix. Cheap (radix-only) and not subject to `limit`.
+ * CountVerticesByPrefixRequest counts the authorized live vertex keys with
+ * the given prefix at one graph cut. Scan page size does not cap the count.
  *
  * @generated from message graph.v1.CountVerticesByPrefixRequest
  */
@@ -1490,11 +1490,9 @@ export const TopVerticesByDegreeRequest_DirectionSchema: GenEnum<TopVerticesByDe
 /**
  * TopVerticesByDegreeResponse lists the ranked vertices in descending order of
  * the chosen metric (weighted_degree when the request set `weighted`, else
- * degree). Counts follow the live-visibility rule (#750): expired vertices and
- * fully decayed edges do not contribute. Results are point-in-time
- * best-effort, like GetServerStatus counts; for DIRECTION_IN / DIRECTION_BOTH
- * the edge scan reads weights outside the write-blocking lock (#920), so an
- * edge added or deleted mid-scan may be only partially reflected.
+ * degree), using ascending logical keys for ties. All directions use one
+ * certified graph cut and one expiration instant. Only live, readable Edges
+ * with both endpoints live and readable contribute.
  *
  * @generated from message graph.v1.TopVerticesByDegreeResponse
  */
@@ -2898,8 +2896,9 @@ export type GetServerStatusResponse = Message<"graph.v1.GetServerStatusResponse"
   uptime?: Duration | undefined;
 
   /**
-   * The default TTL applied to vertices/edges when the caller does not
-   * specify Expiration (LANTERN_DEFAULT_TTL_SECONDS).
+   * Configured default for Core convenience operations
+   * (LANTERN_DEFAULT_TTL_SECONDS). Public RPC writes with no expiration store
+   * permanent values or Sources.
    *
    * @generated from field: google.protobuf.Duration default_ttl = 5;
    */
@@ -4548,13 +4547,11 @@ export const LanternService: GenService<{
     output: typeof GetReceiptStatusesResponseSchema;
   },
   /**
-   * BackupSnapshot streams a whole-graph, point-in-time backup: every
-   * live vertex and folded edge as a BackupRecord, materialised under a
-   * single GraphCache lock (SnapshotGraph). Unlike the replication
-   * Snapshot RPC it has NO replication gate — it works on a single node.
-   * vertex_prefix optionally scopes the backup to an induced subgraph.
-   * The restore side replays records through PutVertices / PutEdges, so
-   * there is no dedicated restore RPC.
+   * BackupSnapshot streams the readable live vertices and folded edges from
+   * one certified graph cut and expiration instant. An optional prefix
+   * restricts both endpoints. The durable Server pins the selected cut and
+   * streams bounded work. Single-node operation is supported. Logical
+   * restoration uses PutVertices and PutEdges for admissible values.
    *
    * @generated from rpc graph.v1.LanternService.BackupSnapshot
    */

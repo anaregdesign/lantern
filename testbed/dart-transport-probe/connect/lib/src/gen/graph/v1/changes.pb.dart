@@ -330,9 +330,9 @@ class WatchChangesResponse extends $pb.GeneratedMessage {
 }
 
 /// Public CDC never exposes the private replication protocol. Every event is an
-/// invalidation of an exact committed identity. Value mode requires explicit
-/// identity/value CDC and data-read grants and additionally samples
-/// the current local live value; it is not a causally ordered event-sourcing log.
+/// invalidation of an exact committed identity. Both projections require Data
+/// read authority on the identity. Value projection can also sample its
+/// current local live value.
 class LanternChangeServiceApi {
   final $pb.RpcClient _client;
 

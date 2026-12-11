@@ -1,0 +1,12 @@
+name = "lantern"
+version = "0.1.0"
+defaultTargets = ["Lantern", "Verify"]
+
+[[lean_lib]]
+name = "Lantern"
+globs = ["Lantern.+"]
+leanOptions = { warningAsError = true }
+
+[[lean_lib]]
+name = "Verify"
+leanOptions = { warningAsError = true }

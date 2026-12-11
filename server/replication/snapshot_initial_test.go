@@ -224,12 +224,12 @@ func TestInitialGraphSnapshotRejectsInvalidMidFrameReset(t *testing.T) {
 }
 
 func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
-	for _, mode := range []string{"decline", "legacy wire", "unordered namespaced Vertex decline", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "finite derived aggregate", "stamped derived aggregate", "failed EOF"} {
+	for _, mode := range []string{"decline", "missing format", "unordered namespaced Vertex decline", "earlier key", "duplicate key", "empty key", "vertex tombstone with edge", "unordered vertex tombstone", "unordered vertex barrier", "duplicate vertex barrier", "malformed vertex barrier", "unordered edge barrier", "duplicate edge barrier", "derived aggregate", "finite derived aggregate", "stamped derived aggregate", "failed EOF"} {
 		t.Run(mode, func(t *testing.T) {
 			frames := graphInstallerLifecycleFrames()
 			var terminal error
 			switch mode {
-			case "legacy wire":
+			case "missing format":
 				frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 			case "earlier key", "duplicate key", "empty key", "unordered namespaced Vertex decline":
 				key := map[string]string{
@@ -323,6 +323,12 @@ func TestInitialGraphSnapshotDispatchFallsBackBeforeReplay(t *testing.T) {
 			})
 			installer := NewStoredGraphOnlySnapshotInstaller(apply, graph, target, testGraphSnapshotSpoolConfig(t))
 			result, err := installer.Install(t.Context(), &snapshotSliceStream{frames: frames, err: terminal})
+			if mode == "missing format" {
+				if connect.CodeOf(err) != connect.CodeFailedPrecondition || targetCalls != 0 || len(events) != 0 {
+					t.Fatalf("missing format reached a publication path: target=%d live=%v err=%v", targetCalls, events, err)
+				}
+				return
+			}
 			if mode == "malformed vertex barrier" {
 				if connect.CodeOf(err) != connect.CodeInternal || targetCalls != 0 || len(events) != 0 {
 					t.Fatalf("malformed barrier reached a publication path: target=%d live=%v err=%v", targetCalls, events, err)

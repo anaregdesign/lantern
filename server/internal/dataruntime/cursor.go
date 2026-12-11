@@ -6,17 +6,11 @@ import (
 	"fmt"
 )
 
-// cursorVersion is the only currently understood cursor encoding. Bumping
-// it is a wire-compatibility change — clients sitting on an older cursor
-// would receive an error when they pass it back. Add new fields by tagging
-// them omitempty and keeping the version stable; bump the version only when
-// the meaning of an existing field changes.
+// cursorVersion identifies the supported inner scan cursor encoding.
 const cursorVersion uint8 = 1
 
 // scanCursor is the opaque pagination cursor returned by ScanVertices and
-// echoed back by callers. The wire representation is base64-wrapped JSON so
-// the bytes survive HTTP/JSON transport unchanged and so future fields can
-// be added without breaking older clients (omitempty + version byte).
+// echoed back by callers. The inner encoding is versioned base64-wrapped JSON.
 //
 // LastKey holds the last vertex key returned in the previous page. The next
 // page resumes with the first key strictly greater than LastKey within the
@@ -26,12 +20,11 @@ const cursorVersion uint8 = 1
 // 2 = descending; see prefix.go's scanOrder* codes). It is order-bound: a
 // cursor issued by an ascending scan fed back into a descending scan (or vice
 // versa) is rejected with InvalidArgument, because LastKey means "resume above"
-// in one direction and "resume below" in the other. A zero/omitted Order
-// decodes as ascending so pre-#898 cursors keep working.
+// in one direction and "resume below" in the other.
 type scanCursor struct {
 	Version uint8  `json:"v"`
 	LastKey string `json:"k"`
-	Order   uint8  `json:"o,omitempty"`
+	Order   uint8  `json:"o"`
 }
 
 // encodeCursor packs a scanCursor into the opaque bytes returned to clients.
@@ -57,9 +50,9 @@ func encodeCursor(c scanCursor) []byte {
 // friendly error rather than silently restarting the scan. Each Scan* RPC
 // owns exactly one shape:
 //
-//   - ScanVertices   -> {v, k}           (LastKey populated)
+//   - ScanVertices   -> {v, k, o}        (LastKey and Order populated)
 //   - ScanEdges      -> {v, t, h}        (LastTail and/or LastHead populated)
-//   - ScanVertexKeys -> {v, vk}          (LastVertexKey populated)
+//   - ScanVertexKeys -> {v, vk, o}       (LastVertexKey and Order populated)
 //
 // json.Unmarshal silently ignores unknown fields, so a vertex cursor parsed
 // as scanEdgesCursor would otherwise yield an all-zero "start over" cursor
@@ -108,6 +101,9 @@ func decodeCursor(b []byte) (scanCursor, error) {
 	if env.LastTail != "" || env.LastHead != "" || env.LastVertexKey != "" {
 		return scanCursor{}, fmt.Errorf("decode cursor: cursor was issued by a different Scan RPC (expected ScanVertices cursor)")
 	}
+	if env.Order != scanOrderAsc && env.Order != scanOrderDesc {
+		return scanCursor{}, fmt.Errorf("decode cursor: invalid vertex scan order")
+	}
 	return scanCursor{Version: env.Version, LastKey: env.LastKey, Order: env.Order}, nil
 }
 
@@ -155,7 +151,7 @@ func decodeEdgesCursor(b []byte) (scanEdgesCursor, error) {
 type scanKeysCursor struct {
 	Version uint8  `json:"v"`
 	LastKey string `json:"vk"`
-	Order   uint8  `json:"o,omitempty"`
+	Order   uint8  `json:"o"`
 }
 
 func encodeKeysCursor(c scanKeysCursor) []byte {
@@ -179,6 +175,9 @@ func decodeKeysCursor(b []byte) (scanKeysCursor, error) {
 	}
 	if env.LastKey != "" || env.LastTail != "" || env.LastHead != "" {
 		return scanKeysCursor{}, fmt.Errorf("decode cursor: cursor was issued by a different Scan RPC (expected ScanVertexKeys cursor)")
+	}
+	if env.Order != scanOrderAsc && env.Order != scanOrderDesc {
+		return scanKeysCursor{}, fmt.Errorf("decode cursor: invalid vertex scan order")
 	}
 	return scanKeysCursor{Version: env.Version, LastKey: env.LastVertexKey, Order: env.Order}, nil
 }

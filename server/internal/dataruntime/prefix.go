@@ -57,8 +57,11 @@ func (s *Executor) ScanVertices(ctx context.Context, in *pb.ScanVerticesRequest)
 	// an ascending scan and "resume below" for a descending one, so replaying
 	// it under the other order would silently skip or repeat rows. Reject the
 	// mismatch instead.
-	order := normalizeScanOrder(in.GetOrder())
-	if len(in.GetCursor()) > 0 && cursorOrder(cursor.Order) != order {
+	order, err := normalizeScanOrder(in.GetOrder())
+	if err != nil {
+		return nil, err
+	}
+	if len(in.GetCursor()) > 0 && cursor.Order != order {
 		if s.onValidationReject != nil {
 			s.onValidationReject("order_mismatch")
 		}
@@ -115,8 +118,11 @@ func (s *Executor) ScanVertexKeys(ctx context.Context, in *pb.ScanVertexKeysRequ
 		}
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	order := normalizeScanOrder(in.GetOrder())
-	if len(in.GetCursor()) > 0 && cursorOrder(cursor.Order) != order {
+	order, err := normalizeScanOrder(in.GetOrder())
+	if err != nil {
+		return nil, err
+	}
+	if len(in.GetCursor()) > 0 && cursor.Order != order {
 		if s.onValidationReject != nil {
 			s.onValidationReject("order_mismatch")
 		}
@@ -829,24 +835,16 @@ const (
 	scanOrderDesc uint8 = 2
 )
 
-// normalizeScanOrder maps the request's ScanOrder enum to a compact order
-// code, treating SCAN_ORDER_UNSPECIFIED as ascending — the historical
-// default — so a client that never sets the field keeps ascending scans.
-func normalizeScanOrder(o pb.ScanOrder) uint8 {
-	if o == pb.ScanOrder_SCAN_ORDER_DESC {
-		return scanOrderDesc
+// normalizeScanOrder applies the ascending default to an omitted direction.
+func normalizeScanOrder(order pb.ScanOrder) (uint8, error) {
+	switch order {
+	case pb.ScanOrder_SCAN_ORDER_UNSPECIFIED, pb.ScanOrder_SCAN_ORDER_ASC:
+		return scanOrderAsc, nil
+	case pb.ScanOrder_SCAN_ORDER_DESC:
+		return scanOrderDesc, nil
+	default:
+		return 0, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid scan order"))
 	}
-	return scanOrderAsc
-}
-
-// cursorOrder normalises a cursor's stored order code, mapping the zero value
-// (a pre-#898 cursor that predates the field) to ascending so old cursors are
-// treated as the ascending scans that minted them.
-func cursorOrder(o uint8) uint8 {
-	if o == scanOrderDesc {
-		return scanOrderDesc
-	}
-	return scanOrderAsc
 }
 
 // ScanEdges walks the edge keyspace in ascending (tail, head) order,

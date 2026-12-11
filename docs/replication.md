@@ -1172,16 +1172,14 @@ message SnapshotEdgeDerivedAggregate {
 
 Framing contract:
 
-- The request and first header negotiate the image format. Zero request and
-  zero header retain the graph-only interpretation for graph-only consumers.
-  Numeric value `2` is intentionally unassigned and unreserved:
-  it is not a legacy receipt format and is rejected as unknown. Graph-only
-  Pump and anti-entropy explicitly request
-  `GRAPH_ONLY_V1` and accept zero or `GRAPH_ONLY_V1` in the first header, but
-  reject `RECEIPT` before applying any frame. Receipt mode
-  instead gives both consumers one shared installer that requests exactly
-  `RECEIPT` and rejects unspecified, graph-only, or unknown formats before
-  publication. When receipt continuity is required, the responder
+- The responder advertises an explicit format in PeerStatus, the request
+  names the expected format, and the first header repeats it. GraphOnly
+  uses `GRAPH_ONLY_V1`. Receipt mode uses `RECEIPT`. Pump and anti-entropy
+  reject a missing or incompatible advertised format before Subscribe and
+  reject a mismatched header before Apply. An unspecified or unknown request
+  format returns `InvalidArgument`. A request for the other supported profile
+  returns `FailedPrecondition` before capture. Numeric value `2` remains
+  unassigned and unreserved. When receipt continuity is required, the responder
   advertises `PeerStatus.required_snapshot_format = RECEIPT`, rejects
   receipt-less full Subscribe before checking the retained ring, and rejects every
   graph-only Snapshot request. An opt-in receipt producer exists, but it must

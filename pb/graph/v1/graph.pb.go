@@ -3504,8 +3504,8 @@ func (x *SearchHit) GetProjectionStatus() SearchHitProjectionStatus {
 	return SearchHitProjectionStatus_SEARCH_HIT_PROJECTION_STATUS_UNSPECIFIED
 }
 
-// CountVerticesByPrefixRequest returns the number of live vertex keys with
-// the given prefix. Cheap (radix-only) and not subject to `limit`.
+// CountVerticesByPrefixRequest counts the authorized live vertex keys with
+// the given prefix at one graph cut. Scan page size does not cap the count.
 type CountVerticesByPrefixRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Prefix        string                 `protobuf:"bytes,1,opt,name=prefix,proto3" json:"prefix,omitempty"`
@@ -3796,11 +3796,9 @@ func (x *TopVerticesByDegreeRequest) GetWeighted() bool {
 
 // TopVerticesByDegreeResponse lists the ranked vertices in descending order of
 // the chosen metric (weighted_degree when the request set `weighted`, else
-// degree). Counts follow the live-visibility rule (#750): expired vertices and
-// fully decayed edges do not contribute. Results are point-in-time
-// best-effort, like GetServerStatus counts; for DIRECTION_IN / DIRECTION_BOTH
-// the edge scan reads weights outside the write-blocking lock (#920), so an
-// edge added or deleted mid-scan may be only partially reflected.
+// degree), using ascending logical keys for ties. All directions use one
+// certified graph cut and one expiration instant. Only live, readable Edges
+// with both endpoints live and readable contribute.
 type TopVerticesByDegreeResponse struct {
 	state         protoimpl.MessageState               `protogen:"open.v1"`
 	Entries       []*TopVerticesByDegreeResponse_Entry `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
@@ -6408,8 +6406,9 @@ type GetServerStatusResponse struct {
 	// Convenience field: now - started_at on the server side, so clients
 	// do not have to know the server's clock to display uptime.
 	Uptime *durationpb.Duration `protobuf:"bytes,4,opt,name=uptime,proto3" json:"uptime,omitempty"`
-	// The default TTL applied to vertices/edges when the caller does not
-	// specify Expiration (LANTERN_DEFAULT_TTL_SECONDS).
+	// Configured default for Core convenience operations
+	// (LANTERN_DEFAULT_TTL_SECONDS). Public RPC writes with no expiration store
+	// permanent values or Sources.
 	DefaultTtl *durationpb.Duration `protobuf:"bytes,5,opt,name=default_ttl,json=defaultTtl,proto3" json:"default_ttl,omitempty"`
 	// Validation ceiling for batch RPCs (LANTERN_MAX_BATCH_SIZE).
 	MaxBatchSize uint32 `protobuf:"varint,6,opt,name=max_batch_size,json=maxBatchSize,proto3" json:"max_batch_size,omitempty"`

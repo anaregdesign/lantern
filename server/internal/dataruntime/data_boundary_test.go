@@ -510,7 +510,7 @@ func TestDataCursorConfidentialityAndRequestBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	internal := encodeCursor(scanCursor{LastKey: "data:users:secret"})
+	internal := encodeCursor(scanCursor{LastKey: "data:users:secret", Order: scanOrderAsc})
 	response, err := s.mapDataResponse(&pb.ScanVerticesResponse{NextCursor: internal}, binding)
 	if err != nil {
 		t.Fatal(err)

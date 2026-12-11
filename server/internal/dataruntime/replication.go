@@ -654,16 +654,22 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	if s.backend == nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("snapshot is not enabled on this server"))
 	}
+	format := req.GetRequiredFormat()
+	switch format {
+	case pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT:
+	default:
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("explicit supported Snapshot format is required"))
+	}
 	receiptOrigins, graphOrigins := req.GetReceiptOriginSection(), req.GetGraphOriginSection()
-	if receiptOrigins && (req.GetRequiredFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT ||
+	if receiptOrigins && (format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT ||
 		s.namespaceFormat == "" || s.runtime.GraphStore() == nil) {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("native namespaced Receipt Snapshot required for an Origin section"))
 	}
-	if graphOrigins && (req.GetRequiredFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 ||
+	if graphOrigins && (format != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 ||
 		s.namespaceFormat == "" || s.runtime.GraphStore() == nil || !reserveTail) {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("reserved native namespaced GraphOnly Snapshot required for an Origin section"))
 	}
-	streamTarp := func(format pb.SnapshotFormat) error {
+	streamTarp := func() error {
 		var reserve func(uint64, <-chan struct{}) error
 		if reserveTail {
 			reserve = openTail
@@ -674,18 +680,14 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 		return finishTail()
 	}
 	if s.receiptSnapshotRequired {
-		switch req.GetRequiredFormat() {
-		case pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1:
+		if format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 			return connect.NewError(connect.CodeFailedPrecondition, errors.New("receipt-bearing Snapshot is required"))
-		case pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT:
-		default:
-			return connect.NewError(connect.CodeInvalidArgument, errors.New("unknown Snapshot format"))
 		}
 		if s.receiptSnapshotSource == nil {
 			return connect.NewError(connect.CodeFailedPrecondition, errors.New("receipt-bearing Snapshot producer is not configured"))
 		}
 		if s.runtime.GraphStore() != nil {
-			return streamTarp(pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT)
+			return streamTarp()
 		}
 		var capture ReceiptWholeStateCapture
 		var err error
@@ -711,16 +713,12 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 		}
 		return finishTail()
 	}
-	switch req.GetRequiredFormat() {
-	case pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1:
-	case pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT:
+	if format != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("receipt-bearing Snapshot is not configured"))
-	default:
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("unknown Snapshot format"))
 	}
 
 	if s.runtime.GraphStore() != nil {
-		return streamTarp(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1)
+		return streamTarp()
 	}
 	var cutoffPerOrigin map[string]uint64
 	var cutoffHLC hlc.Timestamp

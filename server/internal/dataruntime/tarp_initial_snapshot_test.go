@@ -1191,15 +1191,13 @@ func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
 	}
 	compare(receiver)
 
-	// A sealed legacy body containing only Edge floors can use the same
-	// detached target; its prior replay path hydrated the Vertex dictionary.
-	legacyHeader := proto.CloneOf(header)
-	legacyHeader.Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
+	// A second sealed V1 body containing only Edge floors can use the same detached target.
+	floorHeader := proto.CloneOf(header)
 	barrier := &pb.SnapshotEdgeCausalBarrier{
 		Tail: "data:other-tail", Head: "data:other-head", Hlc: prototime.EncodeHLC(stamp),
 	}
 	frames := []*pb.SnapshotResponse{
-		{Entry: &pb.SnapshotResponse_Header{Header: legacyHeader}},
+		{Entry: &pb.SnapshotResponse_Header{Header: floorHeader}},
 		{Entry: &pb.SnapshotResponse_EdgeCausalBarrier{EdgeCausalBarrier: barrier}},
 		{Entry: &pb.SnapshotResponse_Footer{Footer: &pb.SnapshotFooter{OriginCount: 1, EdgeCausalBarrierCount: 1}}},
 	}
@@ -1800,8 +1798,8 @@ func TestTarpNamespacedGraphOnlyReplaysUnorderedPayloadInHiddenGeneration(t *tes
 		frames[0] = proto.CloneOf(frames[0])
 		frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 		probe.installed = false
-		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames}); err != nil || !probe.installed {
-			t.Fatalf("already admitted format without a selector hint = %v/%t", err, probe.installed)
+		if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames}); connect.CodeOf(err) != connect.CodeFailedPrecondition || probe.installed {
+			t.Fatalf("missing format reached selection: %v/%t", err, probe.installed)
 		}
 	})
 }
@@ -5739,7 +5737,6 @@ func TestTarpFallbackSnapshotRejectsMissingCommittedVertexPreimage(t *testing.T)
 	if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
 		t.Fatal(err)
 	}
-	sink.frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	rows, err := graphstorage.Rows()
 	if err != nil {
 		t.Fatal(err)
@@ -5797,7 +5794,6 @@ func TestTarpLiveGraphSnapshotSeparatesSearchRebuildFailure(t *testing.T) {
 	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, sink); err != nil {
 		t.Fatal(err)
 	}
-	sink.frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	scratch, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

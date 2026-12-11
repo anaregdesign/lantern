@@ -800,7 +800,7 @@ func TestEdgeDeleteReceiptCoordinatorDefiniteWALAbortRollsBack(t *testing.T) {
 		t.Fatalf("receipt after definite abort = %v, %v", status, err)
 	}
 	snapshot := &replicationSnapshotRecorder{}
-	if err := f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, snapshot); err != nil {
+	if err := f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, snapshot); err != nil {
 		t.Fatalf("Snapshot after definite abort: %v", err)
 	}
 	response, err := f.coordinator.commitEdgeDelete(context.Background(), call)
@@ -850,7 +850,7 @@ func TestEdgeDeleteReceiptCoordinatorIndeterminateWALFailStops(t *testing.T) {
 	if _, err := f.replication.PeerStatus(context.Background(), &pb.PeerStatusRequest{}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("PeerStatus after indeterminate WAL = %v", err)
 	}
-	if err := f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if err := f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("Snapshot after indeterminate WAL = %v", err)
 	}
 	if err := f.replication.Subscribe(context.Background(), &pb.SubscribeRequest{}, &receiptDeleteSubscribeSender{frames: make(chan *pb.SubscribeResponse, 1)}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -923,7 +923,7 @@ func TestEdgeDeleteReceiptCoordinatorHeldWALBlocksStagedReaders(t *testing.T) {
 	snapshotDone := make(chan error, 1)
 	go func() {
 		observerStarted <- struct{}{}
-		snapshotDone <- f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{})
+		snapshotDone <- f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{})
 	}()
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	defer streamCancel()
@@ -1533,7 +1533,7 @@ func TestEdgeDeleteReceiptFollowerIndeterminateWALRetainsEvidenceAndFailStops(t 
 		t.Fatalf("status after follower ambiguity = %v", err)
 	}
 	if err := f.replication.Snapshot(
-		context.Background(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{},
+		context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{},
 	); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("Snapshot after follower ambiguity = %v", err)
 	}
@@ -1586,7 +1586,7 @@ func TestEdgeDeleteReceiptFollowerLegacyWALUncertaintyFailStops(t *testing.T) {
 		t.Fatalf("status after legacy uncertainty = %v", err)
 	}
 	if err := f.replication.Snapshot(
-		context.Background(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{},
+		context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{},
 	); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("Snapshot after legacy uncertainty = %v", err)
 	}
@@ -1655,7 +1655,7 @@ func TestEdgeDeleteReceiptFollowerHeldWALHidesWholeCut(t *testing.T) {
 	snapshotDone := make(chan error, 1)
 	go func() {
 		started <- struct{}{}
-		snapshotDone <- f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{})
+		snapshotDone <- f.replication.Snapshot(context.Background(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{})
 	}()
 	for range 5 {
 		waitReceiptTest(t, "follower observer start", started)

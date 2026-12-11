@@ -797,7 +797,7 @@ func assertStagedPublicationFaultViews(t *testing.T, f receiptEdgeDeleteFixture,
 	_, statusErr := f.service.GetReceiptStatus(t.Context(), &pb.GetReceiptStatusRequest{OperationId: id.Bytes()})
 	_, readErr := f.service.Public().GetVertex(t.Context(), &pb.GetVertexRequest{Key: "tail"})
 	_, peerErr := f.replication.PeerStatus(t.Context(), &pb.PeerStatusRequest{})
-	snapshotErr := f.replication.Snapshot(t.Context(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{})
+	snapshotErr := f.replication.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{})
 	subscribeErr := f.replication.Subscribe(t.Context(), &pb.SubscribeRequest{AcceptReceiptEnvelopes: true}, &replicationSubscribeRecorder{})
 	for name, err := range map[string]error{"lookup": lookupErr, "status": statusErr, "read": readErr, "peer": peerErr, "snapshot": snapshotErr, "subscribe": subscribeErr} {
 		wantCode := connect.CodeFailedPrecondition
@@ -886,7 +886,7 @@ func TestStagedPublicationHeldWALSentinelRejectsWaitingViews(t *testing.T) {
 					return err
 				},
 				"snapshot": func() error {
-					return f.replication.Snapshot(t.Context(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{})
+					return f.replication.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{})
 				},
 			}
 			completed := make(chan error, len(views))

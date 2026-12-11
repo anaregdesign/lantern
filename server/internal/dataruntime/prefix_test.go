@@ -2398,6 +2398,19 @@ func TestScanVertices_RejectsBadCursor(t *testing.T) {
 	}
 }
 
+func TestScanVertices_RejectsUnknownDirection(t *testing.T) {
+	svc := NewExecutor(newFakeBackend())
+	ctx := context.Background()
+	order := pb.ScanOrder(99)
+
+	if _, err := svc.ScanVertices(ctx, &pb.ScanVerticesRequest{Order: order}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("ScanVertices error = %v, want invalid argument", err)
+	}
+	if _, err := svc.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: "users/", Order: order}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("ScanVertexKeys error = %v, want invalid argument", err)
+	}
+}
+
 // TestScanVertices_DescendingOrder pins descending scans (#898): results come
 // back high-to-low and pagination walks the range from the top, with the
 // concatenated pages equal to the ascending set reversed.
