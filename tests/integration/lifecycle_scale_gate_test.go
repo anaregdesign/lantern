@@ -3,10 +3,12 @@ package integration_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
@@ -30,12 +33,35 @@ import (
 )
 
 const (
-	managedScaleChild = "managed-receipt-scale-child"
-	managedScaleLow   = 16
-	managedScaleHigh  = 1024
-	managedScaleBatch = 16
-	managedScaleKey   = "managed-scale/"
+	managedScaleChild            = "managed-receipt-scale-child"
+	managedScaleLow              = 16
+	managedScaleHigh             = 1024
+	managedScaleBatch            = 16
+	managedScaleKey              = "managed-scale/"
+	managedScaleSourceFrameBytes = 8 << 10
 )
+
+type managedScaleShape struct {
+	GraphRows  int
+	SourceRows int
+}
+
+var managedScaleCases = []struct {
+	name  string
+	shape managedScaleShape
+}{
+	{"graph-16", managedScaleShape{GraphRows: managedScaleLow}},
+	{"graph-1024", managedScaleShape{GraphRows: managedScaleHigh}},
+	{"source-16", managedScaleShape{GraphRows: managedScaleLow, SourceRows: managedScaleLow}},
+	{"source-1024", managedScaleShape{GraphRows: managedScaleLow, SourceRows: managedScaleHigh}},
+}
+
+func (s managedScaleShape) frameBytes() uint32 {
+	if s.SourceRows != 0 {
+		return managedScaleSourceFrameBytes
+	}
+	return 1 << 20
+}
 
 var managedScaleGraphBudgets = tarpstorage.Budgets{BTreeMemoryBytes: 4 << 20, ValueCacheBytes: 40 << 20}
 
@@ -45,37 +71,42 @@ func configureManagedScaleBudgets(cfg *provider.Config) {
 	cfg.Search.TarpBudgets = tarpstorage.Budgets{BTreeMemoryBytes: 4 << 20, ValueCacheBytes: 8 << 20}
 }
 
-func managedScaleSnapshotLimits() backup.ReceiptSnapshotCollectorLimits {
+func managedScaleSnapshotLimits(shape managedScaleShape) backup.ReceiptSnapshotCollectorLimits {
 	const graphFrames, activeReceipts, retiredReceipts = 2048, 32, 32
 	return backup.ReceiptSnapshotCollectorLimits{
-		MaxFrameBytes: 1 << 20, MaxFrames: 2 + activeReceipts + retiredReceipts + graphFrames, MaxTransportBytes: 16 << 20,
+		MaxFrameBytes: uint64(shape.frameBytes()), MaxFrames: 2 + activeReceipts + retiredReceipts + graphFrames, MaxTransportBytes: 16 << 20,
 		MaxCanonicalSpoolBytes: 16 << 20, MaxGraphFrames: graphFrames,
 		MaxActiveReceipts: activeReceipts, MaxRetiredEpochs: 32, MaxRetiredReceipts: retiredReceipts, MaxOrigins: 16,
 	}
 }
 
-// TestManagedReceiptLifecycleScale_RealConnectWire varies the settled Graph
-// and its derived Search corpus. The donor and pinned predecessor both grow
-// while Origin, Receipt, and retained Relay counts stay fixed. Each lifecycle
-// phase starts a new process and verifies the selected witness.
+// TestManagedReceiptLifecycleScale_RealConnectWire independently varies Graph
+// rows or the Sources of one Edge on the donor and pinned predecessor.
+// Each phase reopens the same durable selection in its own process.
 func TestManagedReceiptLifecycleScale_RealConnectWire(t *testing.T) {
 	if n := len(os.Args); n >= 5 && os.Args[n-4] == managedScaleChild {
 		phase, dir := os.Args[n-3], os.Args[n-2]
-		count, err := strconv.Atoi(os.Args[n-1])
-		if err != nil || count != managedScaleLow && count != managedScaleHigh || !filepath.IsAbs(dir) {
+		var shape managedScaleShape
+		for _, cell := range managedScaleCases {
+			if cell.name == os.Args[n-1] {
+				shape = cell.shape
+				break
+			}
+		}
+		if shape.GraphRows == 0 || !filepath.IsAbs(dir) {
 			t.Fatal("invalid managed scale invocation")
 		}
 		switch phase {
 		case "install":
-			installManagedReceiptSelection(t, dir, count)
+			installManagedReceiptSelection(t, dir, shape)
 		case "reclaim":
-			reclaimManagedScalePredecessor(t, dir, count)
+			reclaimManagedScalePredecessor(t, dir, shape)
 		case "restart":
 			restartManagedReceiptSelection(t, dir, "target")
 		case "backup":
-			backupManagedScaleSelection(t, dir, count)
+			backupManagedScaleSelection(t, dir, shape)
 		case "restore":
-			restoreManagedScaleSelection(t, dir, count)
+			restoreManagedScaleSelection(t, dir, shape)
 		case "verify-restore":
 			restartManagedReceiptSelection(t, dir, "restored")
 		default:
@@ -90,12 +121,12 @@ func TestManagedReceiptLifecycleScale_RealConnectWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, count := range []int{managedScaleLow, managedScaleHigh} {
-		t.Run(fmt.Sprintf("graph-%d", count), func(t *testing.T) {
+	for _, cell := range managedScaleCases {
+		t.Run(cell.name, func(t *testing.T) {
 			dir := t.TempDir()
 			for _, phase := range []string{"install", "reclaim", "restart", "backup", "restore", "verify-restore"} {
 				cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestManagedReceiptLifecycleScale_RealConnectWire$",
-					"-test.v", "-test.timeout=3m", "--", managedScaleChild, phase, dir, strconv.Itoa(count))
+					"-test.v", "-test.timeout=3m", "--", managedScaleChild, phase, dir, cell.name)
 				cmd.Env = append(os.Environ(), "GOMAXPROCS=2", "GOMEMLIMIT=160MiB", "GOGC=100")
 				output, err := cmd.CombinedOutput()
 				if phase == "install" {
@@ -171,18 +202,18 @@ func readManagedScaleJSON(t *testing.T, path string, target any) {
 	}
 }
 
-func readManagedScaleSelection(t *testing.T, dir string, count int) managedReceiptSelection {
+func readManagedScaleSelection(t *testing.T, dir string, shape managedScaleShape) managedReceiptSelection {
 	t.Helper()
 	var selected managedReceiptSelection
 	readManagedScaleJSON(t, filepath.Join(dir, "selection.json"), &selected)
-	if selected.ScaledRows != count || selected.PinnedGeneration == 0 ||
+	if selected.Scale != shape || selected.PinnedGeneration == 0 ||
 		selected.Witness.Generation <= selected.PinnedGeneration || selected.SelectedRowsDigest == ([32]byte{}) {
 		t.Fatal("invalid selected Graph oracle")
 	}
 	return selected
 }
 
-func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, count int) [32]byte {
+func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, shape managedScaleShape) [32]byte {
 	t.Helper()
 	ctx := t.Context()
 	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
@@ -191,7 +222,7 @@ func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, count int) [32]byte
 	}
 	var digest [32]byte
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		if err := verifyManagedScaleVertices(ctx, rows, view, count); err != nil {
+		if err := verifyManagedScaleState(ctx, rows, view, shape); err != nil {
 			return err
 		}
 		var err error
@@ -203,9 +234,9 @@ func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, count int) [32]byte
 	return digest
 }
 
-func reclaimManagedScalePredecessor(t *testing.T, dir string, count int) {
+func reclaimManagedScalePredecessor(t *testing.T, dir string, shape managedScaleShape) {
 	t.Helper()
-	selected := readManagedScaleSelection(t, dir, count)
+	selected := readManagedScaleSelection(t, dir, shape)
 	db, err := graphstore.OpenExistingWithBudgets(t.Context(), filepath.Join(dir, "target"), selected.Witness.NodeID, managedScaleGraphBudgets)
 	if err != nil {
 		t.Fatal(err)
@@ -213,15 +244,15 @@ func reclaimManagedScalePredecessor(t *testing.T, dir string, count int) {
 	t.Cleanup(func() { _ = db.Close() })
 	before := db.StorageObservation()
 	if before.GraphSnapshotGenerationReservations != 1 || before.GraphReadViews != 0 ||
-		managedScaleRowsDigest(t, db, count) != selected.SelectedRowsDigest {
+		managedScaleRowsDigest(t, db, shape) != selected.SelectedRowsDigest {
 		t.Fatal("post-crash open lost the selected cut or its predecessor reservation")
 	}
-	finish := startManagedScalePhase("reclaim-predecessor", count)
+	finish := startManagedScalePhase("reclaim-predecessor", shape)
 	err = db.Reclaim(t.Context())
 	finish()
 	after := db.StorageObservation()
 	if err != nil || after.GraphSnapshotGenerationReservations != 0 || after.GraphReadViews != 0 ||
-		managedScaleRowsDigest(t, db, count) != selected.SelectedRowsDigest {
+		managedScaleRowsDigest(t, db, shape) != selected.SelectedRowsDigest {
 		t.Fatalf("reclaim did not drain the predecessor while preserving the selected image: %v", err)
 	}
 }
@@ -233,9 +264,9 @@ type managedScaleBackupWitness struct {
 	Application service.TarpBackupWitness
 }
 
-func backupManagedScaleSelection(t *testing.T, dir string, count int) {
+func backupManagedScaleSelection(t *testing.T, dir string, shape managedScaleShape) {
 	t.Helper()
-	selected := readManagedScaleSelection(t, dir, count)
+	selected := readManagedScaleSelection(t, dir, shape)
 	cfg, _ := managedReceiptConfig(t, filepath.Join(dir, "target"), selected.Witness.NodeID, provider.ReceiptModeRestart)
 	configureManagedScaleBudgets(cfg)
 	rt, cleanup, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
@@ -256,7 +287,7 @@ func backupManagedScaleSelection(t *testing.T, dir string, count int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	finish := startManagedScalePhase("physical-backup", count)
+	finish := startManagedScalePhase("physical-backup", shape)
 	stats, err := backupper.BackupNow(t.Context())
 	finish()
 	if err != nil || stats.PointID == 0 || stats.RetentionError != nil {
@@ -276,7 +307,7 @@ func backupManagedScaleSelection(t *testing.T, dir string, count int) {
 		Rows        [32]byte
 		Application service.TarpBackupWitness
 	}
-	if err := json.Unmarshal(raw, &cut); err != nil || cut.ID != stats.PointID || cut.Rows != managedScaleRowsDigest(t, rt.GraphStore(), count) {
+	if err := json.Unmarshal(raw, &cut); err != nil || cut.ID != stats.PointID || cut.Rows != managedScaleRowsDigest(t, rt.GraphStore(), shape) {
 		t.Fatalf("published Backup differs from source rows: %v", err)
 	}
 	application := cut.Application
@@ -298,16 +329,16 @@ func backupManagedScaleSelection(t *testing.T, dir string, count int) {
 	t.Logf("physical backup bytes=%d point=%d generation=%d", stats.Bytes, stats.PointID, witness.Application.Generation)
 }
 
-func restoreManagedScaleSelection(t *testing.T, dir string, count int) {
+func restoreManagedScaleSelection(t *testing.T, dir string, shape managedScaleShape) {
 	t.Helper()
-	selected := readManagedScaleSelection(t, dir, count)
+	selected := readManagedScaleSelection(t, dir, shape)
 	var witness managedScaleBackupWitness
 	readManagedScaleJSON(t, filepath.Join(dir, "backup-oracle.json"), &witness)
 	if filepath.Base(witness.Point) != witness.Point || witness.Application.NodeID != selected.Witness.NodeID {
 		t.Fatal("invalid witnessed Backup point")
 	}
 	target := filepath.Join(dir, "restored")
-	finish := startManagedScalePhase("physical-restore", count)
+	finish := startManagedScalePhase("physical-restore", shape)
 	err := backup.RestoreGraphStoreWithBudgets(t.Context(), filepath.Join(dir, "archive", witness.Point), target, "managed-scale",
 		witness.Application.NodeID, witness.Digest, managedScaleGraphBudgets)
 	finish()
@@ -319,7 +350,7 @@ func restoreManagedScaleSelection(t *testing.T, dir string, count int) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if managedScaleRowsDigest(t, db, count) != witness.Rows {
+	if managedScaleRowsDigest(t, db, shape) != witness.Rows {
 		t.Fatal("restore selected different durable rows")
 	}
 }
@@ -364,19 +395,20 @@ func managedScaleReadMemory() managedScaleMemory {
 	return result
 }
 
-func startManagedScalePhase(phase string, count int) func() {
+func startManagedScalePhase(phase string, shape managedScaleShape) func() {
 	runtime.GC()
 	type sample struct {
-		Phase                   string
-		PID, GraphRows, Samples int
-		Duration                time.Duration
-		Initial, Peak, PostGC   managedScaleMemory
+		Phase        string
+		PID, Samples int
+		managedScaleShape
+		Duration              time.Duration
+		Initial, Peak, PostGC managedScaleMemory
 	}
 	initial := managedScaleReadMemory()
 	stop, done := make(chan struct{}), make(chan sample, 1)
 	started := time.Now()
 	go func() {
-		report := sample{Phase: phase, PID: os.Getpid(), GraphRows: count, Samples: 1, Initial: initial, Peak: initial}
+		report := sample{Phase: phase, PID: os.Getpid(), managedScaleShape: shape, Samples: 1, Initial: initial, Peak: initial}
 		timer := time.NewTicker(2 * time.Millisecond)
 		defer timer.Stop()
 		for {
@@ -416,4 +448,77 @@ func startManagedScalePhase(phase string, count int) func() {
 		}
 		fmt.Fprintf(os.Stderr, "LIFECYCLE_SCALE %s\n", data)
 	}
+}
+
+func managedScaleSourceID(index int) graphstore.SourceID {
+	var id graphstore.SourceID
+	id.ContribID[0] = 0x52
+	binary.BigEndian.PutUint64(id.ContribID[16:], uint64(index+1))
+	return id
+}
+
+func managedScaleSourceWeight(index int) float32 {
+	return [...]float32{1 << 24, 1, -(1 << 24), 2}[index%4]
+}
+
+func managedScaleSourceFold(count int) float32 {
+	var weight float32
+	for index := range count {
+		weight += managedScaleSourceWeight(index)
+	}
+	return weight
+}
+
+func seedManagedScaleSources(t *testing.T, ctx context.Context, source receiptProtocolWireServer, count int) {
+	t.Helper()
+	if count == 0 {
+		return
+	}
+	// Both cells advance the same Origin sequence and retain the same Relay
+	// count. Only the number of distinct Sources per request scales.
+	perCall := count / managedScaleLow
+	for start := 0; start < count; start += perCall {
+		request := &pb.AddEdgesRequest{Edges: make([]*pb.Edge, perCall), ContribIds: make([][]byte, perCall)}
+		for offset := range request.Edges {
+			index := start + offset
+			id := managedScaleSourceID(index)
+			request.ContribIds[offset] = id.ContribID[:]
+			request.Edges[offset] = &pb.Edge{
+				Tail: managedScaleVertexKey(0), Head: managedScaleVertexKey(1), Weight: managedScaleSourceWeight(index),
+			}
+		}
+		result, err := source.raw.AddEdges(ctx, connect.NewRequest(request))
+		if err != nil || result.Msg.GetWritten() != int32(perCall) {
+			t.Fatalf("seed %d distinct Sources at %d: %v/%v", perCall, start, result, err)
+		}
+	}
+}
+
+func verifyManagedScaleState(ctx context.Context, rows *graphstore.Rows[string, []byte], view *graphstore.ReadView, shape managedScaleShape) error {
+	if err := verifyManagedScaleVertices(ctx, rows, view, shape.GraphRows); err != nil || shape.SourceRows == 0 {
+		return err
+	}
+	key := graphstore.EdgeKey[string]{Tail: "data:" + managedScaleVertexKey(0), Head: "data:" + managedScaleVertexKey(1)}
+	header, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+	if err != nil || !found {
+		return fmt.Errorf("scaled Edge header present=%t: %v", found, err)
+	}
+	var count int
+	err = rows.VisitOrderedEdgeSources(ctx, view, key, header, func(id graphstore.SourceID, row graphstore.Source) error {
+		if count >= shape.SourceRows || id != managedScaleSourceID(count) ||
+			math.Float32bits(row.Weight) != math.Float32bits(managedScaleSourceWeight(count)) ||
+			row.HLC == (hlc.Timestamp{}) || !row.Expiration.IsZero() || row.DerivedAggregate {
+			return fmt.Errorf("unexpected ordered Source %d: %+v/%+v", count, id, row)
+		}
+		count++
+		return nil
+	})
+	if err != nil || count != shape.SourceRows {
+		return fmt.Errorf("ordered Sources = %d/%v, want %d", count, err, shape.SourceRows)
+	}
+	edge, err := rows.OrderedEdgeAt(ctx, view.Rows(), key, time.Now())
+	if want := managedScaleSourceFold(shape.SourceRows); err != nil || !edge.Found || math.Float32bits(edge.Weight) != math.Float32bits(want) {
+		return fmt.Errorf("selected Edge fold = %+v/%v, want %v", edge, err, want)
+	}
+	return nil
 }
