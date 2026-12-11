@@ -98,6 +98,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	if err != nil {
 		return nil, closeUnowned(err)
 	}
+	rt.ConfigureVertexDecodeCache(cacheConfig.VertexDecodeCacheBytes)
 	if cacheConfig.namespaceFormat != "" {
 		rt.RequireManagedGraphProjection()
 	}

@@ -40,6 +40,8 @@ type ServingRuntime struct {
 	close           sync.Once
 	closeErr        error
 	graphPolicy     atomic.Pointer[GraphPolicyOwner]
+
+	vertexDecodeCache *vertexDecodeCache
 }
 
 // All three serving surfaces receive the same proof after retained frames and
@@ -463,6 +465,7 @@ func (r *ServingRuntime) Close() error {
 	}
 	r.close.Do(func() {
 		r.closed.Store(true)
+		r.vertexDecodeCache.close()
 		if r.tarp != nil {
 			r.tarp.snapshotOrigins.close()
 			r.tarp.uncertainOrigins.close()

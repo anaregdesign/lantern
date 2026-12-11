@@ -247,4 +247,47 @@ theorem backup_selection_requires_matching_pinned_cut (pinned selected : Nat)
   by_cases matching : image = some pinned ∧ witness = some pinned <;>
     simp [selectBackupImage, matching, and_left_comm, and_comm]
 
+/-- The verified identity binds the physical store, generation and exact
+attachment. Any narrower version or digest must prove that identity. -/
+structure DecodedRow (Identity Value : Type) where
+  identity : Identity
+  value : Value
+
+def reuseDecodedRow {Identity Value Failure : Type} [DecidableEq Identity]
+    (decode : Identity → Except Failure Value) (identity : Identity) :
+    Option (DecodedRow Identity Value) → Except Failure Value
+  | none => decode identity
+  | some cached => if cached.identity = identity then .ok cached.value else decode identity
+
+theorem verified_decode_matches_hit_or_eviction {Identity Value Failure : Type}
+    [DecidableEq Identity] (decode : Identity → Except Failure Value) (identity : Identity)
+    (cached : Option (DecodedRow Identity Value))
+    (verified : ∀ entry, cached = some entry → decode entry.identity = .ok entry.value) :
+    reuseDecodedRow decode identity cached = decode identity := by
+  cases cached with
+  | none => rfl
+  | some entry =>
+    by_cases same : entry.identity = identity
+    · subst identity
+      simp [reuseDecodedRow, verified entry rfl]
+    · simp [reuseDecodedRow, same]
+
+def releaseDecodedRow {Identity Value Failure : Type} [DecidableEq Identity]
+    (admission : Except Failure Unit) (live : Bool)
+    (decode : Identity → Except Failure Value) (identity : Identity)
+    (cached : Option (DecodedRow Identity Value)) : Except Failure (Option Value) :=
+  admission.bind fun _ => (reuseDecodedRow decode identity cached).map fun value =>
+    if live then some value else none
+
+theorem decoded_cache_preserves_refusal_and_liveness {Identity Value Failure : Type}
+    [DecidableEq Identity] (admission : Except Failure Unit) (live : Bool)
+    (decode : Identity → Except Failure Value) (identity : Identity)
+    (cached : Option (DecodedRow Identity Value))
+    (verified : ∀ entry, cached = some entry → decode entry.identity = .ok entry.value) :
+    releaseDecodedRow admission live decode identity cached =
+      releaseDecodedRow admission live decode identity none := by
+  unfold releaseDecodedRow
+  rw [verified_decode_matches_hit_or_eviction decode identity cached verified]
+  rfl
+
 end Lantern.Storage

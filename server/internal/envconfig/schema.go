@@ -75,6 +75,7 @@ var (
 	GraphSnapshotSpoolMaxFrameBytes = setting[string]("LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES", "0", (*Reader).String)
 	GraphTarpBTreeBudget            = setting[int]("LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES", 0, (*Reader).Int)
 	GraphTarpValueBudget            = setting[int]("LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES", 0, (*Reader).Int)
+	GraphVertexDecodeCacheBudget    = setting[uint64]("LANTERN_GRAPH_VERTEX_DECODE_CACHE_BUDGET_BYTES", 0, (*Reader).Uint64)
 	IlluminateMaxK                  = setting[int]("LANTERN_ILLUMINATE_MAX_K", 1024, (*Reader).Int)
 	IlluminateMaxStep               = setting[int]("LANTERN_ILLUMINATE_MAX_STEP", 16, (*Reader).Int)
 	LLMAPIKey                       = setting[string]("LANTERN_LLM_API_KEY", "", (*Reader).String)
@@ -317,6 +318,7 @@ var descriptions = map[string]string{
 	StorageVolumeBudgetBytes.Key():        "Per-filesystem fresh admission cap for accounted scratch bytes (0 disables shared admission). Covers prepared native Backup, detached native images for startup and command-line Restore, native Snapshot receive and install, counted Resume proof sorts, staged input and candidate DATA, and file-backed Origin images from cold serving startup through replacement and close. Compulsory committed Relay and Receipt verification spills and accepted Origin repair also count against the same serving owner and can reduce fresh headroom to zero. A reservation is logical and physical filesystem space remains necessary for these writes, engine workspace and publication metadata, published data, and retained backups.",
 	GraphTarpBTreeBudget.Key():            "Node-owned Graph Tarp B+tree workspace in bytes, including maintenance. The minimum is 1 MiB. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
 	GraphTarpValueBudget.Key():            "Node-owned Graph Tarp logical value LRU budget in bytes. The minimum is 33 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
+	GraphVertexDecodeCacheBudget.Key():    "Logical byte budget for optional decoded Vertex reuse by serving point reads. Stored attachments are verified even on hits. Zero bypasses reuse.",
 	DataAuthorCustodyFile.Key():           "Absolute independent checkpoint for a D4-enrolled Graph. Required for every configured native data peer listener, explicit enrolled restore, and stopped-node author commands. Keep it outside Graph, Search, and Backup storage.",
 	DataAuthorSnapshotArtifactFile.Key():  "Absolute private file holding the exact operator-approved Snapshot of this donor's selected D4 successor. Set with LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR to publish over the private workload listener.",
 	DataAuthorSnapshotSpoolDir.Key():      "Absolute resolved pre-existing 0700 directory reserved for sealing one authored Snapshot. Use a directory dedicated to donor publication. The ordinary Snapshot staging limit also bounds the exported artifact.",

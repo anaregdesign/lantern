@@ -97,6 +97,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES` | string | `0` | Positive finite graph-only Snapshot protobuf frame limit, no larger than the configured disk allowance, required with an explicit spool directory and disk budget. Decoded frame, contribution rows and per-frame maps consume additional memory; this is not a whole-heap quota. Independent of public request/send caps. |
 | `LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES` | int | `0` | Node-owned Graph Tarp B+tree workspace in bytes, including maintenance. The minimum is 1 MiB. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands. |
 | `LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES` | int | `0` | Node-owned Graph Tarp logical value LRU budget in bytes. The minimum is 33 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands. |
+| `LANTERN_GRAPH_VERTEX_DECODE_CACHE_BUDGET_BYTES` | uint64 | `0` | Logical byte budget for optional decoded Vertex reuse by serving point reads. Stored attachments are verified even on hits. Zero bypasses reuse. |
 | `LANTERN_ILLUMINATE_MAX_K` | int | `1024` | Upper bound on the Illuminate k parameter. |
 | `LANTERN_ILLUMINATE_MAX_STEP` | int | `16` | Upper bound on the Illuminate BFS step parameter. |
 | `LANTERN_LLM_API_KEY` | string | (empty) | Secret for LANTERN_LLM_AUTH=api-key; leave empty for the token auth modes. |

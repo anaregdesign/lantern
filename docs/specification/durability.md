@@ -64,9 +64,13 @@ may reuse decoded or derived work. Each consumer owns validity and invalidation
 by store, generation or proved narrower version, observation time, TTL and
 authorization scope. Cache bypass, miss and eviction cannot change the result,
 the work-limit decision or the authority of accepted and repair state. Charge
-evicted entries while a borrower holds them. Compare Tarp alone and Tarp plus
-Lantern LRU at equal total memory budgets after functional cutover and removal
-of superseded production paths.
+evicted entries while a borrower holds them. A decoded Vertex cache reuses only
+the decode after authorization, work admission and exact attachment verification.
+Its entry binds the store, generation, identity, authoritative time metadata
+and payload from the verified attachment. The point read evaluates liveness at
+the admitted observation and detaches its result before releasing the cache's
+ownership. Compare Tarp alone and Tarp plus Lantern LRU at equal total memory
+budgets after functional cutover and removal of superseded production paths.
 
 Attribute live and peak Go heap, Tarp overhead, RSS, cgroup memory and the
 filesystem page cache separately. A logical charge is a bounded accounting
@@ -347,6 +351,7 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.lowerReceiptBaselineClockRequiresPristine` verifies the empty receiver exception and preservation of its higher local clock.
 - `Lantern.Durability.accountStepPreservesLimit` proves that acquisition, release and refusal preserve every configured resource limit.
 - `Lantern.Durability.replacementChargesBothWhileBorrowed` bounds both versions during overlap.
+- `Lantern.Storage.verified_decode_matches_hit_or_eviction` and `Lantern.Storage.decoded_cache_preserves_refusal_and_liveness` check exact decode reuse and identical release with the cache bypassed.
 - `Lantern.Durability.acceptedRecoveryChargeReducesFreshVolume` checks that charged recovery workspace can prevent further fresh volume admission.
 - `Lantern.Durability.retainedHistoryDoesNotEnlargeAdmittedPage` bounds peak admitted page workspace for arbitrary-length durable histories.
 - `Lantern.Durability.active_write_limit_preserves_predecessor` and `Lantern.Durability.active_write_never_changes_generation` check definite capacity refusal and active-generation publication.

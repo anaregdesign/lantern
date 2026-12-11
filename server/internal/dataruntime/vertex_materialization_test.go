@@ -156,6 +156,120 @@ func TestVertexMaterializationReservesBeforeAttachmentAndKeepsReadFailure(t *tes
 	}
 }
 
+func TestVertexMaterializationDecodedCacheKeepsVerifiedPointRead(t *testing.T) {
+	ctx := t.Context()
+	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "data:vertex"
+	now := time.Unix(1_800_000_000, 0).UTC()
+	expiry := now.Add(time.Hour)
+	install := func(key string, fill byte, corrupt bool) *pb.Vertex {
+		t.Helper()
+		payload := bytes.Repeat([]byte{fill}, 512)
+		value := &pb.Vertex{Key: key, Value: &pb.Vertex_Bytes{Bytes: payload}, Expiration: timestamppb.New(expiry)}
+		value.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 1})
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+			attachment := &corruptVertexAttachmentWriter{Writer: writer, payload: payload}
+			if corrupt {
+				writer = attachment
+			}
+			err := rows.PutVertex(writer, gen, key, graphstore.Vertex[*pb.Vertex]{Value: value, Expiration: expiry})
+			if corrupt && !attachment.corrupted {
+				t.Fatal("fixture did not alter the attachment")
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	read := func(key string, now time.Time, material vertexMaterialization) (*pb.Vertex, bool, error) {
+		t.Helper()
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		return material.fetch(ctx, graphRead{cut: view, rows: rows, now: now}, key)
+	}
+	var runtime ServingRuntime
+	if limit, stats := runtime.VertexDecodeCacheStats(); limit != 0 || stats.Entries != 0 {
+		t.Fatal("the default runtime retained decoded Vertices")
+	}
+	const limit = 4 << 10
+	runtime.ConfigureVertexDecodeCache(limit)
+	t.Cleanup(func() { _ = runtime.Close() })
+	material := vertexMaterialization{decodeCache: runtime.vertexDecodeCache, reserve: func(uint64) error { return nil }}
+	original := install(key, 1, false)
+	first, found, err := read(key, now, material)
+	if err != nil || !found || !proto.Equal(first, original) {
+		t.Fatal("initial read did not retain exact Vertex", err)
+	}
+	first.GetBytes()[0] ^= 1
+	first.ProtoReflect().GetUnknown()[2] ^= 1
+	install("data:unrelated", 2, false)
+	second, found, err := read(key, now, material)
+	if err != nil || !found || !proto.Equal(second, original) {
+		t.Fatal("unchanged row did not retain its exact value across another key's update", err)
+	}
+	second.GetBytes()[0] ^= 1
+	second.ProtoReflect().GetUnknown()[2] ^= 1
+	if _, stats := runtime.VertexDecodeCacheStats(); stats.Hits != 1 || stats.Misses != 1 || stats.Entries != 1 || stats.Bytes > limit {
+		t.Fatalf("one retained row across unchanged revisions: %+v", stats)
+	}
+
+	newer := install(key, 3, false)
+	if got, found, err := read(key, now, material); err != nil || !found || !proto.Equal(got, newer) {
+		t.Fatal("same-key replacement reused the old payload", err)
+	}
+	if _, stats := runtime.VertexDecodeCacheStats(); stats.Evictions != 1 || stats.Entries != 1 || stats.Bytes > limit {
+		t.Fatalf("replacement cache bytes and eviction: %+v", stats)
+	}
+	if value, found, err := read(key, expiry, material); value != nil || found || err != nil {
+		t.Fatalf("warm value survived its exact expiry: %t/%v", found, err)
+	}
+	refused := errors.New("no Vertex fetch allowance")
+	refusal := material
+	refusal.reserve = func(bytes uint64) error {
+		if bytes > vertexFetchFactor*uint64(len(key)) {
+			return refused
+		}
+		return nil
+	}
+	if value, found, err := read(key, now, refusal); value != nil || found || err != refused {
+		t.Fatalf("warm value bypassed attachment admission: %t/%v", found, err)
+	}
+	var small ServingRuntime
+	small.ConfigureVertexDecodeCache(1)
+	t.Cleanup(func() { _ = small.Close() })
+	limited := material
+	limited.decodeCache = small.vertexDecodeCache
+	if value, found, err := read(key, now, limited); err != nil || !found || !proto.Equal(value, newer) {
+		t.Fatal("cache admission refused an otherwise valid point read", err)
+	}
+	if _, stats := small.VertexDecodeCacheStats(); stats.Rejected != 1 || stats.Entries != 0 || stats.Bytes != 0 {
+		t.Fatalf("cache retained a row beyond its limit: %+v", stats)
+	}
+
+	// The rewritten attachment has the warm row's exact authoritative header.
+	install(key, 3, true)
+	for _, observation := range []time.Time{now, expiry} {
+		if value, found, err := read(key, observation, material); value != nil || found || connect.CodeOf(err) != connect.CodeDataLoss {
+			t.Fatalf("warm cache hid corrupt attachment at %v: %t/%v", observation, found, err)
+		}
+	}
+	if _, stats := runtime.VertexDecodeCacheStats(); stats.Hits != 1 || stats.Misses != 2 {
+		t.Fatalf("refused, expired, and corrupt reads reached the cache: %+v", stats)
+	}
+}
+
 func TestVertexMaterializationRejectsCorruptElapsedAttachment(t *testing.T) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})

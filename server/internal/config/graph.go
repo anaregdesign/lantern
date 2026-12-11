@@ -45,6 +45,7 @@ type CacheConfig struct {
 
 	MixedRowRunScratchBytes  int64
 	StorageVolumeBudgetBytes uint64
+	VertexDecodeCacheBytes   uint64
 }
 
 // TraversalConfig bounds the wall-clock budget of the traversal-heavy
@@ -109,6 +110,7 @@ func loadCache(reader *envconfig.Reader) CacheConfig {
 
 		MixedRowRunScratchBytes:  int64(envconfig.GraphMixedRowRunScratchBytes.Read(reader)),
 		StorageVolumeBudgetBytes: envconfig.StorageVolumeBudgetBytes.Read(reader),
+		VertexDecodeCacheBytes:   envconfig.GraphVertexDecodeCacheBudget.Read(reader),
 	}
 }
 
