@@ -527,6 +527,36 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if !reflect.DeepEqual(got, want) || len(got.Epochs) != 2 {
 			t.Fatalf("retired union = %+v, want %+v", got, want)
 		}
+		db := runtime.GraphStore()
+		var selectedGeneration, selectedRevision uint64
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			selectedGeneration, selectedRevision = view.Generation, view.Revision
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		selectedDigest, selectedEndpoint := runtime.receipt.committedBaseline, runtime.receipt.generation
+		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) {
+			t.Fatalf("retired union with its predecessor pinned = %v, want reclamation refusal", err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if view.Generation != selectedGeneration || view.Revision != selectedRevision {
+				t.Fatalf("refused replacement selected Graph %d/%d, want %d/%d", view.Generation, view.Revision, selectedGeneration, selectedRevision)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.receipt.committedBaseline != selectedDigest || runtime.receipt.generation != selectedEndpoint ||
+			!reflect.DeepEqual(mustReadDurableRetiredState(t, runtime), want) {
+			t.Fatal("refused replacement changed the selected Receipt evidence")
+		}
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Reclaim(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 			t.Fatalf("idempotent retired union: %v", err)
 		}

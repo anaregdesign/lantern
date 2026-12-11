@@ -1206,6 +1206,18 @@ func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
 		{Entry: &pb.SnapshotResponse_Footer{Footer: &pb.SnapshotFooter{OriginCount: 1, EdgeCausalBarrierCount: 1}}},
 	}
 	probe.installed = false
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames}); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) || probe.installed {
+		t.Fatalf("replacement while the prior generation is pinned: installed=%t, err=%v", probe.installed, err)
+	}
+	compare(receiver)
+	priorFloor, err := receiver.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = priorFloor.Close() }()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
 	result, err = installer.Install(ctx, &initialSnapshotTestStream{frames: frames})
 	if err != nil || !probe.installed || result.Graph != (replication.SnapshotGraphCounts{EdgeCausalBarriers: 1}) {
 		t.Fatalf("Edge-floor Snapshot over populated cut: installed=%t, graph=%+v, err=%v", probe.installed, result.Graph, err)
@@ -1215,7 +1227,7 @@ func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	pair := graphstore.EdgeKey[string]{Tail: barrier.GetTail(), Head: barrier.GetHead()}
-	if prior, err := rows.ReadEdgeCausalFloors(ctx, old.Rows(), pair); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
+	if prior, err := rows.ReadEdgeCausalFloors(ctx, priorFloor.Rows(), pair); err != nil || prior != (graphstore.EdgeCausalFloors{}) {
 		t.Fatalf("Edge-floor Snapshot changed old pin: %+v/%v", prior, err)
 	}
 	checkFloor := func(rt *ServingRuntime) {
@@ -1232,7 +1244,7 @@ func TestTarpNamespacedSmallSnapshotsUseCertifiedPopulatedCut(t *testing.T) {
 	}
 	compare(receiver)
 	checkFloor(receiver)
-	if err := old.Close(); err != nil {
+	if err := priorFloor.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := receiver.Close(); err != nil {
@@ -1569,6 +1581,12 @@ func TestTarpNamespacedGraphOnlySnapshotKeepsDurableEdgeD3(t *testing.T) {
 	i, j := vertices[0], vertices[1]
 	frames.frames[i], frames.frames[j] = frames.frames[j], frames.frames[i]
 	probe.installed = false
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: frames.frames}); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) || probe.installed {
+		t.Fatalf("unordered replacement while the prior generation is pinned: installed=%t, err=%v", probe.installed, err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
 	result, err = installer.Install(ctx, &initialSnapshotTestStream{frames: frames.frames})
 	if err != nil || !probe.installed || result.Graph.EdgeCausalBarriers != 2 {
 		t.Fatalf("unordered Snapshot = %+v/%v installed=%t", result, err, probe.installed)
@@ -3432,7 +3450,7 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 	stageAt := time.Now()
 
 	// Exercise the final authority check on the reuse path and reject
-	// changed Source postimages after detached restoration.
+	// changed Source postimages before selection.
 	otherIdentity := graphcache.EdgeContributionKey[string]{Tail: otherKey.Tail, Head: otherKey.Head, ContribID: proofID}
 	_, exact, _ := owners[otherIdentity].Source()
 	rejectStaged := func(edit func(uint64, graphstore.Writer) error) {
@@ -3474,11 +3492,15 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 				t.Fatalf("final authority fixture did not stage both owners: compare=%t owners=%d rebuild=%t err=%v", eligible, reuse.OwnerCount(), rebuild, err)
 			}
 		} else {
-			candidate, indexErr, err := target.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
-			if indexErr != nil || err != nil {
-				t.Fatalf("restore detached test image: %v/%v", indexErr, err)
+			if !durableD3 {
+				candidate, indexErr, err := target.graph.PrepareGraphOnlyStorageSnapshotCandidate(ctx, rows, initial.target, initial.at)
+				if indexErr != nil || err != nil {
+					t.Fatalf("restore detached test image: %v/%v", indexErr, err)
+				}
+				initial.graph = candidate
 			}
-			initial.graph = candidate
+			// The selected rebuild certifies and freezes its own hidden
+			// rows. Inject changes before that proof can run.
 			if err := initial.target.Apply(edit); err != nil {
 				t.Fatal(err)
 			}
@@ -3494,8 +3516,13 @@ func checkTarpNativeSnapshotReconcilesCoveredSourceOnlyAdds(t *testing.T, sameBu
 			if durableD3 && (initial.graph != nil || initial.sealedDetached != nil) {
 				t.Fatal("the rejected selector built a detached Graph")
 			}
-		} else if connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("changed staged Source proof selected = %v", err)
+		} else {
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition && !(durableD3 && errors.Is(err, graphstore.ErrInvalidRow)) {
+				t.Fatalf("changed staged Source proof selected = %v", err)
+			}
+			if durableD3 && (initial.graph != nil || initial.sealedDetached != nil) {
+				t.Fatal("the rejected selected rebuild built a detached Graph")
+			}
 		}
 		checkOld(true)
 	}
