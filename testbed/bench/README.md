@@ -18,7 +18,10 @@ Search disabled. The gate prints the Server source and binary digest,
 scheduled producer windows, terminal outcomes, observed goodput and p99,
 resource samples, flow-controlled Backup overload, and intact restart probes.
 Run it on the exact reviewed source with declared CPU, memory and filesystem
-limits.
+limits. Build the normal Server CLI and the gate binary before entering a
+fixed-memory measurement container. Set
+`LANTERN_TEST_NATIVE_SERVICE_ENVELOPE_BINARY` to that Server executable and
+run the test binary from `server/cmd` in the same clean checkout.
 
 ```sh
 LANTERN_TEST_NATIVE_SERVICE_ENVELOPE=1 go test ./server/cmd \

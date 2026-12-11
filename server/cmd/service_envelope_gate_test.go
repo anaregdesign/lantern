@@ -44,12 +44,16 @@ func TestStandaloneGraphOnlyServiceEnvelope(t *testing.T) {
 	if os.Getenv("LANTERN_TEST_NATIVE_SERVICE_ENVELOPE") != "1" {
 		t.Skip("set LANTERN_TEST_NATIVE_SERVICE_ENVELOPE=1 for the standalone service envelope")
 	}
-	binary := filepath.Join(t.TempDir(), "lantern")
-	build := exec.CommandContext(t.Context(), "go", "build", "-tags=", "-buildvcs=true", "-o", binary, ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build normal Server CLI: %v\n%s", err, output)
+	binary := os.Getenv("LANTERN_TEST_NATIVE_SERVICE_ENVELOPE_BINARY")
+	prebuilt := binary != ""
+	if !prebuilt {
+		binary = filepath.Join(t.TempDir(), "lantern")
+		build := exec.CommandContext(t.Context(), "go", "build", "-tags=", "-buildvcs=true", "-o", binary, ".")
+		if output, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build normal Server CLI: %v\n%s", err, output)
+		}
 	}
-	logEnvelopeBinary(t, binary)
+	logEnvelopeBinary(t, binary, prebuilt)
 	for _, count := range []int{4096, 32768} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			probe, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -125,7 +129,7 @@ func envelopeHTTPClient(t *testing.T, window int) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
-func logEnvelopeBinary(t *testing.T, binary string) {
+func logEnvelopeBinary(t *testing.T, binary string, prebuilt bool) {
 	t.Helper()
 	info, err := buildinfo.ReadFile(binary)
 	if err != nil {
@@ -144,6 +148,12 @@ func logEnvelopeBinary(t *testing.T, binary string) {
 	for _, setting := range info.Settings {
 		if strings.HasPrefix(setting.Key, "vcs.") {
 			vcs[setting.Key] = setting.Value
+		}
+	}
+	if prebuilt {
+		head, err := exec.CommandContext(t.Context(), "git", "rev-parse", "HEAD").Output()
+		if err != nil || vcs["vcs.revision"] != strings.TrimSpace(string(head)) || vcs["vcs.modified"] != "false" {
+			t.Fatalf("prebuilt Server binary differs from the exact source: revision=%v metadata=%v err=%v", head, vcs, err)
 		}
 	}
 	t.Logf("STANDALONE_SERVICE_BINARY %s sha256=%x %v", info.GoVersion, digest.Sum(nil), vcs)
