@@ -62,7 +62,7 @@ if [[ "$suite" == embedded || "$suite" == all ]]; then
 fi
 if [[ "$suite" == managed || "$suite" == all ]]; then
   CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$output/managed.test" ./tests/integration
-  for cell in graph-16 graph-1024 source-16 source-1024; do
+  for cell in graph-16 graph-1024 source-16 source-1024 vertex-d4-16 vertex-d4-1024; do
     run_cell managed.test TestManagedReceiptLifecycleScale_RealConnectWire "$cell"
   done
 fi

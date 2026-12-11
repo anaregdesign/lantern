@@ -799,7 +799,7 @@ to check at most the first verified document. A retained expired row is
 not an empty cut, and a legal wide Binary row can defer startup without
 reserving a sidecar base.
 
-GraphStore checks the fixed widths of the LGS7 manifest, Vertex expiry
+GraphStore checks the fixed widths of the LGS8 manifest, Vertex expiry
 watermark and each D4 deadline completion marker and revision before using
 them. The selected generation marker must be empty, and the managed
 Snapshot scan admits only empty or one-byte marker values before checking

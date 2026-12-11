@@ -3,10 +3,13 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,9 +28,12 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -140,7 +146,7 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 				return syncErr
 			}
 			ctx := t.Context()
-			err := restoreGraphPoint(ctx, tc.point.path, target, cfg.InstanceID, tc.point.cut.ID, cfg.NamespaceFormat, node, tc.point.digest, tarpstorage.Budgets{}, files)
+			err := restoreGraphPoint(ctx, tc.point.path, target, cfg.InstanceID, tc.point.cut.ID, cfg.NamespaceFormat, node, tc.point.digest, tarpstorage.Budgets{}, files, "")
 			if tc.afterRename {
 				if !errors.Is(err, ErrPublicationUncertain) || !errors.Is(err, syncErr) ||
 					errors.Is(err, ErrStagingCleanup) || errors.Is(err, fs.ErrPermission) || syncs != 1 {
@@ -602,4 +608,180 @@ func verifyPhysicalReceiptReopen(t *testing.T, target string, expected physicalB
 		t.Fatalf("receipt retry changed the original graph/receipt history: got %+v, expected %+v", after, cut)
 	}
 	t.Logf("reopened exact Receipt cut: local_seq=%d receipt_count=%d clock_floor=%d", cut.LocalSeq, cut.ReceiptCount, cut.ReceiptHighWaterMillis)
+}
+
+func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	journalFile := filepath.Join(root, "custody")
+	cfg := testConfig(t.TempDir())
+	cfg.NamespaceFormat = keyspace.Version
+	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	operator := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	workload := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
+	public := workload.Public().(ed25519.PublicKey)
+	spki, err := x509.MarshalPKIXPublicKey(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := peerauth.Domain{Deployment: [16]byte{3}, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: [32]byte{4}}
+	member := peerauth.Member{ID: [16]byte{5}, Identity: "spiffe://recovery.test/author", SPKI: sha256.Sum256(spki), Origin: "https://localhost:16380"}
+	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain,
+		IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Minute), Members: []peerauth.Member{member}}
+	roster, err := peerauth.SignManifest(manifest, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(root, "source")
+	node, err := InitializeAuthorGraphStore(ctx, source, tarpstorage.Budgets{}, journalFile,
+		authorcustody.Identity{Domain: domain.Digest(), Member: member.ID, Key: [32]byte(public)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.OpenExisting(ctx, source, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	identity := authorcustody.Identity{Domain: domain.Digest(), Member: member.ID, Origin: node, Key: [32]byte(public)}
+	owner, err := authorcustody.Open(journalFile, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.Close() })
+	readCut := func() authorcustody.Cut {
+		t.Helper()
+		var cut authorcustody.Cut
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			var err error
+			cut, err = dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return cut
+	}
+	genesis := readCut()
+	author, err := historycoverage.BindAuthor(manifest.Cohort(), member, node, public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The history certificate authenticates the starting authority in this
+	// adapter test. Production selection obtains the donor cut from native
+	// Snapshot proof. The local cuts below come from actual Tarp storage.
+	certificate := historycoverage.Certificate{
+		Domain: domain.Digest(), Epoch: 1, ActiveRoster: historycoverage.RosterDigest(roster),
+		Starts: now.Add(-time.Second).UnixNano(), Ends: now.Add(time.Minute).UnixNano(), Donor: member.ID,
+		Cut: historycoverage.Cut{Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+			Generation: genesis.Generation, Revision: genesis.Revision, HLC: hlc.Timestamp{NodeID: node, WallNs: now.UnixNano()},
+			OriginDigest: [32]byte{1}, RetirementDigest: [32]byte{2}, SnapshotDigest: [32]byte{3}},
+		Authors: []historycoverage.Author{{Binding: author, FirstSeq: 1}},
+	}
+	body, err := certificate.DonorSigningMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(certificate.DonorSignature[:], ed25519.Sign(workload, body))
+	body, err = certificate.OperatorSigningMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(certificate.OperatorSignature[:], ed25519.Sign(operator, body))
+	raw, err := certificate.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := historycoverage.Verify(raw, historycoverage.Trust{
+		Domain: domain, OperatorKey: operator.Public().(ed25519.PublicKey), ActiveRoster: roster, Genesis: true,
+	}, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.BeginSelection(verified, certificate.Cut, func(lookup hlc.NodeID) (historycoverage.OriginPoint, error) {
+		if lookup != node {
+			return historycoverage.OriginPoint{}, errors.New("unknown fixture author")
+		}
+		return genesis.Origin, nil
+	}, genesis, genesis); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.FinishSelection(verified, genesis, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &Backupper{cfg: cfg, graphStore: db, now: func() time.Time { return now }, logger: slog.Default(), fs: newReceiptBackupFS()}
+	capture := func(at time.Time) (string, [32]byte) {
+		t.Helper()
+		b.now = func() time.Time { return at }
+		point, err := b.publishGraphPoint(ctx, "test", at, graphPoint{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(point.PointID))
+		_, raw, _, err := loadGraphPoint(ctx, path, cfg.InstanceID, point.PointID, keyspace.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path, sha256.Sum256(raw)
+	}
+	older, olderDigest := capture(now)
+	if err := db.UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+		writer.Put(append(graphstore.ServicePrefix(gen), 0xfa), []byte("later selected service row"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	frozen, frozenDigest := capture(now.Add(time.Second))
+	state, err := owner.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	transition := historycoverage.Transition{Domain: domain.Digest(), PreviousEpoch: state.Epoch.Number, Epoch: 2,
+		PreviousCertificate: state.Epoch.Certificate, PredecessorRoster: state.Epoch.Roster,
+		ActiveRoster: [32]byte{6}, Starts: now.UnixNano(), Ends: now.Add(time.Minute).UnixNano(), Donor: member.ID}
+	if _, err := owner.Freeze(state.Epoch, readCut(), transition, workload); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(root, "restored")
+	for _, test := range []struct {
+		name string
+		run  func() error
+	}{
+		{"no journal", func() error {
+			return RestoreGraphStore(ctx, frozen, target, cfg.InstanceID, node, frozenDigest)
+		}},
+		{"automatic startup", func() error {
+			cfg := cfg
+			cfg.RestoreOnStart = true
+			return RestoreGraphStoreOnStartup(ctx, target, node, cfg)
+		}},
+		{"different cut with same Origin", func() error {
+			return RestoreGraphStoreWithAuthorCustody(ctx, older, target, cfg.InstanceID, node, olderDigest, tarpstorage.Budgets{}, journalFile)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.run(); err == nil {
+				t.Fatal("published an enrolled Graph without the exact frozen witness")
+			}
+			if _, err := os.Lstat(target); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("failed restore selected a target: %v", err)
+			}
+		})
+	}
+	if err := RestoreGraphStoreWithAuthorCustody(ctx, frozen, target, cfg.InstanceID, node, frozenDigest, tarpstorage.Budgets{}, journalFile); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := graphstore.OpenExisting(ctx, target, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	binding, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, restored)
+	if err != nil || binding != identity.Digest() {
+		t.Fatalf("restored enrollment %x, %v", binding, err)
+	}
 }

@@ -386,7 +386,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 		}
 		freshClockMillis = startup.ClockHighWater.UnixMilli()
 	}
-	rt, err := newTarpServingRuntime(ctx, graph, db, config.Log, stage, config.NamespaceFormat, &policy, validator.PolicyFingerprint(), freshClockMillis)
+	rt, err := newTarpServingRuntime(ctx, graph, db, config.Log, stage, config.NamespaceFormat, &policy, validator.PolicyFingerprint(), freshClockMillis, config.AuthorCustody)
 	if err != nil {
 		return nil, err
 	}

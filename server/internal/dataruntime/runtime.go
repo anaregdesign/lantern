@@ -86,6 +86,7 @@ type ReceiptDatabaseConfig struct {
 	NodeID          hlc.NodeID
 	Now             time.Time
 	BaselineCodec   ReceiptBaselineArchiveCodec
+	AuthorCustody   *AuthorCustodyRuntime
 
 	// Zero disables the sort-run limit for new local mixed writes.
 	MixedRowRunScratchBytes uint64
@@ -470,6 +471,9 @@ func (r *ServingRuntime) Close() error {
 		}
 		if r.tarp != nil && r.tarp.searchRefresh != nil {
 			r.closeErr = errors.Join(r.closeErr, r.tarp.searchRefresh.closeDerived())
+		}
+		if r.tarp != nil && r.tarp.author != nil {
+			r.closeErr = errors.Join(r.closeErr, r.tarp.author.Owner.Close())
 		}
 	})
 	return r.closeErr

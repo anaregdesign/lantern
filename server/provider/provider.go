@@ -32,6 +32,8 @@ type CacheConfig struct {
 	// authenticated reopens made with the same configuration.
 	StorageVolumeBudget *scratch.VolumeBudget
 	namespaceFormat     string
+	authorCustodyFile   string
+	authorStartup       *dataAuthorStartup
 }
 
 // TLSConfig groups the all-or-nothing TLS / mTLS material.
@@ -113,6 +115,13 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	authorCustodyFile, err := ReadDataAuthorCustodyFile(reader)
+	if err != nil {
+		return nil, err
+	}
+	if authorCustodyFile != "" && peerPlane.ListenAddress == "" {
+		return nil, errDataAuthorUnbound
+	}
 	operational := config.Load(reader, securityConfig.Mode == "oidc")
 	cfg := &Config{
 		Security:           securityConfig,
@@ -127,7 +136,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		},
 		RateLimit:     operational.RateLimit,
 		Observability: operational.Observability,
-		Cache:         CacheConfig{CacheSettings: operational.Cache, namespaceFormat: keyspace.Version},
+		Cache:         CacheConfig{CacheSettings: operational.Cache, namespaceFormat: keyspace.Version, authorCustodyFile: authorCustodyFile},
 		Shutdown:      operational.Shutdown,
 		Validation:    operational.Validation,
 		Traversal:     operational.Traversal,
@@ -185,9 +194,15 @@ func NewNetConfig(c *Config) NetConfig                     { return c.Net }
 func NewTLSConfig(c *Config) TLSConfig                     { return c.TLS }
 func NewRateLimitConfig(c *Config) RateLimitConfig         { return c.RateLimit }
 func NewObservabilityConfig(c *Config) ObservabilityConfig { return c.Observability }
-func NewCacheConfig(c *Config) CacheConfig                 { return c.Cache }
-func NewShutdownConfig(c *Config) ShutdownConfig           { return c.Shutdown }
-func NewValidationLimits(c *Config) ValidationLimits       { return c.Validation }
-func NewTraversalConfig(c *Config) TraversalConfig         { return c.Traversal }
-func NewScanConfig(c *Config) ScanConfig                   { return c.Scan }
-func NewSearchConfig(c *Config) SearchConfig               { return c.Search }
+func NewCacheConfig(c *Config) CacheConfig {
+	cache := c.Cache
+	if cache.authorCustodyFile != "" {
+		cache.authorStartup = &dataAuthorStartup{}
+	}
+	return cache
+}
+func NewShutdownConfig(c *Config) ShutdownConfig     { return c.Shutdown }
+func NewValidationLimits(c *Config) ValidationLimits { return c.Validation }
+func NewTraversalConfig(c *Config) TraversalConfig   { return c.Traversal }
+func NewScanConfig(c *Config) ScanConfig             { return c.Scan }
+func NewSearchConfig(c *Config) SearchConfig         { return c.Search }

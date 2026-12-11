@@ -7688,6 +7688,10 @@ pub struct Mutation {
     /// Unknown/missing formats are refused by namespaced production runtimes.
     #[prost(string, tag = "6")]
     pub namespace_format: ::prost::alloc::string::String,
+    /// Canonical D4 proof signed by the originating workload. Each relay
+    /// preserves these bytes independently of its TLS identity and projection.
+    #[prost(bytes = "vec", tag = "7")]
+    pub d4_original_proof: ::prost::alloc::vec::Vec<u8>,
 }
 /// SubscribeRequest opens a stream of replicated mutations starting at
 /// the per-origin cursor in `from_seq_per_origin`.

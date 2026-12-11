@@ -45,6 +45,7 @@ var (
 	CDCEnabled                      = setting[string]("LANTERN_CDC_ENABLED", "true", (*Reader).String)
 	Commit                          = setting[string]("LANTERN_COMMIT", "", (*Reader).String)
 	CORSAllowedOrigins              = setting[string]("LANTERN_CORS_ALLOWED_ORIGINS", "", (*Reader).String)
+	DataAuthorCustodyFile           = setting[string]("LANTERN_DATA_AUTHOR_CUSTODY_FILE", "", (*Reader).String)
 	DataDir                         = setting[string]("LANTERN_DATA_DIR", "tarp.db", (*Reader).String)
 	DefaultTTLSeconds               = setting[int]("LANTERN_DEFAULT_TTL_SECONDS", 60, (*Reader).Int)
 	DeleteByPrefixDefaultLimit      = setting[uint32]("LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT", 10000, (*Reader).Uint32)
@@ -234,7 +235,7 @@ var descriptions = map[string]string{
 
 	DefaultTTLSeconds.Key(): "Reported in GetServerStatus and startup logs only; RPC writes without an expiration are permanent (decay is opt-in per write, #523).",
 	GCIntervalSeconds.Key(): "Interval in seconds for online TTL reclamation and the Edge cleanup sweep.",
-	GCEdgeBudget.Key():      "Maximum tails examined per tick for zero-weight or dangling Edge cleanup (0 = full sweep). Tarp TTL reclamation uses its own row and byte batches.",
+	GCEdgeBudget.Key():      "Maximum tails examined per tick for zero-weight or dangling Edge cleanup (0 = full sweep). Lantern durable TTL reclamation uses its own row and byte batches.",
 
 	ShutdownTimeoutSeconds.Key(): "Graceful-shutdown drain budget for in-flight requests before a hard close.",
 	DrainDelaySeconds.Key():      "Zero-drop rolling-update window: keep serving this long after readiness flips NOT_SERVING (0 = disabled).",
@@ -304,6 +305,7 @@ var descriptions = map[string]string{
 	StorageVolumeBudgetBytes.Key():        "Per-filesystem cap on concurrent accounted scratch bytes within the Server process (0 disables shared admission). Covers the exact prepared native Backup image and cut metadata allowance, GraphOnly and Receipt Snapshot receive spools, and sort runs, staged input and candidate DATA for fresh prepared Graph and Receipt publication. Also covers relationship proof spills during namespaced native Receipt Snapshot receive, retired Receipt union proof spills and replay spools during installation, counted Resume donor proof sort runs, and overlapping Origin recovery images for fresh local and peer writers and fresh native Snapshot selection. An underfit Backup refuses before copy or pruning. Startup and repair of an accepted Original use separate Origin accounting. This cap is not physical preallocation: filesystem space for startup, index and publication metadata, other verification workspace, published data and retained backups have independent requirements.",
 	GraphTarpBTreeBudget.Key():            "Node-owned Graph Tarp B+tree workspace in bytes, including maintenance. The minimum is 1 MiB. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
 	GraphTarpValueBudget.Key():            "Node-owned Graph Tarp logical value LRU budget in bytes. The minimum is 33 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
+	DataAuthorCustodyFile.Key():           "Absolute independent custody checkpoint for a D4-enrolled Graph. Keep it outside Graph, Search, and Backup volumes. Required for enrolled startup, explicit restore, and stopped-node author commands.",
 	DataDir.Key():                         "Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory.",
 	ReceiptEpoch.Key():                    "Nonzero 32-hex-character deployment epoch required by fresh/restart mode and immutable for restart.",
 	ReceiptRetention.Key():                "Receipt retention policy required by fresh/restart mode: a millisecond-aligned Go duration from 1h through 720h, immutable for restart.",

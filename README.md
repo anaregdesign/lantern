@@ -6,11 +6,13 @@ key lookups, neighborhood queries and full-text search.
 
 Each Server node uses [Tarp](https://github.com/anaregdesign/tarp) as its storage
 engine. Vertex and Edge data, replication progress and optional mutation receipts
-share one on-disk database. Restart the node with the same `LANTERN_DATA_DIR`
+share one on-disk database. Lantern owns TTL, authorization, replication and
+recovery decisions. Restart the node with the same `LANTERN_DATA_DIR`
 to recover its graph and resume replication. Each replica owns its own volume.
 Tarp reclaims space in the background. After bulk changes settle, Lantern can
 group records by key to speed up scans that read values. See the
-[storage and compaction guide](docs/backup.md#compacting-the-node-database).
+[storage and compaction guide](docs/backup.md#compacting-the-node-database)
+and [storage engine contract](docs/specification.md#storage-engine-and-application-authority).
 
 ## Try with curl
 

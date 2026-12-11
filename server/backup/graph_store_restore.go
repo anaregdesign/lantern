@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
@@ -50,7 +51,7 @@ func RestoreGraphStoreOnStartupWithBudgets(ctx context.Context, target string, e
 		}
 		return nil
 	}
-	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, latest.name), target, cfg.InstanceID, latest.id, cfg.NamespaceFormat, expected, [32]byte{}, budgets, b.fs)
+	return restoreGraphPoint(ctx, filepath.Join(cfg.Dir, latest.name), target, cfg.InstanceID, latest.id, cfg.NamespaceFormat, expected, [32]byte{}, budgets, b.fs, "")
 }
 
 // RestoreGraphStore restores an explicitly chosen private point into a new
@@ -62,15 +63,26 @@ func RestoreGraphStore(ctx context.Context, source, target, instance string, exp
 
 // RestoreGraphStoreWithBudgets uses the destination settings for restore and verification.
 func RestoreGraphStoreWithBudgets(ctx context.Context, source, target, instance string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets) error {
+	return RestoreGraphStoreWithAuthorCustody(ctx, source, target, instance, expected, expectedCut, budgets, "")
+}
+
+// RestoreGraphStoreWithAuthorCustody restores an enrolled Origin only against
+// its exact closed author journal. The empty path permits non-enrolled images.
+func RestoreGraphStoreWithAuthorCustody(ctx context.Context, source, target, instance string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets, custodyFile string) error {
+	if custodyFile != "" {
+		if err := authorcustody.CheckLocation(custodyFile, target, target+".search", filepath.Dir(filepath.Clean(source))); err != nil {
+			return err
+		}
+	}
 	idText, ok := strings.CutPrefix(filepath.Base(filepath.Clean(source)), graphPointPrefix(instance))
 	id, valid := parseGraphPointID(idText)
 	if !ok || !valid || instance == "" || expected == (hlc.NodeID{}) || expectedCut == ([32]byte{}) {
 		return errors.New("backup: expected a canonical point, instance, witnessed node ID and independent final cut digest")
 	}
-	return restoreGraphPoint(ctx, source, target, instance, id, keyspace.Version, expected, expectedCut, budgets, newReceiptBackupFS())
+	return restoreGraphPoint(ctx, source, target, instance, id, keyspace.Version, expected, expectedCut, budgets, newReceiptBackupFS(), custodyFile)
 }
 
-func restoreGraphPoint(ctx context.Context, source, target, instance string, id uint64, namespace string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets, files receiptBackupFS) (err error) {
+func restoreGraphPoint(ctx context.Context, source, target, instance string, id uint64, namespace string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets, files receiptBackupFS, custodyFile string) (err error) {
 	if _, err := os.Lstat(target); err == nil {
 		return fmt.Errorf("backup: %s: %w", target, fs.ErrExist)
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -112,7 +124,14 @@ func restoreGraphPoint(ctx context.Context, source, target, instance string, id 
 	if err != nil {
 		return err
 	}
+	var custody *authorcustody.Owner
 	verifyErr := checkRestoredGraph(ctx, db, cut)
+	if verifyErr == nil {
+		custody, verifyErr = openRestoredAuthorCustody(ctx, db, cut, custodyFile)
+	}
+	if custody != nil {
+		defer func() { err = errors.Join(err, custody.Close()) }()
+	}
 	if err = errors.Join(verifyErr, db.Close()); err != nil {
 		return err
 	}
@@ -126,6 +145,44 @@ func restoreGraphPoint(ctx context.Context, source, target, instance string, id 
 		return fmt.Errorf("%w for restored target %q: sync parent directory: %w", ErrPublicationUncertain, target, err)
 	}
 	return nil
+}
+
+// The caller holds the detached Graph owner and has verified the entire
+// sealed Graph point. The independent lease remains held through rename.
+func openRestoredAuthorCustody(ctx context.Context, db *graphstore.DB, cut graphStoreCut, path string) (*authorcustody.Owner, error) {
+	marker, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if marker == ([32]byte{}) && path == "" {
+		return nil, nil
+	}
+	if marker == ([32]byte{}) || path == "" {
+		return nil, errors.New("backup: enrolled data author restore requires the exact independent custody checkpoint")
+	}
+	owner, err := authorcustody.OpenBound(path, marker)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		state, err := owner.State()
+		if err != nil {
+			return err
+		}
+		if state.Identity.Origin != db.NodeID() || state.Phase != authorcustody.Frozen {
+			return authorcustody.ErrConflict
+		}
+		observed, err := dataruntime.ReadAuthorCustodyCut(ctx, view, cut.Namespace, false)
+		if err != nil {
+			return err
+		}
+		observed.Rows = cut.Rows
+		_, err = owner.CheckFrozen(state.Epoch, observed)
+		return err
+	}); err != nil {
+		return nil, errors.Join(err, owner.Close())
+	}
+	return owner, nil
 }
 
 func checkRestoredGraph(ctx context.Context, db *graphstore.DB, cut graphStoreCut) error {

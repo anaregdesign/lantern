@@ -107,7 +107,10 @@ func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual histor
 	if transition.Domain != identity.Domain || !present || !identity.matches(author.Binding) {
 		return ErrConflict
 	}
-	epoch := Epoch{Number: verified.Epoch(), Certificate: verified.Digest(), Roster: verified.ActiveRosterDigest(), Binding: author.Binding}
+	epoch := Epoch{
+		Number: verified.Epoch(), Certificate: verified.Digest(), Roster: verified.ActiveRosterDigest(),
+		Cohort: verified.ActiveCohort(), Starts: transition.Starts, Ends: transition.Ends, Binding: author.Binding,
+	}
 	selection := Selection{Epoch: epoch, Before: before, After: after, Donor: actual}
 	switch state.Phase {
 	case Selecting:

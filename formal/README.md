@@ -27,6 +27,7 @@ the environment or the result encoded in a linked report.
 | Specification | Model |
 | --- | --- |
 | [Profile, compatibility and transfer](../docs/specification.md) | [Contract](Lantern/Contract.lean) and [publication/read composition](Lantern/Composition.lean) |
+| [Storage engine and application authority](../docs/specification.md#storage-engine-and-application-authority) | [Storage](Lantern/Storage.lean) |
 | [Graph and mutations](../docs/specification/graph.md) | [Graph](Lantern/Graph.lean) |
 | [Reads and queries](../docs/specification/queries.md) | [Query](Lantern/Query.lean) |
 | [Durability and resource ownership](../docs/specification/durability.md) | [Durability](Lantern/Durability.lean) |

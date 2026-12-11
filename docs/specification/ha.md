@@ -181,9 +181,14 @@ it only after verifying and selecting the successor certificate and its exact
 recoverable cut. A missing or contradictory custody record requires explicit
 reconciliation or a newly authorized Graph Origin before write admission.
 Same-Origin restart or archive restore also checks independent evidence of
-the last acknowledged local cut. For a publication whose custody update is
-interrupted, resolve the exact retained intent and storage outcome before
-granting a new Original. A committed Tarp effect with unsettled author custody
+the last acknowledged local cut. Bind an enrolled Graph image to its independent
+checkpoint with an immutable identifier in Lantern's GraphStore manifest. Treat
+a missing or mismatched checkpoint as refusal, including when an old image
+reopens successfully at the storage layer. For each new Original, flush its
+exact intent to custody and verify live authority again before submitting
+the selecting native write. Confirm the exact selected Original and settle custody
+before acknowledgment. After interruption, resolve only from the validated
+selected native ledger. A committed Tarp effect with unsettled author custody
 keeps publication fenced until resolution.
 
 The portable certificate binds the deployment domain, predecessor and current
@@ -292,10 +297,14 @@ digests, and receiver-local canonical spool checksums. The portable signed
 certificate codec verifies the signed predecessor and active rosters,
 individual fences, donor and operator signatures, and exact Origin points.
 The independent author custody checkpoint verifies the exact local Original
-intent, durable freeze and successor cut. GraphOnly and Receipt selection
-still need to bind this checkpoint, transport and persist the certificate,
-and enforce the selected certificate and author evidence at publication. The
-data lease exposes the signed cohort and exact admission interval to that check.
+intent, durable freeze and successor cut. Enrolled startup and same-Origin
+physical restore check the checkpoint against the image. Enrolled local writes
+reserve an intent and settle it from the selected native cut. The operator’s
+`data-author init` stages a stopped node. Activating a production writer and receiving signed
+history still require binding the verified portable certificate to native
+Snapshot selection and preserving Original proof across authenticated peer
+Apply, the retained Relay and its live stream. The data lease exposes the
+signed cohort and exact admission interval to those checks.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -321,6 +330,8 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.missing_predecessor_author_refuses_reconciliation` and `Lantern.HA.selected_d4_fences_have_bounded_count` verify the all-author requirement and resource bound. `Lantern.HA.admitted_d4_epoch_binds_exact_graph_origin`, `Lantern.HA.expired_or_stale_d4_epoch_refuses_original` and `Lantern.HA.accepted_d4_delete_deadline_covers_trusted_interval` verify the selected epoch's admission and retention bounds. `Lantern.HA.reconciled_d4_replay_keeps_predecessor_and_current_origin` composes the selected certificate with Original admission.
 - `Lantern.HA.sequence_only_cut_cannot_cover_d4_fence` refuses a positive-sequence author fence when the donor has no exact Origin HLC.
 - `Lantern.HA.restoring_graph_image_preserves_d4_author_fence` and `Lantern.HA.reopening_d4_author_requires_selected_successor` check the independent custody and successor cut requirements.
+- `Lantern.HA.absent_d4_checkpoint_refuses_enrolled_open`, `Lantern.HA.frozen_d4_checkpoint_refuses_enrolled_open` and `Lantern.HA.enrolled_d4_open_requires_matching_checkpoint` verify the bound startup checks.
+- `Lantern.HA.lost_authority_refuses_d4_selection_after_intent` and `Lantern.HA.unsettled_d4_author_intent_cannot_acknowledge` verify the final selection and acknowledgment checks.
 - `Lantern.HA.unsigned_or_changed_cohort_cannot_relay_d4_original` and `Lantern.HA.current_roster_lease_does_not_extend_d4_coverage` check the separate Original signature, signed cohort and lease requirements.
 - `Lantern.HA.same_cohort_renewal_preserves_data_authority`, `Lantern.HA.advanced_lease_cannot_roll_back_cohort` and `Lantern.HA.missed_withdrawal_cannot_reuse_prior_data_authority` check the independent version floors and restarted cohort binding.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.

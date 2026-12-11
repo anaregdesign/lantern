@@ -32,13 +32,13 @@ fields. The codec verifies that the Vertex key and expiration agree with
 the header. An implicit endpoint has an empty application payload. Public
 backup and private Snapshot construct its wire Vertex from the header.
 
-Lantern graph format `LGS7` stores each Edge contribution and expiration in a
+Lantern graph format `LGS8` stores each Edge contribution and expiration in a
 Source row selected by the Edge header's Source incarnation. The header
 also retains the causal reset HLC and local Add ordinal. The native
-`lantern-graph-store-3` image includes the outstanding Source retirement ledger
+`lantern-graph-store-4` image includes the outstanding Source retirement ledger
 and verifies the exact rows of each of its scopes, including those in an inactive
 generation. A logical Snapshot transfers the selected Sources.
-Directories and native recovery points in `LGS5` or earlier require their
+Directories and native recovery points with earlier formats require their
 matching Lantern version. The GraphStore opener rejects their manifests
 before applying any graph writes. Physical restore verifies the copied image
 in staging and installs the destination only after validating the application
@@ -69,7 +69,12 @@ local Origin sequence and Original digest. It survives retention and preserves
 the separate Relay position. The private recovery point verifies this witness
 with the local HLC and proof root. Earlier relay manifests require their matching binary.
 Keep a verified pre-upgrade physical recovery point and the binary that
-produced it. A transfer to fresh storage that must preserve Origin history and
+produced it. For an enrolled data author, keep `LANTERN_DATA_AUTHOR_CUSTODY_FILE`
+on a separately owned persistent path outside the data and backup trees.
+`data-author status` checks the stopped node against that checkpoint.
+`restore-graph-store` can install an enrolled image only with the matching
+frozen checkpoint and exact cut. A native backup image carries the binding,
+while the independent checkpoint stays with its operator. A transfer to fresh storage that must preserve Origin history and
 Receipt outcomes needs a private Snapshot and its same-responder tail. Verify
 both against the source before retiring the donor.
 

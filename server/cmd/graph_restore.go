@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/config"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
+	"github.com/anaregdesign/lantern/server/provider"
 )
 
 func restoreGraphStore(ctx context.Context, args []string, out io.Writer, environment []string) error {
@@ -44,7 +45,11 @@ func restoreGraphStore(ctx context.Context, args []string, out io.Writer, enviro
 	if err != nil {
 		return err
 	}
-	if err := backup.RestoreGraphStoreWithBudgets(ctx, *source, *target, *instance, hlc.NodeID(id), [32]byte(hash), budgets); err != nil {
+	custodyFile, err := provider.ReadDataAuthorCustodyFile(envconfig.NewReader(environment))
+	if err != nil {
+		return err
+	}
+	if err := backup.RestoreGraphStoreWithAuthorCustody(ctx, *source, *target, *instance, hlc.NodeID(id), [32]byte(hash), budgets, custodyFile); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(out, "Restored and verified private graph storage.")

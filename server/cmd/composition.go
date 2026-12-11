@@ -80,6 +80,9 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 		return nil, nil, err
 	}
 	cleanups = append(cleanups, closePeerIdentity)
+	if err := provider.CertifyDataAuthorStartup(ctx, cacheConfig, peerIdentityRuntime); err != nil {
+		return nil, nil, err
+	}
 	managedLogCertified, err := provider.NewManagedLogRuntime(ctx, securityRuntime, servingLogger)
 	if err != nil {
 		return nil, nil, err

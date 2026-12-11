@@ -42,6 +42,7 @@ var errInvalidTarpRelayManifestWidth = errors.New("invalid Tarp relay manifest w
 // The log mutex serializes Write and publication. Keep no additional copy of
 // the graph, receipt outcomes, or relay payloads in this owner.
 type tarpRelay struct {
+	author              *AuthorCustodyRuntime
 	replayReadFault     atomic.Pointer[error]
 	ordinaryReplay      *mutationlog.ReplayBudget
 	reclaimPending      atomic.Pointer[byte]
@@ -397,6 +398,10 @@ func (r *tarpRelay) writeWithApplyWindow(
 			return nil, abort(err)
 		}
 	}
+	authorWrite, err := r.localAuthorWrite(id, localOriginal, m)
+	if err != nil {
+		return nil, abort(err)
+	}
 	// Graph-only live relay applies the skew clamp. Receipt-certified
 	// publication instead restores the exact accepted HLC floor. Keep the
 	// same contract across process restart for each profile.
@@ -556,6 +561,8 @@ func (r *tarpRelay) writeWithApplyWindow(
 	update := func() error {
 		var err error
 		switch {
+		case authorWrite != nil:
+			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, authorWrite.check)
 		case scratchBytes != 0:
 			publishedD4, err = r.db.UpdateRowsWithScratchBudget(ctx, prepare, window, expectedD4, scratchBytes)
 		case expectedD4.Certified():
@@ -581,6 +588,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 			} else if promoted {
 				err = update()
 			}
+		}
+	}
+	if authorWrite != nil {
+		err = authorWrite.finish(err)
+		// The custody handoff can fail after the exact native cut committed.
+		// Preserve that distinct result for the log fence and restart.
+		if _, interrupted := err.(*mutationlog.CommittedWALInterruption); interrupted {
+			return nil, err
 		}
 	}
 	if err == nil {

@@ -2193,6 +2193,9 @@ type Mutation struct {
 	// encoded only at ingress; peer apply and WAL never encode them again.
 	// Unknown/missing formats are refused by namespaced production runtimes.
 	NamespaceFormat string `protobuf:"bytes,6,opt,name=namespace_format,json=namespaceFormat,proto3" json:"namespace_format,omitempty"`
+	// Canonical D4 proof signed by the originating workload. Each relay
+	// preserves these bytes independently of its TLS identity and projection.
+	D4OriginalProof []byte `protobuf:"bytes,7,opt,name=d4_original_proof,json=d4OriginalProof,proto3" json:"d4_original_proof,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -2267,6 +2270,13 @@ func (x *Mutation) GetNamespaceFormat() string {
 		return x.NamespaceFormat
 	}
 	return ""
+}
+
+func (x *Mutation) GetD4OriginalProof() []byte {
+	if x != nil {
+		return x.D4OriginalProof
+	}
+	return nil
 }
 
 // SubscribeRequest opens a stream of replicated mutations starting at
@@ -5217,14 +5227,15 @@ const file_graph_v1_replication_proto_rawDesc = "" +
 	"\x0ecausal_barrier\x18\x02 \x01(\v2\x1b.graph.v1.EdgeCausalBarrierH\x00R\rcausalBarrierB\t\n" +
 	"\aoutcome\"K\n" +
 	"\x12ReplicatedPutEdges\x125\n" +
-	"\aentries\x18\x01 \x03(\v2\x1b.graph.v1.ReplicatedPutEdgeR\aentries\"\xfe\x01\n" +
+	"\aentries\x18\x01 \x03(\v2\x1b.graph.v1.ReplicatedPutEdgeR\aentries\"\xaa\x02\n" +
 	"\bMutation\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12(\n" +
 	"\x03hlc\x18\x02 \x01(\v2\x16.graph.v1.HLCTimestampR\x03hlc\x12\x16\n" +
 	"\x06origin\x18\x03 \x01(\fR\x06origin\x12$\n" +
 	"\x02op\x18\x04 \x01(\v2\x14.graph.v1.MutationOpR\x02op\x12M\n" +
 	"\x14tombstone_expiration\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x13tombstoneExpiration\x12)\n" +
-	"\x10namespace_format\x18\x06 \x01(\tR\x0fnamespaceFormat\"\xd6\x03\n" +
+	"\x10namespace_format\x18\x06 \x01(\tR\x0fnamespaceFormat\x12*\n" +
+	"\x11d4_original_proof\x18\a \x01(\fR\x0fd4OriginalProof\"\xd6\x03\n" +
 	"\x10SubscribeRequest\x12_\n" +
 	"\x13from_seq_per_origin\x18\x01 \x03(\v20.graph.v1.SubscribeRequest.FromSeqPerOriginEntryR\x10fromSeqPerOrigin\x12$\n" +
 	"\x0efrom_local_seq\x18\x02 \x01(\x04R\ffromLocalSeq\x12=\n" +

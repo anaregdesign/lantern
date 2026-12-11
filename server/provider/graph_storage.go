@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/lantern/server/backup"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 )
 
@@ -31,6 +32,12 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		expected = replication.NodeID
 	}
 	open := graphstore.OpenWithBudgets
+	if cacheConfig.authorCustodyFile != "" {
+		if err := authorcustody.CheckLocation(cacheConfig.authorCustodyFile, dir, dir+".search", backups.Dir); err != nil {
+			return nil, err
+		}
+		open = graphstore.OpenExistingWithBudgets
+	}
 	switch receipt.Mode {
 	case ReceiptModeFresh:
 		if backups.RestoreRequired {
@@ -42,7 +49,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		// final cut explicitly before restarting a missing node.
 		open = graphstore.OpenExistingWithBudgets
 	case ReceiptModeGraphOnly:
-		if replication.replicated {
+		if replication.replicated || cacheConfig.authorCustodyFile != "" {
 			// A private data plane must never assign an existing Origin a
 			// new local frontier from a scheduled point or an empty disk.
 			open = graphstore.OpenExistingWithBudgets
@@ -59,20 +66,31 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		}
 		return nil, err
 	}
+	author, err := openDataAuthor(ctx, db, cacheConfig)
+	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	closeUnowned := func(cause error) error {
+		cause = errors.Join(cause, db.Close())
+		if author != nil {
+			cause = errors.Join(cause, author.Owner.Close())
+		}
+		return cause
+	}
 	volumeBudget := cacheConfig.StorageVolumeBudget
 	if volumeBudget == nil && cacheConfig.StorageVolumeBudgetBytes != 0 {
 		volumeBudget = scratch.NewVolumeBudget(cacheConfig.StorageVolumeBudgetBytes)
 	}
 	if volumeBudget != nil {
 		if err := db.SetVolumeBudget(volumeBudget); err != nil {
-			return nil, errors.Join(err, db.Close())
+			return nil, closeUnowned(err)
 		}
 	}
 	cacheSearch := search
 	cacheSearch.Enabled = false
-	rt, err := restoreTarpRuntime(ctx, db, receipt, cacheConfig, cacheSearch, logOptions)
+	rt, err := restoreTarpRuntime(ctx, db, receipt, cacheConfig, cacheSearch, logOptions, author)
 	if err != nil {
-		return nil, errors.Join(err, db.Close())
+		return nil, closeUnowned(err)
 	}
 	if cacheConfig.namespaceFormat != "" {
 		rt.RequireManagedGraphProjection()
@@ -92,7 +110,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	return rt, nil
 }
 
-func restoreTarpRuntime(ctx context.Context, db *graphstore.DB, receipt ReceiptConfig, cacheConfig CacheConfig, search SearchConfig, logOptions mutationlog.Options) (*dataruntime.ServingRuntime, error) {
+func restoreTarpRuntime(ctx context.Context, db *graphstore.DB, receipt ReceiptConfig, cacheConfig CacheConfig, search SearchConfig, logOptions mutationlog.Options, author *dataruntime.AuthorCustodyRuntime) (*dataruntime.ServingRuntime, error) {
 	graph := NewGraphCache(cacheConfig, search)
 	if receipt.Mode == ReceiptModeGraphOnly {
 		restore := dataruntime.RestoreGraphOnlyStorage
@@ -103,7 +121,7 @@ func restoreTarpRuntime(ctx context.Context, db *graphstore.DB, receipt ReceiptC
 		if err != nil {
 			return nil, err
 		}
-		return dataruntime.NewTarpGraphServingRuntime(ctx, graph, db, logOptions, stage, cacheConfig.namespaceFormat)
+		return dataruntime.NewTarpGraphServingRuntimeWithAuthor(ctx, graph, db, logOptions, stage, cacheConfig.namespaceFormat, author)
 	}
 	restore := dataruntime.RestoreReceiptStorage
 	if cacheConfig.namespaceFormat != "" {
@@ -123,6 +141,7 @@ func restoreTarpRuntime(ctx context.Context, db *graphstore.DB, receipt ReceiptC
 		NodeID:          db.NodeID(),
 		Now:             now,
 		BaselineCodec:   backup.ReceiptBaselineCodec{},
+		AuthorCustody:   author,
 
 		MixedRowRunScratchBytes: uint64(cacheConfig.MixedRowRunScratchBytes),
 	}

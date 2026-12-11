@@ -4,9 +4,11 @@ This chapter specifies the durable Server for standalone and HA, with GraphOnly
 or Receipt mode. OFF and OIDC retain their configured authority and disclosure
 rules. Core owns logical Graph rules and bounded plans. Server admits work and
 owns the final mutation outcome, replication and lifecycle. Physical adapters
-encode ordered rows, select generations and hold pins. Tarp owns the committed
-storage, atomic selection, pinned reads, compaction and native image. Each node
-owns its own persistent Tarp directory. See [#2415] and [#2416].
+encode ordered rows, select application generations and hold pins. Tarp provides
+opaque durable rows, atomic storage updates, pinned reads, compaction and native
+images. Each node owns its own persistent Tarp directory. See the
+[storage engine contract](../specification.md#storage-engine-and-application-authority),
+[#2415] and [#2416].
 
 [#2415]: https://github.com/anaregdesign/lantern/issues/2415
 [#2416]: https://github.com/anaregdesign/lantern/issues/2416
@@ -201,9 +203,13 @@ pinned cut, scope, node, generation and ordered application evidence. Bind the
 Origin count and proof root, the exact local author point, the latest local
 Original digest and the independent Relay position. Prove the local point
 from the selected root even when the author's last entry has left the retained
-Relay window. An unknown local Original digest cannot authorize a same-Origin
-continuation under D4 custody. Lantern
-owns producer admission, retention and verified cleanup. Before copy it must
+Relay window. For a Graph image enrolled in D4 author custody, the Lantern
+manifest and physical witness also bind the independent checkpoint. Require
+that checkpoint and its exact frozen cut before activating a same-Origin
+restore. Readiness for new writes requires separately selected current
+authority. An unknown local Original digest cannot authorize a same-Origin
+continuation under D4 custody. Lantern owns producer admission, retention and
+verified cleanup. Before copy it must
 charge the encoded size of the same frozen Tarp image, witness and overlapping
 catalog workspace against the configured budget. An underfit attempt leaves
 previous recovery points intact. Publish only a fully verified new point, and

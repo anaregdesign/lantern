@@ -266,6 +266,9 @@ message Mutation {
   // encoded only at ingress; peer apply and WAL never encode them again.
   // Unknown/missing formats are refused by namespaced production runtimes.
   string namespace_format = 6;
+  // Canonical D4 proof signed by the originating workload. Each relay
+  // preserves these bytes independently of its TLS identity and projection.
+  bytes d4_original_proof = 7;
 }
 
 // SubscribeRequest opens a stream of replicated mutations starting at

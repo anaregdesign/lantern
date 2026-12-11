@@ -51,7 +51,16 @@ func (db *DB) VolumeBudget() *scratch.VolumeBudget {
 // applyStaged charges the sealed input and candidate DATA together. The
 // engine still needs ordinary space for index pages, the catalog and CURRENT.
 func (db *DB) applyStaged(ctx context.Context, mutations iter.Seq2[tarp.StagedMutation, error]) error {
+	return db.applyStagedChecked(ctx, mutations, nil)
+}
+
+func (db *DB) applyStagedChecked(ctx context.Context, mutations iter.Seq2[tarp.StagedMutation, error], check func() error) error {
 	if db.volumeBudget.Load() == nil {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
 		return db.observeWrite(db.raw.ApplyStaged(ctx, mutations))
 	}
 	shape, err := measureStagedInput(mutations, db.segmentTarget)
@@ -80,6 +89,12 @@ func (db *DB) applyStaged(ctx context.Context, mutations iter.Seq2[tarp.StagedMu
 		}
 		if actual != shape {
 			yield(tarp.StagedMutation{}, errors.New("graphstore: staged row plan changed after admission"))
+		}
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			finish(err)
+			return err
 		}
 	}
 	err = db.raw.ApplyStaged(ctx, bounded)

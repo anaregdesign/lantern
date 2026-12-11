@@ -62,6 +62,45 @@ theorem physical_commit_cannot_grant_application_authority (check : ApplicationC
     ¬ releaseFromCommit check (.committed check.revision) := by
   simp [releaseFromCommit, forbidden]
 
+/-- The result of an already-issued engine operation is input to Lantern's
+publication decision. Only a committed write can release a revision. -/
+def releaseRevision (check : ApplicationCutCheck) (seen : Observation) : Option Nat :=
+  match seen with
+  | .write state =>
+    letI : Decidable (releaseFromCommit check state) := by
+      unfold releaseFromCommit
+      infer_instance
+    if releaseFromCommit check state then some check.revision else none
+  | _ => none
+
+theorem selected_write_requires_exact_lantern_evidence (check : ApplicationCutCheck)
+    (state : WriteState) (revision : Nat) :
+    releaseRevision check (.write state) = some revision ↔
+      releaseFromCommit check state ∧ check.revision = revision := by
+  by_cases allowed : releaseFromCommit check state <;> simp [releaseRevision, allowed]
+
+/-- The application chooses which opaque operation to issue. For a fixed
+operation, it independently decides whether to publish the observed result. -/
+def stepWithPublication {S : Type} (engine : S → Operation → S × Observation)
+    (initial : S) (op : Operation) (check : ApplicationCutCheck) :
+    (S × Observation) × Option Nat :=
+  let physical := engine initial op
+  (physical, releaseRevision check physical.2)
+
+theorem lantern_policy_preserves_physical_step {S : Type}
+    (engine : S → Operation → S × Observation) (initial : S) (op : Operation)
+    (first second : ApplicationCutCheck) :
+    (stepWithPublication engine initial op first).1 =
+      (stepWithPublication engine initial op second).1 := rfl
+
+theorem same_committed_cut_can_release_differently {S : Type}
+    (engine : S → Operation → S × Observation) (initial : S) (op : Operation) (revision : Nat)
+    (selected : (engine initial op).2 = .write (.committed revision)) :
+    (stepWithPublication engine initial op ⟨revision, true, true⟩).2 = some revision ∧
+    (stepWithPublication engine initial op ⟨revision, true, false⟩).2 = none ∧
+    (stepWithPublication engine initial op ⟨revision, false, true⟩).2 = none := by
+  simp [stepWithPublication, selected, releaseRevision, releaseFromCommit]
+
 structure ReopenCheck where
   revision : Nat
   selectedCutVerified : Bool

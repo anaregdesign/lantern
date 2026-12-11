@@ -8,6 +8,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -266,5 +267,30 @@ func TestGraphEncodedSizeMatchesMarshalUTF8(t *testing.T) {
 				t.Fatalf("invalid field marshal/size/encode = %v/%v/%v, size %d/%d", marshalErr, sizeErr, encodeErr, size, len(raw))
 			}
 		})
+	}
+}
+
+func TestGraphOriginalProofWireChecksWidthAndOccurrence(t *testing.T) {
+	origin := hlc.NodeID{1}
+	proof := bytes.Repeat([]byte{1}, historycoverage.OriginalProofBytes)
+	m := &pb.Mutation{Seq: 1, Origin: origin[:], Hlc: &pb.HLCTimestamp{WallNs: 1, NodeId: origin[:]},
+		Op:              &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:v"}}}},
+		D4OriginalProof: proof}
+	body, err := EncodeGraph(m, ValidateGraphShape)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeGraph(body, false, ValidateGraphShape)
+	if err != nil || !bytes.Equal(decoded.GetD4OriginalProof(), proof) {
+		t.Fatalf("proof did not round-trip: %v", err)
+	}
+	duplicate := protowire.AppendBytes(protowire.AppendTag(body, 7, protowire.BytesType), proof)
+	binary.BigEndian.PutUint32(duplicate[:4], uint32(len(duplicate)-GraphHeaderSize))
+	if decoded, err := DecodeGraph(duplicate, false, ValidateGraphShape); err == nil || decoded != nil {
+		t.Fatalf("duplicate proof was accepted: %v, %v", decoded, err)
+	}
+	m.D4OriginalProof = proof[1:]
+	if _, err := EncodeGraph(m, ValidateGraphShape); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("invalid proof width was accepted: %v", err)
 	}
 }

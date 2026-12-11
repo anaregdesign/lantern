@@ -8,6 +8,8 @@ import (
 	"io"
 
 	"github.com/anaregdesign/lantern/server/backup"
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
+	"github.com/anaregdesign/lantern/server/provider"
 )
 
 func initGraphStore(ctx context.Context, args []string, out io.Writer, environment []string) error {
@@ -22,6 +24,13 @@ func initGraphStore(ctx context.Context, args []string, out io.Writer, environme
 	}
 	if flags.NArg() != 0 || *target == "" {
 		return errors.New("init-graph-store requires --target DIRECTORY")
+	}
+	path, err := provider.ReadDataAuthorCustodyFile(envconfig.NewReader(environment))
+	if err != nil {
+		return err
+	}
+	if path != "" {
+		return errors.New("configured data author custody requires data-author init")
 	}
 	budgets, err := graphCommandBudgets(environment)
 	if err != nil {

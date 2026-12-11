@@ -29,8 +29,8 @@ var (
 )
 
 const manifestKey = "H"
-const manifestFormat = "LGS7"
-const manifestSize = 4 + len(hlc.NodeID{}) + 4*8
+const manifestFormat = "LGS8"
+const manifestSize = 4 + len(hlc.NodeID{}) + 4*8 + 32
 
 const maxRecordBytes = tarpstorage.GraphMaxRecordBytes
 
@@ -40,6 +40,7 @@ type manifest struct {
 	allocated        uint64
 	revision         uint64 // active application commits; staging/cleanup do not advance it
 	sourceRetirement uint64 // generation that owns the outstanding Source retirement batch, or zero
+	nodeBinding      [32]byte
 }
 
 func (m manifest) encode() []byte {
@@ -47,7 +48,8 @@ func (m manifest) encode() []byte {
 	b = binary.BigEndian.AppendUint64(b, m.active)
 	b = binary.BigEndian.AppendUint64(b, m.allocated)
 	b = binary.BigEndian.AppendUint64(b, m.revision)
-	return binary.BigEndian.AppendUint64(b, m.sourceRetirement)
+	b = binary.BigEndian.AppendUint64(b, m.sourceRetirement)
+	return append(b, m.nodeBinding[:]...)
 }
 
 func readManifest(ctx context.Context, snap *tarp.Snapshot) (manifest, error) {
@@ -66,7 +68,7 @@ func readManifest(ctx context.Context, snap *tarp.Snapshot) (manifest, error) {
 	m := manifest{
 		node: hlc.NodeID(b[4:20]), active: binary.BigEndian.Uint64(b[20:28]),
 		allocated: binary.BigEndian.Uint64(b[28:36]), revision: binary.BigEndian.Uint64(b[36:44]),
-		sourceRetirement: binary.BigEndian.Uint64(b[44:52]),
+		sourceRetirement: binary.BigEndian.Uint64(b[44:52]), nodeBinding: [32]byte(b[52:]),
 	}
 	if m.node == (hlc.NodeID{}) || m.active == 0 || m.active > m.allocated ||
 		m.sourceRetirement > m.active || (m.revision == 0 && (m.active != 1 || m.sourceRetirement != 0)) {
@@ -401,6 +403,33 @@ func (db *DB) commit(next manifest, batch *tarp.WriteBatch) error {
 	}
 	db.setCommittedHead(next)
 	return nil
+}
+
+// InitializeNodeBinding records an independently managed identity on an
+// uninitialized node. Ordinary commits and generation selectors inherit it.
+// Call only before exposing the new directory to any serving process.
+func (db *DB) InitializeNodeBinding(ctx context.Context, binding [32]byte) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := db.available(); err != nil {
+		return err
+	}
+	if binding == ([32]byte{}) || db.head.nodeBinding != ([32]byte{}) || db.head.revision != 0 ||
+		db.head.active != 1 || db.head.allocated != 1 || db.staging != nil {
+		return ErrInvalidManifest
+	}
+	next := db.head
+	next.nodeBinding = binding
+	return db.commit(next, &tarp.WriteBatch{})
+}
+
+// ReadNodeBinding reads the immutable identity from this pinned native image.
+func ReadNodeBinding(ctx context.Context, snapshot *tarp.Snapshot) ([32]byte, error) {
+	head, err := readManifest(ctx, snapshot)
+	return head.nodeBinding, err
 }
 
 // Update allows an embedded caller to prepare a raw batch under the writer

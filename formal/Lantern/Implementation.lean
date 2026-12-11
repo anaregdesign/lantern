@@ -35,7 +35,7 @@ theorem requirements_are_exhaustive (requirement : Requirement) :
 def Requirement.section : Requirement → String × String
   | .deploymentAuthority => ("docs/specification.md", "Profile and authority")
   | .dependencyOwnership => ("docs/specification.md", "Logical behavior and lifetime")
-  | .storageEngineOwnership => ("docs/specification.md", "Storage engine boundary")
+  | .storageEngineOwnership => ("docs/specification.md", "Storage engine and application authority")
   | .transferFormats | .removedProductionPaths =>
     ("docs/specification.md", "Transfer boundaries and version cutover")
   | .fixedBudgetQualification | .cacheComparison =>

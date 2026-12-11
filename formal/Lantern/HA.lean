@@ -497,6 +497,43 @@ theorem reopening_d4_author_requires_selected_successor (fence : D4AuthorFence)
       exact ⟨guards.1, epoch, rfl, guards.2.1, sameEpoch ▸ guards.2.2.1, sameEpoch, guards.2.2.2⟩
     · cases reopened
 
+/-- Enrollment binds the native Graph image to one independent checkpoint.
+The selected image supplies a binding, while the matching checkpoint supplies
+its current author state and epoch. -/
+def canOpenD4BoundAuthor (binding epoch : Nat)
+    (checkpoint : Option (Nat × D4AuthorCustody)) : Prop :=
+  checkpoint = some (binding, .writing epoch)
+
+theorem absent_d4_checkpoint_refuses_enrolled_open (binding epoch : Nat) :
+    ¬ canOpenD4BoundAuthor binding epoch none := by
+  simp [canOpenD4BoundAuthor]
+
+theorem frozen_d4_checkpoint_refuses_enrolled_open (binding epoch : Nat) (fence : D4AuthorFence) :
+    ¬ canOpenD4BoundAuthor binding epoch (some (binding, .frozen fence)) := by
+  simp [canOpenD4BoundAuthor]
+
+theorem enrolled_d4_open_requires_matching_checkpoint (binding foreign epoch : Nat)
+    (different : foreign ≠ binding) :
+    ¬ canOpenD4BoundAuthor binding epoch (some (foreign, .writing epoch)) := by
+  simp [canOpenD4BoundAuthor, different]
+
+/-- After the independent intent has been flushed, a second live authority
+check must precede selection. Acknowledgment additionally requires settlement
+of the exact selected Original in independent custody. -/
+def canSelectD4AuthorIntent (intentFlushed liveAtSelection : Bool) : Prop :=
+  intentFlushed = true ∧ liveAtSelection = true
+
+def canAcknowledgeD4AuthorIntent (original : Nat) (selected settled : Option Nat) : Prop :=
+  selected = some original ∧ settled = some original
+
+theorem lost_authority_refuses_d4_selection_after_intent :
+    ¬ canSelectD4AuthorIntent true false := by
+  simp [canSelectD4AuthorIntent]
+
+theorem unsettled_d4_author_intent_cannot_acknowledge (original : Nat) :
+    ¬ canAcknowledgeD4AuthorIntent original (some original) none := by
+  simp [canAcknowledgeD4AuthorIntent]
+
 structure D4CoveredOriginal where
   author : D4Author
   epoch : Nat

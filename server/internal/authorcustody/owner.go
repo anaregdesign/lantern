@@ -28,18 +28,23 @@ type Owner struct {
 // and establishes custody but cannot authorize any Original until a first
 // verified history is selected.
 func CreateUnenrolled(path string, identity Identity) (*Owner, error) {
-	return open(path, identity, true)
+	return open(path, identity.Digest(), &identity)
 }
 
 // Open resumes the existing independent record. It never initializes missing
 // custody or substitutes a different identity. Call CheckActive with the
 // actual recovered data cut before granting serving authority.
 func Open(path string, identity Identity) (*Owner, error) {
-	return open(path, identity, false)
+	return OpenBound(path, identity.Digest())
 }
 
-func open(path string, identity Identity, create bool) (*Owner, error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || !identity.valid() {
+// OpenBound opens custody pinned to the independently selected Graph marker.
+func OpenBound(path string, digest [32]byte) (*Owner, error) {
+	return open(path, digest, nil)
+}
+
+func open(path string, digest [32]byte, create *Identity) (*Owner, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || digest == ([32]byte{}) {
 		return nil, ErrInvalid
 	}
 	lease, err := filewal.AcquireFileWALLease(path)
@@ -48,15 +53,15 @@ func open(path string, identity Identity, create bool) (*Owner, error) {
 	}
 	owner := &Owner{lease: lease, disk: checkpointIO{rename: os.Rename, syncDir: privatefile.SyncDirectory}}
 	err = lease.WithPath(func(canonical string) error {
-		if create {
-			owner.state = State{Version: stateVersion, Revision: 1, Identity: identity, Phase: Unenrolled}
+		if create != nil {
+			owner.state = State{Version: stateVersion, Revision: 1, Identity: *create, Phase: Unenrolled}
 			return writeCheckpoint(canonical, owner.state, true, owner.disk)
 		}
 		state, err := readCheckpoint(canonical)
 		if err != nil {
 			return err
 		}
-		if state.Identity != identity {
+		if state.Identity.Digest() != digest {
 			return ErrConflict
 		}
 		owner.state = state

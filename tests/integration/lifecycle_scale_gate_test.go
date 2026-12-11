@@ -39,11 +39,14 @@ const (
 	managedScaleBatch            = 16
 	managedScaleKey              = "managed-scale/"
 	managedScaleSourceFrameBytes = 8 << 10
+	managedScaleD4Key            = "managed-scale-tombstone/"
+	managedScaleVertexCausalCap  = managedScaleHigh + managedScaleLow + 8
 )
 
 type managedScaleShape struct {
-	GraphRows  int
-	SourceRows int
+	GraphRows    int
+	SourceRows   int
+	VertexD4Rows int
 }
 
 var managedScaleCases = []struct {
@@ -54,6 +57,8 @@ var managedScaleCases = []struct {
 	{"graph-1024", managedScaleShape{GraphRows: managedScaleHigh}},
 	{"source-16", managedScaleShape{GraphRows: managedScaleLow, SourceRows: managedScaleLow}},
 	{"source-1024", managedScaleShape{GraphRows: managedScaleLow, SourceRows: managedScaleHigh}},
+	{"vertex-d4-16", managedScaleShape{GraphRows: managedScaleLow, VertexD4Rows: managedScaleLow}},
+	{"vertex-d4-1024", managedScaleShape{GraphRows: managedScaleLow, VertexD4Rows: managedScaleHigh}},
 }
 
 func (s managedScaleShape) frameBytes() uint32 {
@@ -65,7 +70,10 @@ func (s managedScaleShape) frameBytes() uint32 {
 
 var managedScaleGraphBudgets = tarpstorage.Budgets{BTreeMemoryBytes: 4 << 20, ValueCacheBytes: 40 << 20}
 
-func configureManagedScaleBudgets(cfg *provider.Config) {
+func configureManagedScaleBudgets(cfg *provider.Config, shape managedScaleShape) {
+	if shape.VertexD4Rows != 0 {
+		cfg.Cache.MaxVertexCausalEntries = managedScaleVertexCausalCap
+	}
 	cfg.Cache.TarpBudgets = managedScaleGraphBudgets
 	cfg.Cache.StorageVolumeBudgetBytes = 128 << 20
 	cfg.Search.TarpBudgets = tarpstorage.Budgets{BTreeMemoryBytes: 4 << 20, ValueCacheBytes: 8 << 20}
@@ -81,8 +89,8 @@ func managedScaleSnapshotLimits(shape managedScaleShape) backup.ReceiptSnapshotC
 }
 
 // TestManagedReceiptLifecycleScale_RealConnectWire independently varies Graph
-// rows or the Sources of one Edge on the donor and pinned predecessor.
-// Each phase reopens the same durable selection in its own process.
+// rows, the Sources of one Edge, or Vertex tombstones on the donor and
+// pinned predecessor. Each phase verifies the durable selection in its own process.
 func TestManagedReceiptLifecycleScale_RealConnectWire(t *testing.T) {
 	if n := len(os.Args); n >= 5 && os.Args[n-4] == managedScaleChild {
 		phase, dir := os.Args[n-3], os.Args[n-2]
@@ -206,14 +214,14 @@ func readManagedScaleSelection(t *testing.T, dir string, shape managedScaleShape
 	t.Helper()
 	var selected managedReceiptSelection
 	readManagedScaleJSON(t, filepath.Join(dir, "selection.json"), &selected)
-	if selected.Scale != shape || selected.PinnedGeneration == 0 ||
+	if selected.Scale != shape || selected.D4.Count != shape.VertexD4Rows || selected.PinnedGeneration == 0 ||
 		selected.Witness.Generation <= selected.PinnedGeneration || selected.SelectedRowsDigest == ([32]byte{}) {
 		t.Fatal("invalid selected Graph oracle")
 	}
 	return selected
 }
 
-func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, shape managedScaleShape) [32]byte {
+func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, selected managedReceiptSelection) [32]byte {
 	t.Helper()
 	ctx := t.Context()
 	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
@@ -222,7 +230,7 @@ func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, shape managedScaleS
 	}
 	var digest [32]byte
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		if err := verifyManagedScaleState(ctx, rows, view, shape); err != nil {
+		if err := verifyManagedScaleState(ctx, rows, view, selected.Scale, selected.D4); err != nil {
 			return err
 		}
 		var err error
@@ -244,7 +252,7 @@ func reclaimManagedScalePredecessor(t *testing.T, dir string, shape managedScale
 	t.Cleanup(func() { _ = db.Close() })
 	before := db.StorageObservation()
 	if before.GraphSnapshotGenerationReservations != 1 || before.GraphReadViews != 0 ||
-		managedScaleRowsDigest(t, db, shape) != selected.SelectedRowsDigest {
+		managedScaleRowsDigest(t, db, selected) != selected.SelectedRowsDigest {
 		t.Fatal("post-crash open lost the selected cut or its predecessor reservation")
 	}
 	finish := startManagedScalePhase("reclaim-predecessor", shape)
@@ -252,7 +260,7 @@ func reclaimManagedScalePredecessor(t *testing.T, dir string, shape managedScale
 	finish()
 	after := db.StorageObservation()
 	if err != nil || after.GraphSnapshotGenerationReservations != 0 || after.GraphReadViews != 0 ||
-		managedScaleRowsDigest(t, db, shape) != selected.SelectedRowsDigest {
+		managedScaleRowsDigest(t, db, selected) != selected.SelectedRowsDigest {
 		t.Fatalf("reclaim did not drain the predecessor while preserving the selected image: %v", err)
 	}
 }
@@ -268,7 +276,7 @@ func backupManagedScaleSelection(t *testing.T, dir string, shape managedScaleSha
 	t.Helper()
 	selected := readManagedScaleSelection(t, dir, shape)
 	cfg, _ := managedReceiptConfig(t, filepath.Join(dir, "target"), selected.Witness.NodeID, provider.ReceiptModeRestart)
-	configureManagedScaleBudgets(cfg)
+	configureManagedScaleBudgets(cfg, shape)
 	rt, cleanup, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -307,7 +315,7 @@ func backupManagedScaleSelection(t *testing.T, dir string, shape managedScaleSha
 		Rows        [32]byte
 		Application service.TarpBackupWitness
 	}
-	if err := json.Unmarshal(raw, &cut); err != nil || cut.ID != stats.PointID || cut.Rows != managedScaleRowsDigest(t, rt.GraphStore(), shape) {
+	if err := json.Unmarshal(raw, &cut); err != nil || cut.ID != stats.PointID || cut.Rows != managedScaleRowsDigest(t, rt.GraphStore(), selected) {
 		t.Fatalf("published Backup differs from source rows: %v", err)
 	}
 	application := cut.Application
@@ -350,7 +358,7 @@ func restoreManagedScaleSelection(t *testing.T, dir string, shape managedScaleSh
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if managedScaleRowsDigest(t, db, shape) != witness.Rows {
+	if managedScaleRowsDigest(t, db, selected) != witness.Rows {
 		t.Fatal("restore selected different durable rows")
 	}
 }
@@ -494,9 +502,18 @@ func seedManagedScaleSources(t *testing.T, ctx context.Context, source receiptPr
 	}
 }
 
-func verifyManagedScaleState(ctx context.Context, rows *graphstore.Rows[string, []byte], view *graphstore.ReadView, shape managedScaleShape) error {
-	if err := verifyManagedScaleVertices(ctx, rows, view, shape.GraphRows); err != nil || shape.SourceRows == 0 {
+func verifyManagedScaleState(ctx context.Context, rows *graphstore.Rows[string, []byte], view *graphstore.ReadView, shape managedScaleShape, expectedD4 managedScaleD4Witness) error {
+	if err := verifyManagedScaleVertices(ctx, rows, view, shape.GraphRows); err != nil {
 		return err
+	}
+	if shape.VertexD4Rows != 0 {
+		got, err := captureManagedScaleD4(ctx, rows, view, shape.VertexD4Rows)
+		if err != nil || got != expectedD4 {
+			return fmt.Errorf("selected Vertex D4 witness = %+v/%v, want %+v", got, err, expectedD4)
+		}
+	}
+	if shape.SourceRows == 0 {
+		return nil
 	}
 	key := graphstore.EdgeKey[string]{Tail: "data:" + managedScaleVertexKey(0), Head: "data:" + managedScaleVertexKey(1)}
 	header, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
@@ -521,4 +538,138 @@ func verifyManagedScaleState(ctx context.Context, rows *graphstore.Rows[string, 
 		return fmt.Errorf("selected Edge fold = %+v/%v, want %v", edge, err, want)
 	}
 	return nil
+}
+
+type managedScaleD4Witness struct {
+	Count    int
+	OldestNS int64
+	FirstHLC hlc.Timestamp
+	Digest   [32]byte
+}
+
+func managedScaleD4Vertex(index int) string { return fmt.Sprintf("%s%06d", managedScaleD4Key, index) }
+
+func seedManagedScaleD4(t *testing.T, ctx context.Context, source receiptProtocolWireServer, count int) managedScaleD4Witness {
+	t.Helper()
+	if count == 0 {
+		return managedScaleD4Witness{}
+	}
+	deleteKeys := func(keys []string) {
+		t.Helper()
+		response, err := source.raw.DeleteVertices(ctx, connect.NewRequest(&pb.DeleteVerticesRequest{Keys: keys}))
+		if err != nil || response.Msg.GetDeleted() != 0 || len(response.Msg.GetExisted()) != len(keys) {
+			t.Fatalf("create tombstones for %d absent Vertices: %v/%v", len(keys), response, err)
+		}
+	}
+	perCall := count / managedScaleLow
+	for start := 0; start < count; start += perCall {
+		keys := make([]string, perCall)
+		for offset := range keys {
+			keys[offset] = managedScaleD4Vertex(start + offset)
+		}
+		deleteKeys(keys)
+	}
+	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAnchor := func() graphstore.Floor {
+		t.Helper()
+		var first graphstore.Floor
+		err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			floor, certified, err := rows.CertifiedVertexTombstone(ctx, view.Rows(), "data:"+managedScaleD4Vertex(0))
+			if err != nil || !certified || floor == (graphstore.Floor{}) {
+				return fmt.Errorf("donor anchor Vertex D4 = %+v/%t/%v", floor, certified, err)
+			}
+			first = floor
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return first
+	}
+	first := readAnchor()
+	deleteKeys([]string{managedScaleD4Vertex(0)})
+	latest := readAnchor()
+	if !first.HLC.Less(latest.HLC) || !first.Expiration.Before(latest.Expiration) {
+		t.Fatalf("repeated Delete did not advance the anchor HLC and deadline: %+v -> %+v", first, latest)
+	}
+	var witness managedScaleD4Witness
+	if err := source.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		var err error
+		witness, err = captureManagedScaleD4(ctx, rows, view, count)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return witness
+}
+
+func captureManagedScaleD4(ctx context.Context, rows *graphstore.Rows[string, []byte], view *graphstore.ReadView, count int) (managedScaleD4Witness, error) {
+	var witness managedScaleD4Witness
+	digest := sha256.New()
+	now := time.Now()
+	for entry, err := range rows.FloorsOfKind(ctx, view.Snapshot, view.Generation, graphstore.VertexTombstone) {
+		if err != nil {
+			return managedScaleD4Witness{}, err
+		}
+		floor := entry.Floor
+		if witness.Count >= count || entry.Key.Key != "data:"+managedScaleD4Vertex(witness.Count) ||
+			floor.HLC == (hlc.Timestamp{}) || !now.Before(floor.Expiration) {
+			return managedScaleD4Witness{}, fmt.Errorf("unexpected live Vertex D4 %d: %+v", witness.Count, entry)
+		}
+		var raw [36]byte
+		binary.BigEndian.PutUint64(raw[:8], uint64(floor.HLC.WallNs))
+		binary.BigEndian.PutUint32(raw[8:12], floor.HLC.Logical)
+		copy(raw[12:28], floor.HLC.NodeID[:])
+		expiration := floor.Expiration.UnixNano()
+		binary.BigEndian.PutUint64(raw[28:], uint64(expiration))
+		_, _ = digest.Write(raw[:])
+		if witness.Count == 0 {
+			witness.FirstHLC = floor.HLC
+			witness.OldestNS = expiration
+		}
+		witness.Count++
+		witness.OldestNS = min(witness.OldestNS, expiration)
+	}
+	if witness.Count != count {
+		return managedScaleD4Witness{}, fmt.Errorf("selected Vertex D4 count = %d, want %d", witness.Count, count)
+	}
+	witness.Digest = [32]byte(digest.Sum(nil))
+	return witness, nil
+}
+
+func verifyManagedScaleD4Serving(t *testing.T, ctx context.Context, serving receiptProtocolWireServer, selected managedReceiptSelection, restored bool) {
+	t.Helper()
+	runtime := serving.runtime
+	want := selected.D4
+	stats := runtime.GraphCache().CausalMetadataStats()
+	if stats.MaxVertexEntries != managedScaleVertexCausalCap || stats.VertexOverLimit ||
+		stats.OldestVertexRetentionDeadline.UnixNano() != want.OldestNS || !runtime.GraphCache().AppliedTombstoneWitnesses().Vertex.Certified() {
+		t.Fatalf("restored Vertex D4 ownership = %+v, want causal cap %d and exact deadline %d", stats, managedScaleVertexCausalCap, want.OldestNS)
+	}
+	if !restored {
+		return
+	}
+	// Use an admitted, contiguous Original from a new Origin. An old sequence
+	// of the donor would be rejected by the Snapshot cutoff before Graph Apply.
+	staleOrigin := hlc.NodeID{0x64}
+	publicKey := managedScaleD4Vertex(0)
+	if err := runtime.Executor().ApplyMutation(ctx, &pb.Mutation{
+		NamespaceFormat: runtime.DataNamespaceFormat(), Origin: staleOrigin[:], Seq: 1,
+		Hlc: &pb.HLCTimestamp{WallNs: want.FirstHLC.WallNs - 1, NodeId: staleOrigin[:]},
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "data:" + publicKey, Value: &pb.Vertex_String_{String_: "stale"}},
+		}}},
+	}); err != nil {
+		t.Fatalf("apply covered stale Vertex Original: %v", err)
+	}
+	if seq, err := runtime.Executor().CommittedOriginSequence(ctx, staleOrigin); err != nil || seq != 1 {
+		t.Fatalf("stale Original did not commit as a no-op: %d/%v", seq, err)
+	}
+	if _, err := serving.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: publicKey})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("older Original resurrected restored tombstone: %v", err)
+	}
+	_ = managedScaleRowsDigest(t, runtime.GraphStore(), selected)
 }

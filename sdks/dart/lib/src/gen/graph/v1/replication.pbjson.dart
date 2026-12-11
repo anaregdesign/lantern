@@ -1088,6 +1088,13 @@ const Mutation$json = {
       '10': 'tombstoneExpiration'
     },
     {'1': 'namespace_format', '3': 6, '4': 1, '5': 9, '10': 'namespaceFormat'},
+    {
+      '1': 'd4_original_proof',
+      '3': 7,
+      '4': 1,
+      '5': 12,
+      '10': 'd4OriginalProof'
+    },
   ],
 };
 
@@ -1097,7 +1104,8 @@ final $typed_data.Uint8List mutationDescriptor = $convert.base64Decode(
     'NUaW1lc3RhbXBSA2hsYxIWCgZvcmlnaW4YAyABKAxSBm9yaWdpbhIkCgJvcBgEIAEoCzIULmdy'
     'YXBoLnYxLk11dGF0aW9uT3BSAm9wEk0KFHRvbWJzdG9uZV9leHBpcmF0aW9uGAUgASgLMhouZ2'
     '9vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcFITdG9tYnN0b25lRXhwaXJhdGlvbhIpChBuYW1lc3Bh'
-    'Y2VfZm9ybWF0GAYgASgJUg9uYW1lc3BhY2VGb3JtYXQ=');
+    'Y2VfZm9ybWF0GAYgASgJUg9uYW1lc3BhY2VGb3JtYXQSKgoRZDRfb3JpZ2luYWxfcHJvb2YYBy'
+    'ABKAxSD2Q0T3JpZ2luYWxQcm9vZg==');
 
 @$core.Deprecated('Use subscribeRequestDescriptor instead')
 const SubscribeRequest$json = {

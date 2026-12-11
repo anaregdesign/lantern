@@ -12,6 +12,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 )
 
@@ -19,7 +20,7 @@ import (
 const GraphHeaderSize = 12 // protobuf length, repeated-slot count, nil count
 
 // Every reachable Mutation field is reviewed before advancing this pin.
-const graphSchemaFingerprint = "ef5ce9cf8a47f437d150bd56d0a38c6a3f9e65b60b63c24c40c5643a5dfa0ecd"
+const graphSchemaFingerprint = "5cc314dd51445c81adf4be941e2d26b0bb80b747ac15c2d6fc1b0d95c214dbb2"
 
 var graphMutationDescriptor = (&pb.Mutation{}).ProtoReflect().Descriptor()
 
@@ -252,6 +253,9 @@ func ValidateGraphShape(m *pb.Mutation) error {
 		len(m.GetOrigin()) != len(hlc.NodeID{}) || len(m.GetHlc().GetNodeId()) != len(hlc.NodeID{}) ||
 		(hlc.NodeID(m.GetOrigin()) == (hlc.NodeID{})) || !bytes.Equal(m.GetOrigin(), m.GetHlc().GetNodeId()) {
 		return Invalidf("invalid graph origin, sequence, or HLC")
+	}
+	if proof := m.GetD4OriginalProof(); len(proof) != 0 && len(proof) != historycoverage.OriginalProofBytes {
+		return Invalidf("invalid Original D4 proof size")
 	}
 	if _, err := graphArm(m); err != nil {
 		return err

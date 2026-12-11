@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -30,7 +31,9 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/query"
+	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -402,12 +405,13 @@ func TestSnapshotInstallerSelectionReceiptReceiveExitKeepsFullReopen(t *testing.
 	stream := new(providerReceiptSnapshotStream)
 	if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+		ReceiptOriginSection: true,
 	}, stream); err != nil {
 		t.Fatal(err)
 	}
 	if len(stream.frames) == 0 || stream.frames[0].GetHeader() == nil ||
-		stream.frames[0].GetHeader().GetReceiptMetadata().GetOriginSection() != nil {
-		t.Fatal("donor did not produce an inline-Origin Receipt header")
+		stream.frames[0].GetHeader().GetReceiptMetadata().GetOriginSection().GetCount() != 1 {
+		t.Fatal("donor did not produce the counted Receipt header")
 	}
 	raw, err := proto.Marshal(stream.frames[0])
 	if err != nil {
@@ -568,32 +572,29 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 			t.Fatalf("donor Put: %v/%v", resp, err)
 		}
 	}
-	snapshot := func(counted bool) *providerReceiptSnapshotStream {
+	snapshot := func() *providerReceiptSnapshotStream {
 		t.Helper()
 		s := new(providerReceiptSnapshotStream)
 		if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
-			ReceiptOriginSection: counted,
+			ReceiptOriginSection: true,
 		}, s); err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
 	put("prior", nil)
-	inline := snapshot(false)
-	inlineBlocker := block()
-	held := owner.Observe().AccountedBytes
-	inline.beforeReceive = func(received int) {
-		if received == len(inline.frames) {
-			if live, visible := owner.Observe().AccountedBytes-held, names(); live != one || len(visible) != 0 {
-				t.Fatalf("inline credit=%d, want %d; names=%v", live, one, visible)
+	priorStream := snapshot()
+	priorStream.beforeReceive = func(received int) {
+		if received == 2 {
+			if live, visible := owner.Observe().AccountedBytes, names(); live != two || len(visible) != 0 {
+				t.Fatalf("prior Origin section charges %d, want %d; names=%v", live, two, visible)
 			}
-			inlineBlocker.Release()
 		}
 	}
-	result, err := selection.selected().Install(ctx, inline)
+	result, err := selection.selected().Install(ctx, priorStream)
 	if err != nil || result.Graph.Vertices != 1 || result.Header.GetCutoffLocalSeq() != 1 {
-		t.Fatalf("inline selection = %+v/%v", result, err)
+		t.Fatalf("prior counted selection = %+v/%v", result, err)
 	}
 	assertReleased()
 	old, err := db.Read()
@@ -607,7 +608,7 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	}
 	priorVertex, found, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+"vertex")
 	if err != nil || !found || priorVertex.Value.GetString_() != "prior" {
-		t.Fatalf("inline pin = %+v/%t/%v, want prior Vertex", priorVertex, found, err)
+		t.Fatalf("prior pin = %+v/%t/%v, want prior Vertex", priorVertex, found, err)
 	}
 	witness := func(view *graphstore.ReadView) dataruntime.TarpBackupWitness {
 		t.Helper()
@@ -643,10 +644,10 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		want := inline.frames[0].GetHeader().GetReceiptMetadata().GetOriginCutoffs()
 		status, err := target.data.Replication().PeerStatus(ctx, peerStatusReq)
-		if got := status.GetOrigins(); err != nil || len(got) != 1 || len(want) != 1 || !proto.Equal(got[0], want[0]) {
-			t.Fatalf("%s changed the selected Origin: %v/%v, want %v", phase, got, err, want)
+		got := status.GetOrigins()
+		if err != nil || len(got) != 1 || !bytes.Equal(got[0].GetOrigin(), donorID[:]) || got[0].GetLastSeq() != 1 {
+			t.Fatalf("%s changed the selected Origin: %v/%v", phase, got, err)
 		}
 	}
 	capability, err := donor.primary.Public().GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
@@ -661,7 +662,7 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	put("selected", &pb.MutationReceiptContext{
 		Endpoint: capability.GetEndpoint(), OperationIds: [][]byte{id.Bytes()}, LogicalCallId: group[:],
 	})
-	counted := snapshot(true).frames
+	counted := snapshot().frames
 	if len(counted) < 3 || counted[0].GetHeader().GetReceiptMetadata().GetOriginSection().GetCount() != 1 ||
 		counted[1].GetOriginChunk() == nil {
 		t.Fatal("donor did not produce a counted native Origin section")
@@ -765,6 +766,75 @@ func TestSnapshotInstallerSelectionUsesReceiptRuntimeScratchVolume(t *testing.T)
 	t.Log("same counted cut verified by the old pin, reopened Vertex/Receipt/Origin and released scratch")
 }
 
+// A synthetic retired-Receipt catalog is injected into an actual native
+// donor cut. These fixtures materialize its checked Origin section only
+// while the test rewrites the detached ledger; installers see counted frames.
+func detachCountedReceiptFixture(t *testing.T, frames []*pb.SnapshotResponse) []*pb.SnapshotResponse {
+	t.Helper()
+	headerFrame := proto.Clone(frames[0]).(*pb.SnapshotResponse)
+	header := headerFrame.GetHeader()
+	section := header.GetReceiptMetadata().GetOriginSection()
+	retirement := header.GetRetiredD4Section()
+	if section == nil || retirement == nil || retirement.GetCount() != 0 {
+		t.Fatal("retired Receipt fixture requires a counted Origin and an empty D4 section")
+	}
+	stamp := header.GetCutoffHlc()
+	cutoff := hlc.Timestamp{WallNs: stamp.GetWallNs(), Logical: stamp.GetLogical(), NodeID: hlc.NodeID(stamp.GetNodeId())}
+	spool, err := snapshotorigin.NewEphemeralReceiptSpool(t.Context(), func() (*os.File, error) {
+		return os.CreateTemp(t.TempDir(), "receipt-fixture-origins-")
+	}, section.GetCount(), section.GetSha256(), cutoff, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.Close()
+	localFrames := []*pb.SnapshotResponse{headerFrame}
+	for _, frame := range frames[1:] {
+		if chunk := frame.GetOriginChunk(); chunk != nil {
+			if err := spool.Append(t.Context(), chunk.GetStart(), chunk.GetRows()); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if frame.GetRetiredD4Chunk() != nil {
+			t.Fatal("unexpected D4 rows in synthetic retired Receipt fixture")
+		}
+		localFrames = append(localFrames, frame)
+	}
+	if err := spool.Seal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	header.CutoffSeqPerOrigin = make(map[string]uint64)
+	metadata := header.GetReceiptMetadata()
+	for row, err := range spool.Rows(t.Context()) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		header.CutoffSeqPerOrigin[fmt.Sprintf("%x", row.Origin[:])] = row.LastSeq
+		metadata.OriginCutoffs = append(metadata.OriginCutoffs, &pb.OriginState{Origin: row.Origin[:], LastSeq: row.LastSeq,
+			LastHlc: prototime.EncodeHLC(row.LastHLC)})
+	}
+	header.RetiredD4Section, metadata.OriginSection = nil, nil
+	return localFrames
+}
+
+func countDetachedReceiptFixture(frames []*pb.SnapshotResponse, origins []dataruntime.OriginState) []*pb.SnapshotResponse {
+	header := frames[0].GetHeader()
+	metadata := header.GetReceiptMetadata()
+	var rows []byte
+	for _, row := range origins {
+		rows = snapshotorigin.AppendRow(rows, snapshotorigin.Row(row))
+	}
+	digest, empty := sha256.Sum256(rows), sha256.Sum256(nil)
+	metadata.OriginCutoffs, header.CutoffSeqPerOrigin = nil, nil
+	metadata.OriginSection = &pb.SnapshotOriginSection{Count: uint64(len(origins)), Sha256: digest[:]}
+	header.RetiredD4Section = &pb.SnapshotRetiredD4Section{Sha256: empty[:]}
+	if len(rows) == 0 {
+		return frames
+	}
+	chunk := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_OriginChunk{OriginChunk: &pb.SnapshotOriginChunk{Rows: rows}}}
+	return append([]*pb.SnapshotResponse{frames[0], chunk}, frames[1:]...)
+}
+
 func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {
 	ctx := t.Context()
 	const canonical = receiptSnapshotInstallerMaxCanonicalSpoolBytes
@@ -819,10 +889,12 @@ func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {
 		stream := new(providerReceiptSnapshotStream)
 		if err := node.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+			ReceiptOriginSection: true,
 		}, stream); err != nil {
 			t.Fatal(err)
 		}
-		cut, err := dataruntime.DecodeReceiptSnapshotFrames(stream.frames, p, mutationreceipt.RetiredCatalogConfig{
+		frames := detachCountedReceiptFixture(t, stream.frames)
+		cut, err := dataruntime.DecodeReceiptSnapshotFrames(frames, p, mutationreceipt.RetiredCatalogConfig{
 			ActiveEpoch: p.Epoch, MaxEntries: p.MaxEntries, MaxBytes: p.MaxBytes,
 		})
 		if err != nil {
@@ -862,7 +934,7 @@ func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return frames
+		return countDetachedReceiptFixture(frames, cut.Origins)
 	}
 	put := func(value string, group byte) {
 		t.Helper()
@@ -901,10 +973,16 @@ func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {
 		len(retired.Receipts[1].Resource.Key), len(retired.Receipts[1].Resource.Head), len(retired.Receipts[1].Result))
 	incoming := snapshot(withRetired(donorCut, retired.Receipts[:2]))
 	want := withRetired(donorCut, retired.Receipts)
-	wantDigest, _, err := (backup.ReceiptBaselineCodec{}).DigestCombinedReceiptBaseline(ctx, want)
+	archiveDigest, _, err := (backup.ReceiptBaselineCodec{}).DigestCombinedReceiptBaseline(ctx, want)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The native protocol binds even its empty D4 section after hashing
+	// the normalized combined archive.
+	digestInput := append([]byte("lantern/receipt-baseline/d4/v1\x00"), archiveDigest[:]...)
+	digestInput = binary.BigEndian.AppendUint64(digestInput, 0)
+	emptyD4 := sha256.Sum256(nil)
+	wantDigest := sha256.Sum256(append(digestInput, emptyD4[:]...))
 	selection, err := NewSnapshotInstallerSelection(config.Receipts, config.GraphSnapshotSpool, config.PeerPlane,
 		cache, config.Search, target.data, target.primary, nil, target.certified)
 	if err != nil {
@@ -943,7 +1021,7 @@ func TestSnapshotInstallerSelectionChargesRetiredUnion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = anchor.Close() }()
-	lease, err := budget.Reserve(ctx, anchor, canonical, 1)
+	lease, err := budget.Reserve(ctx, anchor, canonical, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1074,6 +1152,7 @@ func TestSnapshotInstallerSelectionChargesSpilledReceiptRelationships(t *testing
 		stream := new(providerReceiptSnapshotStream)
 		if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 			NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+			ReceiptOriginSection: true,
 		}, stream); err != nil {
 			t.Fatal(err)
 		}
@@ -1107,7 +1186,7 @@ func TestSnapshotInstallerSelectionChargesSpilledReceiptRelationships(t *testing
 		t.Fatal(err)
 	}
 	defer func() { _ = volume.Close() }()
-	spool, err := owner.Reserve(ctx, volume, receiptSnapshotInstallerMaxCanonicalSpoolBytes, 1)
+	spool, err := owner.Reserve(ctx, volume, receiptSnapshotInstallerMaxCanonicalSpoolBytes, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1464,6 +1543,7 @@ func TestSnapshotInstallerSelectionReceiptWithProductionDiskSearch(t *testing.T)
 		stream := new(providerReceiptSnapshotStream)
 		if err := source.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 			NamespaceFormat: namespace, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+			ReceiptOriginSection: true,
 		}, stream); err != nil {
 			t.Fatal(err)
 		}

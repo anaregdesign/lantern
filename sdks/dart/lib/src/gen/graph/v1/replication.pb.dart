@@ -2537,6 +2537,7 @@ class Mutation extends $pb.GeneratedMessage {
     MutationOp? op,
     $1.Timestamp? tombstoneExpiration,
     $core.String? namespaceFormat,
+    $core.List<$core.int>? d4OriginalProof,
   }) {
     final result = create();
     if (seq != null) result.seq = seq;
@@ -2546,6 +2547,7 @@ class Mutation extends $pb.GeneratedMessage {
     if (tombstoneExpiration != null)
       result.tombstoneExpiration = tombstoneExpiration;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
+    if (d4OriginalProof != null) result.d4OriginalProof = d4OriginalProof;
     return result;
   }
 
@@ -2573,6 +2575,8 @@ class Mutation extends $pb.GeneratedMessage {
     ..aOM<$1.Timestamp>(5, _omitFieldNames ? '' : 'tombstoneExpiration',
         subBuilder: $1.Timestamp.create)
     ..aOS(6, _omitFieldNames ? '' : 'namespaceFormat')
+    ..a<$core.List<$core.int>>(
+        7, _omitFieldNames ? '' : 'd4OriginalProof', $pb.PbFieldType.OY)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2662,6 +2666,17 @@ class Mutation extends $pb.GeneratedMessage {
   $core.bool hasNamespaceFormat() => $_has(5);
   @$pb.TagNumber(6)
   void clearNamespaceFormat() => $_clearField(6);
+
+  /// Canonical D4 proof signed by the originating workload. Each relay
+  /// preserves these bytes independently of its TLS identity and projection.
+  @$pb.TagNumber(7)
+  $core.List<$core.int> get d4OriginalProof => $_getN(6);
+  @$pb.TagNumber(7)
+  set d4OriginalProof($core.List<$core.int> value) => $_setBytes(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasD4OriginalProof() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearD4OriginalProof() => $_clearField(7);
 }
 
 /// SubscribeRequest opens a stream of replicated mutations starting at

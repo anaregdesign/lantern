@@ -24,7 +24,11 @@ import (
 // matching origin and retained relay cut. On success the runtime owns db.
 // On failure the caller retains ownership and must discard the candidate.
 func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string) (*ServingRuntime, error) {
-	r, err := newTarpServingRuntime(ctx, graph, db, opts, stage, namespace, nil, [32]byte{}, 0)
+	return NewTarpGraphServingRuntimeWithAuthor(ctx, graph, db, opts, stage, namespace, nil)
+}
+
+func NewTarpGraphServingRuntimeWithAuthor(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, author *AuthorCustodyRuntime) (*ServingRuntime, error) {
+	r, err := newTarpServingRuntime(ctx, graph, db, opts, stage, namespace, nil, [32]byte{}, 0, author)
 	if err != nil {
 		return nil, err
 	}
@@ -58,11 +62,14 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	return r, nil
 }
 
-func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte, freshReceiptClockMillis int64) (_ *ServingRuntime, result error) {
+func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte, freshReceiptClockMillis int64, author *AuthorCustodyRuntime) (_ *ServingRuntime, result error) {
 	if db == nil || graph == nil || !graph.StorageBoundTo(db) || stage == nil || opts.WAL != nil || opts.Retained != nil {
 		return nil, errors.New("Tarp graph runtime requires an owned graph, database and graph stager")
 	}
 	if err := validateDataFormat(namespace); err != nil {
+		return nil, err
+	}
+	if err := verifyAuthorCustodyStartup(ctx, db, namespace, author, false); err != nil {
 		return nil, err
 	}
 	capacity := opts.EffectiveCapacity()
@@ -82,6 +89,7 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}
 	clock := hlc.New(db.NodeID(), hlc.Options{})
 	relay := &tarpRelay{graph: graph, db: db, stage: stage, clock: clock, namespace: namespace,
+		author:   author,
 		capacity: uint64(capacity), retainedByteLimit: opts.RetainedStorageByteLimit,
 		receiptPolicy: policy, fingerprint: fingerprint, ordinaryReplay: replay,
 		publicLiveQueues: publicQueues, peerLiveQueues: peerQueues, relayDeliveryBudget: newRelayDeliveryBudget()}
@@ -105,7 +113,17 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 		if err != nil {
 			return 0, err
 		}
-		return resumed.cut.last, clock.RestoreFloor(resumed.cut.floor)
+		if err := clock.RestoreFloor(resumed.cut.floor); err != nil {
+			return 0, err
+		}
+		if author != nil {
+			// Settle an interrupted independent intent only after validating
+			// the native ledger and restoring its clock from the selected cut.
+			if err := verifyAuthorCustodyStartup(ctx, db, namespace, author, true); err != nil {
+				return 0, err
+			}
+		}
+		return resumed.cut.last, nil
 	})
 	if err != nil {
 		return nil, err
@@ -174,6 +192,7 @@ func (r *ServingRuntime) OriginRecoveryScratchBytes() uint64 {
 // verified physical backup at one generation and local frontier.
 type TarpBackupWitness struct {
 	NodeID                 hlc.NodeID
+	NodeBinding            [32]byte
 	Generation, LocalSeq   uint64
 	Digest                 [32]byte
 	OriginCount            uint64
@@ -209,6 +228,10 @@ func ReadTarpBackupWitness(ctx context.Context, node hlc.NodeID, gen uint64, sna
 	if err != nil {
 		return TarpBackupWitness{}, err
 	}
+	binding, err := graphstore.ReadNodeBinding(ctx, snapshot)
+	if err != nil {
+		return TarpBackupWitness{}, err
+	}
 	author, err := readTarpOriginProof(ctx, snapshot, gen, cut.originProof, node, nil)
 	if err != nil {
 		return TarpBackupWitness{}, err
@@ -223,7 +246,7 @@ func ReadTarpBackupWitness(ctx context.Context, node hlc.NodeID, gen uint64, sna
 	if cut.localOriginal.seq != 0 && (cut.localOriginal.seq != author.LastSeq || author.LastHLC.NodeID != node) {
 		return TarpBackupWitness{}, errInvalidTarpOriginProof
 	}
-	w := TarpBackupWitness{NodeID: node, Generation: gen, LocalSeq: cut.last, Digest: cut.digest,
+	w := TarpBackupWitness{NodeID: node, NodeBinding: binding, Generation: gen, LocalSeq: cut.last, Digest: cut.digest,
 		OriginCount: cut.origins, OriginRoot: cut.originProof.digest, Author: author,
 		LocalOriginalDigest: cut.localOriginal.digest, Clock: cut.floor}
 	ledger, e := readTarpReceiptCut(snapshot, gen)
@@ -259,6 +282,33 @@ type tarpRelayStartup struct {
 
 var errInvalidTarpRelayEntry = errors.New("invalid or noncontiguous Tarp relay entry")
 
+func initializeTarpRelayCut(ctx context.Context, db *graphstore.DB, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte, freshClockMillis int64) error {
+	return db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, batch graphstore.Writer) error {
+		if db.CommittedRevision() != 0 {
+			return graphstore.ErrInvalidManifest
+		}
+		for _, family := range []byte{'G', 'S'} {
+			prefix := binary.BigEndian.AppendUint64([]byte{family}, gen)
+			for _, err := range snap.KeysPrefix(ctx, prefix) {
+				if err != nil {
+					return err
+				}
+				return errors.New("uninitialized Tarp store contains application records")
+			}
+		}
+		if policy != nil {
+			endpoint, err := newReceiptRuntimeGeneration()
+			if err != nil {
+				return err
+			}
+			ledger := tarpReceiptCut{epoch: policy.Epoch, policy: fingerprint, endpoint: endpoint, highWater: freshClockMillis}
+			batch.Put(tarpServiceKey(gen, tarpReceiptManifest), ledger.encode())
+		}
+		batch.Put(tarpServiceKey(gen, tarpRelayManifest), (tarpRelayCut{first: 1, receipts: policy != nil}).encode(namespace))
+		return ctx.Err()
+	})
+}
+
 // resume always validates before enabling writes. A changed replay capacity
 // can discard the oldest retained entries, but can never rewind the local tip.
 func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) error, freshReceiptClockMillis int64) (tarpRelayStartup, error) {
@@ -275,27 +325,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 		}
 	}()
 	if view.Revision == 0 {
-		if err = r.db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
-			for _, domain := range []byte{'G', 'S'} {
-				prefix := binary.BigEndian.AppendUint64([]byte{domain}, gen)
-				for _, e := range snap.KeysPrefix(ctx, prefix) {
-					if e != nil {
-						return e
-					}
-					return errors.New("uninitialized Tarp store contains application records")
-				}
-			}
-			if r.receiptPolicy != nil {
-				endpoint, err := newReceiptRuntimeGeneration()
-				if err != nil {
-					return err
-				}
-				ledger := tarpReceiptCut{epoch: r.receiptPolicy.Epoch, policy: r.fingerprint, endpoint: endpoint, highWater: freshReceiptClockMillis}
-				b.Put(tarpServiceKey(gen, tarpReceiptManifest), ledger.encode())
-			}
-			b.Put(tarpServiceKey(gen, tarpRelayManifest), (tarpRelayCut{first: 1, receipts: r.receiptPolicy != nil}).encode(r.namespace))
-			return ctx.Err()
-		}); err != nil {
+		if err = initializeTarpRelayCut(ctx, r.db, r.namespace, r.receiptPolicy, r.fingerprint, freshReceiptClockMillis); err != nil {
 			return tarpRelayStartup{}, err
 		}
 		_ = view.Close()

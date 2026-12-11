@@ -125,7 +125,8 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 		retired.ledger = debt
 	}
 	h := sha256.New()
-	h.Write([]byte("Lantern graph state v3"))
+	h.Write([]byte("Lantern graph state v4"))
+	h.Write(head.nodeBinding[:])
 	var lengths [16]byte
 	binary.BigEndian.PutUint64(lengths[:8], head.sourceRetirement)
 	h.Write(lengths[:8])

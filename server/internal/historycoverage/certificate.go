@@ -138,54 +138,91 @@ func BindAuthor(cohort peerauth.Cohort, member peerauth.Member, origin hlc.NodeI
 	return binding, nil
 }
 
-// Verify checks the fixed encoding, both rosters, the exact previous active
-// author bindings, all predecessor signatures, donor and operator signatures,
-// and the trusted observation interval. It does not trust keys from the wire
-// until each is joined to its signed roster member.
+// Verify checks a successor against its independently selected predecessor
+// and both signed rosters, then requires the whole trusted interval to be live.
 func Verify(raw []byte, trust Trust, lower, upper time.Time) (*Verified, error) {
-	certificate, err := decodeCertificate(raw)
+	verified, active, err := verifyAuthorized(raw, trust.Domain, trust.OperatorKey, trust.ActiveRoster)
 	if err != nil {
 		return nil, err
 	}
-	if certificate.Domain != trust.Domain.Digest() || len(trust.OperatorKey) != ed25519.PublicKeySize ||
-		certificate.ActiveRoster != RosterDigest(trust.ActiveRoster) || certificate.PreviousEpoch != trust.Prior.Epoch ||
-		certificate.PreviousCertificate != trust.Prior.Certificate {
-		return nil, invalid("domain, active roster or selected predecessor differs")
+	certificate := verified.certificate
+	if certificate.PreviousEpoch != trust.Prior.Epoch || certificate.PreviousCertificate != trust.Prior.Certificate {
+		return nil, invalid("selected predecessor differs")
 	}
-	active, err := peerauth.VerifyManifest(trust.ActiveRoster, trust.OperatorKey, trust.Domain)
+	if !verified.ValidAt(lower, upper) {
+		return nil, invalid("trusted time is outside the coverage interval")
+	}
+	if err := verifyPredecessor(certificate, trust, active, verified.members); err != nil {
+		return nil, err
+	}
+	return verified, nil
+}
+
+// Selection is copied from the independently selected author custody record.
+// A candidate certificate or Snapshot header cannot supply this input.
+type Selection struct {
+	Epoch                     uint64
+	Certificate, ActiveRoster [32]byte
+}
+
+// RestoreSelected resolves the exact previously selected authority even when
+// its live interval has expired. It verifies the active authorization and
+// independent selected digests again. A successor must still use Verify.
+func RestoreSelected(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, activeRoster []byte, selected Selection) (*Verified, error) {
+	if selected.Epoch == 0 || selected.Certificate == ([32]byte{}) || selected.ActiveRoster == ([32]byte{}) ||
+		len(raw) == 0 || len(raw) > MaxCertificateBytes || len(activeRoster) == 0 || len(activeRoster) > peerauth.MaxManifestBytes ||
+		sha256.Sum256(raw) != selected.Certificate || RosterDigest(activeRoster) != selected.ActiveRoster {
+		return nil, invalid("selected certificate or authorization roster differs")
+	}
+	verified, _, err := verifyAuthorized(raw, domain, operator, activeRoster)
 	if err != nil {
-		return nil, invalid("active roster signature or identity")
+		return nil, err
+	}
+	if verified.Epoch() != selected.Epoch {
+		return nil, invalid("selected history epoch differs")
+	}
+	return verified, nil
+}
+
+func verifyAuthorized(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte) (*Verified, peerauth.Manifest, error) {
+	certificate, err := decodeCertificate(raw)
+	if err != nil {
+		return nil, peerauth.Manifest{}, err
+	}
+	if certificate.Domain != domain.Digest() || len(operator) != ed25519.PublicKeySize ||
+		len(roster) == 0 || len(roster) > peerauth.MaxManifestBytes || certificate.ActiveRoster != RosterDigest(roster) {
+		return nil, peerauth.Manifest{}, invalid("domain or active roster differs")
+	}
+	active, err := peerauth.VerifyManifest(roster, operator, domain)
+	if err != nil {
+		return nil, peerauth.Manifest{}, invalid("active roster signature or identity")
 	}
 	issued, issuedOK := unixNanos(active.IssuedAt)
 	expires, expiresOK := unixNanos(active.ExpiresAt.Add(-peerauth.ClockMargin))
-	if !issuedOK || !expiresOK || certificate.Starts < issued || certificate.Starts >= expires ||
-		!containsTime(certificate.Starts, certificate.Ends, lower, upper) {
-		return nil, invalid("coverage interval or its authorization instant is outside the trusted window")
+	if !issuedOK || !expiresOK || certificate.Starts < issued || certificate.Starts >= expires {
+		return nil, peerauth.Manifest{}, invalid("coverage authorization instant is outside the signed roster lease")
 	}
 	bindings := make([]Binding, len(certificate.Authors))
 	for i, author := range certificate.Authors {
 		bindings[i] = author.Binding
 	}
-	activeMembers, err := verifyCohort(bindings, active, trust.OperatorKey)
+	activeMembers, err := verifyCohort(bindings, active, operator)
 	if err != nil {
-		return nil, err
+		return nil, peerauth.Manifest{}, err
 	}
 	donor, found := activeMembers[certificate.Donor]
 	donorIndex, authorFound := findAuthor(certificate.Authors, certificate.Donor)
 	if !found || !authorFound || certificate.Cut.HLC.NodeID != certificate.Authors[donorIndex].Binding.Origin {
-		return nil, invalid("donor is not the certified active Graph author")
+		return nil, peerauth.Manifest{}, invalid("donor is not the certified active Graph author")
 	}
-	bodyEnd := len(raw) - 2*ed25519.SignatureSize
+	bodyEnd := len(raw) - signaturesSize
 	donorKey := certificate.Authors[donorIndex].Binding.Key
-	if !ed25519.Verify(trust.OperatorKey, signedMessage(operatorSignatureDomain, raw[:bodyEnd+ed25519.SignatureSize]), certificate.OperatorSignature[:]) ||
+	if !ed25519.Verify(operator, signedMessage(operatorSignatureDomain, raw[:bodyEnd+ed25519.SignatureSize]), certificate.OperatorSignature[:]) ||
 		!ed25519.Verify(donorKey[:], signedMessage(donorSignatureDomain, raw[:bodyEnd]), certificate.DonorSignature[:]) {
-		return nil, invalid("donor or operator signature")
-	}
-	if err := verifyPredecessor(certificate, trust, active, activeMembers); err != nil {
-		return nil, err
+		return nil, peerauth.Manifest{}, invalid("donor or operator signature")
 	}
 	return &Verified{certificate: certificate, digest: sha256.Sum256(raw), raw: bytes.Clone(raw),
-		cohort: active.Cohort(), donor: donor, members: activeMembers}, nil
+		cohort: active.Cohort(), donor: donor, members: activeMembers}, active, nil
 }
 
 func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, activeMembers map[[16]byte]peerauth.Member) error {
@@ -205,7 +242,8 @@ func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, act
 		return nil
 	}
 	if trust.Genesis || prior.Domain != c.Domain || prior.Certificate == ([32]byte{}) || prior.Starts <= 0 || c.Starts < prior.Starts ||
-		prior.Roster != c.PredecessorRoster || c.PredecessorRoster != RosterDigest(trust.PredecessorRoster) ||
+		prior.Roster != c.PredecessorRoster || len(trust.PredecessorRoster) == 0 ||
+		len(trust.PredecessorRoster) > peerauth.MaxManifestBytes || c.PredecessorRoster != RosterDigest(trust.PredecessorRoster) ||
 		len(prior.Authors) == 0 || len(prior.Authors) != len(c.Fences) {
 		return invalid("predecessor authority differs from selected history")
 	}

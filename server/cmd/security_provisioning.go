@@ -81,6 +81,7 @@ Commands:
   init-graph-store    Create an empty node-owned graph with a new random Origin
   compact-graph-store Repack a stopped node's graph data in key order
   restore-graph-store Restore a verified private recovery point into a new directory
+  data-author         Initialize, inspect, or freeze independent D4 author custody
 
 Use provision-security --help or renew-security --help for options. Supply the same
 complete JSON with LANTERN_AUTH_MODE=oidc for provisioning, initialization and every

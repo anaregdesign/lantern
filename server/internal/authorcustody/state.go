@@ -6,12 +6,15 @@ package authorcustody
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"math"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
 
 var (
@@ -34,6 +37,21 @@ type Identity struct {
 	Key    [ed25519.PublicKeySize]byte
 }
 
+// Digest is the stable enrollment commitment stored in the native Graph.
+// A Graph image never carries the independent checkpoint itself.
+func (id Identity) Digest() [32]byte {
+	if !id.valid() {
+		return [32]byte{}
+	}
+	bytes := make([]byte, 0, len("LANTERN-DATA-AUTHOR-IDENTITY-V1")+len(id.Domain)+len(id.Member)+len(id.Origin)+len(id.Key))
+	bytes = append(bytes, "LANTERN-DATA-AUTHOR-IDENTITY-V1"...)
+	bytes = append(bytes, id.Domain[:]...)
+	bytes = append(bytes, id.Member[:]...)
+	bytes = append(bytes, id.Origin[:]...)
+	bytes = append(bytes, id.Key[:]...)
+	return sha256.Sum256(bytes)
+}
+
 func (id Identity) valid() bool {
 	return id.Domain != ([32]byte{}) && id.Member != ([16]byte{}) &&
 		id.Origin != (hlc.NodeID{}) && id.Key != ([ed25519.PublicKeySize]byte{})
@@ -47,15 +65,26 @@ func (id Identity) matches(binding historycoverage.Binding) bool {
 // Epoch identifies the independently verified certificate and its own local
 // author slot. The active roster is retained by digest for the next fence.
 type Epoch struct {
-	Number      uint64
-	Certificate [32]byte
-	Roster      [32]byte
-	Binding     historycoverage.Binding
+	Number       uint64
+	Certificate  [32]byte
+	Roster       [32]byte
+	Cohort       peerauth.Cohort
+	Starts, Ends int64
+	Binding      historycoverage.Binding
 }
 
 func (epoch Epoch) valid(id Identity) bool {
 	return epoch.Number != 0 && epoch.Certificate != ([32]byte{}) &&
-		epoch.Roster != ([32]byte{}) && id.matches(epoch.Binding)
+		epoch.Roster != ([32]byte{}) && epoch.Cohort.Revision != 0 && epoch.Cohort.Digest != ([32]byte{}) &&
+		epoch.Starts > 0 && epoch.Ends > epoch.Starts && id.matches(epoch.Binding) &&
+		epoch.Binding.Incarnation == historycoverage.Incarnation(epoch.Cohort.Digest, id.Member)
+}
+
+// ValidAt requires the entire qualified observation in the selected history interval.
+func (epoch Epoch) ValidAt(lower, upper time.Time) bool {
+	return epoch.Starts > 0 && epoch.Ends > epoch.Starts &&
+		!lower.IsZero() && !upper.IsZero() && !lower.After(upper) &&
+		!lower.Before(time.Unix(0, epoch.Starts)) && upper.Before(time.Unix(0, epoch.Ends))
 }
 
 // ReceiptCut commits to the selected Receipt Store, including retired and
@@ -274,5 +303,5 @@ func transitionFencesEpoch(t historycoverage.Transition, id Identity, epoch Epoc
 	return t.Domain == id.Domain && t.PreviousEpoch == epoch.Number &&
 		t.PreviousCertificate == epoch.Certificate && t.PredecessorRoster == epoch.Roster &&
 		t.Epoch > epoch.Number && t.ActiveRoster != ([32]byte{}) && t.Donor != ([16]byte{}) &&
-		t.Starts > 0 && t.Ends > t.Starts
+		t.Starts >= epoch.Starts && t.Ends > t.Starts
 }

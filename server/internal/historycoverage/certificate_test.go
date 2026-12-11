@@ -260,3 +260,49 @@ func TestCoverageFollowsLiveLeaseWithoutRenewingAuthorOrHistory(t *testing.T) {
 		t.Fatalf("old history attached to a later cohort after restart: %v", err)
 	}
 }
+
+func TestRestoreSelectedAuthorityRequiresIndependentSelection(t *testing.T) {
+	fixture := makeCoverageFixture(t)
+	certificate := fixture.sign(t, fixture.certificate)
+	verified, err := Verify(certificate, fixture.trust, fixture.now, fixture.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := verified.Deadline().Add(time.Hour)
+	if _, err := Verify(certificate, fixture.trust, after, after); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expired certificate was admitted for selection: %v", err)
+	}
+	selection := Selection{Epoch: verified.Epoch(), Certificate: verified.Digest(), ActiveRoster: verified.ActiveRosterDigest()}
+	restored, err := RestoreSelected(certificate, fixture.trust.Domain, fixture.trust.OperatorKey, fixture.trust.ActiveRoster, selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, got := verified.Anchor(), restored.Anchor()
+	if got.Certificate != want.Certificate || got.Domain != want.Domain ||
+		got.Roster != want.Roster || got.Cohort != want.Cohort || got.Epoch != want.Epoch ||
+		got.Starts != want.Starts || !slices.Equal(got.Authors, want.Authors) || restored.ValidAt(after, after) {
+		t.Fatalf("restored anchor = %+v, want %+v for expired history", got, want)
+	}
+	for name, mutate := range map[string]func(*Selection){
+		"certificate": func(s *Selection) { s.Certificate[0] ^= 1 },
+		"roster":      func(s *Selection) { s.ActiveRoster[0] ^= 1 },
+		"epoch":       func(s *Selection) { s.Epoch++ },
+		"missing":     func(s *Selection) { *s = Selection{} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := selection
+			mutate(&changed)
+			if _, err := RestoreSelected(certificate, fixture.trust.Domain, fixture.trust.OperatorKey, fixture.trust.ActiveRoster, changed); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("restored selection without exact independent %s: %v", name, err)
+			}
+		})
+	}
+	if _, err := RestoreSelected(certificate, fixture.trust.Domain, fixture.trust.OperatorKey, fixture.trust.PredecessorRoster, selection); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("restored the previous signed roster as the selected active roster: %v", err)
+	}
+	wrongDomain := fixture.trust.Domain
+	wrongDomain.AuthMode = "oidc"
+	if _, err := RestoreSelected(certificate, wrongDomain, fixture.trust.OperatorKey, fixture.trust.ActiveRoster, selection); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("restored certificate across AuthMode: %v", err)
+	}
+}

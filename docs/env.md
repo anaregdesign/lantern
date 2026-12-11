@@ -78,12 +78,13 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_CDC_ENABLED` | string | `true` | Exact true or false. Enables public scoped WatchChanges; never enables private Subscribe on the public listener. |
 | `LANTERN_COMMIT` | string | (empty) | Overrides the commit label reported in lantern_build_info. |
 | `LANTERN_CORS_ALLOWED_ORIGINS` | string | (empty) | Comma-separated browser origins allowed by CORS (e.g. the admin SPA origin); empty disables CORS. |
+| `LANTERN_DATA_AUTHOR_CUSTODY_FILE` | string | (empty) | Absolute independent custody checkpoint for a D4-enrolled Graph. Keep it outside Graph, Search, and Backup volumes. Required for enrolled startup, explicit restore, and stopped-node author commands. |
 | `LANTERN_DATA_DIR` | string | `tarp.db` | Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory. |
 | `LANTERN_DEFAULT_TTL_SECONDS` | int | `60` | Reported in GetServerStatus and startup logs only; RPC writes without an expiration are permanent (decay is opt-in per write, #523). |
 | `LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT` | uint32 | `10000` | Deletion cap used when DeleteVerticesByPrefix leaves limit unset. |
 | `LANTERN_DELETE_BY_PREFIX_MAX_LIMIT` | uint32 | `100000` | Ceiling DeleteVerticesByPrefix's limit is clamped to. |
 | `LANTERN_DRAIN_DELAY_SECONDS` | int | `0` | Zero-drop rolling-update window: keep serving this long after readiness flips NOT_SERVING (0 = disabled). |
-| `LANTERN_GC_EDGE_BUDGET` | int | `0` | Maximum tails examined per tick for zero-weight or dangling Edge cleanup (0 = full sweep). Tarp TTL reclamation uses its own row and byte batches. |
+| `LANTERN_GC_EDGE_BUDGET` | int | `0` | Maximum tails examined per tick for zero-weight or dangling Edge cleanup (0 = full sweep). Lantern durable TTL reclamation uses its own row and byte batches. |
 | `LANTERN_GC_INTERVAL_SECONDS` | int | `60` | Interval in seconds for online TTL reclamation and the Edge cleanup sweep. |
 | `LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES` | int | `0` | Optional logical byte limit for overlapping GraphStore sort-run files of a new local receipt-backed MutateGraph. Zero disables the limit. Applies to serving after fresh initialization or restart; ordinary in-memory coalescing remains available. |
 | `LANTERN_GRAPH_READ_WORK_LIMIT` | uint64 | `1000000` | Positive per-request bound on range seeks, physical key visits, and attachment or Source probes for durable GetEdges, Scan, Count, prefix Delete discovery (including dry-run), and Edge Create collision or replacement proof. Skipped rows and publication retries consume the same budget. |

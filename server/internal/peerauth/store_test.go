@@ -557,3 +557,32 @@ func TestStorePreservesSignedCohortAcrossMissedWithdrawalAndRestart(t *testing.T
 		t.Fatalf("refusals changed the selected live cohort or reactivated old evidence: %v", err)
 	}
 }
+
+func TestCheckLocalTimeBoundsJoinsOneLiveSelfObservation(t *testing.T) {
+	m, key, options, now := membershipFixture(t)
+	options.Self = m.Members[0]
+	options.SelfCertificates = []CertificateWindow{{Start: *now, End: now.Add(30 * time.Second)}}
+	low, high := now.Add(time.Second), now.Add(2*time.Second)
+	samples := 0
+	options.TimeBounds = func() (time.Time, time.Time, error) {
+		samples++
+		return low, high, nil
+	}
+	store, err := CreateStore(options, signFixture(t, m, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStoreForTest(t, store)
+	before := samples
+	member, cohort, checkedLow, checkedHigh, err := store.CheckLocalTimeBounds(t.Context())
+	if err != nil || samples != before+1 || member != options.Self || cohort != m.Cohort() ||
+		!checkedLow.Equal(low) || !checkedHigh.Equal(high) {
+		t.Fatalf("checked self = %v / %+v / [%v, %v], samples %d, err %v", member, cohort, checkedLow, checkedHigh, samples-before, err)
+	}
+	// The signed membership lease remains live after the local certificate.
+	high = options.SelfCertificates[0].End.Add(-ClockMargin)
+	if member, cohort, low, high, err := store.CheckLocalTimeBounds(t.Context()); !errors.Is(err, ErrMembership) ||
+		member != (Member{}) || cohort != (Cohort{}) || !low.IsZero() || !high.IsZero() {
+		t.Fatalf("expired local certificate retained positive signing authority: %v / %+v / [%v, %v], %v", member, cohort, low, high, err)
+	}
+}

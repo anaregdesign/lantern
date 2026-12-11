@@ -328,6 +328,9 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 }
 
 func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func() error, initial *initialTarpGraphSnapshot) (func(verified bool) error, error) {
+	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errAuthorHistoryProof)
+	}
 	if check == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Snapshot install requires an authority check"))
 	}
@@ -743,6 +746,11 @@ func (s *Executor) checkPublicGraphWriteFaultLocked() error {
 func (s *Executor) prepareLocalMutationLocked() error {
 	if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 		return err
+	}
+	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil {
+		if _, err := s.runtime.tarp.author.epoch(context.Background()); err != nil {
+			return connect.NewError(connect.CodeUnavailable, err)
+		}
 	}
 	if pending := s.pendingLocalMutation; pending != nil {
 		if err := s.repairLocalOriginWrite(context.Background(), pending); err != nil {

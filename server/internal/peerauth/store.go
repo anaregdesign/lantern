@@ -2,6 +2,7 @@ package peerauth
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
@@ -340,6 +341,25 @@ func (s *Store) LiveCohort() (Cohort, error) {
 		return Cohort{}, ErrMembership
 	}
 	return s.current.cohort, nil
+}
+
+// CheckLocalTimeBounds joins the configured local data workload, cohort,
+// roster lease, certificate validity and one trusted-time observation. The
+// returned values describe this check, not an admission for a later event.
+func (s *Store) CheckLocalTimeBounds(ctx context.Context) (Member, Cohort, time.Time, time.Time, error) {
+	if s == nil || s.controlBinding != nil || s.options.Self == (Member{}) {
+		return Member{}, Cohort{}, time.Time{}, time.Time{}, ErrMembership
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Member{}, Cohort{}, time.Time{}, time.Time{}, err
+	}
+	high, valid := s.nowLocked()
+	if !valid || !s.liveLocked(high) {
+		return Member{}, Cohort{}, time.Time{}, time.Time{}, ErrMembership
+	}
+	return s.options.Self, s.current.cohort, s.sampleLow, high, nil
 }
 
 func (s *Store) Domain() Domain { return s.options.Domain }
