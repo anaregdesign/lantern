@@ -201,4 +201,56 @@ theorem scale_evidence_requires_same_offered_load (a b : ScaleRun) (minimumSampl
     (comparable : qualifiesScale a b minimumSamples) : a.scope.offeredRate = b.scope.offeredRate := by
   exact congrArg MeasurementScope.offeredRate comparable.2.2.2.2.1
 
+structure RecoveryProbe where
+  scope : Nat
+  observedTick : Nat
+  ready : Bool
+  exactAuthorizedResult : Bool
+  stabilized : Bool
+
+def measuredRecoveryTime (scope faultTick : Nat) (probe : RecoveryProbe) : Option Nat :=
+  if probe.scope = scope ∧ faultTick ≤ probe.observedTick ∧ probe.ready = true ∧
+      probe.exactAuthorizedResult = true ∧ probe.stabilized = true then
+    some (probe.observedTick - faultTick)
+  else none
+
+theorem readiness_alone_cannot_certify_recovery_time (scope faultTick : Nat) (probe : RecoveryProbe)
+    (missing : probe.exactAuthorizedResult = false) :
+    measuredRecoveryTime scope faultTick probe = none := by
+  simp [measuredRecoveryTime, missing]
+
+theorem wrong_scope_cannot_certify_recovery_time (scope faultTick : Nat) (probe : RecoveryProbe)
+    (wrong : probe.scope ≠ scope) :
+    measuredRecoveryTime scope faultTick probe = none := by
+  simp [measuredRecoveryTime, wrong]
+
+structure AcknowledgementLedger where
+  scope : Nat
+  complete : Bool
+  acknowledged : List Nat
+
+def unverifiedAcknowledgements (scope : Nat) (ledger : AcknowledgementLedger) (verified : List Nat) :
+    Option (List Nat) :=
+  if ledger.scope = scope ∧ ledger.complete = true then
+    some (ledger.acknowledged.filter fun id => !verified.contains id)
+  else none
+
+theorem zero_acknowledged_loss_requires_matching_ledger (scope : Nat)
+    (ledger : AcknowledgementLedger) (verified : List Nat)
+    (zeroLoss : unverifiedAcknowledgements scope ledger verified = some []) :
+    ledger.scope = scope ∧ ledger.complete = true ∧
+    ∀ id ∈ ledger.acknowledged, id ∈ verified := by
+  by_cases complete : ledger.scope = scope ∧ ledger.complete = true
+  · refine ⟨complete.1, complete.2, ?_⟩
+    have empty : (ledger.acknowledged.filter fun id => !verified.contains id) = [] := by
+      simpa [unverifiedAcknowledgements, complete] using zeroLoss
+    intro id recorded
+    by_cases found : id ∈ verified
+    · exact found
+    · have unverified : id ∈ ledger.acknowledged.filter (fun id => !verified.contains id) := by
+        simp [recorded, found]
+      rw [empty] at unverified
+      exact False.elim (List.not_mem_nil unverified)
+  · simp [unverifiedAcknowledgements, complete] at zeroLoss
+
 end Lantern.Service

@@ -74,6 +74,7 @@ Commands:
   provision-security  Generate fixed-topology identity material from operator intent
   init-security       Initialize one new node on its actual target platform
   renew-security      Prepare certificate and next-window maintenance candidates
+  init-graph-store    Create an empty node-owned graph with a new random Origin
   compact-graph-store Repack a stopped node's graph data in key order
   restore-graph-store Restore a verified private recovery point into a new directory
 

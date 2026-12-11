@@ -172,8 +172,8 @@ func validateS1Command(c S1Command, limits PolicyLimits) error {
 		return validateRoleBounds(roles, limits)
 	case S1IssueSession:
 		if len(c.Changes) != 0 || c.Session == nil || c.SessionDigest != "" || c.SessionLineage == 0 || c.Session.Revoked || c.Session.IssuerConfigRevision == 0 || !c.Session.valid() ||
-			c.Session.CredentialProfile() == BrowserCookieProfile && !validHexDigest(c.Session.CSRFDigest) ||
-			c.Session.CredentialProfile() == NativeEndUserProfile && c.ReplacesDigest != "" ||
+			c.Session.Profile == BrowserCookieProfile && !validHexDigest(c.Session.CSRFDigest) ||
+			c.Session.Profile == NativeEndUserProfile && c.ReplacesDigest != "" ||
 			c.ReplacesDigest != "" && (!validHexDigest(c.ReplacesDigest) || c.ReplacesDigest == c.Session.Digest) {
 			return ErrS1Contract
 		}

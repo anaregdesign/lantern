@@ -20,12 +20,51 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type runtimeSearchDocument string
+
+func TestManagedStartupRequiresCertifiedGraphProjection(t *testing.T) {
+	t.Run("certified sparse cut", func(t *testing.T) {
+		r, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+		if err := r.CertifyStartupInstallation(executor, r.Replication(), 0); err != nil {
+			t.Fatal(err)
+		}
+		if !r.frames.nativeGraphStage || !executor.requiresNativeGraphStage() {
+			t.Fatal("managed installation did not require the staged writer")
+		}
+	})
+	t.Run("dense cut", func(t *testing.T) {
+		ctx := t.Context()
+		db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+		graph.RetainDanglingEdgeHistory()
+		stage, err := RestoreGraphStorage(ctx, graph, db)
+		if err != nil {
+			t.Fatal(errors.Join(err, db.Close()))
+		}
+		r, err := NewTarpGraphServingRuntime(ctx, graph, db, mutationlog.Options{Capacity: 16}, stage, keyspace.Version)
+		if err != nil {
+			t.Fatal(errors.Join(err, db.Close()))
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		executor, replication := r.Executor(), r.Replication()
+		err = r.CertifyStartupInstallation(executor, replication, 0)
+		if err == nil || !strings.Contains(err.Error(), "certified durable projection") {
+			t.Fatalf("startup without a certified sparse cut = %v", err)
+		}
+		if r.frames != nil || executor.frames != nil || replication.frames != nil {
+			t.Fatal("failed startup installed a serving certificate")
+		}
+	})
+}
 
 func (d runtimeSearchDocument) String() string                  { return string(d) }
 func (d runtimeSearchDocument) PreparationSizeHint() (int, int) { return len(d), 1 }

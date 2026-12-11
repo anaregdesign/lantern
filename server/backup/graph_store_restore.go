@@ -17,7 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
-// RestoreGraphStoreOnStartup recovers only into a new target. A surviving DB
+// RestoreGraphStoreOnStartup is the standalone GraphOnly policy. A surviving DB
 // is authoritative and its manifest is validated when the runtime opens it.
 // A missing or damaged newest recovery point never triggers a silent rollback.
 func RestoreGraphStoreOnStartup(ctx context.Context, target string, expected hlc.NodeID, cfg Config) error {
@@ -54,8 +54,8 @@ func RestoreGraphStoreOnStartupWithBudgets(ctx context.Context, target string, e
 }
 
 // RestoreGraphStore restores an explicitly chosen private point into a new
-// directory. expectedCut is the SHA-256 of the cut independently retained by
-// the operator. Use server startup discovery to select the current catalog tip.
+// directory. The operator independently retains the NodeID and final cut SHA-256
+// while the old issuer is fenced.
 func RestoreGraphStore(ctx context.Context, source, target, instance string, expected hlc.NodeID, expectedCut [32]byte) error {
 	return RestoreGraphStoreWithBudgets(ctx, source, target, instance, expected, expectedCut, tarpstorage.Budgets{})
 }
@@ -64,8 +64,8 @@ func RestoreGraphStore(ctx context.Context, source, target, instance string, exp
 func RestoreGraphStoreWithBudgets(ctx context.Context, source, target, instance string, expected hlc.NodeID, expectedCut [32]byte, budgets tarpstorage.Budgets) error {
 	idText, ok := strings.CutPrefix(filepath.Base(filepath.Clean(source)), graphPointPrefix(instance))
 	id, valid := parseGraphPointID(idText)
-	if !ok || !valid || instance == "" || expectedCut == ([32]byte{}) {
-		return errors.New("backup: expected a canonical point, instance and independent cut digest")
+	if !ok || !valid || instance == "" || expected == (hlc.NodeID{}) || expectedCut == ([32]byte{}) {
+		return errors.New("backup: expected a canonical point, instance, witnessed node ID and independent final cut digest")
 	}
 	return restoreGraphPoint(ctx, source, target, instance, id, keyspace.Version, expected, expectedCut, budgets, newReceiptBackupFS())
 }

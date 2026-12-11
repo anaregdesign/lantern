@@ -22,9 +22,8 @@ type relayOrigin struct {
 
 func (r relayOrigin) RetainedStorageBytes() uint64 { return r.bytes }
 
-// Charge the exact application key and value, including the relay chain
-// prefix and union envelope. Tarp metadata, retiring data and old pins have
-// separate owners.
+// Charge the base relay key and value, including the chain prefix and union
+// envelope. Native Original references are charged by retainedRelayBytes.
 func relayRecordBytes(key, value []byte) uint64 {
 	return uint64(len(key)) + uint64(len(value))
 }
@@ -98,7 +97,7 @@ func (r *tarpReplayView) ReadContext(ctx context.Context, ref mutationlog.Entry)
 		return mutationlog.Entry{}, fmt.Errorf("%w: truncated Tarp replay entry", errInvalidRetainedRelay)
 	}
 	identity, ok := ref.Op.(relayOrigin)
-	if !ok || identity.bytes != relayRecordBytes(key, raw) ||
+	if !ok || identity.bytes != r.owner.retainedRelayBytes(key, raw) ||
 		tarpEntryDigest([32]byte(raw[:32]), ref.Seq, raw[32:]) != identity.Digest {
 		return mutationlog.Entry{}, fmt.Errorf("%w: Tarp replay payload differs from committed size or digest", errInvalidRetainedRelay)
 	}

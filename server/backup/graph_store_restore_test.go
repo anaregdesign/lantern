@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,12 +18,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestRestoreGraphPointStageCleanup(t *testing.T) {
@@ -170,11 +177,26 @@ const physicalBackupChildEnv = "LANTERN_TEST_PHYSICAL_BACKUP_REOPEN"
 type physicalBackupReopen struct {
 	Workspace string
 	Cut       graphStoreCut
+	Receipt   *physicalBackupReceipt
+}
+
+type physicalBackupReceipt struct {
+	OriginalStatus   []byte
+	PostCutOperation []byte
 }
 
 // TestGraphStorePhysicalBackupRestoreENOSPC runs only on an explicitly
 // supplied disposable Linux ext4 mount. It does not mount or format a device.
 func TestGraphStorePhysicalBackupRestoreENOSPC(t *testing.T) {
+	testPhysicalBackupRestoreENOSPC(t, false)
+}
+
+func TestReceiptPhysicalBackupRestoreENOSPC(t *testing.T) {
+	testPhysicalBackupRestoreENOSPC(t, true)
+}
+
+func testPhysicalBackupRestoreENOSPC(t *testing.T, receipt bool) {
+	t.Helper()
 	root := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_DIR")
 	confirmation := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_CONFIRM")
 	if root == "" && confirmation == "" {
@@ -192,7 +214,7 @@ func TestGraphStorePhysicalBackupRestoreENOSPC(t *testing.T) {
 		t.Fatal("backup capacity test requires a separate ext4 device of at most 256 MiB")
 	}
 	if raw, child := os.LookupEnv(physicalBackupChildEnv); child {
-		verifyPhysicalBackupReopen(t, root, device, raw)
+		verifyPhysicalBackupReopen(t, root, device, raw, receipt)
 		return
 	}
 	entries, err := os.ReadDir(root)
@@ -213,15 +235,23 @@ func TestGraphStorePhysicalBackupRestoreENOSPC(t *testing.T) {
 	ctx := t.Context()
 	cfg := testConfig(filepath.Join(workspace, "archive"))
 	cfg.NamespaceFormat, cfg.Retain = keyspace.Version, 1
-	b := testBackupper(t, cfg)
-	node := b.graphStore.NodeID()
-	put := func(value byte) {
-		t.Helper()
-		vertex := &pb.Vertex{Key: "data:backup-capacity", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{value}, 256<<10)}}
-		if _, err := b.svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
-			t.Fatal(err)
+	var b *Backupper
+	var put func(byte)
+	var receiptOracle *physicalBackupReceipt
+	if receipt {
+		b, put, receiptOracle = seedPhysicalReceiptBackup(t, cfg)
+	} else {
+		b = testBackupper(t, cfg)
+		put = func(value byte) {
+			t.Helper()
+			vertex := physicalBackupVertex(value)
+			vertex.Key = "data:" + vertex.Key
+			if _, err := b.svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
+	node := b.graphStore.NodeID()
 	point := func(id uint64) (string, graphStoreCut, [32]byte) {
 		t.Helper()
 		path := filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(id))
@@ -239,13 +269,20 @@ func TestGraphStorePhysicalBackupRestoreENOSPC(t *testing.T) {
 	priorPath, priorCut, priorDigest := point(first.PointID)
 	put(0xb4)
 	currentRevision := b.graphStore.CommittedRevision()
+	currentApplication := physicalBackupApplication(t, b.graphStore, cfg.NamespaceFormat)
+	if receipt && (priorCut.Application.ReceiptCount != 1 || currentApplication.ReceiptCount != 2 ||
+		priorCut.Application.ReceiptEpoch != physicalBackupReceiptEpoch || priorCut.Application.ReceiptGeneration == ([16]byte{}) ||
+		priorCut.Application.ReceiptHighWaterMillis <= 0 || currentApplication.ReceiptDigest == priorCut.Application.ReceiptDigest) {
+		t.Fatalf("receipt recovery points lack their exact seeded state: prior=%+v source=%+v", priorCut.Application, currentApplication)
+	}
 	target := filepath.Join(workspace, "restored")
 
 	release := exhaustPhysicalBackupVolume(t, workspace, root, size)
 	refused, err := b.BackupNow(ctx)
 	requirePhysicalBackupENOSPC(t, err, "backup", "copy", filepath.Join(cfg.Dir, ".graph-backup-"))
-	if refused.PointID != 0 || b.stage != nil || b.graphStore.CommittedRevision() != currentRevision {
-		t.Fatalf("refused Backup published or retained work: %+v", refused)
+	if refused.PointID != 0 || b.stage != nil || b.graphStore.CommittedRevision() != currentRevision ||
+		physicalBackupApplication(t, b.graphStore, cfg.NamespaceFormat) != currentApplication {
+		t.Fatalf("refused Backup published, retained work or changed the source cut: %+v", refused)
 	}
 	if names, err := os.ReadDir(cfg.Dir); err != nil || len(names) != 1 || names[0].Name() != filepath.Base(priorPath) {
 		t.Fatalf("refused Backup altered the recovery catalog: %v %v", names, err)
@@ -266,13 +303,13 @@ func TestGraphStorePhysicalBackupRestoreENOSPC(t *testing.T) {
 	if err := RestoreGraphStore(ctx, priorPath, target, cfg.InstanceID, node, priorDigest); err != nil {
 		t.Fatal(err)
 	}
-	assertPhysicalBackupReopen(t, physicalBackupReopen{Workspace: filepath.Base(workspace), Cut: priorCut})
+	assertPhysicalBackupReopen(t, physicalBackupReopen{Workspace: filepath.Base(workspace), Cut: priorCut, Receipt: receiptOracle})
 	next, err := b.BackupNow(ctx)
 	if err != nil || next.PointID <= first.PointID || next.RetentionError != nil {
 		t.Fatalf("Backup retry = %+v %v", next, err)
 	}
 	_, updated, _ := point(next.PointID)
-	if updated.Revision != currentRevision || updated.Rows == priorCut.Rows || updated.Application.LocalSeq != priorCut.Application.LocalSeq+1 {
+	if updated.Revision != currentRevision || updated.Rows == priorCut.Rows || updated.Application != currentApplication || updated.Application.LocalSeq != priorCut.Application.LocalSeq+1 {
 		t.Fatalf("Backup retry did not bind the updated source cut: %+v", updated)
 	}
 	if _, err := os.Lstat(priorPath); !errors.Is(err, os.ErrNotExist) {
@@ -372,7 +409,7 @@ func assertPhysicalBackupReopen(t *testing.T, expected physicalBackupReopen) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestGraphStorePhysicalBackupRestoreENOSPC$", "-test.v")
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
 	cmd.Env = append(os.Environ(), physicalBackupChildEnv+"="+string(oracle))
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -381,11 +418,12 @@ func assertPhysicalBackupReopen(t *testing.T, expected physicalBackupReopen) {
 	t.Logf("restored cut reopened in PID %d:\n%s", cmd.ProcessState.Pid(), output)
 }
 
-func verifyPhysicalBackupReopen(t *testing.T, root, device, oracle string) {
+func verifyPhysicalBackupReopen(t *testing.T, root, device, oracle string, receipt bool) {
 	t.Helper()
 	var expected physicalBackupReopen
 	if len(oracle) > maxGraphCutBytes || json.Unmarshal([]byte(oracle), &expected) != nil ||
-		!strings.HasPrefix(expected.Workspace, "lantern-backup-enospc-") || filepath.Base(expected.Workspace) != expected.Workspace {
+		!strings.HasPrefix(expected.Workspace, "lantern-backup-enospc-") || filepath.Base(expected.Workspace) != expected.Workspace ||
+		receipt != (expected.Receipt != nil) {
 		t.Fatal("invalid Backup test reopening witness")
 	}
 	target := filepath.Join(root, expected.Workspace, "restored")
@@ -402,4 +440,166 @@ func verifyPhysicalBackupReopen(t *testing.T, root, device, oracle string) {
 	if err := errors.Join(checkRestoredGraph(t.Context(), db, expected.Cut), db.Close()); err != nil {
 		t.Fatal(err)
 	}
+	if receipt {
+		verifyPhysicalReceiptReopen(t, target, expected)
+	}
+}
+
+var physicalBackupReceiptEpoch = mutationreceipt.Epoch{0x76}
+
+const physicalBackupValueKey = "backup-capacity"
+
+func physicalBackupVertex(value byte) *pb.Vertex {
+	return &pb.Vertex{Key: physicalBackupValueKey, Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{value}, 256<<10)}}
+}
+
+func physicalBackupApplication(t *testing.T, db *graphstore.DB, namespace string) dataruntime.TarpBackupWitness {
+	t.Helper()
+	var application dataruntime.TarpBackupWitness
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		var err error
+		application, err = dataruntime.ReadTarpBackupWitness(db.NodeID(), view.Generation, view.Snapshot, namespace)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return application
+}
+
+func openPhysicalReceiptBackupRuntime(t *testing.T, path string, node hlc.NodeID, fresh bool) *dataruntime.ServingRuntime {
+	t.Helper()
+	ctx := t.Context()
+	cfg := dataruntime.ReceiptDatabaseConfig{
+		Path: path, NodeID: node, NamespaceFormat: keyspace.Version,
+		Receipt: mutationreceipt.Config{Epoch: physicalBackupReceiptEpoch, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20},
+		Log:     mutationlog.Options{Capacity: 16}, BaselineCodec: ReceiptBaselineCodec{},
+		ConfigureGraph: func(*graphcache.GraphCache[string, *pb.Vertex]) error { return nil },
+	}
+	open := graphstore.OpenExisting
+	if fresh {
+		open = graphstore.Open
+	}
+	db, err := open(ctx, path, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	graph.RetainDanglingEdgeHistory()
+	stage, err := dataruntime.RestoreNamespacedReceiptStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	rt, err := dataruntime.NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, fresh)
+	if err != nil {
+		t.Fatal(errors.Join(err, db.Close()))
+	}
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	executor, replication := rt.Executor().WithTombstoneTTL(2*time.Hour), rt.Replication()
+	if err := rt.CertifyInstallation(executor, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.CertifyReceiptBackup(executor, replication); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ActivatePublicReceipts(executor, replication); err != nil {
+		t.Fatal(err)
+	}
+	return rt
+}
+
+func seedPhysicalReceiptBackup(t *testing.T, cfg Config) (*Backupper, func(byte), *physicalBackupReceipt) {
+	t.Helper()
+	ctx := t.Context()
+	rt := openPhysicalReceiptBackupRuntime(t, filepath.Join(t.TempDir(), "receipt-source"), hlc.NodeID{0x17}, true)
+	public := rt.Executor().Public()
+	capability, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !capability.GetEnabled() {
+		t.Fatalf("receipt source unavailable: %v", err)
+	}
+	oracle := &physicalBackupReceipt{}
+	put := func(value byte) {
+		t.Helper()
+		first := len(oracle.OriginalStatus) == 0
+		group := mutationreceipt.GroupID{value, 1}
+		id, err := mutationreceipt.NewID(physicalBackupReceiptEpoch, time.UnixMilli(int64(capability.GetServerNowUnixMs())), [24]byte{value, 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := public.PutVertices(ctx, &pb.PutVerticesRequest{
+			Vertices: []*pb.Vertex{physicalBackupVertex(value)},
+			IfAbsent: first,
+			ReceiptContext: &pb.MutationReceiptContext{
+				OperationIds: [][]byte{id.Bytes()}, LogicalCallId: group[:], Endpoint: capability.GetEndpoint(),
+			},
+		})
+		if err != nil || len(response.GetOutcomes()) != 1 || response.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("seed receipt: %+v, %v", response, err)
+		}
+		status, err := public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: id.Bytes()})
+		if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+			status.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("seed receipt recovery witness: %+v, %v", status, err)
+		}
+		if first {
+			oracle.OriginalStatus, err = proto.Marshal(status.GetStatus())
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			oracle.PostCutOperation = id.Bytes()
+		}
+	}
+	return NewGraphStore(rt, cfg, nil, nil), put, oracle
+}
+
+func verifyPhysicalReceiptReopen(t *testing.T, target string, expected physicalBackupReopen) {
+	t.Helper()
+	ctx := t.Context()
+	cut := expected.Cut.Application
+	rt := openPhysicalReceiptBackupRuntime(t, target, cut.NodeID, false)
+	public := rt.Executor().Public()
+	capability, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !capability.GetEnabled() || !bytes.Equal(capability.GetPolicy().GetDeploymentEpoch(), cut.ReceiptEpoch[:]) ||
+		!bytes.Equal(capability.GetEndpoint().GetNodeId(), cut.NodeID[:]) || !bytes.Equal(capability.GetEndpoint().GetGeneration(), cut.ReceiptGeneration[:]) ||
+		capability.GetServerNowUnixMs() < uint64(cut.ReceiptHighWaterMillis) {
+		t.Fatalf("reopened receipt runtime lost selected endpoint or clock: %+v, %v", capability, err)
+	}
+	var original pb.ReceiptStatus
+	if err := proto.Unmarshal(expected.Receipt.OriginalStatus, &original); err != nil {
+		t.Fatal(err)
+	}
+	status, err := public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: original.GetOperationId()})
+	if err != nil || !proto.Equal(status.GetStatus(), &original) {
+		t.Fatalf("original receipt changed across process reopen: got %v, want %v, err=%v", status.GetStatus(), &original, err)
+	}
+	status, err = public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: expected.Receipt.PostCutOperation})
+	if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED {
+		t.Fatalf("restored point leaked a later receipt: %+v, %v", status, err)
+	}
+	vertex := physicalBackupVertex(0x3a)
+	got, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: vertex.Key})
+	if err != nil || !proto.Equal(got.GetVertex(), vertex) {
+		t.Fatalf("restored point did not serve the original graph value: %v", err)
+	}
+	repeat, err := public.PutVertices(ctx, &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{vertex},
+		IfAbsent: true,
+		ReceiptContext: &pb.MutationReceiptContext{
+			OperationIds: [][]byte{original.GetOperationId()}, LogicalCallId: original.GetReceipt().GetLogicalCallId(), Endpoint: capability.GetEndpoint(),
+		},
+	})
+	if err != nil || len(repeat.GetOutcomes()) != 1 || repeat.GetOutcomes()[0] != original.GetReceipt().GetOriginalResult().GetPutVertexOutcome() {
+		t.Fatalf("restored receipt retry did not return the exact original outcome: %+v, %v", repeat, err)
+	}
+	after := physicalBackupApplication(t, rt.GraphStore(), expected.Cut.Namespace)
+	if after.LocalSeq != cut.LocalSeq || after.Digest != cut.Digest || after.ReceiptCount != cut.ReceiptCount ||
+		after.ReceiptDigest != cut.ReceiptDigest || after.ReceiptRetiredDigest != cut.ReceiptRetiredDigest ||
+		after.ReceiptBaselineDigest != cut.ReceiptBaselineDigest || after.ReceiptHighWaterMillis < cut.ReceiptHighWaterMillis {
+		t.Fatalf("receipt retry changed the original graph/receipt history: got %+v, expected %+v", after, cut)
+	}
+	t.Logf("reopened exact Receipt cut: local_seq=%d receipt_count=%d clock_floor=%d", cut.LocalSeq, cut.ReceiptCount, cut.ReceiptHighWaterMillis)
 }

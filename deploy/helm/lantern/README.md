@@ -32,6 +32,13 @@ Choose `peerPlane.mode=fresh` only for first enrollment and `resume` afterward.
 Per-pod `runtime-state` PVCs retain the graph database, replication progress, optional receipts, anti-rollback enrollment and sys: state.
 Never use an emptyDir or copied state file as proof of continuity.
 
+For a new replicated GraphOnly deployment, provision each Pod's runtime PVC
+and mount it with a stopped Server's UID and GID. On each new PVC run
+`/app/lantern init-graph-store --target <runtimeState.dir>/graph` with the same
+image and Graph budgets as the Server. This also applies to multi-member OIDC
+GraphOnly. Use the [private recovery procedure](../../../docs/backup.md) for
+a replacement PVC.
+
 Private peers (including OFF) and OIDC require `nativeTime.configMap`. Supply its
 public `ntp.conf` key with exactly `server time.asia.apple.com`; the chart mounts
 it read-only at `/etc/ntp.conf`. This declares the existing admitted source, not

@@ -99,6 +99,14 @@ differing evidence for the same identity. At a fixed frontier, each verified nex
 commit reduces the remaining distance. Reachability, retained history,
 storage headroom and fair progress are operational premises.
 
+Each selected native Relay generation indexes a retained Original by Origin
+and sequence. The forward and reverse indexes share the publication and
+retirement of the entry and consume its storage budget. Reopen checks both
+indexes against the retained suffix. Duplicate delivery uses one selected cut
+to verify the exact entry, digest and Original under a bounded read charge.
+An index from another generation, a missing Original or a failed read gives
+no acknowledgment. A conflicting Original fails closed.
+
 Pin the Snapshot capture with its exact responder-local tail reservation.
 Validate the complete ordered image in a hidden generation and use the
 [durable selection contract](durability.md). A claim binds the original
@@ -134,12 +142,22 @@ reconciliation. If continuity at the original endpoint cannot be proved,
 reconcile a possibly sent ID by status only. Restore native authority and
 membership through their separate custody procedures.
 
+Replicated GraphOnly startup requires an initialized Graph directory.
+Membership observations do not change that requirement. After fencing and
+draining the old issuer, retain the final recovery point's NodeID and cut
+SHA-256 in independent custody. `restore-graph-store` uses both to verify the
+selected image's Graph, Origin frontier and HLC before publishing the restored
+directory. If that evidence is unavailable, `init-graph-store` explicitly
+publishes an empty store with a new random Origin at a nonexistent target.
+Reconcile the replacement through the configured authoritative cohort before
+routing to it. The operator performs both commands outside a serving process.
+
 ## Implementation and qualification
 
 | Owner | Implementation direction and evidence |
 | --- | --- |
 | Workload transport | Keep signed enrollment, expected private origin, exact admitted incarnation and finite request/response validity in [peerauth](../../server/internal/peerauth). Exercise renewal, rollback, revocation and same-origin rejoin over real mTLS. |
-| Composition and readiness | Bind the actual executor, installed Search, Pump, anti-entropy and readiness through [providers](../../server/provider). Verify routing and direct RPC admission independently during lag, drain, time/quorum loss and recovery. |
+| Composition and readiness | Bind the actual executor, required durable Graph projection, installed Search, Pump, anti-entropy and readiness through [providers](../../server/provider). Withhold startup certification if that Graph projection is unavailable. A certified writer always requires the staged publication path, including during recovery. Verify routing and direct RPC admission independently during lag, drain, time/quorum loss and recovery. |
 | Synchronization | Keep live and finite recovery in [replication](../../server/replication). Verify partition, responder departure and replacement during tail claim, partial replay and lag, and the legal next frame under pressure. |
 | Durable recovery | Keep HLC, Origin, Receipt and generation selection in [dataruntime](../../server/internal/dataruntime) and the authorized [Backup owner](../../server/backup). Verify intact restart, destructive loss, pinned predecessor and physical capacity recovery in a fresh process. |
 
@@ -156,11 +174,25 @@ and re-establish it on restart. The current retained-suffix gap check alone
 does not establish causal coverage after D4 retirement. Historical
 retransmission also needs an ordered Original evidence lookup within the
 accepted window and an explicit cutoff for unverifiable older history.
-Make GraphOnly
-restore eligibility carry the independently verified final local Origin floor
-or require explicitly reconciled new-identity provisioning before writes.
-The current scheduled-point restore verifies the image but does not supply
-that final witness. Real three-node OFF and OIDC evidence
+Local physical expiry records the greatest exact retired HLC in each of a
+fixed set of cells for Vertex, Edge and contribution D4 identities. The
+expiry transaction publishes the cell and removal together. Reopening or
+selecting a local graph generation preserves the cells. On new native peer
+Apply, the selected Origin pin supplies the retired cell and the timed
+primary row for each affected identity. Ordered effects that an elapsed
+floor may suppress require reconciliation. The same rule applies to Adds
+whose contribution ID may intersect a retired per-ID floor, irrespective
+of the Add's HLC. Collisions can conservatively require reconciliation.
+Check the elapsed primary again after reversible Graph preparation. A refusal
+leaves the Original unapplied and does not authorize Snapshot fallback.
+
+This local check covers retirements performed by the expiry owner. A miss
+establishes only the local result. Cross-publisher admission still needs
+independent coverage for Deletes the receiver never observed and floors
+omitted by Snapshot normalization. The current Snapshot carries neither a
+complete retirement witness nor a reconciliation proof of those omissions.
+
+Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
 actual authority/clock provenance and exercise faults in the supported
 topology. The Lean model assumes certified storage reads, authentic signed
@@ -173,9 +205,13 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.Membership.peerAdmissionBindsExactWorkload`, `Lantern.HA.Membership.renewalCannotExtendOriginalAdmission` and `Lantern.HA.Membership.rejoinedWorkloadCannotReuseAdmission` verify private identity and renewal.
 - `Lantern.HA.Membership.strictMajoritiesIntersect`, `Lantern.HA.Membership.insufficientFixedVotersCannotAuthorize` and `Lantern.HA.Membership.laterPreparePreservesChosenValue` verify fixed-cohort authority constraints.
 - `Lantern.HA.missing_evidence_cannot_authorize_snapshot`, `Lantern.HA.relay_gap_requires_snapshot`, `Lantern.HA.partial_replay_retains_lag` and `Lantern.HA.contiguous_committed_replay_decreases_distance` check recovery evidence and conditional progress.
+- `Lantern.HA.foreign_or_retired_original_cannot_acknowledge` and `Lantern.HA.indexed_original_ack_requires_exact_selected_evidence` verify the selected Relay witness for acknowledging a duplicate.
+- `Lantern.HA.startup_admission_requires_durable_projection` and `Lantern.HA.managed_writer_always_requires_staged_publication` check startup and writer selection.
 - `Lantern.HA.frontier_alone_cannot_certify_duplicate` and `Lantern.HA.different_original_at_committed_sequence_conflicts` check historical identity.
 - `Lantern.HA.replacement_at_same_origin_cannot_claim_tail` and `Lantern.HA.tail_claim_requires_exact_capture_and_is_single_use` verify handoff ownership.
 - `Lantern.HA.lww_replicas_select_same_original`, `Lantern.HA.mixed_history_converges_at_same_cut` and `Lantern.HA.elapsed_delete_can_allow_old_source` verify convergence and the D4 retention limit.
 - `Lantern.HA.unproved_d4_coverage_cannot_admit_history`, `Lantern.HA.unselected_reconciliation_cannot_admit_history` and `Lantern.HA.elapsed_coverage_cannot_admit_history` check historical admission.
+- `Lantern.HA.local_d4_retired_stamp_survives_collision` checks conservative local retirement. `Lantern.HA.missing_cross_publisher_d4_coverage_cannot_admit_history` keeps the separate selected coverage obligation. New native peer Apply regression tests exercise local expiry and genuine Receipt Originals.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
+- `Lantern.HA.replicated_graph_only_start_requires_initialized_graph` verifies startup refuses a missing or uncertified Graph even with a scheduled recovery point.

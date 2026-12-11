@@ -41,7 +41,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	if len(os.Args) == 1 || os.Args[1] == listenerlaunch.Argument || os.Args[1] == "init-security" || os.Args[1] == "provision-security" || os.Args[1] == "renew-security" || os.Args[1] == "restore-graph-store" || os.Args[1] == "compact-graph-store" || os.Args[1] == "--help" || os.Args[1] == "-h" || os.Args[1] == "help" {
+	if len(os.Args) == 1 || os.Args[1] == listenerlaunch.Argument || os.Args[1] == "init-security" || os.Args[1] == "provision-security" || os.Args[1] == "renew-security" || os.Args[1] == "init-graph-store" || os.Args[1] == "restore-graph-store" || os.Args[1] == "compact-graph-store" || os.Args[1] == "--help" || os.Args[1] == "-h" || os.Args[1] == "help" {
 		if err := runFunctionalMain(len(os.Args) == 1, runMain, os.Stderr); err != nil {
 			decisiontrace.WriteStartupFailure(os.Stderr, err)
 			slog.Error("functional server exited with error", slog.Any("err", err))
@@ -171,6 +171,12 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	}
 	if json.Unmarshal(raw, &fixture) != nil || len(fixture.Nodes) != 3 {
 		t.Fatal("invalid ephemeral OFF fixture", err)
+	}
+	for _, node := range fixture.Nodes {
+		if err := initGraphStore(t.Context(), []string{"--target", node.Environment["LANTERN_DATA_DIR"]}, io.Discard, nil); err != nil {
+			t.Fatal(err)
+		}
+		node.Environment["LANTERN_NODE_ID"] = ""
 	}
 	for key, value := range fixture.Nodes[0].Environment {
 		t.Setenv(key, value)

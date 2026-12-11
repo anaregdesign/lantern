@@ -135,7 +135,19 @@ initialize_owned_compose_volumes() {
         chown "$1" "$directory"
         index=$((index + 1))
       done
-    ' fixture "$owner" "$expected_count"
+    ' fixture "$owner" "$expected_count" || return "$?"
+  if [[ "$expected_count" == 9 ]]; then
+    local graph_volume
+    for service in lantern-0 lantern-1 lantern-2; do
+      graph_volume="$(jq -er --arg service "$service" '
+        .services[] | select(.service==$service) | .mounts[] | select(.target=="/state") | .volume
+      ' <<<"$layout")" || return 1
+      run_owned_compose_initializer "$project" "$image" "$owner" compose-graph-initializer "${service}-graph-init" 300 validate_owned_compose_graph_initializer \
+        --network=none --read-only --cap-drop=ALL --pids-limit=64 \
+        --mount "type=volume,source=$graph_volume,target=/state,volume-nocopy" \
+        --entrypoint /app/lantern "$image" init-graph-store --target /state/graph || return "$?"
+    done
+  fi
 }
 
 # Both preparers below create a stopped, identity-checked daemon object before
@@ -333,6 +345,15 @@ validate_owned_compose_volume_initializer() {
     (.HostConfig.CapAdd|type)=="array" and
     (.HostConfig.CapAdd|map(ltrimstr("CAP_"))|sort)==["CHOWN","DAC_READ_SEARCH"] and
     (.Mounts|map({Name,Destination,RW,Type})|sort_by(.Destination))==($expected|sort_by(.Destination))
+  ' <<<"$initialized" >/dev/null
+}
+
+validate_owned_compose_graph_initializer() {
+  jq -e --arg volume "$graph_volume" '
+    .Config.Entrypoint==["/app/lantern"] and .Config.Cmd==["init-graph-store","--target","/state/graph"] and
+    .HostConfig.NetworkMode=="none" and .HostConfig.ReadonlyRootfs==true and
+    .HostConfig.CapDrop==["ALL"] and (.HostConfig.CapAdd|length)==0 and
+    (.Mounts|map({Name,Destination,RW,Type}))==[{Name:$volume,Destination:"/state",RW:true,Type:"volume"}]
   ' <<<"$initialized" >/dev/null
 }
 

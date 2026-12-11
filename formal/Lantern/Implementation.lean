@@ -11,7 +11,8 @@ inductive Requirement where
   | certifiedReopen | retirement | physicalBackup | fixedBudgetQualification | cacheComparison
   | haTopology | haMembership | haRouting | haSynchronization | haRecovery | haQualification
   | securityProfiles | credentials | roles | currentAuthority | management | securityQualification
-  | serviceWire | serviceAdmission | serviceReadiness | clientContinuity | servicePerformance | serviceQualification
+  | serviceWire | serviceAdmission | serviceReadiness | clientContinuity | servicePerformance
+  | serviceRecovery | serviceQualification
   deriving BEq, DecidableEq, Repr
 
 def requirements : List Requirement :=
@@ -23,7 +24,8 @@ def requirements : List Requirement :=
    .physicalBackup, .fixedBudgetQualification, .cacheComparison,
    .haTopology, .haMembership, .haRouting, .haSynchronization, .haRecovery, .haQualification,
    .securityProfiles, .credentials, .roles, .currentAuthority, .management, .securityQualification,
-   .serviceWire, .serviceAdmission, .serviceReadiness, .clientContinuity, .servicePerformance, .serviceQualification]
+   .serviceWire, .serviceAdmission, .serviceReadiness, .clientContinuity, .servicePerformance,
+   .serviceRecovery, .serviceQualification]
 
 theorem requirements_are_exhaustive (requirement : Requirement) :
     requirements.contains requirement = true := by
@@ -73,6 +75,7 @@ def Requirement.section : Requirement → String × String
   | .serviceReadiness => ("docs/specification/service.md", "Readiness and drain")
   | .clientContinuity => ("docs/specification/service.md", "Client retry and resume")
   | .servicePerformance => ("docs/specification/service.md", "Performance and measurement")
+  | .serviceRecovery => ("docs/specification/service.md", "Recovery objectives and measurement")
   | .serviceQualification => ("docs/specification/service.md", "Qualification and open evidence")
 
 inductive EvidenceKind where
@@ -108,6 +111,7 @@ def Requirement.evidence : Requirement → List EvidenceKind
   | .serviceAdmission => [.sourceAudit, .realWire, .fixedBudgetScale]
   | .serviceReadiness | .clientContinuity => [.sourceAudit, .realWire, .interruptionRestart]
   | .servicePerformance | .serviceQualification => [.fixedBudgetScale, .measuredServiceEnvelope]
+  | .serviceRecovery => [.realWire, .signedPartitionRecovery, .interruptionRestart, .measuredServiceEnvelope]
 
 inductive Work where
   | profilesAndWire | graphPlans | publicationAndReceipts | publicReads
@@ -135,7 +139,7 @@ def plan : List Package :=
      .watchStatus, .roles, .currentAuthority], [.publicationAndReceipts]⟩,
    ⟨.peerContinuity, [.orderedRelay, .countedResume, .haMembership, .haRouting,
      .haSynchronization, .serviceReadiness], [.publicationAndReceipts]⟩,
-   ⟨.storageLifecycle, [.signedSnapshot, .certifiedReopen, .retirement, .physicalBackup, .haRecovery],
+   ⟨.storageLifecycle, [.signedSnapshot, .certifiedReopen, .retirement, .physicalBackup, .haRecovery, .serviceRecovery],
      [.publicReads, .peerContinuity]⟩,
    ⟨.resourceAdmission, [.admission, .evictionTransparency, .fixedBudgetQualification,
      .serviceAdmission, .servicePerformance],

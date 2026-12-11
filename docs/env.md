@@ -69,8 +69,8 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_BACKUP_ENABLED` | bool | `false` | Periodically produce private recovery points containing a native Tarp image and a verified cut. Requires LANTERN_BACKUP_DIR. |
 | `LANTERN_BACKUP_INSTANCE_ID` | string | (empty) | Stable producer identity for backup discovery and retention. Defaults to the hostname. |
 | `LANTERN_BACKUP_INTERVAL` | duration | `5m0s` | Backup production cadence (Go duration). |
-| `LANTERN_BACKUP_RESTORE_ON_START` | bool | `true` | Allow graph-only startup to recover a missing data directory from this instance’s newest private point. Receipt restart requires an existing Tarp database. Use restore-graph-store with an independent final cut to recover a lost receipt volume. |
-| `LANTERN_BACKUP_RESTORE_REQUIRED` | bool | `false` | In graph-only mode, require an initialized Lantern database or restore a missing directory from its private recovery point. Receipt fresh initialization rejects required restore. |
+| `LANTERN_BACKUP_RESTORE_ON_START` | bool | `true` | Allow standalone GraphOnly startup to recover a missing data directory from this instance’s newest private point. Replicated GraphOnly startup and Receipt restart require an existing Graph store. Use restore-graph-store with an independent final cut for destructive loss. |
+| `LANTERN_BACKUP_RESTORE_REQUIRED` | bool | `false` | In standalone GraphOnly mode, require an initialized Graph store, including one restored from a private recovery point. Receipt fresh initialization rejects required restore. |
 | `LANTERN_BACKUP_RETAIN` | int | `3` | How many valid backups owned by this instance to keep, newest first (0 keeps all). |
 | `LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME` | duration | `0s` | Maximum lifetime of a stored public logical BackupSnapshot, including blocked writes (0s = no server-imposed lifetime). |
 | `LANTERN_BLOCK_PROFILE_RATE` | int | `0` | runtime.SetBlockProfileRate in nanoseconds between samples (0 = disabled). |
@@ -121,7 +121,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_MUTATION_LOG_RETAINED_BYTES` | int | `0` | Logical key and value byte cap for the selected durable relay suffix. Zero uses only the entry limit. Positive values must be at least 33 MiB. |
 | `LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER` | int | `512` | Per-subscriber outbound channel depth; a subscriber that falls further behind is gapped. |
 | `LANTERN_MUTEX_PROFILE_FRACTION` | int | `0` | runtime.SetMutexProfileFraction sampling rate (0 = disabled; has runtime cost). |
-| `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) node identity for HLC/replication; generated and persisted on first open in graph-only mode. Receipt-enabled nodes require an explicit matching identity. |
+| `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) node identity for HLC and replication. Replicated GraphOnly stores get a new Origin with init-graph-store; this value, when supplied, must match the store. Receipt-enabled nodes require an explicit matching identity. |
 | `LANTERN_PEERS` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
 | `LANTERN_PEER_CA_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
 | `LANTERN_PEER_CERT_FILE` | string | (empty) | Absolute workload certificate with the approved URI SAN and pinned SPKI. Separate from public TLS identity. |

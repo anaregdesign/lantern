@@ -72,6 +72,9 @@ func exportComposeFixture(result *fixture, dir string) error {
 		}
 		env["LANTERN_DATA_DIR"] = "/state/graph"
 		if mode := env["LANTERN_RECEIPT_MODE"]; mode == "" || mode == "graph-only" {
+			// The benchmark initializes each fresh volume with the exact
+			// serving image and keeps the generated identity in that volume.
+			delete(env, "LANTERN_NODE_ID")
 			// The matching graph overlay owns this container-private directory.
 			// Translate before the generic file-copy loop: scratch storage is
 			// never host configuration material or part of its read-only mount.

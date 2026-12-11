@@ -91,6 +91,9 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	if err = RestoreGraphStore(ctx, old, target, cfg.InstanceID, node, newHash); err == nil {
 		t.Fatal("wrong independent digest accepted")
 	}
+	if err = RestoreGraphStore(ctx, newest, target, cfg.InstanceID, hlc.NodeID{}, newHash); err == nil {
+		t.Fatal("restore accepted a missing independent node ID")
+	}
 	if err = RestoreGraphStore(ctx, newest, target, cfg.InstanceID, hlc.NodeID{8}, newHash); !errors.Is(err, graphstore.ErrNodeMismatch) {
 		t.Fatal(err)
 	}

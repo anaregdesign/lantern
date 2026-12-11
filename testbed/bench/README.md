@@ -324,7 +324,10 @@ nine owned volumes. Their `nocopy: true` prevents the image user's private
 directory from being copied into the host-UID fixture. One network-free
 initializer changes only those new empty volume directories to the selected
 UID/GID and mode 0700. Unexpected existing contents or identity/label drift
-refuses setup and retains the project for review. The runtime user, dedicated
+refuses setup and retains the project for review. After this check the driver
+runs `init-graph-store` once per new GraphOnly
+state volume with the same serving image and runtime UID/GID, without a
+network or access to the cohort's private keys. The runtime user, dedicated
 staging mounts and private directory metadata are checked before/after traffic
 and recorded with image provenance. The released image's non-root default and
 all production file, time, quorum, durability and authorization checks remain.

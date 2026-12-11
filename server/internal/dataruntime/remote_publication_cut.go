@@ -296,6 +296,9 @@ func (s *Executor) probeCommittedRemoteMutation(ctx context.Context, m *pb.Mutat
 		return false, 0, err
 	}
 	if m.GetSeq() <= cut.committed {
+		if err := s.checkCommittedRemoteOriginal(ctx, cut.origin, m, receipt); err != nil {
+			return false, 0, err
+		}
 		return true, s.pendingCount, nil
 	}
 	return false, 0, nil

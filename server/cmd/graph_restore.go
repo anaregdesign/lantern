@@ -21,8 +21,8 @@ func restoreGraphStore(ctx context.Context, args []string, out io.Writer, enviro
 	source := flags.String("source", "", "private recovery point directory")
 	target := flags.String("target", "", "new graph storage directory")
 	instance := flags.String("instance", "", "backup producer's instance ID")
-	expected := flags.String("cut-sha256", "", "independently retained SHA-256 from the backup log")
-	origin := flags.String("node-id", "", "expected 16-byte node ID in hex")
+	expected := flags.String("cut-sha256", "", "independently retained SHA-256 of the fenced issuer's final cut")
+	origin := flags.String("node-id", "", "independently retained 16-byte node ID in hex")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -30,25 +30,21 @@ func restoreGraphStore(ctx context.Context, args []string, out io.Writer, enviro
 		return err
 	}
 	if flags.NArg() != 0 || *source == "" || *target == "" || *instance == "" {
-		return errors.New("restore-graph-store requires --source, --target, --instance and --cut-sha256")
+		return errors.New("restore-graph-store requires --source, --target, --instance, --node-id and --cut-sha256")
 	}
 	hash, err := hex.DecodeString(*expected)
 	if err != nil || len(hash) != 32 {
 		return errors.New("--cut-sha256 requires 32 bytes in hex")
 	}
-	var node hlc.NodeID
-	if *origin != "" {
-		id, err := hex.DecodeString(*origin)
-		if err != nil || len(id) != len(node) || hlc.NodeID(id) == (hlc.NodeID{}) {
-			return errors.New("--node-id requires a nonzero 16-byte node ID in hex")
-		}
-		node = hlc.NodeID(id)
+	id, err := hex.DecodeString(*origin)
+	if err != nil || len(id) != len(hlc.NodeID{}) || hlc.NodeID(id) == (hlc.NodeID{}) {
+		return errors.New("--node-id requires a nonzero 16-byte node ID in hex")
 	}
 	budgets, err := graphCommandBudgets(environment)
 	if err != nil {
 		return err
 	}
-	if err := backup.RestoreGraphStoreWithBudgets(ctx, *source, *target, *instance, node, [32]byte(hash), budgets); err != nil {
+	if err := backup.RestoreGraphStoreWithBudgets(ctx, *source, *target, *instance, hlc.NodeID(id), [32]byte(hash), budgets); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(out, "Restored and verified private graph storage.")

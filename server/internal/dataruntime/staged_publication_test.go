@@ -2302,8 +2302,21 @@ func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, _ physicalENOSPCVolume
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, phase := range []string{"refuse", "reopen"} {
+	for _, phase := range []string{"refuse", "refuse-index", "reopen"} {
 		t.Run(phase, func(t *testing.T) {
+			if phase == "refuse-index" {
+				// The authoritative DATA and CURRENT stay in place. Removing
+				// the closed store's derived INDEX forces native Full rebuild.
+				indexes, err := filepath.Glob(filepath.Join(cfg.Path, "INDEX-*"))
+				if err != nil || len(indexes) == 0 {
+					t.Fatalf("expected a closed Tarp INDEX checkpoint: %v/%v", indexes, err)
+				}
+				for _, index := range indexes {
+					if err := os.Remove(index); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			expected.Phase = phase
 			oracle, err := json.Marshal(expected)
 			if err != nil {
@@ -2329,7 +2342,7 @@ func testPhysicalENOSPCReceiptOriginChild(t *testing.T, volume physicalENOSPCVol
 	var expected physicalReceiptOriginExpected
 	if len(oracle) > 8<<10 || json.Unmarshal([]byte(oracle), &expected) != nil ||
 		!strings.HasPrefix(expected.Workspace, "lantern-enospc-") || filepath.Base(expected.Workspace) != expected.Workspace ||
-		(expected.Phase != "refuse" && expected.Phase != "reopen") {
+		(expected.Phase != "refuse" && expected.Phase != "refuse-index" && expected.Phase != "reopen") {
 		t.Fatal("invalid physical Receipt Origin child oracle")
 	}
 	ctx, workspace := t.Context(), filepath.Join(volume.root, expected.Workspace)
@@ -2342,6 +2355,34 @@ func testPhysicalENOSPCReceiptOriginChild(t *testing.T, volume physicalENOSPCVol
 	cfg := certifiedReceiptOrdinaryAddConfig(path)
 	cfg.Now = time.UnixMilli(expected.Cut.HighWater)
 	cfg.Receipt.ClockHighWater = cfg.Now
+	if expected.Phase == "refuse-index" {
+		current := filepath.Join(path, "CURRENT")
+		selected, err := os.ReadFile(current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Let the opener begin replay/index work before hitting the full
+		// filesystem. The workspace is derived and carries no selected rows.
+		if err := os.MkdirAll(filepath.Join(path, ".tarp-work"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		release := volume.exhaust(t, workspace)
+		db, err := graphstore.OpenExisting(ctx, path, cfg.NodeID)
+		if db != nil {
+			t.Cleanup(func() { _ = db.Close() })
+			t.Fatal("cold native open returned a Graph on a full volume without its INDEX")
+		}
+		failure := requirePhysicalCapacityFailure(t, err)
+		if failure.Operation != "open" || failure.Outcome != tarp.NotApplied ||
+			!strings.Contains(failure.Error(), ".tarp-work/") {
+			t.Fatalf("cold native open did not refuse reconstruction in its workspace: %v", failure)
+		}
+		if observed, err := os.ReadFile(current); err != nil || !bytes.Equal(observed, selected) {
+			t.Fatalf("refused native INDEX rebuild changed CURRENT: %v", err)
+		}
+		release()
+		return
+	}
 	db, graph, stage := openPhysicalReceiptOriginGraph(t, cfg, false)
 	if expected.Phase == "refuse" {
 		// Isolate the Origin recovery write after Tarp's native index has opened.

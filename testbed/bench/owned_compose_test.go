@@ -768,6 +768,17 @@ failure="$2"
 owner=501:20
 if [[ "$failure" == root-user ]]; then owner=0:0; fi
 run_owned_compose_initializer() {
+ if [[ "$4" == compose-graph-initializer ]]; then
+  [[ "$TEST_SPOOL" == true && "$1" == "$COMPOSE_PROJECT_NAME" && "$2" == "$TEST_IMAGE" && "$3" == 501:20 &&
+     "$5" =~ ^lantern-[012]-graph-init$ && "$6" == 300 && "$7" == validate_owned_compose_graph_initializer ]] || return 90
+  local service="$5" index
+  index="${service:8:1}"
+  shift 7
+  [[ "$*" == "--network=none --read-only --cap-drop=ALL --pids-limit=64 --mount type=volume,source=state-$index,target=/state,volume-nocopy --entrypoint /app/lantern $TEST_IMAGE init-graph-store --target /state/graph" ]] || return 90
+  [[ "$(grep -c '^chown 501:20 ' "$TEST_CHANGES")" == "$TEST_COUNT" ]] || return 90
+  printf 'graph-init state-%s\n' "$index" >> "$TEST_CHANGES"
+  return
+ fi
  [[ "$1" == "$COMPOSE_PROJECT_NAME" && "$2" == "$TEST_IMAGE" && "$3" == 0:0 && "$4" == compose-volume-initializer && "$5" == volume-init && "$6" == 300 && "$7" == validate_owned_compose_volume_initializer ]] || return 90
  shift 7
  docker run --rm --pull=never --user 0:0 "$@"
@@ -918,6 +929,10 @@ fi
 					raw, err := os.ReadFile(changes)
 					if err != nil || strings.Count(string(raw), "chown 0:0 ") != profile.count || strings.Count(string(raw), "chown 501:20 ") != profile.count || strings.Count(string(raw), "chmod 700 ") != profile.count {
 						t.Fatalf("incomplete scoped volume preparation: %v %s", err, raw)
+					}
+					if profile.spool && !strings.HasSuffix(string(raw), "graph-init state-0\ngraph-init state-1\ngraph-init state-2\n") ||
+						!profile.spool && strings.Contains(string(raw), "graph-init") {
+						t.Fatal("Graph initialization did not match profile and volume ownership", string(raw))
 					}
 				})
 			}

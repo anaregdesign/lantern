@@ -343,12 +343,29 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 	// Explicit initialization is a distinct native owner for each original node.
 	// Complete all initializations before opening any serving authority.
 	for i, node := range result.Nodes {
-		if node.StartupFile == "" || node.initialized {
-			continue
+		replicated := node.PeerOrigin != "" || (node.StartupFile != "" && len(result.Nodes) > 1)
+		mode := node.Environment["LANTERN_RECEIPT_MODE"]
+		initGraph := replicated && (mode == "" || mode == "graph-only")
+		if initGraph {
+			node.Environment["LANTERN_NODE_ID"] = ""
 		}
 		env, err := fixtureEnvironment(node, fixtureNodeOverrides(overrides, i))
 		if err != nil {
 			return err
+		}
+		if initGraph {
+			log, err := privatefile.Create(filepath.Join(dir, node.Name+"-graph-init.log"), os.O_WRONLY)
+			if err != nil {
+				return err
+			}
+			command := exec.CommandContext(ctx, binary, "init-graph-store", "--target", node.Environment["LANTERN_DATA_DIR"])
+			command.Env, command.Stdout, command.Stderr = env, log, log
+			if err := errors.Join(command.Run(), log.Close()); err != nil {
+				return errors.Join(errors.New("explicit fixture Graph initialization failed"), err)
+			}
+		}
+		if node.StartupFile == "" || node.initialized {
+			continue
 		}
 		log, err := privatefile.Create(filepath.Join(dir, node.Name+"-init.log"), os.O_WRONLY)
 		if err != nil {

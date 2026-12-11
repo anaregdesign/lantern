@@ -106,6 +106,23 @@ func (l *Log) RetainedStorageBytes() uint64 {
 	return l.retainedBytes
 }
 
+// LookupRetainedReference reads one immutable durable reference. The caller
+// must bind it to its own certified storage view before resolving the payload.
+func (l *Log) LookupRetainedReference(seq uint64) (Entry, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.retained == nil || l.closed || l.unusableErr != nil || l.size == 0 ||
+		seq < l.firstSeq || seq > l.lastSeq {
+		return Entry{}, false
+	}
+	offset := seq - l.firstSeq
+	if offset >= uint64(l.size) {
+		return Entry{}, false
+	}
+	entry := l.ring[(l.head+int(offset))%l.capacity]
+	return entry, entry.Seq == seq
+}
+
 // RetainedReader resolves immutable references from a single durable cut.
 // Returned entries remain usable after Close releases the storage pin.
 type RetainedReader interface {

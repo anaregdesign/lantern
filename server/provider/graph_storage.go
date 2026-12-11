@@ -42,15 +42,21 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		// final cut explicitly before restarting a missing node.
 		open = graphstore.OpenExistingWithBudgets
 	case ReceiptModeGraphOnly:
-		if err := backup.RestoreGraphStoreOnStartupWithBudgets(ctx, dir, expected, backups, cacheConfig.TarpBudgets); err != nil {
+		if replication.replicated {
+			// A private data plane must never assign an existing Origin a
+			// new local frontier from a scheduled point or an empty disk.
+			open = graphstore.OpenExistingWithBudgets
+		} else if err := backup.RestoreGraphStoreOnStartupWithBudgets(ctx, dir, expected, backups, cacheConfig.TarpBudgets); err != nil {
 			return nil, err
-		}
-		if backups.RestoreRequired {
+		} else if backups.RestoreRequired {
 			open = graphstore.OpenExistingWithBudgets
 		}
 	}
 	db, err := open(ctx, dir, expected, cacheConfig.TarpBudgets)
 	if err != nil {
+		if receipt.Mode == ReceiptModeGraphOnly && replication.replicated {
+			return nil, fmt.Errorf("replicated GraphOnly startup requires an initialized graph at %q (use init-graph-store for a new Origin or restore-graph-store with its independently witnessed final cut): %w", dir, err)
+		}
 		return nil, err
 	}
 	volumeBudget := cacheConfig.StorageVolumeBudget

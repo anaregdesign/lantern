@@ -309,7 +309,7 @@ var descriptions = map[string]string{
 	ReceiptRetention.Key():                "Receipt retention policy required by fresh/restart mode: a millisecond-aligned Go duration from 1h through 720h, immutable for restart.",
 	ReceiptMaxEntries.Key():               "Positive retained-receipt entry cap required by fresh/restart mode and immutable for restart.",
 	ReceiptMaxBytes.Key():                 "Positive retained-receipt logical-byte cap required by fresh/restart mode and immutable for restart.",
-	NodeID.Key():                          "Stable nonzero 32-hex-char (16-byte) node identity for HLC/replication; generated and persisted on first open in graph-only mode. Receipt-enabled nodes require an explicit matching identity.",
+	NodeID.Key():                          "Stable nonzero 32-hex-char (16-byte) node identity for HLC and replication. Replicated GraphOnly stores get a new Origin with init-graph-store; this value, when supplied, must match the store. Receipt-enabled nodes require an explicit matching identity.",
 	TombstoneTTL.Key():                    "Delete-tombstone retention window (D4) and upper bound on caller-supplied expirations. A tombstone consumes one causal-identity entry until expiration; an equal/newer write can transition the same identity between live floor, Put barrier, and tombstone without consuming another slot.",
 
 	Peers.Key():                   "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
@@ -336,8 +336,8 @@ var descriptions = map[string]string{
 	BackupInterval.Key():        "Backup production cadence (Go duration).",
 	BackupRetain.Key():          "How many valid backups owned by this instance to keep, newest first (0 keeps all).",
 	BackupInstanceID.Key():      "Stable producer identity for backup discovery and retention. Defaults to the hostname.",
-	BackupRestoreOnStart.Key():  "Allow graph-only startup to recover a missing data directory from this instance’s newest private point. Receipt restart requires an existing Tarp database. Use restore-graph-store with an independent final cut to recover a lost receipt volume.",
-	BackupRestoreRequired.Key(): "In graph-only mode, require an initialized Lantern database or restore a missing directory from its private recovery point. Receipt fresh initialization rejects required restore.",
+	BackupRestoreOnStart.Key():  "Allow standalone GraphOnly startup to recover a missing data directory from this instance’s newest private point. Replicated GraphOnly startup and Receipt restart require an existing Graph store. Use restore-graph-store with an independent final cut for destructive loss.",
+	BackupRestoreRequired.Key(): "In standalone GraphOnly mode, require an initialized Graph store, including one restored from a private recovery point. Receipt fresh initialization rejects required restore.",
 
 	StrictConfig.Key(): "Refuse to boot when any LANTERN_* value is malformed or an unknown LANTERN_* variable is set.",
 

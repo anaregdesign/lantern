@@ -450,6 +450,9 @@ func runMain() error {
 	if len(os.Args) > 1 && os.Args[1] == "compact-graph-store" {
 		return compactGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
 	}
+	if len(os.Args) > 1 && os.Args[1] == "init-graph-store" {
+		return initGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "restore-graph-store" {
 		return restoreGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
 	}

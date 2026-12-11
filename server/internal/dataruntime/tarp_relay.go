@@ -133,7 +133,7 @@ func decodeTarpClock(raw []byte, id hlc.NodeID) (hlc.Timestamp, error) {
 
 func (cut tarpRelayCut) encode(ns string) []byte {
 	binding := sha256.Sum256([]byte(ns))
-	raw := append([]byte("LNRR2"), binding[:]...)
+	raw := append([]byte("LNRR3"), binding[:]...)
 	raw = binary.BigEndian.AppendUint64(raw, cut.first)
 	raw = binary.BigEndian.AppendUint64(raw, cut.last)
 	raw = binary.BigEndian.AppendUint64(raw, cut.origins)
@@ -180,7 +180,7 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 		return cut, err
 	}
 	binding := sha256.Sum256([]byte(namespace))
-	if raw[tarpRelayReceiptOffset] > 1 || string(raw[:5]) != "LNRR2" || !bytes.Equal(raw[5:37], binding[:]) {
+	if raw[tarpRelayReceiptOffset] > 1 || string(raw[:5]) != "LNRR3" || !bytes.Equal(raw[5:37], binding[:]) {
 		return cut, errors.New("invalid Tarp relay manifest or namespace binding")
 	}
 	cut.first = binary.BigEndian.Uint64(raw[37:])
@@ -407,7 +407,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			return errors.New("noncontiguous local Tarp relay position")
 		}
 		key := tarpEntryKey(gen, entry.Seq)
-		rowBytes := relayRecordBytes(key, record)
+		rowBytes := r.retainedRelayBytes(key, record)
 		nextFirst := cut.first
 		if plan != nil {
 			retention, err := plan(rowBytes)
@@ -511,10 +511,16 @@ func (r *tarpRelay) writeWithApplyWindow(
 		cut.originProof = originPath.stage(batch, gen, id, encodeTarpOrigin(m.GetSeq(), entry.HLC))
 		copy(record[:sha256.Size], cut.digest[:])
 		batch.Put(key, record)
+		if r.requiresOriginRecovery() {
+			stageRelayOriginal(gen, batch, id, m.GetSeq(), entry.Seq)
+		}
 		cut.digest = publication
 		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest, bytes: rowBytes}
 		cut.last = entry.Seq
-		retiring = stageRelayReclaim(gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
+		retiring, err = r.stageRelayReclaim(context.Background(), snap, gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
+		if err != nil {
+			return err
+		}
 		cut.first = nextFirst
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}

@@ -297,7 +297,7 @@ func readTestRelayRetention(t *testing.T, rt *ServingRuntime) testRelayRetention
 			if err != nil {
 				return err
 			}
-			got.previousBytes = uint64(len(key) + len(prior))
+			got.previousBytes = rt.tarp.retainedRelayBytes(key, prior)
 		}
 		return nil
 	}); err != nil {

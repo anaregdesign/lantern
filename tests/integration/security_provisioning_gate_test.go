@@ -620,7 +620,11 @@ func securityProvisioningFixedCohort(t *testing.T, binary string) {
 		env := securityProvisioningEnvironment(string(ref))
 		address := securityProvisioningAddress(t)
 		_, port, _ := net.SplitHostPort(address)
-		env = append(env, "LANTERN_DATA_DIR="+filepath.Join(t.TempDir(), "graph"), "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
+		graphDir := filepath.Join(t.TempDir(), "graph")
+		env = append(env, "LANTERN_DATA_DIR="+graphDir, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
+		if output, err := securityProvisioningCommand(t, binary, env, "init-graph-store", "--target", graphDir); err != nil {
+			t.Fatalf("fixed cohort Graph initialization failed: %v\n%s", err, output)
+		}
 		if output, err := securityProvisioningCommand(t, binary, env, "init-security"); err != nil {
 			t.Fatalf("fixed cohort initialization failed: %v\n%s", err, output)
 		}

@@ -41,8 +41,8 @@ type MutationLogConfig struct {
 // outbound origin tag on every appended mutation.
 //
 //   - LANTERN_NODE_ID                    32-char hex (16 bytes); when unset
-//     the graph database generates and persists an identity on first open.
-//     Receipt-enabled nodes require an explicit matching identity.
+//     the Graph store owns the persisted identity. Replicated GraphOnly uses
+//     explicit initialization. Receipt-enabled nodes require a matching value.
 //   - LANTERN_TOMBSTONE_TTL              max retention window for delete
 //     tombstones and the upper bound on caller-supplied Expiration on
 //     Add*/Put* RPCs. Default 1 year (8760h). Set to a value larger than
@@ -52,6 +52,7 @@ type ReplicationConfig struct {
 	NodeID         hlc.NodeID
 	TombstoneTTL   time.Duration
 	nodeIDExplicit bool
+	replicated     bool
 }
 
 // NewMutationLogConfig returns the MutationLogConfig slice of Config.
@@ -79,11 +80,14 @@ func (c MutationLogConfig) validateRetainedBytes() error {
 
 // loadReplicationConfig reads ReplicationConfig from the environment. Called
 // from NewConfig so all env reads remain colocated.
-func loadReplicationConfig(reader *envconfig.Reader) ReplicationConfig {
+func loadReplicationConfig(reader *envconfig.Reader, peerPlane PeerPlaneConfig) ReplicationConfig {
 	ttl := envconfig.TombstoneTTL.Read(reader) // 1 year
 	var id hlc.NodeID
 	raw := strings.TrimSpace(envconfig.NodeID.Read(reader))
-	cfg := ReplicationConfig{TombstoneTTL: ttl, nodeIDExplicit: raw != ""}
+	cfg := ReplicationConfig{
+		TombstoneTTL: ttl, nodeIDExplicit: raw != "",
+		replicated: peerPlane.ListenAddress != "" && !peerPlane.Identity.fixedSingleton(),
+	}
 	if raw != "" {
 		b, err := hex.DecodeString(strings.TrimPrefix(raw, "0x"))
 		if err == nil && len(b) == len(id) {

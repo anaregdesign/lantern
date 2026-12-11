@@ -36,6 +36,43 @@ func openTarpTestRuntime(t *testing.T, dir string, capacity int) (*ServingRuntim
 	return openTarpTestGraph(t, dir, capacity, hlc.NodeID{1}, graphcache.NewGraphCache[string, *pb.Vertex](0))
 }
 
+func TestNativeRelayStartupVerifiesOriginalIndex(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		corrupt func(uint64, graphstore.Writer, hlc.NodeID)
+	}{
+		{"missing forward", func(gen uint64, batch graphstore.Writer, origin hlc.NodeID) {
+			id := relayOriginalIdentity(origin, 1)
+			batch.Delete(tarpOriginalKey(gen, id[:]))
+		}},
+		{"unowned reverse", func(gen uint64, batch graphstore.Writer, origin hlc.NodeID) {
+			id := relayOriginalIdentity(origin, 2)
+			batch.Put(tarpOriginalPositionKey(gen, 2), id[:])
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openByteBoundRelayGraph(t, t.TempDir(), mutationlog.Options{Capacity: 2})
+			if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "value"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+				scenario.corrupt(gen, batch, rt.NodeID())
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := rt.tarp.resume(ctx, func(mutationlog.Entry) error { return nil }, 0)
+			if restored.recovery != nil {
+				restored.recovery.close()
+			}
+			if !errors.Is(err, errInvalidRelayOriginal) {
+				t.Fatalf("startup accepted an invalid Original index: %v", err)
+			}
+		})
+	}
+}
+
 func openTarpTestGraph(t *testing.T, dir string, capacity int, node hlc.NodeID, graph *graphcache.GraphCache[string, *pb.Vertex]) (*ServingRuntime, *Executor) {
 	t.Helper()
 	db, err := graphstore.Open(t.Context(), dir, node)

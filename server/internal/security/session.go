@@ -18,7 +18,7 @@ const (
 // avoids a synchronous security write on every business data request. AuthTime
 // is verified provider evidence; zero means unknown, never CreatedAt or iat.
 type Session struct {
-	Profile              string    `json:"profile,omitempty"`
+	Profile              string    `json:"profile"`
 	ClientProfileID      string    `json:"client_profile_id,omitempty"`
 	ServiceOrigin        string    `json:"service_origin,omitempty"`
 	CSRFDigest           string    `json:"csrf_digest,omitempty"`
@@ -32,21 +32,12 @@ type Session struct {
 	VerifiedEmail        string    `json:"verified_email,omitempty"`
 }
 
-// CredentialProfile interprets the historical empty profile as browser-cookie
-// only. It never grants the native profile to an old cookie session.
-func (s Session) CredentialProfile() string {
-	if s.Profile == "" {
-		return BrowserCookieProfile
-	}
-	return s.Profile
-}
-
 func (s Session) valid() bool {
 	if !validHexDigest(s.Digest) || !s.Identity.valid() || s.Identity.Kind != OIDCPrincipal || s.CreatedAt.IsZero() ||
 		!s.ExpiresAt.After(s.CreatedAt) || s.ExpiresAt.Sub(s.CreatedAt) > MaxSessionLifetime || s.AuthTime.After(s.CreatedAt) || s.VerifiedEmail != "" && !ValidDisplayEmail(s.VerifiedEmail) {
 		return false
 	}
-	switch s.CredentialProfile() {
+	switch s.Profile {
 	case BrowserCookieProfile:
 		return s.ClientProfileID == "" && s.ServiceOrigin == "" && (s.CSRFDigest == "" || validHexDigest(s.CSRFDigest))
 	case NativeEndUserProfile:

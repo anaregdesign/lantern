@@ -329,6 +329,25 @@ func (p *stagedPublication) commitStagedMutationLocked(
 		_, err = s.log.CommitWithPostRingPublication(op, ts, release)
 	} else {
 		relay := s.runtime.tarp
+		admitted := s.replicationCutMu.admittedOrigin
+		if admitted != nil && admitted.historyD4 != nil {
+			wall := time.Now()
+			if admitted.historyWall.After(wall) {
+				wall = admitted.historyWall
+			}
+			if p.store != nil {
+				highWater, err := p.store.ClockHighWaterMillis()
+				if err != nil {
+					return publicationNotApplied, receiptStoreError(err)
+				}
+				if storeWall := time.UnixMilli(highWater); storeWall.After(wall) {
+					wall = storeWall
+				}
+			}
+			if err := checkLocalHistoryCoverage(context.Background(), admitted.prior.view, admitted.historyD4, wall); err != nil {
+				return publicationNotApplied, err
+			}
+		}
 		attempt, openErr := s.beginNativeOriginWALAttempt(context.Background(), op)
 		if openErr != nil {
 			return publicationNotApplied, openErr
@@ -433,6 +452,9 @@ type stagedGraph interface {
 }
 
 func (s *Executor) requiresNativeGraphStage() bool {
+	if s.frames != nil && s.frames.nativeGraphStage {
+		return true
+	}
 	return s.runtime != nil && s.runtime.tarp != nil && s.runtime.namespaceFormat == keyspace.Version &&
 		s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
 }

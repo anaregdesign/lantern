@@ -131,14 +131,14 @@ func (r *AuthenticationAdapter) nativeAdmission(ctx context.Context) (*security.
 		return nil, security.Session{}, nativeError(err)
 	}
 	s, known := a.Snapshot().Session(a.Authentication().SessionDigest)
-	if !known || s.CredentialProfile() != security.NativeEndUserProfile {
+	if !known || s.Profile != security.NativeEndUserProfile {
 		return nil, security.Session{}, nativeError(authn.ErrUnauthenticated)
 	}
 	return a, s, nil
 }
 
 func encodeNativeSession(s security.Session, a *security.Admission) *pb.NativeSession {
-	result := &pb.NativeSession{CredentialProfile: s.CredentialProfile(), ClientProfileId: s.ClientProfileID, ServiceOrigin: s.ServiceOrigin, CreatedAt: timestamppb.New(s.CreatedAt), ExpiresAt: timestamppb.New(s.ExpiresAt), Identity: encodeSecurityIdentity(s.Identity), Version: SecurityVersionForAdmission(a)}
+	result := &pb.NativeSession{CredentialProfile: s.Profile, ClientProfileId: s.ClientProfileID, ServiceOrigin: s.ServiceOrigin, CreatedAt: timestamppb.New(s.CreatedAt), ExpiresAt: timestamppb.New(s.ExpiresAt), Identity: encodeSecurityIdentity(s.Identity), Version: SecurityVersionForAdmission(a)}
 	if a != nil && a.Identity() == s.Identity {
 		if id, prefix, present := a.Snapshot().PersonalArea(s.Identity); present {
 			result.UserId, result.PersonalPrefix = &id, &prefix

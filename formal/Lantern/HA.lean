@@ -145,6 +145,69 @@ theorem different_original_at_committed_sequence_conflicts (seq frontier propose
     classifyDelivery seq frontier proposed (some retained) = .conflict := by
   simp [classifyDelivery, historical, different]
 
+structure OriginalIndexWitness where
+  generation : Nat
+  origin : Nat
+  seq : Nat
+  position : Nat
+  original : Nat
+  inverseVerified : Bool
+  payloadVerified : Bool
+
+def verifiedOriginal (w : OriginalIndexWitness)
+    (generation origin seq firstRetained next : Nat) : Option Nat :=
+  if w.generation = generation ∧ w.origin = origin ∧ w.seq = seq ∧
+      firstRetained ≤ w.position ∧ w.position < next ∧
+      w.inverseVerified = true ∧ w.payloadVerified = true
+  then some w.original
+  else none
+
+theorem foreign_or_retired_original_cannot_acknowledge (w : OriginalIndexWitness)
+    (generation origin seq firstRetained next frontier proposed : Nat)
+    (historical : seq ≤ frontier)
+    (outside : w.generation ≠ generation ∨ w.position < firstRetained ∨ next ≤ w.position) :
+    classifyDelivery seq frontier proposed
+      (verifiedOriginal w generation origin seq firstRetained next) = .unprovedOriginal := by
+  have invalid : ¬ (w.generation = generation ∧ w.origin = origin ∧ w.seq = seq ∧
+      firstRetained ≤ w.position ∧ w.position < next ∧
+      w.inverseVerified = true ∧ w.payloadVerified = true) := by
+    rintro ⟨same, _, _, after, before, _, _⟩
+    rcases outside with foreign | retired | unborn
+    · exact foreign same
+    · omega
+    · omega
+  simp [verifiedOriginal, invalid, classifyDelivery, historical]
+
+theorem indexed_original_ack_requires_exact_selected_evidence (w : OriginalIndexWitness)
+    (generation origin seq firstRetained next frontier proposed : Nat)
+    (ack : classifyDelivery seq frontier proposed
+      (verifiedOriginal w generation origin seq firstRetained next) = .duplicate) :
+    w.generation = generation ∧ w.origin = origin ∧ w.seq = seq ∧
+    firstRetained ≤ w.position ∧ w.position < next ∧ w.inverseVerified = true ∧
+    w.payloadVerified = true ∧ seq ≤ frontier ∧ w.original = proposed := by
+  by_cases historical : seq ≤ frontier
+  · by_cases evidence : w.generation = generation ∧ w.origin = origin ∧ w.seq = seq ∧
+        firstRetained ≤ w.position ∧ w.position < next ∧
+        w.inverseVerified = true ∧ w.payloadVerified = true
+    · by_cases equal : w.original = proposed
+      · rcases evidence with ⟨sameGeneration, sameOrigin, sameSeq, after, before, inverse, digest⟩
+        exact ⟨sameGeneration, sameOrigin, sameSeq, after, before, inverse, digest, historical, equal⟩
+      · simp [classifyDelivery, verifiedOriginal, historical, evidence, equal] at ack
+    · simp [classifyDelivery, verifiedOriginal, historical, evidence] at ack
+  · simp only [classifyDelivery, ite_eq_right historical] at ack
+    split at ack <;> contradiction
+
+def managedStartup (projection relay : Bool) : Bool := projection && relay
+
+theorem startup_admission_requires_durable_projection (relay : Bool) :
+    managedStartup false relay = false := rfl
+
+def requiresStagedGraph (managedInstalled projection : Bool) : Bool :=
+  managedInstalled || projection
+
+theorem managed_writer_always_requires_staged_publication (projection : Bool) :
+    requiresStagedGraph true projection = true := rfl
+
 structure Responder where
   incarnation : Nat
   privateOrigin : Nat
@@ -284,6 +347,24 @@ theorem elapsed_coverage_cannot_admit_history (range : CoveredRange) (selected :
     ¬ canReplayHistory (.coveredByRetainedFloors range) selected seq now :=
   fun admitted => (Nat.not_lt_of_ge elapsed) admitted.2.2.2
 
+/-- A cell stores the greatest retired HLC in a family and hash bucket.
+A collision can only increase that maximum and make the filter stricter. -/
+theorem local_d4_retired_stamp_survives_collision (current retired collision replay : Nat)
+    (historical : replay ≤ retired) : ¬ max (max current retired) collision < replay :=
+  Nat.not_lt_of_ge (Nat.le_trans historical
+    (Nat.le_trans (Nat.le_max_right current retired) (Nat.le_max_left (max current retired) collision)))
+
+/-- Local retirement evidence can reject an ordered replay. The separate
+coverage witness still proves admission for the selected cross-publisher cut. -/
+def canReplayAfterLocalD4Filter (coverage : HistoryCoverage) (selected : HistoryCut)
+    (seq now retired replay : Nat) : Prop :=
+  canReplayHistory coverage selected seq now ∧ retired < replay
+
+theorem missing_cross_publisher_d4_coverage_cannot_admit_history (selected : HistoryCut)
+    (seq now retired replay : Nat) :
+    ¬ canReplayAfterLocalD4Filter .unknown selected seq now retired replay :=
+  fun allowed => unproved_d4_coverage_cannot_admit_history selected seq now allowed.1
+
 /-- A local commit changes its own observed frontier; the network schedules
 remote delivery separately. This witness rules out cross-node read-your-write
 under immediate successful failover in the async topology. -/
@@ -339,5 +420,17 @@ theorem fenced_origin_cannot_rebind_with_older_sequence (recovered final : Origi
   have exact := Option.some.inj equal
   subst witnessed
   omega
+
+structure GraphOnlyStartup where
+  initializedGraphVerified : Bool
+  scheduledPointAvailable : Bool
+
+def canStartReplicatedGraphOnly (evidence : GraphOnlyStartup) : Prop :=
+  evidence.initializedGraphVerified = true
+
+theorem replicated_graph_only_start_requires_initialized_graph (evidence : GraphOnlyStartup)
+    (unverified : evidence.initializedGraphVerified = false) :
+    ¬ canStartReplicatedGraphOnly evidence := by
+  simp [canStartReplicatedGraphOnly, unverified]
 
 end Lantern.HA

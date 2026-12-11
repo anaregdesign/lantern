@@ -200,7 +200,7 @@ func TestTarpReceiptReopenTrimsRelayAfterTopologyRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
-	if got, want := assertPublishedRelayStorageBytes(t, rt), seedBytes-uint64(len(firstKey)+len(firstRow)); got != want {
+	if got, want := assertPublishedRelayStorageBytes(t, rt), seedBytes-seed.tarp.retainedRelayBytes(firstKey, firstRow); got != want {
 		t.Fatalf("trimmed Receipt relay charged %d bytes, want %d", got, want)
 	}
 	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.EdgeCount() != 1 || len(graph.SnapshotVertices()) != 0 {

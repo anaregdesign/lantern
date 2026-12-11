@@ -41,19 +41,23 @@ func TestNativeCredentialAndSessionProfile(t *testing.T) {
 			t.Fatal("invalid session profile accepted")
 		}
 	}
-	legacy := s
-	legacy.Profile = ""
-	legacy.ClientProfileID = ""
-	legacy.ServiceOrigin = ""
-	if !legacy.valid() || legacy.CredentialProfile() != BrowserCookieProfile {
-		t.Fatal("historical browser classification changed")
+	cookie := s
+	cookie.ClientProfileID = ""
+	cookie.ServiceOrigin = ""
+	if cookie.valid() {
+		t.Fatal("native profile without its client binding accepted")
 	}
-	legacy.VerifiedEmail = "user@example.test"
-	if !legacy.valid() {
+	cookie.Profile = ""
+	if cookie.valid() {
+		t.Fatal("missing profile reinterpreted as a browser session")
+	}
+	cookie.Profile = BrowserCookieProfile
+	cookie.VerifiedEmail = "user@example.test"
+	if !cookie.valid() {
 		t.Fatal("bounded browser display metadata rejected")
 	}
-	legacy.VerifiedEmail = "<script>@example.test"
-	if legacy.valid() {
+	cookie.VerifiedEmail = "<script>@example.test"
+	if cookie.valid() {
 		t.Fatal("unsafe display metadata retained")
 	}
 }
@@ -86,7 +90,7 @@ func BenchmarkNativeSessionLookup(b *testing.B) {
 		if _, _, ok := snapshot.SessionAccess(digest, now); !ok {
 			b.Fatal("native session lookup rejected")
 		}
-		if s, ok := snapshot.Session(digest); !ok || s.CredentialProfile() != NativeEndUserProfile {
+		if s, ok := snapshot.Session(digest); !ok || s.Profile != NativeEndUserProfile {
 			b.Fatal("native credential profile lost")
 		}
 	}

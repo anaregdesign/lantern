@@ -171,7 +171,7 @@ func AssessS1(p *S1Projection, operation OperationIdentity) (S1Assessment, error
 		if _, active := p.snapshot.AccessFor(session.Identity); !active {
 			return S1Assessment{}, ErrPermissionDenied
 		}
-		if session.CredentialProfile() == NativeEndUserProfile {
+		if session.Profile == NativeEndUserProfile {
 			client, registered := issuer.NativeClient(session.ClientProfileID)
 			if !registered || session.ServiceOrigin != client.ServiceOrigin || command.ReplacesDigest != "" {
 				return S1Assessment{}, ErrPermissionDenied
@@ -186,7 +186,7 @@ func AssessS1(p *S1Projection, operation OperationIdentity) (S1Assessment, error
 		for i := range image.Sessions {
 			old := &image.Sessions[i]
 			if old.Digest == command.ReplacesDigest {
-				if old.CredentialProfile() != session.CredentialProfile() || old.Identity != session.Identity || old.Revoked || old.IssuerConfigRevision != issuer.ConfigRevision || session.CreatedAt.Before(old.CreatedAt) || !session.CreatedAt.Before(old.ExpiresAt) {
+				if old.Profile != session.Profile || old.Identity != session.Identity || old.Revoked || old.IssuerConfigRevision != issuer.ConfigRevision || session.CreatedAt.Before(old.CreatedAt) || !session.CreatedAt.Before(old.ExpiresAt) {
 					return S1Assessment{}, ErrPermissionDenied
 				}
 				old.Revoked, found = true, true
@@ -198,7 +198,7 @@ func AssessS1(p *S1Projection, operation OperationIdentity) (S1Assessment, error
 		for i := range image.Principals {
 			if image.Principals[i].Identity == session.Identity {
 				image.Principals[i].HumanIssuerConfigRevision = issuer.ConfigRevision
-				if session.CredentialProfile() == BrowserCookieProfile {
+				if session.Profile == BrowserCookieProfile {
 					image.Principals[i].VerifiedEmail = session.VerifiedEmail
 				}
 			}

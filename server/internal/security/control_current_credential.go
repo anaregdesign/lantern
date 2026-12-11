@@ -191,18 +191,21 @@ func captureAuthorityUseCredential(view CurrentCredentialView, facts CurrentCred
 			return result, ErrPermissionDenied
 		}
 		auth = Authentication{Class: EndUser, IssuerConfigRevision: s.IssuerConfigRevision, SessionDigest: s.Digest}
-		if s.CredentialProfile() == NativeEndUserProfile {
+		switch s.Profile {
+		case NativeEndUserProfile:
 			issuer, known := view.projection.snapshot.Issuer(s.Identity.Issuer)
 			client, registered := issuer.NativeClient(s.ClientProfileID)
 			if facts.BrowserReadOnly || c.Origin != [32]byte{} || c.CSRF != [32]byte{} || !known || !issuer.Enabled || issuer.Deleted || issuer.ConfigRevision != s.IssuerConfigRevision || !registered || client.ServiceOrigin != s.ServiceOrigin {
 				return result, ErrPermissionDenied
 			}
 			c.Kind, c.Verification, auth.Provenance = "native-session", s2cHash("current-native-end-user-session-v1", s), NativeEndUserSession
-		} else {
+		case BrowserCookieProfile:
 			if view.browserOrigin == "" || c.Origin != sha256.Sum256([]byte("lantern/authentication/browser-origin/v1\x00"+view.browserOrigin)) || c.CSRF == [32]byte{} {
 				return result, ErrPermissionDenied
 			}
 			c.Kind, c.Verification, auth.Provenance = "session", s2cHash("current-native-session-v2", s), BrowserCode
+		default:
+			return result, ErrPermissionDenied
 		}
 		expiry = s.ExpiresAt
 	}

@@ -19,11 +19,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// TestLoadBackupConfig covers the LANTERN_BACKUP_* resolution. The headline
-// invariant (#779/#2011) is that restore-on-start selection is independent of
-// production enablement and replication topology. Graph-only restores before peer
-// overlay; durable mode applies its stricter fresh/restart policy at the
-// runtime construction boundary rather than suppressing restore here.
+// TestLoadBackupConfig covers LANTERN_BACKUP_* resolution. Standalone startup
+// can consume a point independently of scheduled backup production.
 func TestLoadBackupConfig(t *testing.T) {
 	t.Run("DisabledByDefault", func(t *testing.T) {
 		cfg := loadBackupConfig(testEnvironmentReader())
@@ -88,22 +85,6 @@ func TestLoadBackupConfig(t *testing.T) {
 		cfg := loadBackupConfig(testEnvironmentReader())
 		if cfg.RestoreOnStart {
 			t.Errorf("RestoreOnStart = true, want false when opted out")
-		}
-	})
-
-	t.Run("RestoreIndependentOfPeers", func(t *testing.T) {
-		// Regression for #779: neither a static peer list nor DNS discovery
-		// may suppress restore. Restore is the baseline; peers overlay it via
-		// HLC at bootstrap. Before the fix a static list suppressed restore
-		// while DNS discovery slipped through ungated — both are wrong.
-		t.Setenv("LANTERN_BACKUP_ENABLED", "true")
-		t.Setenv("LANTERN_BACKUP_DIR", t.TempDir())
-		t.Setenv("LANTERN_PEERS", "peer-a:6380,peer-b:6380")
-		t.Setenv("LANTERN_PEER_DISCOVERY", "dns")
-		t.Setenv("LANTERN_PEER_DNS_NAME", "lantern")
-		cfg := loadBackupConfig(testEnvironmentReader())
-		if !cfg.RestoreOnStart {
-			t.Errorf("RestoreOnStart = false, want true regardless of peer config")
 		}
 	})
 

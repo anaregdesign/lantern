@@ -69,12 +69,22 @@ func readRelayPhysicalFirst(ctx context.Context, snap *tarp.Snapshot, gen, first
 // stageRelayReclaim advances the physical cursor only within the proved
 // obsolete prefix. A write retires at most a fixed number of physical rows
 // even if one new record advances the logical floor by many positions.
-func stageRelayReclaim(gen uint64, batch graphstore.Writer, physicalFirst, priorFirst, first, maxRows uint64) bool {
+func (r *tarpRelay) stageRelayReclaim(ctx context.Context, snap *tarp.Snapshot, gen uint64, batch graphstore.Writer,
+	physicalFirst, priorFirst, first, maxRows uint64,
+) (bool, error) {
 	if physicalFirst == first {
-		return false
+		return false, nil
 	}
 	through := physicalFirst + min(first-physicalFirst, maxRows)
 	for seq := physicalFirst; seq < through; seq++ {
+		if r.requiresOriginRecovery() {
+			identity, err := checkRelayOriginalPair(ctx, snap, gen, seq)
+			if err != nil {
+				return false, err
+			}
+			batch.Delete(tarpOriginalKey(gen, identity))
+			batch.Delete(tarpOriginalPositionKey(gen, seq))
+		}
 		batch.Delete(tarpEntryKey(gen, seq))
 	}
 	if through < first {
@@ -82,7 +92,7 @@ func stageRelayReclaim(gen uint64, batch graphstore.Writer, physicalFirst, prior
 	} else if physicalFirst < priorFirst {
 		batch.Delete(tarpServiceKey(gen, tarpRelayRetiring))
 	}
-	return through < first
+	return through < first, nil
 }
 
 func markRelayRetirement(gen uint64, batch graphstore.Writer, physicalFirst uint64) {
@@ -142,8 +152,8 @@ func (r *tarpRelay) reclaimRelayTurn(ctx context.Context) (more bool, err error)
 		if err != nil {
 			return err
 		}
-		more = stageRelayReclaim(gen, batch, physicalFirst, cut.first, cut.first, relayReclaimPerTurn)
-		return ctx.Err()
+		more, err = r.stageRelayReclaim(ctx, snap, gen, batch, physicalFirst, cut.first, cut.first, relayReclaimPerTurn)
+		return err
 	})
 	return more, err
 }

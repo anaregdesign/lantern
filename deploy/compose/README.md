@@ -72,7 +72,7 @@ No runtime PostgreSQL, identity provider or shared authorization database is add
 
 Set `LANTERN_HA_CONFIG_DIR` to the private absolute layout and
 `LANTERN_RUN_UID` / `LANTERN_RUN_GID` to its dedicated non-root owner. Each
-`lantern-N.env` must explicitly supply the fixed `LANTERN_NODE_ID`, peer domain,
+`lantern-N.env` must explicitly supply the peer domain,
 workload ID/listener, certificate/key/CA/operator-public-key paths, signed
 membership path and owned `/state/membership.state` path. Each matching
 `lantern-N/` directory contains **only that node's** private peer inputs and
@@ -115,6 +115,10 @@ From `deploy/compose`, select a unique project and the private env file:
 dc() { docker compose --project-name lantern-off-example \
   --env-file /absolute/private/off/compose.env -f docker-compose.yml "$@"; }
 dc config --quiet
+# Once only, for three NEW private graph directories:
+for node in lantern-0 lantern-1 lantern-2; do
+  dc run --rm --no-deps "$node" init-graph-store --target /state/graph
+done
 # Once only, for three NEW empty private membership state directories:
 dc -f off-initialize.yml up -d --no-build --wait --wait-timeout 120 lantern-0 lantern-1 lantern-2
 # Inspect logs and require CLEAN shutdown before continuing:
@@ -128,9 +132,11 @@ Before first setup, prepare distinct empty private `state/lantern-N`,
 (mode 0700). The canonical stack binds them without host-path creation. It
 never changes ownership or initializes a missing directory at startup.
 Each node keeps its [Tarp](https://github.com/anaregdesign/tarp) database in
-`/state/graph` and writes private backups to a separate volume. Its 128 MiB peer Snapshot spool accepts
+`/state/graph` and writes private backups to a separate volume. Leave
+`LANTERN_NODE_ID` unset or set it in the matching env file to the value printed
+by that node's initialization command. Its 128 MiB peer Snapshot spool accepts
 frames up to 32 MiB. See the [private recovery procedure](../../docs/backup.md)
-for receipt continuity.
+for Origin continuity after destructive loss.
 Never include `off-initialize.yml` during ordinary restart or recover by deleting
 volumes. Missing/partial/mismatched native state is a failure to diagnose.
 

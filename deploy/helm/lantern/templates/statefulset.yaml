@@ -195,9 +195,9 @@ spec:
             - name: LANTERN_TLS_KEY_FILE
               value: /run/lantern-public/$(POD_NAME).key
             {{- end }}
-            {{- if eq .Values.auth.mode "oidc" }}
             - name: LANTERN_DATA_DIR
               value: {{ printf "%s/graph" .Values.runtimeState.dir | quote }}
+            {{- if eq .Values.auth.mode "oidc" }}
             - name: LANTERN_AUTH_MODE
               value: oidc
             {{- end }}

@@ -258,11 +258,11 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 				if err != nil {
 					return err
 				}
-				if deleted && k.Kind == graphstore.VertexTombstone {
+				if deleted {
 					expiredFloors = append(expiredFloors, effect)
 				}
 			}
-			return nil
+			return c.storage.rows.StageRetiredD4(ctx, snap, b, gen, expiredFloors)
 		}
 		expected := c.AppliedTombstoneWitnesses()
 		var published graphstore.TombstoneWitnesses
@@ -280,6 +280,9 @@ func (c *GraphCache[S, T]) flushStorage(ctx context.Context, now time.Time) erro
 		keys.Vertices = nil
 		c.StoragePublished(keys)
 		for _, effect := range expiredFloors {
+			if effect.Key.Kind != graphstore.VertexTombstone {
+				continue
+			}
 			c.installExpiryFloorLocked(effect, false)
 		}
 		if err := c.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex); err != nil {

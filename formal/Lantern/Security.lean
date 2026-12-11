@@ -552,4 +552,112 @@ theorem session_issuance_output_requires_applied_exact_credential_and_current_cu
   rcases released with ⟨selected, exactCredential, ⟨_, _, _, cut, _⟩, _⟩
   exact ⟨selected, exactCredential, cut⟩
 
+structure MachineCredential where
+  digest : Name
+  machine : Name
+  created : Nat
+  expires : Nat
+  deriving DecidableEq
+
+def MachineCredential.validFor (credential : MachineCredential) (machine : Name)
+    (clock : Window) : Prop :=
+  credential.machine = machine ∧ clock.fits credential.created credential.expires ∧
+    credential.expires ≤ credential.created + (90 * 24 * 60 * 60)
+
+structure MachineCredentialCut where
+  cut : Cut
+  nativePrefix : Name
+  slot : Nat
+  deriving DecidableEq
+
+structure MachineCredentialChange where
+  reviewed : MachineCredentialCut
+  machine : Name
+  predecessor : Option Name
+  replacement : Option MachineCredential
+  start : Nat
+  expires : Nat
+  deriving DecidableEq
+
+structure MachineOperatorProof where
+  signed : MachineCredentialChange
+  enrolledOperator : Bool
+  signatureVerified : Bool
+
+abbrev MachineCredentials := Name → Option MachineCredential
+
+/-- Typed inputs are the digest-only signed change and the certified native
+predecessor. Signature verification and custody are external premises. -/
+def machineCredentialChangeAllowed (installed : MachineCredentialCut)
+    (credentials : MachineCredentials) (active : Name → Bool) (clock : Window)
+    (change : MachineCredentialChange) (proof : MachineOperatorProof) : Prop :=
+  installed = change.reviewed ∧ proof.signed = change ∧ proof.enrolledOperator = true ∧
+    proof.signatureVerified = true ∧ clock.fits change.start change.expires ∧
+    (change.predecessor ≠ none ∨ change.replacement ≠ none) ∧
+    (∀ digest ∈ change.predecessor, ∃ old, credentials digest = some old ∧
+      old.machine = change.machine) ∧
+    (∀ replacement ∈ change.replacement, replacement.validFor change.machine clock ∧
+      active change.machine = true ∧ credentials replacement.digest = none ∧
+      change.predecessor ≠ some replacement.digest)
+
+def machineCredentialsAfter (credentials : MachineCredentials) (change : MachineCredentialChange) :
+    MachineCredentials :=
+  fun digest =>
+    match change.replacement with
+    | some replacement =>
+      if replacement.digest = digest then some replacement
+      else if change.predecessor = some digest then none else credentials digest
+    | none => if change.predecessor = some digest then none else credentials digest
+
+theorem machine_credential_change_requires_exact_operator_and_prefix
+    (installed : MachineCredentialCut) (credentials : MachineCredentials) (active : Name → Bool)
+    (clock : Window) (change : MachineCredentialChange) (proof : MachineOperatorProof)
+    (invalid : installed.nativePrefix ≠ change.reviewed.nativePrefix ∨ installed.slot ≠ change.reviewed.slot ∨
+      proof.signed ≠ change ∨ proof.enrolledOperator = false ∨ proof.signatureVerified = false) :
+    ¬ machineCredentialChangeAllowed installed credentials active clock change proof := by
+  rintro ⟨reviewed, exact, operator, signature, _⟩
+  rcases invalid with stalePrefix | slot | intent | signer | verified
+  · exact stalePrefix (congrArg MachineCredentialCut.nativePrefix reviewed)
+  · exact slot (congrArg MachineCredentialCut.slot reviewed)
+  · exact intent exact
+  · simp [signer] at operator
+  · simp [verified] at signature
+
+theorem machine_credential_change_retires_exact_predecessor
+    (installed : MachineCredentialCut) (credentials : MachineCredentials) (active : Name → Bool)
+    (clock : Window) (change : MachineCredentialChange) (proof : MachineOperatorProof)
+    (allowed : machineCredentialChangeAllowed installed credentials active clock change proof)
+    (digest : Name) (predecessor : change.predecessor = some digest) :
+    machineCredentialsAfter credentials change digest = none := by
+  rcases allowed with ⟨_, _, _, _, _, _, _, replacementAllowed⟩
+  cases selected : change.replacement with
+  | none => simp [machineCredentialsAfter, selected, predecessor]
+  | some replacement =>
+    have valid := replacementAllowed replacement (by simp [selected])
+    have distinct : replacement.digest ≠ digest := by
+      intro same
+      exact valid.2.2.2 (by simp [predecessor, same])
+    simp [machineCredentialsAfter, selected, predecessor, distinct]
+
+theorem machine_credential_change_selects_exact_replacement
+    (installed : MachineCredentialCut) (credentials : MachineCredentials) (active : Name → Bool)
+    (clock : Window) (change : MachineCredentialChange) (proof : MachineOperatorProof)
+    (allowed : machineCredentialChangeAllowed installed credentials active clock change proof)
+    (replacement : MachineCredential) (selected : change.replacement = some replacement) :
+    machineCredentialsAfter credentials change replacement.digest = some replacement ∧
+      replacement.validFor change.machine clock := by
+  rcases allowed with ⟨_, _, _, _, _, _, _, replacementAllowed⟩
+  exact ⟨by simp [machineCredentialsAfter, selected], (replacementAllowed replacement (by simp [selected])).1⟩
+
+theorem machine_credential_change_preserves_unrelated_records
+    (credentials : MachineCredentials) (change : MachineCredentialChange) (digest : Name)
+    (unrelatedPredecessor : change.predecessor ≠ some digest)
+    (unrelatedReplacement : ∀ replacement ∈ change.replacement, replacement.digest ≠ digest) :
+    machineCredentialsAfter credentials change digest = credentials digest := by
+  cases selected : change.replacement with
+  | none => simp [machineCredentialsAfter, selected, unrelatedPredecessor]
+  | some replacement =>
+    have unrelated := unrelatedReplacement replacement (by simp [selected])
+    simp [machineCredentialsAfter, selected, unrelatedPredecessor, unrelated]
+
 end Lantern.Security

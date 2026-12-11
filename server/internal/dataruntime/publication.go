@@ -206,6 +206,9 @@ func (s *Executor) commitReplicatedReceipt(
 		return "", err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
+	if err := s.verifyLocalHistoryCoverage(ctx, origin, seq, pending); err != nil {
+		return "", err
+	}
 	switch pending.receipt.(type) {
 	case *graphMutationEnvelope:
 		return "graph_mutation", s.commitReplicatedGraphMutation(ctx, origin, seq, ts, pending)
@@ -1347,6 +1350,9 @@ func (s *Executor) publishRemoteMutation(
 	}
 	origin, committed := cut.origin, cut.committed
 	if m.GetSeq() <= committed {
+		if err := s.checkCommittedRemoteOriginal(ctx, origin, m, receipt); err != nil {
+			return remotePublicationResult{}, err
+		}
 		return remotePublicationResult{delivery: "committed_duplicate"}, nil
 	}
 	queue := s.pendingMutations[origin]
@@ -1365,7 +1371,10 @@ func (s *Executor) publishRemoteMutation(
 	if queued {
 		var same bool
 		if prev.receipt == nil && receipt == nil {
-			same = proto.Equal(prev.mutation, m)
+			same, err = s.sameQueuedGraphOriginal(prev.mutation, m)
+			if err != nil {
+				return result, err
+			}
 		} else {
 			same = sameReceiptMutationIntent(prev.receipt, receipt)
 		}
@@ -1420,6 +1429,18 @@ func (s *Executor) publishRemoteMutation(
 	}
 	result.released, err = s.drainRemoteOriginFrom(ctx, origin, committed)
 	return result, err
+}
+
+func (s *Executor) sameQueuedGraphOriginal(queued, proposed *pb.Mutation) (bool, error) {
+	if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
+		return proto.Equal(queued, proposed), nil
+	}
+	budget := s.runtime.tarp.relayDeliveryBudget.raw
+	if !budget.TryAcquire(relayOriginalCompareBytes) {
+		return false, connect.NewError(connect.CodeResourceExhausted, errRelayDeliveryBudget)
+	}
+	defer budget.Release(relayOriginalCompareBytes)
+	return compareGraphOriginal(queued, proposed)
 }
 
 // proto.Clone normalizes nil elements in repeated message fields into empty
@@ -1553,6 +1574,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 		return err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
+	if err := s.verifyLocalHistoryCoverage(ctx, origin, seq, pending); err != nil {
+		return err
+	}
 	m := pending.mutation
 	storedOperation := ""
 	ts := hlcFromProto(m.GetHlc())

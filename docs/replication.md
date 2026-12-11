@@ -96,9 +96,9 @@ requires the independent security authority described above.
 5. **Each node owns its Tarp database.** Graph and retained relay records
    persist across restarts in both modes. Receipt mode includes its status
    and original results in the same commits. Reattach the node’s volume
-   after a crash. After volume loss, graph-only nodes can restore a private
-   recovery point. Receipt continuity needs an independently witnessed final
-   cut. See [backup and restore](backup.md).
+   after a crash. After volume loss, continued use of the same Origin or
+   Receipt epoch requires an independently witnessed final cut. See [backup
+   and restore](backup.md).
 6. **Rolling update safe.** One pod down → remaining pods serve → new pod
    bootstraps → ready → next. This invariant is about **cluster
    availability** (the cluster keeps accepting requests throughout). **Zero
@@ -339,10 +339,12 @@ the mutation's origin, origin-local sequence, and original request index:
 contribID = originID[16 bytes] || bigEndian64((localSeq << 16) | wireIndex)
 ```
 
-- `originID` is `LANTERN_NODE_ID` parsed as 16 bytes of hex (32 chars, "0x"
-  prefix tolerated). Malformed values fall back to a `crypto/rand` 16-byte
-  identifier and emit a warning. Origin is stable for the pod's lifetime.
-- `localSeq` is a per-origin monotonic counter, 1-indexed at startup.
+- `originID` is the 16-byte NodeID in the Graph manifest. In replicated
+  GraphOnly, explicit initialization generates it and an optional
+  `LANTERN_NODE_ID` verifies it. Receipt mode requires a matching configured
+  NodeID. Intact restart retains the persisted Origin.
+- `localSeq` is the persisted Origin's monotonic counter. A new Origin starts
+  at sequence 1.
 - `wireIndex` is the original position in an `AddEdges` request, including nil
   slots. Synthesis accepts only indexes 0–65,535 and sequences 1–2⁴⁸−1; an
   out-of-range unkeyed Add is rejected before graph, log, or origin progress.
@@ -1597,7 +1599,7 @@ The [HA runbook](ha-runbook.md) describes detection (`lantern_replication_lag_se
 | Subscribe consumer read cap is lower than a sender's admitted frame | Consumer reports `ResourceExhausted` and cannot advance that cursor. | Make peer/client read limits at least the maximum sender send cap, then reconnect. |
 | Search config differs across replicas | `lantern_search_config_match{peer}=0`, mismatch counter/log, readiness `NOT_SERVING` | Make every search-affecting `LANTERN_SEARCH_*` value homogeneous, then wait for the next pump/anti-entropy comparison. |
 | All peers unreachable on boot | `Snapshot` fails on every peer | Pod stays `NOT_SERVING`; operator alert on readiness. |
-| Total-cluster loss | Every replica is down | Reopen surviving Tarp volumes. A lost graph-only volume can recover from a private backup. A lost receipt volume needs an independently witnessed final cut to resume the same epoch. See [private recovery](backup.md). |
+| Total-cluster loss | Every replica is down | Reopen surviving Tarp volumes. Reusing a replicated Origin or Receipt epoch after volume loss requires an independently witnessed final cut. See [private recovery](backup.md). |
 | NTP skew > 500ms | `lantern_hlc_skew_clamped_total > 0` (planned — #180/#182) | Fix NTP. Mutations from the drifted peer keep applying (their HLC wall is clamped, §5.3); convergence is preserved but the drifted peer's stamps land behind real wall time until it heals. |
 | Network partition < tombstone TTL | `lantern_replication_lag_seq` spike | Auto-converges via anti-entropy (#186) when partition heals. |
 | Network partition > tombstone TTL | same | Resurrection possible (§10). Manual reconciliation or operator-driven re-snapshot of the winning side. |

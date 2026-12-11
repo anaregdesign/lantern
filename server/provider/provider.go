@@ -137,7 +137,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		Search:        operational.Search,
 		MutationLog:   loadMutationLogConfig(reader),
 		Receipts:      receipts,
-		Replication:   loadReplicationConfig(reader),
+		Replication:   loadReplicationConfig(reader, peerPlane),
 		Readiness:     loadReadinessConfig(reader),
 		Peer:          peer,
 		AntiEntropy:   loadAntiEntropyConfig(reader),

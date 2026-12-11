@@ -184,6 +184,37 @@ Use the equal-total-budget cache comparison in [Durability](durability.md) for
 cache placement or tuning claims. No general throughput target follows from
 the 4,096- or 32,768-Vertex qualification cohorts.
 
+## Recovery objectives and measurement
+
+Declare the fault boundary, workload, affected endpoint set, failed member or
+volume, target profile, and recovery objective before running the scenario.
+Measure routing failover, intact restart and destructive restore independently.
+For HA, keep the original admitted configuration through the partition and
+verify both the routing view and a normal authorized operation on the serving
+node. For restore, include operator verification, selection and restart from
+the retained point. Record each recovery phase with one measurement clock and
+state which phases the claimed recovery time includes.
+
+Measure observed recovery time from the recorded fault boundary to the first
+successful workload probe that meets the declared scope, authority and exact
+result. Confirm that success through a declared stabilization window.
+Record probe cadence and the last failed probe so the observation has a
+defined resolution. Report an unrecovered scenario as such at the measurement
+cutoff. Readiness alone does not establish the recovered operation.
+
+Measure acknowledged data loss from an independently retained pre-fault
+client ledger. Count acknowledged effects with proven loss and effects with
+unverifiable outcomes separately. Record the earliest affected acknowledgement
+by Origin or bound client endpoint. Choose workload records or Original
+results with a verifiable lifetime and expected outcome through the
+observation window. Use exact Receipt status where applicable. Keep
+unacknowledged or ambiguous dispatches outside the acknowledged-loss measure
+and reconcile them separately. Zero acknowledged loss requires the complete
+scoped ledger and a verified matching effect for every recorded acknowledgement.
+An older verified recovery point bounds what it can substantiate. A surviving
+replica or a newer independently witnessed final point can supply further
+evidence. A numeric recovery promise applies only to its qualified scenario.
+
 ## Qualification and open evidence
 
 | Requirement | Runtime evidence |
@@ -191,6 +222,7 @@ the 4,096- or 32,768-Vertex qualification cohorts.
 | Public wire, capabilities and client behavior | Exercise the normal public listener with each supported protocol/profile and a published-client surface at the candidate source. Verify disabled optional features, unauthenticated and forbidden paths, typed limits and deadlines, and the absence of public private-routine routing. Compare the exact request and identity across an interrupted mutation, status lookup and any authorized retry. |
 | Ownership, readiness and drain | Saturate decode, encoding, materialization and stream slots at fixed budgets. Verify protocol-level rejection and cancellation, the delayed release of borrowed credits and reuse after drain. Verify routing withdrawal and direct authorized calls independently during propagation, shutdown, repair and peer changes. |
 | Measured bounds | Run the exact assembled candidate with complete windows, terminal counts, configured limits and phase-specific resource measurements. Historical or single-profile runs only qualify their recorded scope. |
+| Recovery objectives | Verify normal public operations after signed failover, fresh-process reopen and witnessed restore. Record timing and acknowledged loss against the scoped independent ledger, including cases where no qualified recovery was observed. |
 
 The current open qualification is one exact-source production matrix for the
 listed wire/profile boundaries, slow and canceled borrowers through shutdown,
@@ -208,3 +240,4 @@ and the production cutover tracked by
 - `Lantern.HA.draining_withdraws_routing` verifies readiness withdrawal during drain.
 - `Lantern.Service.changed_receipt_continuity_is_status_only`, `Lantern.Service.pending_status_cannot_replace_receipt_continuity`, and `Lantern.Service.cursor_replay_requires_its_binding` verify the client replay boundaries.
 - `Lantern.Service.refusals_do_not_increase_goodput`, `Lantern.Service.incomplete_window_cannot_qualify`, `Lantern.Service.latency_and_goodput_do_not_waive_deadline_limit`, and `Lantern.Service.scale_evidence_requires_same_offered_load` verify independent performance evidence rules.
+- `Lantern.Service.readiness_alone_cannot_certify_recovery_time`, `Lantern.Service.wrong_scope_cannot_certify_recovery_time` and `Lantern.Service.zero_acknowledged_loss_requires_matching_ledger` verify the conditions for measured recovery.

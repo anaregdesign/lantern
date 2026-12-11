@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -26,6 +27,8 @@ type tarpPublishedOriginCut struct {
 // is known. Only an uncertain outcome transfers the pin to runtime recovery.
 type tarpOriginWALAttempt struct {
 	prior            tarpPublishedOriginCut
+	historyD4        *pendingMutation // borrows the unapplied peer Original through staging
+	historyWall      time.Time
 	prepared         tarpAcknowledgedOrigins
 	origin           hlc.NodeID
 	next             uint64

@@ -347,6 +347,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				return errors.New("relay history chain differs")
 			}
 			digest = tarpEntryDigest([sha256.Size]byte(raw[:sha256.Size]), pos, raw[sha256.Size:])
+			var retainedIdentity []byte
+			if nativeOrigins {
+				retainedIdentity, err = checkRelayOriginalPair(ctx, view.Snapshot, view.Generation, pos)
+				if err != nil {
+					return err
+				}
+			}
 			if pos < cut.first {
 				continue
 			}
@@ -370,6 +377,12 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 			id, seq := hlc.NodeID(m.GetOrigin()), m.GetSeq()
 			if seq == 0 {
 				return errors.New("relay has a noncontiguous origin sequence")
+			}
+			if nativeOrigins {
+				identity := relayOriginalIdentity(id, seq)
+				if !bytes.Equal(retainedIdentity, identity[:]) {
+					return errInvalidRelayOriginal
+				}
 			}
 			switch {
 			case add != nil:
@@ -401,7 +414,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				relayTerminals[id] = originRow{seq: seq, hlc: entry.HLC}
 			}
 			if cut.last-pos < r.capacity {
-				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest, bytes: relayRecordBytes(key, raw)}
+				entry.Op = relayOrigin{Origin: id, Seq: seq, Digest: digest, bytes: r.retainedRelayBytes(key, raw)}
 				if err := visit(entry); err != nil {
 					return err
 				}
@@ -419,6 +432,11 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	}
 	if err != nil {
 		return tarpRelayStartup{}, err
+	}
+	if nativeOrigins {
+		if err := verifyRelayOriginalIndexCounts(ctx, view, cut.last-(physicalFirst-1)); err != nil {
+			return tarpRelayStartup{}, err
+		}
 	}
 	// In standalone mode the primary scan also completes the legacy
 	// projection, including Origins no longer present in the retained relay.

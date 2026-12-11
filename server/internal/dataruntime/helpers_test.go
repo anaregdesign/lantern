@@ -569,6 +569,20 @@ func assertPublishedRelayStorageBytes(t *testing.T, rt *ServingRuntime) uint64 {
 				return err
 			}
 			expected += uint64(len(row.Key) + len(row.Value))
+			if rt.tarp.requiresOriginRecovery() {
+				pos := binary.BigEndian.Uint64(row.Key[len(lo)-8:])
+				reverseKey := tarpOriginalPositionKey(view.Generation, pos)
+				identity, err := view.Snapshot.Get(reverseKey)
+				if err != nil {
+					return err
+				}
+				forwardKey := tarpOriginalKey(view.Generation, identity)
+				content, err := view.Snapshot.Get(forwardKey)
+				if err != nil {
+					return err
+				}
+				expected += uint64(len(reverseKey) + len(identity) + len(forwardKey) + len(content))
+			}
 		}
 		return nil
 	}); err != nil {

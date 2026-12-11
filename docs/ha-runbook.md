@@ -659,6 +659,12 @@ Set the spool directory explicitly on a private volume.
 An unconfigured single-node server can start, but Snapshot installation fails
 before receiving source data.
 
+Before the first replicated GraphOnly start, run `init-graph-store --target`
+with the node's configured Graph directory. Run it as the storage owner with
+the same Graph budgets as the Server. Each initialized directory belongs to
+one Origin. Ordinary starts reopen that directory. See the
+[private recovery procedure](backup.md) for destructive loss.
+
 OIDC graph-only derives `persistence_root/<node>/snapshot-spool` and validates
 its retained finite disk/frame profile from the node identity material. Native
 initialization creates this private leaf within that node's exclusive writable
@@ -787,16 +793,15 @@ authenticated boundary. Preserve content-free errors and private raw evidence.
 ### 9.4 Total-cluster loss
 
 Restart surviving nodes with their own existing Tarp volumes, node identities and
-configured receipt epochs. If a graph-only volume is lost, restore its private
-recovery point or rebuild from a healthy peer. If all volumes are lost,
-graph-only recovery can recover as far as the surviving backups.
-
-For receipt continuity, each node needs its current volume or a final backup
-taken after accepting traffic and incoming replication stopped. Recover that
-point explicitly using the independently retained node ID and cut SHA-256,
-then start the same node in `restart` mode. A previous scheduled backup can
-omit acknowledged operations. Keep any epoch whose final cut is unknown
-offline. Restore native authority and membership separately.
+configured Receipt epochs. Continued use of a replicated Origin or Receipt
+epoch after destructive loss requires a final backup taken after traffic and
+incoming replication stopped. Recover that point explicitly using the
+independently retained NodeID and cut SHA-256. Start recovered Receipt nodes
+in `restart` mode. A previous scheduled backup can omit acknowledged
+operations. If the final cut is unknown, keep the old Origin and epoch
+offline. Explicitly initialize a new Origin and reconcile it against
+authoritative data before routing to it. Restore native authority and
+membership separately.
 See the [private recovery procedure](backup.md).
 
 ---
