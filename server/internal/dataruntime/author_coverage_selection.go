@@ -30,6 +30,23 @@ type AuthorCoverageSelection struct {
 	Certificate, Roster []byte
 }
 
+// ActivatedAuthorCoverage returns the exact eligible successor already
+// selected by this serving runtime's independent author custody.
+func (r *ServingRuntime) ActivatedAuthorCoverage(ctx context.Context) (*historycoverage.Verified, error) {
+	if r == nil || r.closed.Load() || r.tarp == nil || r.tarp.author == nil {
+		return nil, ErrAuthorCustodyRequired
+	}
+	author := r.tarp.author
+	epoch, err := author.epoch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if author.Coverage == nil || author.Coverage.IsEmptyGenesis() || epoch.Certificate != author.Coverage.Digest() {
+		return nil, ErrAuthorCustodyRequired
+	}
+	return author.Coverage, nil
+}
+
 func (s AuthorCoverageSelection) marshal() ([]byte, error) {
 	if len(s.Certificate) == 0 || len(s.Certificate) > historycoverage.MaxCertificateBytes ||
 		len(s.Roster) == 0 || len(s.Roster) > peerauth.MaxManifestBytes {

@@ -372,8 +372,7 @@ type authorArtifactState struct {
 }
 
 func newAuthorArtifactState(prefix []byte, limits AuthorSnapshotArtifactLimits) authorArtifactState {
-	digest := sha256.New()
-	_, _ = digest.Write([]byte("lantern/d4/snapshot-artifact/v1\x00"))
+	digest := historycoverage.NewSnapshotArtifactDigest()
 	_, _ = digest.Write(prefix)
 	return authorArtifactState{limits: limits, cut: historycoverage.Cut{
 		Generation: binary.BigEndian.Uint64(prefix[len(authorSnapshotMagic):]),

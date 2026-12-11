@@ -79,6 +79,8 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_COMMIT` | string | (empty) | Overrides the commit label reported in lantern_build_info. |
 | `LANTERN_CORS_ALLOWED_ORIGINS` | string | (empty) | Comma-separated browser origins allowed by CORS (e.g. the admin SPA origin); empty disables CORS. |
 | `LANTERN_DATA_AUTHOR_CUSTODY_FILE` | string | (empty) | Absolute independent custody checkpoint for a D4-enrolled Graph. Keep it outside Graph, Search, and Backup volumes. Required for enrolled startup, explicit restore, and stopped-node author commands. |
+| `LANTERN_DATA_AUTHOR_SNAPSHOT_ARTIFACT_FILE` | string | (empty) | Absolute private file holding the exact operator-approved Snapshot of this donor's selected D4 successor. Set with LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR to publish over the private workload listener. |
+| `LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR` | string | (empty) | Absolute resolved pre-existing 0700 directory reserved for sealing one authored Snapshot. Use a directory dedicated to donor publication. The ordinary Snapshot staging limit also bounds the exported artifact. |
 | `LANTERN_DATA_DIR` | string | `tarp.db` | Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory. |
 | `LANTERN_DEFAULT_TTL_SECONDS` | int | `60` | Reported in GetServerStatus and startup logs only; RPC writes without an expiration are permanent (decay is opt-in per write, #523). |
 | `LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT` | uint32 | `10000` | Deletion cap used when DeleteVerticesByPrefix leaves limit unset. |

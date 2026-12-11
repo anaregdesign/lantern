@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"time"
 
@@ -26,6 +27,7 @@ type AuthorSuccessorSnapshot struct {
 	Roster           []byte
 	Stream           *AuthorSnapshotArtifactReader
 	Observe          func() (time.Time, time.Time, error)
+	CheckSource      func(context.Context) error
 }
 
 type stoppedAuthorSelection struct {
@@ -33,6 +35,7 @@ type stoppedAuthorSelection struct {
 	before          authorcustody.Cut
 	actual          historycoverage.Cut
 	applicationTime time.Time
+	newAuthor       bool
 	prepared        bool
 }
 
@@ -69,12 +72,15 @@ func (p *stoppedAuthorSelection) sample() (time.Time, time.Time, error) {
 
 // Prove all required author points against the already consumed artifact
 // before any native staging can begin.
-func (p *stoppedAuthorSelection) prove() error {
+func (p *stoppedAuthorSelection) prove(ctx context.Context) error {
 	cut, err := p.options.Stream.Cut()
 	if err != nil || cut != p.options.Successor.Cut() {
 		return errors.Join(errAuthorHistoryProof, err)
 	}
 	if err := p.options.Successor.CheckCut(cut, p.options.Stream.OriginPoint); err != nil {
+		return err
+	}
+	if err := p.checkSource(ctx); err != nil {
 		return err
 	}
 	lower, _, err := p.sample()
@@ -83,6 +89,13 @@ func (p *stoppedAuthorSelection) prove() error {
 	}
 	p.actual, p.applicationTime = cut, lower
 	return nil
+}
+
+func (p *stoppedAuthorSelection) checkSource(ctx context.Context) error {
+	if p.options.CheckSource != nil {
+		return p.options.CheckSource(ctx)
+	}
+	return ctx.Err()
 }
 
 func (p *stoppedAuthorSelection) stageAuthority(gen uint64, writer graphstore.Writer) error {
@@ -141,6 +154,9 @@ func (p *stoppedAuthorSelection) selector(ctx context.Context, db *graphstore.DB
 		if afterCut.Generation != w.After.Generation {
 			return authorcustody.ErrConflict
 		}
+		if err := p.checkSource(ctx); err != nil {
+			return err
+		}
 		if _, _, err := p.sample(); err != nil {
 			return err
 		}
@@ -150,7 +166,10 @@ func (p *stoppedAuthorSelection) selector(ctx context.Context, db *graphstore.DB
 		p.prepared = true
 		// The independent checkpoint write may outlast the prior observation.
 		_, _, err = p.sample()
-		return err
+		if err != nil {
+			return err
+		}
+		return p.checkSource(ctx)
 	}
 	return read, reserve
 }
@@ -173,24 +192,41 @@ func InstallStoppedAuthorSuccessor(ctx context.Context, db *graphstore.DB, graph
 	if err != nil {
 		return err
 	}
-	if state.Phase != authorcustody.Frozen || options.Successor.Transition() != state.Transition {
-		return authorcustody.ErrConflict
-	}
-	if err := CheckAuthorCoverageEpoch(options.Prior, state.Identity, state.Epoch); err != nil {
-		return err
-	}
 	var policy *mutationreceipt.Config
 	if receipt != nil {
 		policy = &receipt.Receipt
 	}
-	before, err := VerifyStoppedAuthorCut(ctx, db, namespace, options.Prior, policy, false)
-	if err != nil {
-		return err
+	selected := &stoppedAuthorSelection{options: options}
+	switch state.Phase {
+	case authorcustody.Frozen:
+		if options.Successor.Transition() != state.Transition {
+			return authorcustody.ErrConflict
+		}
+		if err := CheckAuthorCoverageEpoch(options.Prior, state.Identity, state.Epoch); err != nil {
+			return err
+		}
+		selected.before, err = VerifyStoppedAuthorCut(ctx, db, namespace, options.Prior, policy, false)
+		if err != nil {
+			return err
+		}
+		if _, err := options.Owner.CheckFrozen(state.Epoch, selected.before); err != nil {
+			return err
+		}
+	case authorcustody.Unenrolled:
+		if err := checkNewAuthorSuccessor(state.Identity, options.Prior, options.Successor); err != nil {
+			return err
+		}
+		if _, _, err := selected.sample(); err != nil {
+			return err
+		}
+		selected.before, err = prepareNewAuthorBootstrap(ctx, db, state.Identity, namespace, policy)
+		if err != nil {
+			return err
+		}
+		selected.newAuthor = true
+	default:
+		return authorcustody.ErrConflict
 	}
-	if _, err := options.Owner.CheckFrozen(state.Epoch, before); err != nil {
-		return err
-	}
-	selected := &stoppedAuthorSelection{before: before, options: options}
 	if _, _, err := selected.sample(); err != nil {
 		return err
 	}
@@ -226,6 +262,109 @@ func InstallStoppedAuthorSuccessor(ctx context.Context, db *graphstore.DB, graph
 			return selected.sample()
 		})
 	return err
+}
+
+// A new Origin may only join as a new certified author. The installed
+// predecessor authority belongs to the other cohort members.
+func checkNewAuthorSuccessor(identity authorcustody.Identity, prior, successor *historycoverage.Verified) error {
+	anchor, next := prior.Anchor(), successor.Transition()
+	if identity.Domain != anchor.Domain || next.Domain != anchor.Domain || next.PreviousEpoch != anchor.Epoch ||
+		next.PreviousCertificate != anchor.Certificate || next.PredecessorRoster != anchor.Roster {
+		return authorcustody.ErrConflict
+	}
+	author, ok := successor.Author(identity.Member)
+	if !ok || author.Binding.Origin != identity.Origin || author.Binding.Key != identity.Key || author.FirstSeq != 1 {
+		return authorcustody.ErrConflict
+	}
+	for _, previous := range anchor.Authors {
+		binding := previous.Binding
+		if binding.Member == identity.Member || binding.Origin == identity.Origin {
+			return authorcustody.ErrConflict
+		}
+		fence, found := successor.PredecessorFence(binding.Member)
+		if !found || fence.Binding != binding || fence.LastSeq < previous.FirstSeq-1 ||
+			!ed25519.Verify(binding.Key[:], next.FenceSigningMessage(fence), fence.Signature[:]) {
+			return errAuthorHistoryProof
+		}
+	}
+	if _, oldMember := successor.PredecessorFence(identity.Member); oldMember {
+		return authorcustody.ErrConflict
+	}
+	return nil
+}
+
+func prepareNewAuthorBootstrap(ctx context.Context, db *graphstore.DB, identity authorcustody.Identity,
+	namespace string, policy *mutationreceipt.Config) (authorcustody.Cut, error) {
+	verify := func() (cut authorcustody.Cut, err error) {
+		err = db.WithReadView(func(view *graphstore.ReadView) error {
+			var err error
+			cut, err = readNewAuthorBootstrap(ctx, view, identity, namespace, policy)
+			return err
+		})
+		return cut, err
+	}
+	if _, err := verify(); err != nil {
+		return authorcustody.Cut{}, err
+	}
+	rows, err := diskRows()
+	if err != nil {
+		return authorcustody.Cut{}, err
+	}
+	// The exact first empty application cut owns no user rows or authority.
+	// These derived markers are idempotent and leave its revision unchanged.
+	if err := rows.EnsureSourceOrder(ctx, db); err != nil {
+		return authorcustody.Cut{}, err
+	}
+	if err := rows.EnsureIncomingEdgeIndex(ctx, db); err != nil {
+		return authorcustody.Cut{}, err
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		return authorcustody.Cut{}, err
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		return authorcustody.Cut{}, err
+	}
+	return verify()
+}
+
+func readNewAuthorBootstrap(ctx context.Context, view *graphstore.ReadView, identity authorcustody.Identity,
+	namespace string, policy *mutationreceipt.Config) (authorcustody.Cut, error) {
+	marker, err := graphstore.ReadNodeBinding(ctx, view.Snapshot)
+	if err != nil {
+		return authorcustody.Cut{}, err
+	}
+	if marker != identity.Digest() || view.Database().NodeID() != identity.Origin {
+		return authorcustody.Cut{}, authorcustody.ErrConflict
+	}
+	empty, err := view.EmptyBootstrap(ctx, tarpRelayManifest, tarpReceiptManifest)
+	if err != nil {
+		return authorcustody.Cut{}, err
+	}
+	if !empty {
+		return authorcustody.Cut{}, authorcustody.ErrConflict
+	}
+	relay, err := readTarpRelayCutContext(ctx, view.Snapshot, view.Generation, namespace, identity.Origin)
+	if err != nil {
+		return authorcustody.Cut{}, err
+	}
+	if relay != (tarpRelayCut{first: 1, receipts: policy != nil, floor: hlc.Timestamp{NodeID: identity.Origin}}) {
+		return authorcustody.Cut{}, authorcustody.ErrConflict
+	}
+	if policy != nil {
+		ledger, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return authorcustody.Cut{}, err
+		}
+		validator, err := mutationreceipt.New(clearReceiptClockHighWater(*policy))
+		if err != nil {
+			return authorcustody.Cut{}, err
+		}
+		if ledger.highWater <= 0 ||
+			ledger != (tarpReceiptCut{epoch: policy.Epoch, policy: validator.PolicyFingerprint(), endpoint: ledger.endpoint, highWater: ledger.highWater}) {
+			return authorcustody.Cut{}, authorcustody.ErrConflict
+		}
+	}
+	return ReadAuthorCustodyCut(ctx, view, namespace, true)
 }
 
 func newStoppedAuthorRuntime(ctx context.Context, db *graphstore.DB, graph *graphcache.GraphCache[string, *pb.Vertex],

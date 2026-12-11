@@ -138,7 +138,23 @@ and the reviewed next roster. Preserve the receiver's independent checkpoint.
 2. On the stopped donor, run `data-author propose-successor --target PATH --plan PLAN --roster ROSTER --artifact ARTIFACT`, supplying `--fence FILE` once per predecessor. The donor writes the artifact to a new path and emits the binary proposal. Use the exact artifact for approval and installation.
 3. On the offline operator host, run `data-author sign-successor --plan PLAN --prior-certificate PRIOR_CERTIFICATE --prior-roster PRIOR_ROSTER --roster ROSTER --artifact ARTIFACT --proposal PROPOSAL --operator-key-file KEY_FILE`, again supplying every `--fence FILE`. Save the binary certificate. Keep the signing key in offline custody.
 4. Use `data-author install-successor --target PATH --certificate CERTIFICATE --roster ROSTER --artifact ARTIFACT` on each stopped continuing author. The local checkpoint and exact selected native state must agree before restarting the node.
-5. After interruption in `Selecting`, use `data-author resume-successor --target PATH` to retry the exact staged generation or settle an already selected successor. A mismatch or expired interval requires review of the frozen cut before bringing the node back into service.
+5. To add a new Author to this history, initialize its stopped target with `data-author init` and confirm `phase unenrolled` with `data-author status`. Include its fresh Member, Graph Origin and workload key in the reviewed successor plan and signed active roster. Install the same signed successor and donor artifact using `data-author install-successor --target PATH --certificate CERTIFICATE --roster ROSTER --artifact ARTIFACT --plan PLAN --prior-certificate PRIOR_CERTIFICATE --prior-roster PRIOR_ROSTER`. Use the independently reviewed predecessor certificate and roster from step 3. The new Author must have an empty local native cut and both its Member and Graph Origin must be new to the predecessor cohort.
+6. After interruption in `Selecting`, use `data-author resume-successor --target PATH` to retry the exact staged generation or settle an already selected successor. A mismatch or expired interval requires review of the retained cut before bringing the node back into service. Start the node when `data-author status` reports the selected active successor epoch.
+
+To transfer the artifact over the private workload plane, first install it
+locally on the designated donor and start that donor on the selected successor.
+Set `LANTERN_DATA_AUTHOR_SNAPSHOT_ARTIFACT_FILE` to the exact private artifact and
+`LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR` to a dedicated pre-existing private
+`0700` directory on the donor. The donor verifies a sealed copy before it opens
+its private listener. The source file and publication spool occupy separate
+space. Shared scratch accounting charges the sealed copy and its metadata.
+Use `--from-peer` in place of `--artifact` on another stopped receiver with the
+active signed workload roster already selected in its membership checkpoint.
+The receiver still uses the certificate and roster from step 3, and a fresh
+Author still supplies the independently reviewed predecessor inputs in step 5.
+Once transfers are complete, omit both publication settings on the donor's
+next start to release the publication configuration. Transfer and selection
+must fit the original response admission and the signed successor interval.
 
 ---
 

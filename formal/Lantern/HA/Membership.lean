@@ -222,6 +222,32 @@ theorem renewalCannotExtendOriginalAdmission (admission : Admission) (current : 
   rcases continued with ⟨_, _, _, _, _, _, _, bounds, native⟩
   simpa [Lease.covers] using And.intro bounds.2.2 native
 
+/-- The approved digest and designated workload come from application authority.
+Selection uses the one response whose complete bytes matched that digest. -/
+def canSelectAuthoredArtifact (original presented : Admission) (donor : Workload)
+    (approvedDigest : Nat) (completeDigest : Option Nat) (current : SelectedRoster)
+    (time : TimeInterval) (elapsed : Nat) : Prop :=
+  presented = original ∧ original.member.workload = donor ∧
+    completeDigest = some approvedDigest ∧ original.canContinue current time elapsed
+
+theorem authored_artifact_rejects_replacements_and_incomplete_bytes
+    (original presented : Admission) (donor : Workload) (digest : Nat) (complete : Option Nat)
+    (current : SelectedRoster) (time : TimeInterval) (elapsed : Nat)
+    (wrong : presented ≠ original ∨ original.member.workload ≠ donor ∨ complete ≠ some digest) :
+    ¬ canSelectAuthoredArtifact original presented donor digest complete current time elapsed := by
+  rintro ⟨same, designated, sameBytes, _⟩
+  rcases wrong with replacement | wrongDonor | wrongBytes
+  · exact replacement same
+  · exact wrongDonor designated
+  · exact wrongBytes sameBytes
+
+theorem authored_artifact_selection_retains_original_deadline
+    (original presented : Admission) (donor : Workload) (digest : Nat) (complete : Option Nat)
+    (current : SelectedRoster) (time : TimeInterval) (elapsed : Nat)
+    (allowed : canSelectAuthoredArtifact original presented donor digest complete current time elapsed) :
+    time.high < original.originalWindow.expires ∧ elapsed < original.originalLifetime :=
+  renewalCannotExtendOriginalAdmission original current time elapsed allowed.2.2.2
+
 theorem localRevocationBreaksRemoteAdmission (admission : Admission) (current : SelectedRoster)
     (time : TimeInterval) (elapsed : Nat)
     (absent : current.roster.member current.localWorkload.node ≠ some current.localWorkload) :

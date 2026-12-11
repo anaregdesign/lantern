@@ -215,8 +215,8 @@ the header, counted sections, body and footer used for that digest. Bind their
 verified evidence to the staged generation and select it with Graph, Origin,
 Relay and, for Receipt, the Store and clock. Persist the selected certificate
 and exact author fences across reopen. Bound the predecessor and active lists
-independently by the signed roster limit of 128 and require one fence per
-Graph Origin in each list. Graph Origins beyond the cohort
+independently by the signed roster limit of 128. Require one final fence per
+predecessor Graph Origin and one starting sequence per active author. Graph Origins beyond the cohort
 remain in the ordered on-disk Origin stream. Both OFF and OIDC use the cohort
 bound to the history epoch. A membership change requires a new certificate
 accounting for the predecessor cohort's final writes. Sign a monotone cohort
@@ -241,6 +241,36 @@ Search rebuild evidence. Normalize expiring Graph rows against one qualified
 lower-bound sample. Preserve the previous local Original witness and retire
 its old Relay suffix with the predecessor generation. Bound retired data by the
 existing generation and pin lifecycle.
+
+A continuing donor can publish its own selected successor's exact artifact over
+the private workload listener. Publication owns one verified immutable spool
+and serves one stream at a time. Peer acquisition requests the exact successor
+certificate digest and authenticates the designated donor in the active signed
+cohort. The stopped receiver verifies the declared length, complete bytes,
+signed artifact digest and terminal EOF before selecting the native cut. At the
+final selector, it rechecks the original donor response admission against the
+current roster and certificate interval. Lease renewal cannot replace or extend
+that response's admission. The ordinary live catch-up workflow does not initiate
+this operator-approved epoch transition.
+
+An Author joining an existing lineage starts stopped with a fresh Graph Origin,
+an initialized empty native cut and its bound independent custody checkpoint
+in `Unenrolled`. The reviewed plan pins the deployment domain, predecessor epoch,
+predecessor certificate digest and exact historical roster digest independently of
+the successor and donor artifact. Verify those bytes with the configured operator
+key. Verify the successor transition, all predecessor fences, the reviewed active
+roster and author bindings, and the exact donor artifact. The new Author's Member
+and Graph Origin are both absent from the predecessor. The active roster binds
+its configured workload key, and the donor proves the new Origin's zero sequence
+and absent HLC. Its first permitted sequence is one. A continuing Author uses its
+locally selected predecessor and frozen checkpoint.
+
+First authority goes through the same exact native selection and qualified time
+checks as a continuing Author. Native selection imports the reconciled history
+while the new Author's local Origin stays at sequence zero. The independent
+checkpoint activates the new authority only after verifying that exact selected
+cut. The prepared checkpoint and hidden generation identify the only resumable
+cut after interruption.
 
 An interrupted selector with the exact predecessor still selected remains
 fenced. Explicit resume compares both complete native row digests with the
@@ -343,15 +373,14 @@ The independent author custody checkpoint verifies the exact local Original
 intent, durable freeze and successor cut. Enrolled startup and same-Origin
 physical restore check the checkpoint against the image. Enrolled local writes
 reserve an intent and settle it from the selected native cut. The stopped-node
-commands select signed empty genesis or a verified nonempty successor for a
-continuing enrolled author. Ordinary peer Apply and Relay retain the exact
+commands select signed empty genesis or a verified nonempty successor for
+continuing and newly enrolled authors. Ordinary peer Apply and Relay retain the exact
 Original proof while the current cohort lease and coverage interval admit
 publication. The stopped successor installer uses the same bounded GraphOnly
 and Receipt collectors. It verifies the exact donor artifact and every
 predecessor fence before hidden selection and uses the preserved native digest
-to settle interrupted custody. Joining a new author into an existing lineage
-and automated signed peer recovery still need their complete authority and
-lifecycle integration.
+to settle interrupted custody. Automated signed peer recovery still needs
+its complete authority and lifecycle integration.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -364,6 +393,7 @@ network/service performance and time accuracy require runtime evidence.
 
 - `Lantern.HA.ready_requires_verified_graph_and_workload`, `Lantern.HA.healthy_replication_cannot_replace_oidc_authority`, `Lantern.HA.routing_refuses_excess_lag_or_search_mismatch` and `Lantern.HA.empty_peer_observations_do_not_prove_bootstrap` verify the readiness boundaries.
 - `Lantern.HA.Membership.peerAdmissionBindsExactWorkload`, `Lantern.HA.Membership.renewalCannotExtendOriginalAdmission` and `Lantern.HA.Membership.rejoinedWorkloadCannotReuseAdmission` verify private identity and renewal.
+- `Lantern.HA.Membership.authored_artifact_rejects_replacements_and_incomplete_bytes` and `Lantern.HA.Membership.authored_artifact_selection_retains_original_deadline` check the stopped peer selection boundary.
 - `Lantern.HA.Membership.strictMajoritiesIntersect`, `Lantern.HA.Membership.insufficientFixedVotersCannotAuthorize` and `Lantern.HA.Membership.laterPreparePreservesChosenValue` verify fixed-cohort authority constraints.
 - `Lantern.HA.missing_evidence_cannot_authorize_snapshot`, `Lantern.HA.relay_gap_requires_snapshot`, `Lantern.HA.partial_replay_retains_lag` and `Lantern.HA.contiguous_committed_replay_decreases_distance` check recovery evidence and conditional progress.
 - `Lantern.HA.foreign_or_retired_original_cannot_acknowledge` and `Lantern.HA.indexed_original_ack_requires_exact_selected_evidence` verify the selected Relay witness for acknowledging a duplicate.
@@ -380,6 +410,7 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.absent_d4_checkpoint_refuses_enrolled_open`, `Lantern.HA.frozen_d4_checkpoint_refuses_enrolled_open` and `Lantern.HA.enrolled_d4_open_requires_matching_checkpoint` verify the bound startup checks.
 - `Lantern.HA.lost_authority_refuses_d4_selection_after_intent` and `Lantern.HA.unsettled_d4_author_intent_cannot_acknowledge` verify the final selection and acknowledgment checks.
 - `Lantern.HA.d4_prepared_selector_cannot_substitute_rebuilt_rows`, `Lantern.HA.d4_prepared_predecessor_stays_fenced` and `Lantern.HA.d4_exact_native_selector_still_requires_current_proof` check both sides of interrupted native selection.
+- `Lantern.HA.d4_first_authority_rejects_substituted_predecessor_or_reused_identity` and `Lantern.HA.d4_first_authority_requires_sequence_one_and_absent_donor_origin` check independently pinned predecessor authority and fresh Origin admission.
 - `Lantern.HA.d4_genesis_refuses_existing_history` and `Lantern.HA.d4_genesis_retry_requires_same_selected_certificate` check the empty-history activation and interrupted-retry boundary.
 - `Lantern.HA.admitted_relay_binds_issuer_independently_of_hop` and `Lantern.HA.relay_reprojection_preserves_signed_original` distinguish the author from the authenticated relay and check unchanged signed evidence across replica projections.
 - `Lantern.HA.unverified_relay_refuses_d4_author_fence` requires verified retained evidence before issuing an author fence.

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,6 +29,45 @@ func TestPeerIdentityConfigurationFailsClosed(t *testing.T) {
 		if runtime, cleanup, err := NewPeerIdentityRuntime(config); err == nil || runtime != nil || cleanup != nil {
 			t.Fatalf("invalid peer configuration accepted: %v", err)
 		}
+	}
+}
+
+func TestPeerIdentityBorrowsSelectedCohortWithoutUpdatingCheckpoint(t *testing.T) {
+	config, manifest, operator := generatedPeerIdentityFixture(t, 1)
+	_, cleanup, err := NewPeerIdentityRuntime(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	before, err := os.ReadFile(config.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.StateMode = "resume"
+	selected := manifest.Cohort()
+	manifest.Version++
+	nextLease, err := peerauth.SignManifest(manifest, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.ManifestFile, nextLease, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, cleanup, err = newPeerIdentityRuntime(config, &selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	after, err := os.ReadFile(config.StateFile)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("stopped acquisition changed the selected membership checkpoint", err)
+	}
+	selected.Revision++
+	if _, cleanup, err := newPeerIdentityRuntime(config, &selected); !errors.Is(err, peerauth.ErrMembership) {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatal("stopped acquisition accepted an unselected cohort", err)
 	}
 }
 

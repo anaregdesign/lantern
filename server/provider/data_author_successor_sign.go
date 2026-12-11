@@ -48,19 +48,27 @@ type authorSuccessorProposal struct {
 }
 
 func readAuthorSuccessorInputs(inputs DataAuthorSuccessorInputs) (successorAuthorPlan, []byte, error) {
-	var plan successorAuthorPlan
 	if len(inputs.Fences) == 0 || len(inputs.Fences) > historycoverage.MaxAuthors {
-		return plan, nil, authorcustody.ErrInvalid
+		return successorAuthorPlan{}, nil, authorcustody.ErrInvalid
 	}
-	raw, err := readSecurityOperatorFile(inputs.Plan, false, 64<<10)
+	plan, err := readAuthorSuccessorPlan(inputs.Plan)
 	if err != nil {
 		return plan, nil, err
 	}
-	if err := strictSecurityConfigJSON(string(raw), &plan); err != nil {
-		return plan, nil, errors.New("invalid successor plan JSON")
-	}
 	roster, err := readSecurityOperatorFile(inputs.Roster, false, peerauth.MaxManifestBytes)
 	return plan, roster, err
+}
+
+func readAuthorSuccessorPlan(path string) (successorAuthorPlan, error) {
+	var plan successorAuthorPlan
+	raw, err := readSecurityOperatorFile(path, false, 64<<10)
+	if err != nil {
+		return plan, err
+	}
+	if err := strictSecurityConfigJSON(string(raw), &plan); err != nil {
+		return plan, errors.New("invalid successor plan JSON")
+	}
+	return plan, nil
 }
 
 func prepareAuthorSuccessor(plan successorAuthorPlan, roster []byte, old dataruntime.AuthorCoverageSelection,

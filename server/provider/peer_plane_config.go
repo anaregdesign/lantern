@@ -16,8 +16,9 @@ import (
 // PeerPlaneConfig owns the separate workload listener and durable membership.
 // Empty configuration disables the private plane; partial configuration fails.
 type PeerPlaneConfig struct {
-	ListenAddress string
-	Identity      PeerIdentityConfig
+	ListenAddress  string
+	Identity       PeerIdentityConfig
+	authorArtifact authorSnapshotPublicationConfig
 }
 
 func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy PeerConfig) (PeerPlaneConfig, error) {

@@ -69,7 +69,7 @@ func (s *Executor) installReceiptBaseline(
 		if selection == nil {
 			return errAuthorHistoryProof
 		}
-		if err := selection.prove(); err != nil {
+		if err := selection.prove(ctx); err != nil {
 			return err
 		}
 	}

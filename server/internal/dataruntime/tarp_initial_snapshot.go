@@ -257,7 +257,7 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 		return false, nil, err
 	}
 	if selection := s.stoppedAuthorSelection(ctx); selection != nil {
-		if err := selection.prove(); err != nil {
+		if err := selection.prove(ctx); err != nil {
 			return false, nil, err
 		}
 	}

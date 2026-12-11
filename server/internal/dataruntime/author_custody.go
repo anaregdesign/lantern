@@ -162,6 +162,19 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 		return ErrAuthorCustodyRequired
 	}
 	if a.stopped != nil {
+		if a.stopped.newAuthor {
+			if state.Phase != authorcustody.Unenrolled {
+				return authorcustody.ErrConflict
+			}
+			cut, err := ReadAuthorCustodyCut(ctx, view, namespace, true)
+			if err != nil {
+				return err
+			}
+			if cut != a.stopped.before {
+				return authorcustody.ErrConflict
+			}
+			return nil
+		}
 		if state.Phase != authorcustody.Frozen || state.Acknowledged != a.stopped.before {
 			return authorcustody.ErrConflict
 		}

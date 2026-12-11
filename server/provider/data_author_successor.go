@@ -1,14 +1,18 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -51,11 +55,43 @@ func stoppedAuthorVolume(db *graphstore.DB, cache CacheConfig) error {
 	return nil
 }
 
-// InstallDataAuthorSuccessor verifies both signed rosters against the exact
-// selected predecessor, then uses the configured bounded native installer.
+// DataAuthorSuccessorPriorFiles binds the external predecessor for an
+// unenrolled receiver to the independent, operator-reviewed plan.
+type DataAuthorSuccessorPriorFiles struct {
+	Plan, Certificate, Roster string
+}
+
+type authorSuccessorArtifactSource func(context.Context, *historycoverage.Verified, dataruntime.AuthorSnapshotArtifactLimits,
+	*security.WorkloadTime, func(context.Context, *dataruntime.AuthorSnapshotArtifactReader, func(context.Context) error) error) error
+
+// InstallDataAuthorSuccessor uses the configured native installer after
+// verifying both signed rosters against the receiver's trusted predecessor.
 func InstallDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, cfg *Config,
-	certificatePath, rosterPath, artifactPath string,
+	certificatePath, rosterPath, artifactPath string, priorFiles DataAuthorSuccessorPriorFiles,
+) error {
+	return installDataAuthorSuccessor(ctx, db, owner, cfg, certificatePath, rosterPath, priorFiles,
+		func(ctx context.Context, _ *historycoverage.Verified, limits dataruntime.AuthorSnapshotArtifactLimits,
+			_ *security.WorkloadTime, install func(context.Context, *dataruntime.AuthorSnapshotArtifactReader, func(context.Context) error) error,
+		) (result error) {
+			file, err := openSecurityOperatorFile(artifactPath, false, int64(limits.MaxBytes))
+			if err != nil {
+				return err
+			}
+			defer func() { result = errors.Join(result, file.Close()) }()
+			stream, err := dataruntime.NewAuthorSnapshotArtifactReader(ctx, file, limits)
+			if err != nil {
+				return err
+			}
+			return install(ctx, stream, nil)
+		})
+}
+
+func installDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, cfg *Config,
+	certificatePath, rosterPath string, priorFiles DataAuthorSuccessorPriorFiles, source authorSuccessorArtifactSource,
 ) (result error) {
+	if db == nil || owner == nil || cfg == nil || source == nil {
+		return authorcustody.ErrInvalid
+	}
 	limits, err := DataAuthorArtifactLimits(cfg)
 	if err != nil {
 		return err
@@ -69,18 +105,11 @@ func InstallDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *a
 	if err != nil {
 		return err
 	}
-	if state.Phase != authorcustody.Frozen {
-		return authorcustody.ErrConflict
-	}
-	prior, err := RestoreDataAuthorCoverage(ctx, db, state, peer.Identity)
-	if err != nil {
-		return err
-	}
-	history, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
-	if err != nil {
-		return err
-	}
 	domain, operator, err := configuredAuthorTrust(peer.Identity)
+	if err != nil {
+		return err
+	}
+	prior, priorRoster, reviewed, err := readInstallSuccessorPredecessor(ctx, db, state, peer.Identity, domain, operator, priorFiles)
 	if err != nil {
 		return err
 	}
@@ -102,7 +131,7 @@ func InstallDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *a
 		return err
 	}
 	successor, err := historycoverage.Verify(certificate, historycoverage.Trust{Domain: domain, OperatorKey: operator,
-		Prior: prior.Anchor(), PredecessorRoster: history.Roster, ActiveRoster: roster}, lower, upper)
+		Prior: prior.Anchor(), PredecessorRoster: priorRoster, ActiveRoster: roster}, lower, upper)
 	if err != nil {
 		return err
 	}
@@ -110,38 +139,152 @@ func InstallDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *a
 	if !ok || local.Binding.Origin != state.Identity.Origin || local.Binding.Key != state.Identity.Key {
 		return authorcustody.ErrConflict
 	}
+	if reviewed != nil {
+		if local.FirstSeq != 1 {
+			return authorcustody.ErrConflict
+		}
+		if err := checkReviewedSuccessor(*reviewed, prior, successor, roster, domain, operator, receipts); err != nil {
+			return err
+		}
+		key, err := ReadDataAuthorSigningKey(peer.Identity.KeyFile)
+		if err != nil {
+			return err
+		}
+		matches := bytes.Equal(key.Public().(ed25519.PublicKey), local.Binding.Key[:])
+		clear(key)
+		if !matches {
+			return authorcustody.ErrConflict
+		}
+	}
 	transition := successor.Transition()
 	epoch := authorcustody.Epoch{Number: successor.Epoch(), Certificate: successor.Digest(), Roster: successor.ActiveRosterDigest(),
 		Cohort: successor.ActiveCohort(), Starts: transition.Starts, Ends: transition.Ends, Binding: local.Binding}
 	observe := func() (time.Time, time.Time, error) {
 		return sampleSuccessorTime(peer.Identity, state.Identity, epoch, lease)
 	}
-	file, err := openSecurityOperatorFile(artifactPath, false, int64(limits.MaxBytes))
-	if err != nil {
-		return err
-	}
-	defer func() { result = errors.Join(result, file.Close()) }()
-	stream, err := dataruntime.NewAuthorSnapshotArtifactReader(ctx, file, limits)
-	if err != nil {
-		return err
-	}
 	withoutSearch := search
 	withoutSearch.Enabled = false
-	graph := NewGraphCache(cache, withoutSearch)
 	var receipt *dataruntime.ReceiptDatabaseConfig
 	if receipts.Mode == ReceiptModeRestart {
 		receipt = &dataruntime.ReceiptDatabaseConfig{Receipt: receipts.receiptConfig(time.Time{}), DefaultTTL: cache.TTL,
 			ConfigureGraph: receiptGraphConfigurator(cache, withoutSearch), BaselineCodec: backup.ReceiptBaselineCodec{}}
 	}
-	return dataruntime.InstallStoppedAuthorSuccessor(ctx, db, graph, keyspace.Version, receipt, search.Enabled,
-		dataruntime.AuthorSuccessorSnapshot{Owner: owner, Prior: prior, Successor: successor, Roster: roster, Stream: stream, Observe: observe},
-		func(rt *dataruntime.ServingRuntime) (replication.SnapshotInstaller, error) {
-			selection, err := newBoundSnapshotInstaller(receipts, cfg.GraphSnapshotSpool, peer, cache, withoutSearch, rt, rt.Executor(), slog.Default())
-			if err != nil {
-				return nil, err
-			}
-			return selection.selected(), nil
-		})
+	return source(ctx, successor, limits, lease, func(ctx context.Context, stream *dataruntime.AuthorSnapshotArtifactReader, checkSource func(context.Context) error) error {
+		graph := NewGraphCache(cache, withoutSearch)
+		return dataruntime.InstallStoppedAuthorSuccessor(ctx, db, graph, keyspace.Version, receipt, search.Enabled,
+			dataruntime.AuthorSuccessorSnapshot{Owner: owner, Prior: prior, Successor: successor, Roster: roster, Stream: stream, Observe: observe, CheckSource: checkSource},
+			func(rt *dataruntime.ServingRuntime) (replication.SnapshotInstaller, error) {
+				selection, err := newBoundSnapshotInstaller(receipts, cfg.GraphSnapshotSpool, peer, cache, withoutSearch, rt, rt.Executor(), slog.Default())
+				if err != nil {
+					return nil, err
+				}
+				return selection.selected(), nil
+			})
+	})
+}
+
+func readInstallSuccessorPredecessor(ctx context.Context, db *graphstore.DB, state authorcustody.State, identity PeerIdentityConfig,
+	domain peerauth.Domain, operator ed25519.PublicKey, files DataAuthorSuccessorPriorFiles,
+) (*historycoverage.Verified, []byte, *successorAuthorPlan, error) {
+	switch state.Phase {
+	case authorcustody.Frozen:
+		if files != (DataAuthorSuccessorPriorFiles{}) {
+			return nil, nil, nil, errors.New("a frozen author uses its locally selected predecessor")
+		}
+		prior, err := RestoreDataAuthorCoverage(ctx, db, state, identity)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		history, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
+		return prior, history.Roster, nil, err
+	case authorcustody.Unenrolled:
+		if files.Plan == "" || files.Certificate == "" || files.Roster == "" {
+			return nil, nil, nil, errors.New("an unenrolled author requires --plan, --prior-certificate, and --prior-roster")
+		}
+		binding, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, db)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if binding != state.Identity.Digest() || db.NodeID() != state.Identity.Origin {
+			return nil, nil, nil, authorcustody.ErrConflict
+		}
+		return readReviewedSuccessorPredecessor(state.Identity, domain, operator, files)
+	default:
+		return nil, nil, nil, authorcustody.ErrConflict
+	}
+}
+
+func readReviewedSuccessorPredecessor(local authorcustody.Identity, domain peerauth.Domain, operator ed25519.PublicKey,
+	files DataAuthorSuccessorPriorFiles,
+) (*historycoverage.Verified, []byte, *successorAuthorPlan, error) {
+	plan, err := readAuthorSuccessorPlan(files.Plan)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	selected := historycoverage.Selection{Epoch: plan.PreviousEpoch}
+	var reviewedDomain [32]byte
+	if !decodeGenesisHex(plan.Domain, reviewedDomain[:]) || local.Domain != reviewedDomain || domain.Digest() != reviewedDomain ||
+		plan.PreviousEpoch == 0 || plan.Epoch <= plan.PreviousEpoch ||
+		!decodeGenesisHex(plan.PreviousCertificate, selected.Certificate[:]) || !decodeGenesisHex(plan.PreviousRoster, selected.ActiveRoster[:]) {
+		return nil, nil, nil, authorcustody.ErrConflict
+	}
+	certificate, err := readSecurityOperatorFile(files.Certificate, false, int64(historycoverage.MaxCertificateBytes))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	roster, err := readSecurityOperatorFile(files.Roster, false, peerauth.MaxManifestBytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	prior, err := historycoverage.RestoreSelected(certificate, domain, operator, roster, selected)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if _, exists := prior.Author(local.Member); exists {
+		return nil, nil, nil, authorcustody.ErrConflict
+	}
+	if _, exists := prior.Origin(local.Origin); exists {
+		return nil, nil, nil, authorcustody.ErrConflict
+	}
+	return prior, roster, &plan, nil
+}
+
+func checkReviewedSuccessor(plan successorAuthorPlan, prior, successor *historycoverage.Verified, roster []byte,
+	domain peerauth.Domain, operator ed25519.PublicKey, receipts ReceiptConfig,
+) error {
+	manifest, err := peerauth.VerifyManifest(roster, operator, domain)
+	if err != nil {
+		return err
+	}
+	expected, policy, err := plan.certificate(manifest, roster)
+	if err != nil {
+		return err
+	}
+	var activeDigest [32]byte
+	if !decodeGenesisHex(plan.ActiveRoster, activeDigest[:]) || activeDigest != expected.ActiveRoster {
+		return authorcustody.ErrConflict
+	}
+	expected.PreviousEpoch, expected.Epoch = plan.PreviousEpoch, plan.Epoch
+	expected.PreviousCertificate, expected.PredecessorRoster = prior.Digest(), prior.ActiveRosterDigest()
+	if successor.Transition() != expected.Transition() || successor.Cut().Format != expected.Cut.Format ||
+		!slices.EqualFunc(expected.Authors, successor.Anchor().Authors, func(a, b historycoverage.Author) bool { return a.Binding == b.Binding }) {
+		return authorcustody.ErrConflict
+	}
+	if expected.Cut.Format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+		if receipts.Mode != ReceiptModeRestart {
+			return authorcustody.ErrConflict
+		}
+		validator, err := mutationreceipt.New(receipts.receiptConfig(time.Time{}))
+		if err != nil {
+			return err
+		}
+		if validator.PolicyFingerprint() != policy {
+			return authorcustody.ErrConflict
+		}
+	} else if receipts.Mode != ReceiptModeGraphOnly {
+		return authorcustody.ErrConflict
+	}
+	return nil
 }
 
 func sampleSuccessorTime(config PeerIdentityConfig, author authorcustody.Identity, epoch authorcustody.Epoch,

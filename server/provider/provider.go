@@ -153,6 +153,10 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		CORS:          loadCORSConfig(reader),
 		Backup:        loadBackupConfig(reader),
 	}
+	cfg.PeerPlane.authorArtifact, err = loadAuthorSnapshotPublicationConfig(reader, cfg)
+	if err != nil {
+		return nil, err
+	}
 	if len(securityConfig.AuthorityJSON) != 0 {
 		cfg.TLS.CertPEM = securityConfig.TLS.CertPEM
 		cfg.TLS.KeyPEM = securityConfig.TLS.KeyPEM

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,11 +29,12 @@ import (
 )
 
 func TestInstallStoppedAuthorSuccessorSelectsExactNonemptyGraph(t *testing.T) {
-	t.Run("uninterrupted", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, false) })
-	t.Run("restart prepared selection", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, true) })
+	t.Run("uninterrupted", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, false, false) })
+	t.Run("restart prepared selection", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, true, false) })
+	t.Run("new author", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, false, true) })
 }
 
-func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
+func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -226,9 +228,30 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 		t.Fatal(err)
 	}
 	setTestAuthorOpaqueVertexFields(t, donor.db, "data:donor", opaque)
+	successorManifest := manifest
+	var joining *node
+	if join {
+		key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{22}, ed25519.SeedSize))
+		public := key.Public().(ed25519.PublicKey)
+		spki, err := x509.MarshalPKIXPublicKey(public)
+		if err != nil {
+			t.Fatal(err)
+		}
+		member := peerauth.Member{ID: [16]byte{3}, Identity: "spiffe://successor.test/z-new",
+			Origin: "https://127.0.0.1:17903", SPKI: sha256.Sum256(spki)}
+		joining = &node{key: key, member: member, origin: hlc.NodeID{3}, dbPath: filepath.Join(root, "joined"), journal: filepath.Join(root, "joined-custody")}
+		joining.identity = authorcustody.Identity{Domain: domain.Digest(), Origin: joining.origin, Member: member.ID, Key: [32]byte(public)}
+		successorManifest.Version++
+		successorManifest.CohortRevision++
+		successorManifest.Members = append(slices.Clone(manifest.Members), member)
+	}
+	activeRoster, err := peerauth.SignManifest(successorManifest, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
 	next := historycoverage.Certificate{Domain: domain.Digest(), PreviousEpoch: 1, Epoch: 2, PreviousCertificate: donor.coverage.Digest(),
-		PredecessorRoster: rosterDigest, ActiveRoster: rosterDigest, Donor: donor.member.ID, Starts: after.Add(-time.Second).UnixNano(), Ends: after.Add(time.Minute).UnixNano()}
-	for i, item := range []*node{donor, target} {
+		PredecessorRoster: rosterDigest, ActiveRoster: historycoverage.RosterDigest(activeRoster), Donor: donor.member.ID, Starts: after.Add(-time.Second).UnixNano(), Ends: after.Add(time.Minute).UnixNano()}
+	for _, item := range []*node{donor, target} {
 		item.before, err = VerifyStoppedAuthorCut(ctx, item.db, keyspace.Version, item.coverage, nil, true)
 		if err != nil {
 			t.Fatal(err)
@@ -242,10 +265,21 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 			t.Fatalf("could not fence author %x: %+v %v", item.origin, fence, err)
 		}
 		next.Fences = append(next.Fences, fence.Fence)
-		next.Authors = append(next.Authors, historycoverage.Author{Binding: genesis.Authors[i].Binding, FirstSeq: fence.Fence.LastSeq + 1})
+		binding, err := historycoverage.BindAuthor(successorManifest.Cohort(), item.member, item.origin, item.identity.Key[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.Authors = append(next.Authors, historycoverage.Author{Binding: binding, FirstSeq: fence.Fence.LastSeq + 1})
 		if err := item.runtime.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if joining != nil {
+		binding, err := historycoverage.BindAuthor(successorManifest.Cohort(), joining.member, joining.origin, joining.identity.Key[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.Authors = append(next.Authors, historycoverage.Author{Binding: binding, FirstSeq: 1})
 	}
 	openStopped := func(item *node) {
 		t.Helper()
@@ -274,7 +308,7 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 	}
 	nextRaw := sign(next)
 	verified, err := historycoverage.Verify(nextRaw, historycoverage.Trust{Domain: domain, OperatorKey: operatorPublic, Prior: target.coverage.Anchor(),
-		PredecessorRoster: roster, ActiveRoster: roster}, after, after)
+		PredecessorRoster: roster, ActiveRoster: activeRoster}, after, after)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,26 +320,99 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 		t.Fatal(err)
 	}
 	installerReached := false
-	install := func(raw []byte, sample func() (time.Time, time.Time, error)) error {
+	var checkSource func(context.Context) error
+	install := func(item *node, raw []byte, sample func() (time.Time, time.Time, error)) error {
 		installerReached = false
 		stream, err := NewAuthorSnapshotArtifactReader(ctx, bytes.NewReader(raw), artifactTestLimits)
 		if err != nil {
 			return err
 		}
-		return InstallStoppedAuthorSuccessor(ctx, target.db, newGraph(), keyspace.Version, nil, false,
-			AuthorSuccessorSnapshot{Owner: target.owner, Prior: target.coverage, Successor: verified, Roster: roster, Stream: stream, Observe: sample},
+		return InstallStoppedAuthorSuccessor(ctx, item.db, newGraph(), keyspace.Version, nil, false,
+			AuthorSuccessorSnapshot{Owner: item.owner, Prior: target.coverage, Successor: verified, Roster: activeRoster, Stream: stream, Observe: sample, CheckSource: checkSource},
 			func(rt *ServingRuntime) (replication.SnapshotInstaller, error) {
 				installerReached = true
 				return replication.NewCertifiedGraphOnlySnapshotInstaller(rt.Executor(),
 					replication.GraphSnapshotSpoolConfig{Directory: spool, MaxDiskBytes: 2 << 20, MaxFrameBytes: 1 << 20}, rt.GraphStore().VolumeBudget()), nil
 			})
 	}
+	if joining != nil {
+		initialize := func(item *node) {
+			t.Helper()
+			db, err := graphstore.Open(ctx, item.dbPath, item.origin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			item.db = db
+			if err := EnrollAuthorCustody(ctx, db, item.identity); err != nil {
+				t.Fatal(err)
+			}
+			if err := InitializeAuthorCustodyCut(ctx, db, keyspace.Version, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			owner, err := authorcustody.CreateUnenrolled(item.journal, item.identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = owner.Close() })
+			item.owner = owner
+		}
+		for _, rejected := range []struct {
+			name string
+			id   authorcustody.Identity
+		}{
+			{"old member", authorcustody.Identity{Domain: joining.identity.Domain, Member: target.identity.Member, Origin: hlc.NodeID{4}, Key: target.identity.Key}},
+			{"old Origin", authorcustody.Identity{Domain: joining.identity.Domain, Member: joining.identity.Member, Origin: target.origin, Key: joining.identity.Key}},
+		} {
+			item := &node{origin: rejected.id.Origin, identity: rejected.id, dbPath: filepath.Join(root, rejected.name),
+				journal: filepath.Join(root, rejected.name+"-custody")}
+			initialize(item)
+			if err := install(item, artifact.Bytes(), observe); !errors.Is(err, authorcustody.ErrConflict) || installerReached {
+				t.Fatalf("%s admitted as a fresh author: %v", rejected.name, err)
+			}
+			if item.db.CommittedRevision() != 1 {
+				t.Fatalf("%s touched a native cut", rejected.name)
+			}
+		}
+		initialize(joining)
+		if err := install(joining, artifact.Bytes(), observe); err != nil {
+			t.Fatal(err)
+		}
+		openStopped(joining)
+		state, err := joining.owner.State()
+		if err != nil || state.Phase != authorcustody.Active || state.Epoch.Certificate != verified.Digest() ||
+			state.Acknowledged.Origin.LastSeq != 0 || state.Acknowledged.Original != ([32]byte{}) || state.Acknowledged.Generation <= 1 {
+			t.Fatalf("new author did not start with an exact empty local Origin in the certified successor: %+v %v", state, err)
+		}
+		rt, err := start(joining, verified, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joining.runtime = rt
+		defer rt.Close()
+		if err := rt.CertifyStartupInstallation(rt.Executor(), rt.Replication(), 0); err != nil {
+			t.Fatal(err)
+		}
+		value, err := rt.Executor().GetVertex(ctx, &pb.GetVertexRequest{Key: "data:donor"})
+		if err != nil || value.GetVertex().GetString_() != "stable-donor" {
+			t.Fatalf("new author did not recover the donor's nonempty Graph: %v %v", value, err)
+		}
+		if err := rt.Executor().clock.RestoreFloor(hlc.Timestamp{NodeID: joining.origin, WallNs: after.UnixNano()}); err != nil {
+			t.Fatal(err)
+		}
+		put(joining, "data:joined", "new-author")
+		live, err := joining.owner.State()
+		if err != nil || live.Acknowledged.Origin.LastSeq != 1 || live.Acknowledged.Original == ([32]byte{}) {
+			t.Fatalf("new local Original did not start at 1: %+v %v", live, err)
+		}
+		return
+	}
 	openStopped(target)
 	changed := bytes.Replace(artifact.Bytes(), []byte("stable-donor"), []byte("forged-donor"), 1)
 	if bytes.Equal(changed, artifact.Bytes()) {
 		t.Fatal("test did not alter the selected Vertex payload")
 	}
-	if err := install(changed, observe); !errors.Is(err, errAuthorHistoryProof) {
+	if err := install(target, changed, observe); !errors.Is(err, errAuthorHistoryProof) {
 		t.Fatalf("altered signed content did not fail its proof (installer reached %t): %v", installerReached, err)
 	}
 	if err := errors.Join(target.owner.Close(), target.db.Close()); err != nil {
@@ -315,6 +422,33 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 	state, err := target.owner.State()
 	if err != nil || state.Phase != authorcustody.Frozen || state.Acknowledged != target.before {
 		t.Fatalf("failed artifact changed the old fence: %+v %v", state, err)
+	}
+	if !restart {
+		checks := 0
+		revoked := errors.New("donor admission revoked at native selection")
+		checkSource = func(context.Context) error {
+			checks++
+			if checks == 2 {
+				return revoked
+			}
+			return nil
+		}
+		if err := install(target, artifact.Bytes(), observe); !errors.Is(err, revoked) || checks != 2 || !installerReached {
+			t.Fatalf("did not refuse at the final source-admission check: checks=%d installer=%t, %v", checks, installerReached, err)
+		}
+		checkSource = nil
+		if err := errors.Join(target.owner.Close(), target.db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		openStopped(target)
+		state, err = target.owner.State()
+		if err != nil || state.Phase != authorcustody.Frozen || state.Acknowledged != target.before {
+			t.Fatalf("revoked donor admission changed the independent fence: %+v %v", state, err)
+		}
+		actual, err := VerifyStoppedAuthorCut(ctx, target.db, keyspace.Version, target.coverage, nil, false)
+		if err != nil || actual != target.before {
+			t.Fatalf("revoked donor admission changed the selected native graph: %+v %v", actual, err)
+		}
 	}
 	if restart {
 		stopBeforeCommit := errors.New("interrupted after durable selection preparation")
@@ -328,7 +462,7 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 			}
 			return observe()
 		}
-		if err := install(artifact.Bytes(), interrupt); !errors.Is(err, stopBeforeCommit) {
+		if err := install(target, artifact.Bytes(), interrupt); !errors.Is(err, stopBeforeCommit) {
 			t.Fatalf("did not interrupt the exact prepared native selector: %v", err)
 		}
 		if err := errors.Join(target.owner.Close(), target.db.Close()); err != nil {
@@ -365,7 +499,7 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 		if result, err := reconcile(); err != nil || result.Digest() != verified.Digest() {
 			t.Fatalf("restarted selector did not activate the exact authority: %v", err)
 		}
-	} else if err := install(artifact.Bytes(), observe); err != nil {
+	} else if err := install(target, artifact.Bytes(), observe); err != nil {
 		t.Fatal(err)
 	}
 	if err := errors.Join(target.owner.Close(), target.db.Close()); err != nil {
@@ -401,7 +535,7 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart bool) {
 		t.Fatal(err)
 	}
 	selected, err := ReadAuthorCoverageSelection(ctx, target.db)
-	if err != nil || !bytes.Equal(selected.Certificate, nextRaw) || !bytes.Equal(selected.Roster, roster) {
+	if err != nil || !bytes.Equal(selected.Certificate, nextRaw) || !bytes.Equal(selected.Roster, activeRoster) {
 		t.Fatalf("cold selected generation lost signed authority: %+v %v", selected, err)
 	}
 	if rt, err := start(target, target.coverage, after); err == nil || rt != nil {

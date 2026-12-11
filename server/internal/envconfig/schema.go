@@ -46,6 +46,8 @@ var (
 	Commit                          = setting[string]("LANTERN_COMMIT", "", (*Reader).String)
 	CORSAllowedOrigins              = setting[string]("LANTERN_CORS_ALLOWED_ORIGINS", "", (*Reader).String)
 	DataAuthorCustodyFile           = setting[string]("LANTERN_DATA_AUTHOR_CUSTODY_FILE", "", (*Reader).String)
+	DataAuthorSnapshotArtifactFile  = setting[string]("LANTERN_DATA_AUTHOR_SNAPSHOT_ARTIFACT_FILE", "", (*Reader).String)
+	DataAuthorSnapshotSpoolDir      = setting[string]("LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR", "", (*Reader).String)
 	DataDir                         = setting[string]("LANTERN_DATA_DIR", "tarp.db", (*Reader).String)
 	DefaultTTLSeconds               = setting[int]("LANTERN_DEFAULT_TTL_SECONDS", 60, (*Reader).Int)
 	DeleteByPrefixDefaultLimit      = setting[uint32]("LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT", 10000, (*Reader).Uint32)
@@ -306,6 +308,8 @@ var descriptions = map[string]string{
 	GraphTarpBTreeBudget.Key():            "Node-owned Graph Tarp B+tree workspace in bytes, including maintenance. The minimum is 1 MiB. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
 	GraphTarpValueBudget.Key():            "Node-owned Graph Tarp logical value LRU budget in bytes. The minimum is 33 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands.",
 	DataAuthorCustodyFile.Key():           "Absolute independent custody checkpoint for a D4-enrolled Graph. Keep it outside Graph, Search, and Backup volumes. Required for enrolled startup, explicit restore, and stopped-node author commands.",
+	DataAuthorSnapshotArtifactFile.Key():  "Absolute private file holding the exact operator-approved Snapshot of this donor's selected D4 successor. Set with LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR to publish over the private workload listener.",
+	DataAuthorSnapshotSpoolDir.Key():      "Absolute resolved pre-existing 0700 directory reserved for sealing one authored Snapshot. Use a directory dedicated to donor publication. The ordinary Snapshot staging limit also bounds the exported artifact.",
 	DataDir.Key():                         "Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory.",
 	ReceiptEpoch.Key():                    "Nonzero 32-hex-character deployment epoch required by fresh/restart mode and immutable for restart.",
 	ReceiptRetention.Key():                "Receipt retention policy required by fresh/restart mode: a millisecond-aligned Go duration from 1h through 720h, immutable for restart.",

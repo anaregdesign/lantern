@@ -575,6 +575,52 @@ theorem d4_exact_native_selector_still_requires_current_proof (plan : D4Prepared
     ¬ mayActivateD4Selection plan plan.successor plan.certificate false := by
   simp [mayActivateD4Selection]
 
+structure D4PredecessorPin where
+  domain : Nat
+  epoch : Nat
+  certificateDigest : Nat
+  rosterDigest : Nat
+  deriving DecidableEq
+
+/-- The reviewed pin comes from local operator authority. The authenticated
+predecessor resolver supplies `observed` and its exact `predecessorAuthors`.
+`successorVerified` covers the signed rosters, all fences and exact donor
+cut. `emptyBoundBootstrap` certifies the initial native cut and Unenrolled
+checkpoint. This predicate prepares selection; activation remains separate. -/
+def canPrepareD4FirstAuthority (pinned observed referenced : D4PredecessorPin)
+    (predecessorAuthors : List D4Author) (enrolled certified : D4Author)
+    (firstSeq : Nat) (donorPoint : Nat × Option Nat)
+    (emptyBoundBootstrap successorVerified : Bool) : Prop :=
+  observed = pinned ∧ referenced = pinned ∧ successorVerified = true ∧
+    emptyBoundBootstrap = true ∧ certified = enrolled ∧ firstSeq = 1 ∧ donorPoint = (0, none) ∧
+    ∀ previous ∈ predecessorAuthors,
+      previous.workload ≠ enrolled.workload ∧ previous.graphOrigin ≠ enrolled.graphOrigin
+
+theorem d4_first_authority_rejects_substituted_predecessor_or_reused_identity
+    (pinned observed referenced : D4PredecessorPin) (previous : List D4Author)
+    (enrolled certified : D4Author) (firstSeq : Nat) (point : Nat × Option Nat)
+    (emptyBoundBootstrap successorVerified : Bool)
+    (conflict : observed ≠ pinned ∨ referenced ≠ pinned ∨
+      ∃ old ∈ previous, old.workload = enrolled.workload ∨ old.graphOrigin = enrolled.graphOrigin) :
+    ¬ canPrepareD4FirstAuthority pinned observed referenced previous enrolled certified firstSeq point
+      emptyBoundBootstrap successorVerified := by
+  rintro ⟨observedPin, referencedPin, _, _, _, _, _, unused⟩
+  rcases conflict with substituted | substituted | ⟨old, present, member | origin⟩
+  · exact substituted observedPin
+  · exact substituted referencedPin
+  · exact (unused old present).1 member
+  · exact (unused old present).2 origin
+
+theorem d4_first_authority_requires_sequence_one_and_absent_donor_origin
+    (pinned observed referenced : D4PredecessorPin) (previous : List D4Author)
+    (enrolled certified : D4Author) (firstSeq : Nat) (point : Nat × Option Nat)
+    (emptyBoundBootstrap successorVerified : Bool)
+    (prepared : canPrepareD4FirstAuthority pinned observed referenced previous enrolled certified firstSeq point
+      emptyBoundBootstrap successorVerified) :
+    firstSeq = 1 ∧ point = (0, none) := by
+  obtain ⟨_, _, _, _, _, first, absent, _⟩ := prepared
+  exact ⟨first, absent⟩
+
 structure D4CoveredOriginal where
   author : D4Author
   epoch : Nat
