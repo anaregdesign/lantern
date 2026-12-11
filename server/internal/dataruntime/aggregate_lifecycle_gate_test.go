@@ -38,7 +38,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/service"
-	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -103,6 +102,7 @@ type enrolledAggregateMeasurements struct {
 	PerServingGraphVolumeBudgetBytes   uint64
 	Platform                           enrolledAggregatePlatform
 	ProcessAndCgroup                   any
+	ServingQuiescent                   any
 	Phases                             []enrolledAggregatePhase
 	Storage                            []enrolledAggregateStoreSample
 	started                            time.Time
@@ -587,23 +587,13 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 		RowsPerSide: shape.rows, Origins: shape.origins, SeedPID: oracle.SeedPID, PID: os.Getpid(),
 		PerServingGraphVolumeBudgetBytes: enrolledOriginVolume, Platform: observeEnrolledAggregatePlatform(),
 	}
-	var donor, receiver *enrolledGraphPeer
 	measurements.ProcessAndCgroup = dataruntime.MeasureEnrolledLifecyclePhase("aggregate lifecycle", func() {
 		measurements.started = time.Now()
-		donor, receiver = exerciseEnrolledAggregate(t, ctx, dir, shape, policy, oracle, roots, &measurements)
+		exerciseEnrolledAggregate(t, ctx, dir, shape, policy, oracle, roots, &measurements)
 	})
-	for _, owner := range []struct {
-		name string
-		peer *enrolledGraphPeer
-	}{{"donor", donor}, {"receiver-reopened", receiver}} {
-		observed := measurements.store(t, "quiescent-post-GC", owner.name, owner.peer.db, owner.peer.runtime)
-		if observed.GraphReadViews != 0 || observed.GraphRowRunOpenFiles != 0 ||
-			observed.GraphSnapshotGenerationReservations != 0 || observed.GraphScratchVolumeAccountedBytes != 0 {
-			t.Fatalf("%s retained a Graph pin, plan, workspace or generation slot after drain: %+v", owner.name, observed)
-		}
-	}
-	t.Log("Aggregate memory provenance: 2ms sampling from before cold startup through native GraphStore archive cleanup, with two serving Graphs in one process. " +
-		"Go heap object bytes and Linux process VmRSS are independent measurements. Retained heap is sampled after forced GC with both serving Graphs still open. " +
+	t.Log("Aggregate memory provenance: 2ms sampling from before cold startup through native catalog Backup, terminal author freeze and witnessed Restore cleanup. " +
+		"Go heap object bytes and Linux process VmRSS are independent measurements. ServingQuiescent samples both serving Graphs after forced GC. " +
+		"The complete lifecycle's final retained sample follows Restore cleanup with only the donor serving. " +
 		"Namespace-root cgroup v2 anon/file counts include all charged processes and files, including cached fixture seed pages. " +
 		"The sampled peaks are independent and include the test assertions and sampler. Platform availability flags qualify zero values. " +
 		"Tarp cache usage is logical, the B+tree gauge is a configured budget, and GraphStore observations are points in time except the per-open row-run peaks.")
@@ -612,13 +602,13 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 		t.Fatal(err)
 	}
 	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_MEASURE %s", raw)
-	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_PASS vertices=%d sourceRows=%d vertexFloors=%d activeReceipts=%d origins=%d pinnedPredecessor=true publicHTTP2=true blockedPublicExport=true verifiedTail=true cold=true nativeArchive=true",
+	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_PASS vertices=%d sourceRows=%d vertexFloors=%d activeReceipts=%d origins=%d pinnedPredecessor=true publicHTTP2=true blockedPublicExport=true verifiedTail=true cold=true nativeArchive=true typedCatalog=true frozenCustody=true",
 		2*shape.rows, 4*shape.rows, 2*shape.rows, 2*shape.rows, shape.origins)
 }
 
 func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, shape enrolledAggregateShape, policy mutationreceipt.Config,
 	oracle enrolledAggregateEvidence, roots *x509.CertPool, measurements *enrolledAggregateMeasurements,
-) (*enrolledGraphPeer, *enrolledGraphPeer) {
+) {
 	t.Helper()
 	issued := oracle.Issued
 	open := func(index int, clock int64) (*enrolledGraphPeer, func()) {
@@ -777,7 +767,7 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 	}
 	stopReceiverPublic()
 	closeReceiver()
-	measurements.phase("receiver-cold-startup", func() { receiver, _ = open(0, selected.Receipt.HighWaterMillis) })
+	measurements.phase("receiver-cold-startup", func() { receiver, closeReceiver = open(0, selected.Receipt.HighWaterMillis) })
 	measurements.store(t, "receiver-cold-startup", "receiver-reopened", receiver.db, receiver.runtime)
 	reopenedPublic, stopReopenedPublic := startEnrolledAggregatePublic(receiver)
 	defer stopReopenedPublic()
@@ -794,68 +784,161 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 		enrolledAggregateReadProbes(t, ctx, reopenedPublic, shape)
 		awaitEnrolledAggregateTail(t, ctx, reopenedPublic, shape)
 	})
-	measurements.phase("same-cut-native-backup-and-restore", func() {
-		verifyEnrolledAggregateNativeArchive(t, ctx, receiver, selected, policy, issued, shape, oracle.DonorContents, measurements)
-	})
 	awaitEnrolledSnapshotTailRelease(t, ctx, donor)
-	return donor, receiver
-}
-
-func verifyEnrolledAggregateNativeArchive(t *testing.T, ctx context.Context, owner *enrolledGraphPeer, selected authorcustody.Cut,
-	policy mutationreceipt.Config, issued time.Time, shape enrolledAggregateShape, contents [32]byte, measurements *enrolledAggregateMeasurements,
-) {
-	t.Helper()
-	source := owner.db
-	dir := t.TempDir()
-	anchor, err := os.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer anchor.Close()
-	archive, destination := filepath.Join(dir, "archive"), filepath.Join(dir, "restored")
-	budget := source.VolumeBudget()
-	before := budget.Observe()
-	const files = 256
-	var quote, sequence uint64
-	var archived, restored *scratch.VolumeLease
+	archiveRoot := t.TempDir()
 	defer func() {
-		if err := errors.Join(os.RemoveAll(destination), os.RemoveAll(archive)); err != nil {
+		if err := os.RemoveAll(archiveRoot); err != nil {
 			t.Error(err)
 		}
-		restored.Release()
-		archived.Release()
-		if after := budget.Observe(); after != before {
-			t.Errorf("native archive retained storage workspace: before %+v, after %+v", before, after)
-		}
 	}()
-	info, err := source.Backup(ctx, archive, func(encodedBytes uint64) error {
-		quote = encodedBytes
-		var err error
-		archived, err = budget.Reserve(ctx, anchor, quote, files)
-		return err
-	}, func(generation, revision uint64, snapshot *tarp.Snapshot) error {
-		sequence = snapshot.Sequence()
-		if generation != selected.Generation || revision != selected.Revision {
-			return fmt.Errorf("native Backup pinned %d/%d, want %d/%d", generation, revision, selected.Generation, selected.Revision)
+	var archive enrolledAggregateArchive
+	measurements.phase("native-catalog-backup", func() {
+		archive = backupEnrolledAggregate(t, ctx, receiver, selected, filepath.Join(archiveRoot, "catalog"))
+		measurements.store(t, "published-native-catalog-point", "receiver-reopened", receiver.db, receiver.runtime)
+	})
+	measurements.ServingQuiescent = dataruntime.MeasureEnrolledLifecyclePhase("two-serving-nodes-quiescent", func() {
+		for _, owner := range []struct {
+			name string
+			peer *enrolledGraphPeer
+		}{{"donor", donor}, {"receiver-reopened", receiver}} {
+			observed := measurements.store(t, "quiescent-post-GC", owner.name, owner.peer.db, owner.peer.runtime)
+			if observed.GraphReadViews != 0 || observed.GraphRowRunOpenFiles != 0 ||
+				observed.GraphSnapshotGenerationReservations != 0 || observed.GraphScratchVolumeAccountedBytes != 0 {
+				t.Fatalf("%s retained a Graph pin, plan, workspace or generation slot after drain: %+v", owner.name, observed)
+			}
 		}
-		digest, err := graphstore.StateDigest(ctx, generation, snapshot)
-		if err != nil || digest != selected.Rows {
-			return fmt.Errorf("native Backup pinned a different image: %v", err)
+	})
+	measurements.phase("author-stop-and-freeze", func() {
+		stopReopenedPublic()
+		closeReceiver()
+		freezeEnrolledAggregateArchive(t, ctx, receiver, donor.identity.Member, selected, &policy, archive.volume)
+	})
+	measurements.phase("witnessed-native-restore", func() {
+		verifyEnrolledAggregateNativeArchive(t, ctx, receiver, archive, filepath.Join(archiveRoot, "restored"), selected,
+			policy, issued, shape, oracle.DonorContents, measurements)
+	})
+}
+
+const enrolledAggregateBackupInstance = "aggregate-receiver"
+
+type enrolledAggregateArchive struct {
+	point     string
+	cutDigest [32]byte
+	sequence  uint64
+	volume    *scratch.VolumeBudget
+	before    scratch.VolumeObservation
+}
+
+func backupEnrolledAggregate(t *testing.T, ctx context.Context, owner *enrolledGraphPeer, selected authorcustody.Cut, catalog string) enrolledAggregateArchive {
+	t.Helper()
+	archive := enrolledAggregateArchive{volume: owner.db.VolumeBudget()}
+	if archive.volume == nil {
+		t.Fatal("aggregate native Backup requires the serving Graph's shared volume admission")
+	}
+	archive.before = archive.volume.Observe()
+	if err := owner.db.WithReadView(func(view *graphstore.ReadView) error {
+		cut, err := dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
+		archive.sequence = view.Snapshot.Sequence()
+		if err != nil || cut != selected || archive.sequence == 0 {
+			return fmt.Errorf("native Backup input differs from the exact selected cut: %+v, %v", cut, err)
 		}
 		return nil
-	})
-	if err != nil || quote == 0 || sequence == 0 || info.LastUserSequence != sequence {
-		t.Fatalf("native Backup did not publish the paired exact image: quote=%d info=%+v: %v", quote, info, err)
-	}
-	restored, err = budget.Reserve(ctx, anchor, quote, files)
-	if err != nil {
-		t.Fatalf("independent restore could not admit its overlapping quoted bytes: %v", err)
-	}
-	measurements.store(t, "backup-and-restore-reservations", "receiver-reopened", source, owner.runtime)
-	if err := graphstore.RestoreWithBudgets(ctx, archive, destination, enrolledOriginStorage); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := graphstore.OpenExistingWithBudgets(ctx, destination, source.NodeID(), enrolledOriginStorage)
+	backupper := backup.NewGraphStore(owner.runtime, backup.Config{
+		Dir: catalog, InstanceID: enrolledAggregateBackupInstance, NamespaceFormat: keyspace.Version,
+	}, nil, nil)
+	stats, err := backupper.BackupNow(ctx)
+	if err != nil || stats.PointID == 0 || stats.Members != 2 || stats.Bytes == 0 || stats.RetentionError != nil {
+		t.Fatalf("native Backup did not publish a complete catalog point: %+v, %v", stats, err)
+	}
+	instanceHash := sha256.Sum256([]byte(enrolledAggregateBackupInstance))
+	archive.point = filepath.Join(catalog, fmt.Sprintf("lantern-tarp-%x-%020d", instanceHash, stats.PointID))
+	cut := readPhysicalReceiptCustodyFile(t, filepath.Join(archive.point, "cut.json"), 8192)
+	if len(cut) == 0 {
+		t.Fatal("published native Backup lacks its application witness")
+	}
+	archive.cutDigest = sha256.Sum256(cut)
+	if after := archive.volume.Observe(); after != archive.before {
+		t.Fatalf("published native Backup retained workspace: before %+v, after %+v", archive.before, after)
+	}
+	return archive
+}
+
+func freezeEnrolledAggregateArchive(t *testing.T, ctx context.Context, peer *enrolledGraphPeer, donor [16]byte,
+	selected authorcustody.Cut, policy *mutationreceipt.Config, volume *scratch.VolumeBudget,
+) {
+	t.Helper()
+	db, err := graphstore.OpenExistingWithBudgets(ctx, peer.graphPath, peer.identity.Origin, enrolledOriginStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := db.SetVolumeBudget(volume); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := authorcustody.OpenBound(peer.custodyPath, peer.identity.Digest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := journal.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	state, err := journal.State()
+	if err != nil || state.Phase != authorcustody.Active || state.Pending != nil {
+		t.Fatalf("expected the stopped receiver's settled active custody: %v, %v", state.Phase, err)
+	}
+	coverage, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := historycoverage.RestoreSelected(coverage.Certificate, peer.storeOptions.Domain, peer.storeOptions.Key, coverage.Roster,
+		historycoverage.Selection{Epoch: state.Epoch.Number, Certificate: state.Epoch.Certificate, ActiveRoster: state.Epoch.Roster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The receiving author can freeze from captured custody after replacement.
+	// The donor of a future successor has its own retained-Original requirement.
+	frozen, err := dataruntime.VerifyStoppedAuthorCut(ctx, db, keyspace.Version, verified, policy, false)
+	if err != nil || frozen != selected {
+		t.Fatalf("stopped receiver differs from its final published cut: %+v, %v", frozen, err)
+	}
+	starts := max(time.Now().UnixNano(), state.Epoch.Starts)
+	transition := historycoverage.Transition{
+		Domain: peer.identity.Domain, PreviousEpoch: state.Epoch.Number, Epoch: state.Epoch.Number + 1,
+		PreviousCertificate: state.Epoch.Certificate, PredecessorRoster: state.Epoch.Roster, ActiveRoster: state.Epoch.Roster,
+		Donor: donor, Starts: starts, Ends: starts + int64(time.Minute),
+	}
+	if _, err := journal.Freeze(state.Epoch, frozen, transition, peer.key); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifyEnrolledAggregateNativeArchive(t *testing.T, ctx context.Context, peer *enrolledGraphPeer, archive enrolledAggregateArchive,
+	destination string, selected authorcustody.Cut, policy mutationreceipt.Config, issued time.Time, shape enrolledAggregateShape,
+	contents [32]byte, measurements *enrolledAggregateMeasurements,
+) {
+	t.Helper()
+	const custodyLimit = 32 << 10
+	frozenJournal := readPhysicalReceiptCustodyFile(t, peer.custodyPath, custodyLimit)
+	if err := backup.RestoreGraphStoreWithAuthorCustody(ctx, archive.point, destination, enrolledAggregateBackupInstance,
+		peer.identity.Origin, archive.cutDigest, enrolledOriginStorage, peer.custodyPath, archive.volume); err != nil {
+		t.Fatal(err)
+	}
+	if current := readPhysicalReceiptCustodyFile(t, peer.custodyPath, custodyLimit); !bytes.Equal(current, frozenJournal) {
+		t.Fatal("witnessed native Restore changed the independent frozen journal")
+	}
+	if after := archive.volume.Observe(); after != archive.before {
+		t.Fatalf("witnessed native Restore retained workspace: before %+v, after %+v", archive.before, after)
+	}
+	db, err := graphstore.OpenExistingWithBudgets(ctx, destination, peer.identity.Origin, enrolledOriginStorage)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -866,7 +949,7 @@ func verifyEnrolledAggregateNativeArchive(t *testing.T, ctx context.Context, own
 	}()
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		cut, err := dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
-		if err != nil || cut != selected || view.Snapshot.Sequence() != sequence {
+		if err != nil || cut != selected || view.Snapshot.Sequence() != archive.sequence {
 			return fmt.Errorf("native Restore lost selected rows, Origin and Receipt evidence: %+v, %v", cut, err)
 		}
 		return nil
