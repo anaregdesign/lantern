@@ -54,7 +54,10 @@ Admitted peers can still deliver application effects.
 Readiness requires a verified/open serving cut, applicable workload and
 security readiness and no drain. Replicated routing also requires completed
 bootstrap, no observed lag above the configured threshold and compatible
-Search configuration. Empty discovery cannot turn a replicated deployment into
+Search configuration. Bootstrap checks the receiver's committed cursor and
+local Origin against the peer's proof. Then it requires positive admission
+of that cursor by the authenticated donor. A verified Snapshot requires
+admission of its bound handoff. Empty discovery cannot turn a replicated deployment into
 a standalone one. Readiness controls routing. RPCs still check their own
 admission and output authority. Diagnostic Health follows its public exceptions.
 
@@ -89,7 +92,10 @@ fingerprint through the authenticated responder connection. Compare a verified d
 against the receiver's committed Origin. Replay a contiguous retained suffix,
 or use a verified Snapshot for a proved gap. EOF, timeout, canceled membership
 and successful enqueue do not establish catch-up. Re-read the committed local
-frontier and retain residual lag. At a fixed frontier, each verified next
+frontier and retain residual lag. A committed frontier alone cannot verify
+the bytes of a duplicate. Require retained exact Original evidence or a
+covered certified cutoff that keeps older frames out of Apply. Reject
+differing evidence for the same identity. At a fixed frontier, each verified next
 commit reduces the remaining distance. Reachability, retained history,
 storage headroom and fair progress are operational premises.
 
@@ -147,7 +153,10 @@ and retention deadline, or require explicit
 verified reconciliation. Classify unknown coverage before accepting a
 historical frame. Carry the chosen verdict through the publication owner
 and re-establish it on restart. The current retained-suffix gap check alone
-does not establish causal coverage after D4 retirement. Make GraphOnly
+does not establish causal coverage after D4 retirement. Historical
+retransmission also needs an ordered Original evidence lookup within the
+accepted window and an explicit cutoff for unverifiable older history.
+Make GraphOnly
 restore eligibility carry the independently verified final local Origin floor
 or require explicitly reconciled new-identity provisioning before writes.
 The current scheduled-point restore verifies the image but does not supply
@@ -164,6 +173,7 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.Membership.peerAdmissionBindsExactWorkload`, `Lantern.HA.Membership.renewalCannotExtendOriginalAdmission` and `Lantern.HA.Membership.rejoinedWorkloadCannotReuseAdmission` verify private identity and renewal.
 - `Lantern.HA.Membership.strictMajoritiesIntersect`, `Lantern.HA.Membership.insufficientFixedVotersCannotAuthorize` and `Lantern.HA.Membership.laterPreparePreservesChosenValue` verify fixed-cohort authority constraints.
 - `Lantern.HA.missing_evidence_cannot_authorize_snapshot`, `Lantern.HA.relay_gap_requires_snapshot`, `Lantern.HA.partial_replay_retains_lag` and `Lantern.HA.contiguous_committed_replay_decreases_distance` check recovery evidence and conditional progress.
+- `Lantern.HA.frontier_alone_cannot_certify_duplicate` and `Lantern.HA.different_original_at_committed_sequence_conflicts` check historical identity.
 - `Lantern.HA.replacement_at_same_origin_cannot_claim_tail` and `Lantern.HA.tail_claim_requires_exact_capture_and_is_single_use` verify handoff ownership.
 - `Lantern.HA.lww_replicas_select_same_original`, `Lantern.HA.mixed_history_converges_at_same_cut` and `Lantern.HA.elapsed_delete_can_allow_old_source` verify convergence and the D4 retention limit.
 - `Lantern.HA.unproved_d4_coverage_cannot_admit_history`, `Lantern.HA.unselected_reconciliation_cannot_admit_history` and `Lantern.HA.elapsed_coverage_cannot_admit_history` check historical admission.

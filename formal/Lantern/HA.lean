@@ -118,6 +118,33 @@ theorem contiguous_committed_replay_decreases_distance (remote : RelayPoint)
   simp only [Durability.advanceOrigin, and_self, ite_true, observedLag]
   omega
 
+inductive Delivery where
+  | next
+  | ahead
+  | duplicate
+  | conflict
+  | unprovedOriginal
+  deriving DecidableEq
+
+/-- The proposed and retained values identify exact canonical Original bytes
+for this Origin sequence. Committed progress alone does not bind those bytes. -/
+def classifyDelivery (seq frontier proposed : Nat) (retained : Option Nat) : Delivery :=
+  if seq ≤ frontier then
+    match retained with
+    | none => .unprovedOriginal
+    | some original => if original = proposed then .duplicate else .conflict
+  else if seq = frontier + 1 then .next else .ahead
+
+theorem frontier_alone_cannot_certify_duplicate (seq frontier proposed : Nat)
+    (historical : seq ≤ frontier) :
+    classifyDelivery seq frontier proposed none = .unprovedOriginal := by
+  simp [classifyDelivery, historical]
+
+theorem different_original_at_committed_sequence_conflicts (seq frontier proposed retained : Nat)
+    (historical : seq ≤ frontier) (different : retained ≠ proposed) :
+    classifyDelivery seq frontier proposed (some retained) = .conflict := by
+  simp [classifyDelivery, historical, different]
+
 structure Responder where
   incarnation : Nat
   privateOrigin : Nat
