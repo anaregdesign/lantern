@@ -566,6 +566,16 @@ cohort. Accept up to twelve attempts and twelve writes across the six owners.
 Controlled time evidence records its separate scope and does not qualify the
 configured time source.
 
+OIDC GraphOnly configured-source qualification uses one three-node native
+cohort of the same profile. Each stopped security initialization and each
+first serving App contributes one terminal acquisition record after its
+owner has closed. The three Apps select the same signed D4 certificate and
+roster with distinct Graph Origins. Require authenticated public Graph
+replication, the private GraphOnly Snapshot format over mTLS, and a disabled
+public Receipt capability. The six owners share the twelve-attempt and
+twelve-write limits. This qualification covers startup and wire behavior.
+The live topology fault requirements apply independently.
+
 The OFF configured-source Receipt qualification uses the normal Server in
 one three-node cohort. Collect three terminal acquisition records from the
 stopped author initializations and three from serving shutdown. The same
@@ -622,4 +632,5 @@ no time and keeps the three-serving-owner proof.
 - `Lantern.HA.prepared_genesis_custody_binds_exact_native_target` binds the prepared terminal custody to the exact initial native selection.
 - `Lantern.HA.oidc_receipt_preparation_persists_the_same_qualified_upper_bound` checks the exact Receipt profile and persisted clock from the stopped control owner's qualified interval.
 - `Lantern.HA.configured_receipt_qualification_requires_one_native_cohort_and_six_owners` checks that configured-source evidence binds each ready Receipt peer to one selection and that its six owners meet the aggregate acquisition budgets.
+- `Lantern.HA.oidc_configured_graph_only_requires_signed_cohort_and_six_owners` checks the matching signed GraphOnly cohort, public and private wire evidence, and shared acquisition bounds.
 - `Lantern.HA.off_configured_receipt_qualification_preserves_stopped_origin_and_clock` and `Lantern.HA.off_configured_receipt_qualification_checks_both_wire_surfaces` bind the OFF Receipt initialization, serving cut and wire evidence.

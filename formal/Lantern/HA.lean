@@ -1406,7 +1406,7 @@ inductive AcquisitionPhase where
   | resume
   deriving DecidableEq
 
-structure ReceiptSourceOwner where
+structure ConfiguredSourceOwner where
   phase : AcquisitionPhase
   node : Nat
   attempts : Nat
@@ -1414,30 +1414,71 @@ structure ReceiptSourceOwner where
   installations : Nat
   terminalSuccess : Bool
 
-def receiptSourceOwnerOrder : List (AcquisitionPhase × Nat) :=
+def configuredSourceOwnerOrder : List (AcquisitionPhase × Nat) :=
   [(.initialize, 1), (.initialize, 2), (.initialize, 3), (.resume, 1), (.resume, 2), (.resume, 3)]
 
-def canQualifyConfiguredReceiptCohort (configuredSource sdkWirePassed : Bool)
-    (selection : ReceiptCohortSelection) (members : List ReceiptCohortMember)
-    (owners : List ReceiptSourceOwner) : Prop :=
-  configuredSource = true ∧ sdkWirePassed = true ∧ members.map (·.node) = [1, 2, 3] ∧
-    (members.map (·.origin)).Nodup ∧
-    (∀ member ∈ members, member.nativeReady = true ∧ member.selection = selection) ∧
-    owners.map (fun owner => (owner.phase, owner.node)) = receiptSourceOwnerOrder ∧
+def configuredSourceOwnerBudget (owners : List ConfiguredSourceOwner) : Prop :=
+  owners.map (fun owner => (owner.phase, owner.node)) = configuredSourceOwnerOrder ∧
     (∀ owner ∈ owners, owner.terminalSuccess = true ∧ 0 < owner.installations ∧
       owner.installations ≤ owner.writes ∧ owner.writes ≤ owner.attempts) ∧
     (owners.map (·.attempts)).sum ≤ 12 ∧ (owners.map (·.writes)).sum ≤ 12
 
+theorem configured_source_budget_has_six_owners (owners : List ConfiguredSourceOwner)
+    (budget : configuredSourceOwnerBudget owners) :
+    owners.length = 6 ∧ (owners.map (·.attempts)).sum ≤ 12 ∧ (owners.map (·.writes)).sum ≤ 12 := by
+  obtain ⟨order, _, attempts, writes⟩ := budget
+  refine ⟨?_, attempts, writes⟩
+  simpa [configuredSourceOwnerOrder] using congrArg List.length order
+
+def canQualifyConfiguredReceiptCohort (configuredSource sdkWirePassed : Bool)
+    (selection : ReceiptCohortSelection) (members : List ReceiptCohortMember)
+    (owners : List ConfiguredSourceOwner) : Prop :=
+  configuredSource = true ∧ sdkWirePassed = true ∧ members.map (·.node) = [1, 2, 3] ∧
+    (members.map (·.origin)).Nodup ∧
+    (∀ member ∈ members, member.nativeReady = true ∧ member.selection = selection) ∧
+    configuredSourceOwnerBudget owners
+
 theorem configured_receipt_qualification_requires_one_native_cohort_and_six_owners
     (configuredSource sdkWirePassed : Bool) (selection : ReceiptCohortSelection)
-    (members : List ReceiptCohortMember) (owners : List ReceiptSourceOwner)
+    (members : List ReceiptCohortMember) (owners : List ConfiguredSourceOwner)
     (qualified : canQualifyConfiguredReceiptCohort configuredSource sdkWirePassed selection members owners) :
     configuredSource = true ∧ (members.map (·.origin)).Nodup ∧
       (∀ member ∈ members, member.nativeReady = true ∧ member.selection = selection) ∧
       owners.length = 6 ∧ (owners.map (·.attempts)).sum ≤ 12 ∧ (owners.map (·.writes)).sum ≤ 12 := by
-  obtain ⟨source, _, _, distinct, same, order, _, attempts, writes⟩ := qualified
-  refine ⟨source, distinct, same, ?_, attempts, writes⟩
-  simpa [receiptSourceOwnerOrder] using congrArg List.length order
+  obtain ⟨source, _, _, distinct, same, budget⟩ := qualified
+  exact ⟨source, distinct, same, configured_source_budget_has_six_owners owners budget⟩
+
+structure OIDCGraphOnlyMember where
+  node : Nat
+  origin : Nat
+  certificate : Nat
+  roster : Nat
+  nativeReady : Bool
+  authenticatedPrivateGraphOnly : Bool
+  publicReceiptDisabled : Bool
+
+def canQualifyOIDCConfiguredGraphOnlyCohort (configuredSource graphRoundTrip : Bool)
+    (certificate roster : Nat) (members : List OIDCGraphOnlyMember)
+    (owners : List ConfiguredSourceOwner) : Prop :=
+  configuredSource = true ∧ graphRoundTrip = true ∧ members.map (·.node) = [1, 2, 3] ∧
+    (members.map (·.origin)).Nodup ∧
+    (∀ member ∈ members, member.nativeReady = true ∧ member.certificate = certificate ∧
+      member.roster = roster ∧ member.authenticatedPrivateGraphOnly = true ∧
+      member.publicReceiptDisabled = true) ∧
+    configuredSourceOwnerBudget owners
+
+theorem oidc_configured_graph_only_requires_signed_cohort_and_six_owners
+    (configuredSource graphRoundTrip : Bool) (certificate roster : Nat)
+    (members : List OIDCGraphOnlyMember) (owners : List ConfiguredSourceOwner)
+    (qualified : canQualifyOIDCConfiguredGraphOnlyCohort configuredSource graphRoundTrip certificate roster members owners) :
+    configuredSource = true ∧ graphRoundTrip = true ∧ (members.map (·.origin)).Nodup ∧
+      (∀ member ∈ members, member.certificate = certificate ∧ member.roster = roster ∧
+        member.authenticatedPrivateGraphOnly = true ∧ member.publicReceiptDisabled = true) ∧
+      owners.length = 6 ∧ (owners.map (·.attempts)).sum ≤ 12 ∧ (owners.map (·.writes)).sum ≤ 12 := by
+  obtain ⟨source, roundTrip, _, distinct, memberEvidence, budget⟩ := qualified
+  refine ⟨source, roundTrip, distinct, ?_, configured_source_budget_has_six_owners owners budget⟩
+  intro member included
+  exact (memberEvidence member included).2
 
 structure OFFConfiguredReceiptMember where
   native : ReceiptCohortMember
@@ -1450,7 +1491,7 @@ structure OFFConfiguredReceiptMember where
 
 def canQualifyOFFConfiguredReceiptCohort (configuredSource graphRoundTrip : Bool)
     (selection : ReceiptCohortSelection) (members : List OFFConfiguredReceiptMember)
-    (owners : List ReceiptSourceOwner) : Prop :=
+    (owners : List ConfiguredSourceOwner) : Prop :=
   canQualifyConfiguredReceiptCohort configuredSource graphRoundTrip selection (members.map (·.native)) owners ∧
     ∀ member ∈ members, member.initializedOrigin = member.native.origin ∧
       0 < member.qualifiedUpperMillis ∧ member.qualifiedUpperMillis ≤ member.selectedHighWaterMillis ∧
@@ -1459,7 +1500,7 @@ def canQualifyOFFConfiguredReceiptCohort (configuredSource graphRoundTrip : Bool
 
 theorem off_configured_receipt_qualification_preserves_stopped_origin_and_clock
     (configuredSource graphRoundTrip : Bool) (selection : ReceiptCohortSelection)
-    (members : List OFFConfiguredReceiptMember) (owners : List ReceiptSourceOwner)
+    (members : List OFFConfiguredReceiptMember) (owners : List ConfiguredSourceOwner)
     (qualified : canQualifyOFFConfiguredReceiptCohort configuredSource graphRoundTrip selection members owners)
     (member : OFFConfiguredReceiptMember) (included : member ∈ members) :
     member.initializedOrigin = member.native.origin ∧
@@ -1469,7 +1510,7 @@ theorem off_configured_receipt_qualification_preserves_stopped_origin_and_clock
 
 theorem off_configured_receipt_qualification_checks_both_wire_surfaces
     (configuredSource graphRoundTrip : Bool) (selection : ReceiptCohortSelection)
-    (members : List OFFConfiguredReceiptMember) (owners : List ReceiptSourceOwner)
+    (members : List OFFConfiguredReceiptMember) (owners : List ConfiguredSourceOwner)
     (qualified : canQualifyOFFConfiguredReceiptCohort configuredSource graphRoundTrip selection members owners)
     (member : OFFConfiguredReceiptMember) (included : member ∈ members) :
     graphRoundTrip = true ∧ member.privateReceiptFormat = true ∧
