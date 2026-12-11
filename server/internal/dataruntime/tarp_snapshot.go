@@ -581,21 +581,22 @@ func (s *snapshotProjectionStage) selectedRebuild() *selectedGraphSnapshotRebuil
 func (r *selectedGraphSnapshotRebuild) publish(
 	ctx context.Context, target *graphstore.Generation, d4 *snapshotTombstonePublication,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error,
+	beforeSelect func(graphstore.GenerationSelectionWitness) error,
 ) error {
 	if r == nil {
-		if !d4.expected.Certified() {
+		if !d4.expected.Certified() && beforeSelect == nil {
 			return target.Publish(ctx, validate)
 		}
 		var err error
-		d4.published, err = target.PublishWithTombstoneWitnesses(ctx, validate, d4.expected)
+		d4.published, err = target.PublishWithSelectionWitness(ctx, validate, d4.expected, beforeSelect)
 		return err
 	}
 	r.d4 = d4
 	var view *graphstore.ReadView
 	var selected bool
 	var err error
-	if d4.expected.Certified() {
-		view, d4.published, selected, err = target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, validate, d4.expected)
+	if d4.expected.Certified() || beforeSelect != nil {
+		view, d4.published, selected, err = target.PublishAndPinSealedGraphWithSelectionWitness(ctx, validate, d4.expected, beforeSelect)
 	} else {
 		view, selected, err = target.PublishAndPinSealedGraph(ctx, validate)
 	}
@@ -711,9 +712,10 @@ func (s *Executor) publishTarpGraphSnapshot(
 	clockStage := s.clock.BeginSnapshotCut(prepared.origins.stamp)
 	defer clockStage.Abort()
 	next.floor = clockStage.Floor()
+	selection := s.stoppedAuthorSelection(ctx)
 	if err := projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		r.stageSnapshotRelayCut(gen, b, next)
-		return nil
+		return selection.stageAuthority(gen, b)
 	}); err != nil {
 		return nil, err
 	}
@@ -728,7 +730,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		err := selectedRebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
+		validate, beforeSelect := selection.selector(ctx, r.db, r.namespace, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -764,6 +766,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 			return nil
 		})
+		err := selectedRebuild.publish(ctx, projection.target, d4, validate, beforeSelect)
 		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) ||
 			errors.Is(err, graphstore.ErrGenerationServiceUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -1317,11 +1320,12 @@ func (s *Executor) publishTarpReceiptBaseline(
 		localOriginal: base.relay.localOriginal.carry(stage.origins.localSeq)}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
+	selection := s.stoppedAuthorSelection(ctx)
 	err = projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		r.stageSnapshotRelayCut(gen, b, cut)
 		b.Put(tarpServiceKey(gen, tarpReceiptManifest), stage.ledger.encode())
 		b.Put(tarpServiceKey(gen, tarpReceiptBaseline), raw)
-		return nil
+		return selection.stageAuthority(gen, b)
 	})
 	if err != nil {
 		return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -1343,7 +1347,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		err := rebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
+		validate, beforeSelect := selection.selector(ctx, r.db, r.namespace, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
 			}
@@ -1384,6 +1388,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 			}
 			return nil
 		})
+		err := rebuild.publish(ctx, projection.target, d4, validate, beforeSelect)
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return &mutationlog.DefiniteWALAbort{Cause: errReceiptBaselineInstallDrift}
 		}

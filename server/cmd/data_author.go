@@ -23,7 +23,7 @@ import (
 
 func dataAuthor(ctx context.Context, args []string, out io.Writer, environment []string) error {
 	if len(args) == 0 {
-		return errors.New("data-author requires init, propose-genesis, sign-genesis, activate-genesis, status, or fence")
+		return errors.New("data-author requires a subcommand")
 	}
 	switch args[0] {
 	case "init":
@@ -34,12 +34,20 @@ func dataAuthor(ctx context.Context, args []string, out io.Writer, environment [
 		return signDataAuthorGenesis(args[1:], out)
 	case "activate-genesis":
 		return activateDataAuthorGenesis(ctx, args[1:], out, environment)
+	case "propose-successor":
+		return proposeDataAuthorSuccessor(ctx, args[1:], out, environment)
+	case "sign-successor":
+		return signDataAuthorSuccessor(ctx, args[1:], out)
+	case "install-successor":
+		return installDataAuthorSuccessor(ctx, args[1:], out, environment)
+	case "resume-successor":
+		return resumeDataAuthorSuccessor(ctx, args[1:], out, environment)
 	case "status":
 		return statusDataAuthor(ctx, args[1:], out, environment)
 	case "fence":
 		return fenceDataAuthor(ctx, args[1:], out, environment)
 	case "--help", "-h", "help":
-		_, err := fmt.Fprintln(out, "Usage: data-author {init|propose-genesis|sign-genesis|activate-genesis|status|fence}")
+		_, err := fmt.Fprintln(out, "Usage: data-author {init|propose-genesis|sign-genesis|activate-genesis|status|fence|propose-successor|sign-successor|install-successor|resume-successor}")
 		return err
 	default:
 		return errors.New("unknown data-author operation")

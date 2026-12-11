@@ -201,33 +201,12 @@ func verifyAuthorized(raw []byte, domain peerauth.Domain, operator ed25519.Publi
 	if err != nil {
 		return nil, peerauth.Manifest{}, err
 	}
-	if certificate.Domain != domain.Digest() || len(operator) != ed25519.PublicKeySize ||
-		len(roster) == 0 || len(roster) > peerauth.MaxManifestBytes || certificate.ActiveRoster != RosterDigest(roster) {
-		return nil, peerauth.Manifest{}, invalid("domain or active roster differs")
-	}
-	active, err := peerauth.VerifyManifest(roster, operator, domain)
-	if err != nil {
-		return nil, peerauth.Manifest{}, invalid("active roster signature or identity")
-	}
-	issued, issuedOK := unixNanos(active.IssuedAt)
-	expires, expiresOK := unixNanos(active.ExpiresAt.Add(-peerauth.ClockMargin))
-	if !issuedOK || !expiresOK || certificate.Starts < issued || certificate.Starts >= expires {
-		return nil, peerauth.Manifest{}, invalid("coverage authorization instant is outside the signed roster lease")
-	}
-	bindings := make([]Binding, len(certificate.Authors))
-	for i, author := range certificate.Authors {
-		bindings[i] = author.Binding
-	}
-	activeMembers, err := verifyCohort(bindings, active, operator)
+	active, donor, activeMembers, err := authorizeCertificate(certificate, domain, operator, roster)
 	if err != nil {
 		return nil, peerauth.Manifest{}, err
 	}
-	donor, found := activeMembers[certificate.Donor]
-	donorIndex, authorFound := findAuthor(certificate.Authors, certificate.Donor)
-	if !found || !authorFound || certificate.Cut.HLC.NodeID != certificate.Authors[donorIndex].Binding.Origin {
-		return nil, peerauth.Manifest{}, invalid("donor is not the certified active Graph author")
-	}
 	bodyEnd := len(raw) - signaturesSize
+	donorIndex, _ := findAuthor(certificate.Authors, certificate.Donor)
 	donorKey := certificate.Authors[donorIndex].Binding.Key
 	if !ed25519.Verify(operator, signedMessage(operatorSignatureDomain, raw[:bodyEnd+ed25519.SignatureSize]), certificate.OperatorSignature[:]) ||
 		!ed25519.Verify(donorKey[:], signedMessage(donorSignatureDomain, raw[:bodyEnd]), certificate.DonorSignature[:]) {
@@ -235,6 +214,36 @@ func verifyAuthorized(raw []byte, domain peerauth.Domain, operator ed25519.Publi
 	}
 	return &Verified{certificate: certificate, digest: sha256.Sum256(raw), raw: bytes.Clone(raw),
 		cohort: active.Cohort(), donor: donor, members: activeMembers}, active, nil
+}
+
+func authorizeCertificate(certificate Certificate, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte) (peerauth.Manifest, peerauth.Member, map[[16]byte]peerauth.Member, error) {
+	if certificate.Domain != domain.Digest() || len(operator) != ed25519.PublicKeySize ||
+		len(roster) == 0 || len(roster) > peerauth.MaxManifestBytes || certificate.ActiveRoster != RosterDigest(roster) {
+		return peerauth.Manifest{}, peerauth.Member{}, nil, invalid("domain or active roster differs")
+	}
+	active, err := peerauth.VerifyManifest(roster, operator, domain)
+	if err != nil {
+		return peerauth.Manifest{}, peerauth.Member{}, nil, invalid("active roster signature or identity")
+	}
+	issued, issuedOK := unixNanos(active.IssuedAt)
+	expires, expiresOK := unixNanos(active.ExpiresAt.Add(-peerauth.ClockMargin))
+	if !issuedOK || !expiresOK || certificate.Starts < issued || certificate.Starts >= expires {
+		return peerauth.Manifest{}, peerauth.Member{}, nil, invalid("coverage authorization instant is outside the signed roster lease")
+	}
+	bindings := make([]Binding, len(certificate.Authors))
+	for i, author := range certificate.Authors {
+		bindings[i] = author.Binding
+	}
+	activeMembers, err := verifyCohort(bindings, active, operator)
+	if err != nil {
+		return peerauth.Manifest{}, peerauth.Member{}, nil, err
+	}
+	donor, found := activeMembers[certificate.Donor]
+	donorIndex, authorFound := findAuthor(certificate.Authors, certificate.Donor)
+	if !found || !authorFound || certificate.Cut.HLC.NodeID != certificate.Authors[donorIndex].Binding.Origin {
+		return peerauth.Manifest{}, peerauth.Member{}, nil, invalid("donor is not the certified active Graph author")
+	}
+	return active, donor, activeMembers, nil
 }
 
 func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, activeMembers map[[16]byte]peerauth.Member) error {
@@ -436,10 +445,17 @@ func validHLC(stamp hlc.Timestamp) bool {
 // generation with all predecessor fence points and active starting positions.
 // lookup must borrow the same certified donor cut used to provide actual.
 func (v *Verified) CheckCut(actual Cut, lookup func(hlc.NodeID) (OriginPoint, error)) error {
-	if v == nil || lookup == nil || actual != v.certificate.Cut {
+	if v == nil {
+		return invalid("missing verified donor cut")
+	}
+	return checkCertificateCut(v.certificate, actual, lookup)
+}
+
+func checkCertificateCut(c Certificate, actual Cut, lookup func(hlc.NodeID) (OriginPoint, error)) error {
+	if lookup == nil || actual != c.Cut {
 		return invalid("actual donor cut differs from signed cut")
 	}
-	for _, fence := range v.certificate.Fences {
+	for _, fence := range c.Fences {
 		point, err := lookup(fence.Binding.Origin)
 		if err != nil {
 			return err
@@ -449,7 +465,7 @@ func (v *Verified) CheckCut(actual Cut, lookup func(hlc.NodeID) (OriginPoint, er
 			return invalid("selected donor Origin omits an exact predecessor fence")
 		}
 	}
-	for _, author := range v.certificate.Authors {
+	for _, author := range c.Authors {
 		point, err := lookup(author.Binding.Origin)
 		if err != nil {
 			return err

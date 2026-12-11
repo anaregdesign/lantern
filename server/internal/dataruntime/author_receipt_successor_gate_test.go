@@ -1,0 +1,323 @@
+package dataruntime_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/backup"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/replication"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	successorAt := now.Add(20 * time.Second)
+	policy := mutationreceipt.Config{Epoch: mutationreceipt.Epoch{9}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20}
+	ledger, err := mutationreceipt.New(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{61}, ed25519.SeedSize))
+	operatorPublic := operator.Public().(ed25519.PublicKey)
+	domain := peerauth.Domain{Deployment: [16]byte{62}, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: [32]byte{63}}
+	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain,
+		IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(3 * time.Minute)}
+	root := t.TempDir()
+	type node struct {
+		identity      authorcustody.Identity
+		key           ed25519.PrivateKey
+		path, journal string
+		db            *graphstore.DB
+		owner         *authorcustody.Owner
+		coverage      *historycoverage.Verified
+		runtime       *dataruntime.ServingRuntime
+		frozen        authorcustody.Cut
+	}
+	var peers [2]node
+	for i := range peers {
+		item := &peers[i]
+		item.key = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{byte(64 + i)}, ed25519.SeedSize))
+		public := item.key.Public().(ed25519.PublicKey)
+		spki, err := x509.MarshalPKIXPublicKey(public)
+		if err != nil {
+			t.Fatal(err)
+		}
+		member := peerauth.Member{ID: [16]byte{byte(i + 1)}, Identity: fmt.Sprintf("spiffe://receipt-successor.test/node-%d", i),
+			Origin: fmt.Sprintf("https://127.0.0.1:%d", 17910+i), SPKI: sha256.Sum256(spki)}
+		manifest.Members = append(manifest.Members, member)
+		item.identity = authorcustody.Identity{Domain: domain.Digest(), Member: member.ID, Origin: hlc.NodeID{byte(i + 1)}, Key: [32]byte(public)}
+		item.path, item.journal = filepath.Join(root, fmt.Sprintf("node-%d", i)), filepath.Join(root, fmt.Sprintf("custody-%d", i))
+	}
+	donor, receiver := &peers[0], &peers[1]
+	roster, err := peerauth.SignManifest(manifest, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesisCut, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, donor.identity.Origin, ledger.PolicyFingerprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rosterDigest := historycoverage.RosterDigest(roster)
+	genesis := historycoverage.Certificate{Domain: domain.Digest(), Epoch: 1, ActiveRoster: rosterDigest,
+		Donor: donor.identity.Member, Starts: now.Add(-time.Second).UnixNano(), Ends: successorAt.UnixNano(), Cut: genesisCut}
+	for i, member := range manifest.Members {
+		binding, err := historycoverage.BindAuthor(manifest.Cohort(), member, peers[i].identity.Origin, peers[i].identity.Key[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		genesis.Authors = append(genesis.Authors, historycoverage.Author{Binding: binding, FirstSeq: 1})
+	}
+	sign := func(cert historycoverage.Certificate) []byte {
+		t.Helper()
+		donorMessage, err := cert.DonorSigningMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(cert.DonorSignature[:], ed25519.Sign(donor.key, donorMessage))
+		operatorMessage, err := cert.OperatorSigningMessage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(cert.OperatorSignature[:], ed25519.Sign(operator, operatorMessage))
+		raw, err := cert.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	configure := func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		graph.RetainDanglingEdgeHistory()
+		graphcache.EnableStorageKeyPrefixIndex(graph)
+		return nil
+	}
+	newGraph := func() *graphcache.GraphCache[string, *pb.Vertex] {
+		t.Helper()
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+		if err := configure(graph); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	config := func(item *node, at time.Time) dataruntime.ReceiptDatabaseConfig {
+		return dataruntime.ReceiptDatabaseConfig{NamespaceFormat: keyspace.Version, Receipt: policy, Log: mutationlog.Options{Capacity: 8},
+			DefaultTTL: time.Hour, ConfigureGraph: configure, NodeID: item.identity.Origin, Now: at, BaselineCodec: backup.ReceiptBaselineCodec{}}
+	}
+	start := func(item *node, selected *historycoverage.Verified, at time.Time) {
+		t.Helper()
+		graph := newGraph()
+		stage, err := dataruntime.RestoreNamespacedReceiptStorage(ctx, graph, item.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config(item, at)
+		cfg.AuthorCustody = &dataruntime.AuthorCustodyRuntime{Owner: item.owner, Coverage: selected,
+			Authorize: func(_ context.Context, epoch authorcustody.Epoch) error {
+				return dataruntime.CheckAuthorCoverageEpoch(selected, item.identity, epoch)
+			}, SignOriginal: func(_ context.Context, epoch authorcustody.Epoch, original historycoverage.Original) ([]byte, error) {
+				return selected.SignOriginal(item.key, original, epoch.Cohort, at, at)
+			}}
+		item.runtime, err = dataruntime.NewTarpReceiptServingRuntime(ctx, graph, item.db, stage, cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = item.runtime.Close() })
+		item.runtime.RequireManagedGraphProjection()
+		executor, rep := item.runtime.Executor().WithTombstoneTTL(time.Hour), item.runtime.Replication()
+		if err := item.runtime.CertifyStartupInstallation(executor, rep, 1<<20); err != nil {
+			t.Fatal(err)
+		}
+		if err := item.runtime.CertifyReceiptBackup(executor, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := item.runtime.ActivatePublicReceipts(executor, rep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	genesisRaw := sign(genesis)
+	for i := range peers {
+		item := &peers[i]
+		item.db, err = graphstore.Open(ctx, item.path, item.identity.Origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = item.db.Close() })
+		if err := dataruntime.EnrollAuthorCustody(ctx, item.db, item.identity); err != nil {
+			t.Fatal(err)
+		}
+		if err := dataruntime.InitializeAuthorCustodyCut(ctx, item.db, keyspace.Version, &policy, now); err != nil {
+			t.Fatal(err)
+		}
+		item.owner, err = authorcustody.CreateUnenrolled(item.journal, item.identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = item.owner.Close() })
+		item.coverage, err = dataruntime.SelectAuthorGenesis(ctx, item.db, item.owner, keyspace.Version,
+			dataruntime.AuthorCoverageSelection{Certificate: genesisRaw, Roster: roster}, domain, operatorPublic,
+			func() (time.Time, time.Time, error) { return now, now, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		start(item, item.coverage, now)
+	}
+	public := donor.runtime.Executor().Public()
+	capability, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !capability.GetEnabled() {
+		t.Fatalf("donor Receipt capability = %v, %v", capability, err)
+	}
+	operation, err := mutationreceipt.NewID(policy.Epoch, now.Add(-time.Second), [24]byte{70})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key, value = "receipt-successor-vertex", "original committed value"
+	group := [16]byte{71}
+	put, err := public.PutVertices(ctx, &pb.PutVerticesRequest{
+		Vertices:       []*pb.Vertex{{Key: key, Value: &pb.Vertex_String_{String_: value}}},
+		ReceiptContext: &pb.MutationReceiptContext{OperationIds: [][]byte{operation.Bytes()}, LogicalCallId: group[:], Endpoint: capability.GetEndpoint()},
+	})
+	if err != nil || len(put.GetOutcomes()) != 1 || put.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatalf("authorized Receipt Put = %v, %v", put, err)
+	}
+	request := &pb.GetReceiptStatusRequest{OperationId: operation.Bytes()}
+	status, err := public.GetReceiptStatus(ctx, request)
+	if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED || status.GetStatus().GetReceipt().GetOriginalResult() == nil {
+		t.Fatalf("donor lost the original outcome: %v, %v", status, err)
+	}
+	accepted := proto.CloneOf(status.GetStatus().GetReceipt())
+	successor := historycoverage.Certificate{Domain: domain.Digest(), PreviousEpoch: 1, Epoch: 2,
+		PreviousCertificate: donor.coverage.Digest(), PredecessorRoster: rosterDigest, ActiveRoster: rosterDigest,
+		Donor: donor.identity.Member, Starts: successorAt.UnixNano(), Ends: successorAt.Add(time.Minute).UnixNano()}
+	for i := range peers {
+		item := &peers[i]
+		item.frozen, err = dataruntime.VerifyStoppedAuthorCut(ctx, item.db, keyspace.Version, item.coverage, &policy, item == donor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := item.owner.State()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fence, err := item.owner.Freeze(state.Epoch, item.frozen, successor.Transition(), item.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		successor.Fences = append(successor.Fences, fence.Fence)
+		successor.Authors = append(successor.Authors, historycoverage.Author{Binding: genesis.Authors[i].Binding, FirstSeq: fence.Fence.LastSeq + 1})
+		if err := item.runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if donor.frozen.Origin.LastSeq != 1 || donor.frozen.Original == ([32]byte{}) || donor.frozen.Receipt.Count != 1 || receiver.frozen.Receipt.Count != 0 {
+		t.Fatal("fixture did not freeze a signed Receipt Original and an empty receiver")
+	}
+	openStopped := func(item *node) {
+		t.Helper()
+		item.db, err = graphstore.OpenExisting(ctx, item.path, item.identity.Origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item.owner, err = authorcustody.OpenBound(item.journal, item.identity.Digest())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	openStopped(donor)
+	limits := dataruntime.AuthorSnapshotArtifactLimits{MaxFrameBytes: 1 << 20, MaxBytes: 2 << 20, MaxFrames: 128}
+	var artifact bytes.Buffer
+	successor.Cut, err = dataruntime.WriteAuthorSnapshotArtifact(ctx, donor.db, donor.owner, keyspace.Version, &policy, successorAt, limits, &artifact)
+	if err != nil || successor.Cut.Format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT || successor.Cut.LocalSeq != 1 || successor.Cut.OriginCount != 1 {
+		t.Fatalf("frozen Receipt artifact cut = %+v, %v", successor.Cut, err)
+	}
+	trust := historycoverage.Trust{Domain: domain, OperatorKey: operatorPublic, Prior: receiver.coverage.Anchor(), PredecessorRoster: roster, ActiveRoster: roster}
+	portable := sign(successor)
+	verified, err := historycoverage.Verify(portable, trust, successorAt, successorAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := dataruntime.NewAuthorSnapshotArtifactReader(ctx, bytes.NewReader(artifact.Bytes()), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openStopped(receiver)
+	installConfig := config(receiver, successorAt)
+	spool, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const graphFrames = 32
+	err = dataruntime.InstallStoppedAuthorSuccessor(ctx, receiver.db, newGraph(), keyspace.Version, &installConfig, false,
+		dataruntime.AuthorSuccessorSnapshot{Owner: receiver.owner, Prior: receiver.coverage, Successor: verified,
+			Roster: roster, Stream: stream, Observe: func() (time.Time, time.Time, error) { return successorAt, successorAt, nil }},
+		func(rt *dataruntime.ServingRuntime) (replication.SnapshotInstaller, error) {
+			collector, err := backup.NewReceiptSnapshotCollector(backup.ReceiptSnapshotCollectorConfig{TempDir: spool,
+				ExpectedNamespaceFormat: keyspace.Version, ExpectedPolicy: policy, DefaultTTL: time.Hour, ConfigureGraph: configure,
+				ExpectedRetiredConfig: mutationreceipt.RetiredCatalogConfig{ActiveEpoch: policy.Epoch, MaxEntries: policy.MaxEntries, MaxBytes: uint64(policy.MaxBytes)},
+				Limits: backup.ReceiptSnapshotCollectorLimits{MaxFrameBytes: 1 << 20, MaxTransportBytes: 2 << 20, MaxCanonicalSpoolBytes: 2 << 20,
+					MaxActiveReceipts: 32, MaxRetiredEpochs: 32, MaxRetiredReceipts: 32, MaxOrigins: 16, MaxGraphFrames: graphFrames,
+					MaxFrames: 2 + 32 + 32 + graphFrames}, VerifyRelationshipKeys: rt.GraphStore().VerifyOrderedScratchKeys,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return backup.NewReceiptSnapshotInstaller(collector, rt.Executor(), nil)
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(receiver.owner.Close(), receiver.db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	openStopped(receiver)
+	state, err := receiver.owner.State()
+	if err != nil || state.Phase != authorcustody.Active || state.Epoch.Number != 2 || state.Pending != nil ||
+		state.Acknowledged.Generation <= receiver.frozen.Generation || state.Acknowledged.Origin != receiver.frozen.Origin ||
+		state.Acknowledged.Receipt.Count != 1 {
+		t.Fatalf("cold Receipt selection differs from its independent witness: %+v, %v", state, err)
+	}
+	selected, err := dataruntime.ReadAuthorCoverageSelection(ctx, receiver.db)
+	if err != nil || !bytes.Equal(selected.Certificate, portable) || !bytes.Equal(selected.Roster, roster) {
+		t.Fatalf("cold Receipt cut lost its selected authority: %v", err)
+	}
+	cold, err := historycoverage.RestoreSelected(selected.Certificate, domain, operatorPublic, selected.Roster,
+		historycoverage.Selection{Epoch: state.Epoch.Number, Certificate: state.Epoch.Certificate, ActiveRoster: state.Epoch.Roster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cut, err := dataruntime.VerifyStoppedAuthorCut(ctx, receiver.db, keyspace.Version, cold, &policy, false); err != nil || cut != state.Acknowledged {
+		t.Fatalf("cold native Receipt state differs from exact selector witness: %+v, %v", cut, err)
+	}
+	start(receiver, cold, successorAt)
+	executor := receiver.runtime.Executor()
+	if seq, err := executor.CommittedOriginSequence(ctx, donor.identity.Origin); err != nil || seq != donor.frozen.Origin.LastSeq {
+		t.Fatalf("cold Receipt cut lost the donor's frozen Original position: %d, %v", seq, err)
+	}
+	got, err := executor.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+	if err != nil || got.GetVertex().GetString_() != value {
+		t.Fatalf("cold Receipt cut lost the accepted Vertex: %v, %v", got, err)
+	}
+	status, err = executor.Public().GetReceiptStatus(ctx, request)
+	if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+		!proto.Equal(status.GetStatus().GetReceipt(), accepted) {
+		t.Fatalf("cold Receipt cut changed the original accepted outcome: %v, %v", status, err)
+	}
+}

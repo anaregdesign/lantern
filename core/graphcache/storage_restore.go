@@ -80,6 +80,43 @@ func (c *GraphCache[S, T]) RestoreReceiptStorageWithConnectedOmission(ctx contex
 		restoreStorageReceiptVertexHeaders|restoreStorageOmitStartupEdgeHeaders|restoreStorageOmitFiniteConnected)
 }
 
+// RestoreStoppedSnapshotSeed rebuilds the omitted topology from an exact
+// stopped Graph cut. The persisted startup sample, or the zero cut when no
+// current sample is retained, keeps physically present rows in the seed.
+func (c *GraphCache[S, T]) RestoreStoppedSnapshotSeed(ctx context.Context, rows *graphstore.Rows[S, T],
+	view *graphstore.ReadView, receipt bool) error {
+	if view == nil || view.Revision == 0 {
+		return graphstore.ErrGenerationChanged
+	}
+	mode := restoreStorageOmitStartupEdgeHeaders | restoreStorageOmitFiniteConnected | restoreStorageStoppedSeed
+	if receipt {
+		mode |= restoreStorageReceiptVertexHeaders
+	}
+	return c.restoreConnectedStorage(ctx, rows, view, mode)
+}
+
+// CertifyStoppedSnapshotSeed completes the private read-only Edge floor
+// handoff. The stopped cut must already own its native projections. The
+// selector subsequently certifies Vertex, Contribution, and Edge witnesses.
+func (c *GraphCache[S, T]) CertifyStoppedSnapshotSeed(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	store := c.storage
+	if store == nil || store.recoveryExpired || store.graphSnapshotReplay ||
+		store.startupEdgeFloors == nil || store.startupEdgeFloors.topology == nil ||
+		!store.sourceOrderVerified.Load() || c.hasPendingVertexAbsencesLocked() {
+		return graphstore.ErrGenerationChanged
+	}
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	if err := c.finishStartupEdgeFloorRecoveryLocked(ctx); err != nil {
+		return err
+	}
+	store.topologyRequired = true
+	return nil
+}
+
 func (c *GraphCache[S, T]) restoreConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, mode storageRestoreMode) error {
 	mode |= restoreStorageSparseStartup | restoreStorageOmitFinite | restoreStorageOmitConnectedStartup | restoreStorageOmitEdgeBarriersStartup
 	if view != nil && view.Revision != 0 {
@@ -142,6 +179,7 @@ const (
 	restoreStorageOmitStartupEdgeHeaders
 	// Serving policy for finite Vertices on a certified topology.
 	restoreStorageOmitFiniteConnected
+	restoreStorageStoppedSeed
 
 	restoreStorageDefault                 storageRestoreMode = 0
 	restoreStorageSparseStartup                              = restoreStorageStartup | restoreStorageOmitPermanent
@@ -215,13 +253,17 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	defer c.mu.Unlock()
 	c.storage.trackVertexBarrierEdits = mode.startup()
 	recovery := rows.Recovery(view.Rows())
-	now := c.applicationTime()
+	stopped := mode&restoreStorageStoppedSeed != 0
+	var now time.Time
+	if !stopped {
+		now = c.applicationTime()
+	}
 	if mode.startup() {
 		cutoff, err := view.StartupExpiryCutoff(ctx)
 		if err != nil {
 			return err
 		}
-		if now.Before(cutoff) {
+		if stopped || now.Before(cutoff) {
 			now = cutoff
 		}
 		if err := c.beginStartupEdgeFloorRecovery(ctx, view, recovery, omitEdgeDeadlines, omitEdgeBarriers); err != nil {
@@ -240,6 +282,8 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 		if topology != nil {
 			c.storage.startupEdgeFloors.topology = topology
 			mode |= restoreStorageOmitSelectedEdgeHeaders
+		} else if stopped {
+			return fmt.Errorf("%w: stopped Snapshot seed requires certified durable projections", graphstore.ErrGenerationChanged)
 		} else if receiptTopology && view.Revision != 0 {
 			return fmt.Errorf("%w: Receipt topology requires certified durable projections", graphstore.ErrGenerationChanged)
 		}

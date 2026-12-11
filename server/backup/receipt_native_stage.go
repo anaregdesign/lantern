@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -20,7 +21,10 @@ func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, 
 	if err != nil {
 		return time.Time{}, err
 	}
-	now := time.Now()
+	now := dataruntime.StoppedSnapshotApplicationTime(ctx)
+	if now.IsZero() {
+		now = time.Now()
+	}
 	if source.retirement != nil && source.retirement.section.GetCount() != 0 {
 		if err := target.MergeRetiredD4(ctx, source.retiredD4(ctx)); err != nil {
 			return time.Time{}, err

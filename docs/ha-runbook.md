@@ -124,6 +124,22 @@ the shared durable `restart` configuration and qualified UTC.
 Existing or missing history follows the [D4 reconciliation contract](specification/ha.md#cross-publisher-d4-coverage).
 The empty-history commands apply to newly enrolled Origins.
 
+### 2.5 Select a nonempty D4 successor
+
+Quiesce new Originals and verify that the intended donor covers every
+predecessor's final sequence and HLC. Stop the data authors before issuing
+fences. Retain the predecessor certificate and its exact signed roster.
+Review a successor plan with the genesis plan's fields plus `previous_epoch`,
+`previous_certificate_sha256`, `previous_roster_sha256`, `epoch`, and
+`active_roster_sha256`. The epochs and digests refer to the selected predecessor
+and the reviewed next roster. Preserve the receiver's independent checkpoint.
+
+1. Use `data-author fence` on each stopped predecessor with the same successor epoch, roster digest, donor member and interval. Keep every binary fence and confirm that the reconciled donor contains each exact author point.
+2. On the stopped donor, run `data-author propose-successor --target PATH --plan PLAN --roster ROSTER --artifact ARTIFACT`, supplying `--fence FILE` once per predecessor. The donor writes the artifact to a new path and emits the binary proposal. Use the exact artifact for approval and installation.
+3. On the offline operator host, run `data-author sign-successor --plan PLAN --prior-certificate PRIOR_CERTIFICATE --prior-roster PRIOR_ROSTER --roster ROSTER --artifact ARTIFACT --proposal PROPOSAL --operator-key-file KEY_FILE`, again supplying every `--fence FILE`. Save the binary certificate. Keep the signing key in offline custody.
+4. Use `data-author install-successor --target PATH --certificate CERTIFICATE --roster ROSTER --artifact ARTIFACT` on each stopped continuing author. The local checkpoint and exact selected native state must agree before restarting the node.
+5. After interruption in `Selecting`, use `data-author resume-successor --target PATH` to retry the exact staged generation or settle an already selected successor. A mismatch or expired interval requires review of the frozen cut before bringing the node back into service.
+
 ---
 
 ## 3. Per-platform deployment

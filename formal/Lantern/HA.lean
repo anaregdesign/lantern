@@ -541,6 +541,40 @@ theorem unverified_relay_refuses_d4_author_fence (settled : Bool) :
     ¬ canSignD4AuthorFence true false settled := by
   simp [canSignD4AuthorFence]
 
+structure D4NativeSelectionPoint where
+  generation : Nat
+  revision : Nat
+  rows : Nat
+  deriving DecidableEq
+
+structure D4PreparedSelection where
+  predecessor : D4NativeSelectionPoint
+  successor : D4NativeSelectionPoint
+  certificate : Nat
+
+def mayResumeD4Selection (plan : D4PreparedSelection)
+    (selected staged : D4NativeSelectionPoint) (certificate : Nat) : Prop :=
+  selected = plan.predecessor ∧ staged = plan.successor ∧ certificate = plan.certificate
+
+def mayActivateD4Selection (plan : D4PreparedSelection)
+    (selected : D4NativeSelectionPoint) (certificate : Nat) (currentProof : Bool) : Prop :=
+  selected = plan.successor ∧ certificate = plan.certificate ∧ currentProof = true
+
+theorem d4_prepared_selector_cannot_substitute_rebuilt_rows (plan : D4PreparedSelection)
+    (selected staged : D4NativeSelectionPoint) (certificate : Nat)
+    (different : staged.rows ≠ plan.successor.rows) :
+    ¬ mayResumeD4Selection plan selected staged certificate :=
+  fun allowed => different (congrArg D4NativeSelectionPoint.rows allowed.2.1)
+
+theorem d4_prepared_predecessor_stays_fenced (plan : D4PreparedSelection)
+    (certificate : Nat) (proof : Bool) (changed : plan.predecessor ≠ plan.successor) :
+    ¬ mayActivateD4Selection plan plan.predecessor certificate proof :=
+  fun allowed => changed allowed.1
+
+theorem d4_exact_native_selector_still_requires_current_proof (plan : D4PreparedSelection) :
+    ¬ mayActivateD4Selection plan plan.successor plan.certificate false := by
+  simp [mayActivateD4Selection]
+
 structure D4CoveredOriginal where
   author : D4Author
   epoch : Nat

@@ -180,24 +180,35 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	if err != nil {
 		return err
 	}
+	return emitTarpSnapshot(ctx, rows, view, originSection, sampledAt, &header, s.receiptSnapshotPolicy, maxFrame, stream.Send)
+}
+
+// emitTarpSnapshot emits the certified rows of the caller's existing pin. A
+// stopped author artifact and a live request each own pin admission separately.
+func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Vertex], view *graphstore.ReadView,
+	originSection *tarpSnapshotOriginSection, sampledAt time.Time, header *pb.SnapshotHeader,
+	receiptPolicy mutationreceipt.Config, maxFrame int, emit func(*pb.SnapshotResponse) error,
+) error {
+	format := header.GetFormat()
 	footer := &pb.SnapshotFooter{}
-	hdr := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: &header}}
+	hdr := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Header{Header: header}}
 	end := &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Footer{Footer: footer}}
 	var ledger *tarpReceiptTable
 	var activeReceiptWitness tarpActiveReceiptWitness
 	var bounds receiptsnapshot.CausalBounds
+	var err error
 	if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 		cutoff := hlcFromProto(header.CutoffHlc)
 		if originSection != nil {
 			header.ReceiptMetadata.OriginSection, err = originSection.certify(ctx, cutoff)
 			bounds = originSection.bounds(ctx, cutoff)
 		} else {
-			bounds, _, err = validateReceiptSnapshotWireOrigins(&header, cutoff, false)
+			bounds, _, err = validateReceiptSnapshotWireOrigins(header, cutoff, false)
 		}
 		if err != nil {
 			return err
 		}
-		ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, s.receiptSnapshotPolicy)
+		ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, receiptPolicy)
 		if err != nil {
 			return err
 		}
@@ -219,13 +230,13 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return err
 		}
 	}
-	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, s.namespaceFormat, maxFrame, bounds)
+	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, header.GetNamespaceFormat(), maxFrame, bounds)
 	var receiptFrameErr error
 	var receiptHeaderBytes int
 	if ledger != nil {
 		// Remember a size refusal without short-circuiting validation of
 		// the pinned ledger, its witness, or the graph.
-		activeReceiptWitness, receiptHeaderBytes, err = ledger.prepareFrames(ctx, &header, footer, maxFrame, func(frame *pb.SnapshotResponse) {
+		activeReceiptWitness, receiptHeaderBytes, err = ledger.prepareFrames(ctx, header, footer, maxFrame, func(frame *pb.SnapshotResponse) {
 			if receiptFrameErr == nil && maxFrame < receiptsnapshot.MaxFrameBytes {
 				receiptFrameErr = reader.CheckFrameSize(frame)
 			}
@@ -249,13 +260,13 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		return receiptFrameErr
 	}
 	if receiptHeaderBytes > maxFrame {
-		return frameLimitError()
+		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("Snapshot frame exceeds %d bytes", maxFrame))
 	}
 	send := func(frame *pb.SnapshotResponse) error {
 		if err := reader.CheckFrameSize(frame); err != nil {
 			return err
 		}
-		return stream.Send(frame)
+		return emit(frame)
 	}
 	if err := send(hdr); err != nil {
 		return err
@@ -285,7 +296,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return errors.New("tarp Snapshot active receipts differ from preflight")
 		}
 	}
-	err = reader.WalkCounted(ctx, footer, stream.Send)
+	err = reader.WalkCounted(ctx, footer, emit)
 	if err != nil {
 		if originSection != nil && originSection.lookupErr != nil {
 			return originSection.lookupErr

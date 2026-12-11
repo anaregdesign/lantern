@@ -404,3 +404,12 @@ func (s *graphSnapshotStage) release() {
 	s.bytes, s.frameCount = 0, 0
 	s.raw = nil
 }
+
+// InstallCountedSnapshotArtifact uses the checked counted decoder for a
+// detached operator transfer. The offline installer owns artifact authority.
+func InstallCountedSnapshotArtifact(ctx context.Context, installer SnapshotInstaller, stream SnapshotStream) (SnapshotInstallResult, error) {
+	if installer == nil || stream == nil {
+		return SnapshotInstallResult{}, snapshotProtocolError("missing counted Snapshot installer or artifact")
+	}
+	return installer.Install(context.WithValue(ctx, graphSnapshotOriginRequestKey{}, true), stream)
+}

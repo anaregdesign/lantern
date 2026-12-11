@@ -31,6 +31,7 @@ type AuthorCustodyRuntime struct {
 	Coverage     *historycoverage.Verified
 	Authorize    func(context.Context, authorcustody.Epoch) error
 	SignOriginal func(context.Context, authorcustody.Epoch, historycoverage.Original) ([]byte, error)
+	stopped      *stoppedAuthorSelection
 }
 
 // EnrollAuthorCustody seals the binding before a freshly allocated Origin is
@@ -120,6 +121,9 @@ func authorCustodyCut(w TarpBackupWitness, revision uint64) (authorcustody.Cut, 
 }
 
 func (a *AuthorCustodyRuntime) epoch(ctx context.Context) (authorcustody.Epoch, error) {
+	if a.stopped != nil {
+		return authorcustody.Epoch{}, authorcustody.ErrFrozen
+	}
 	state, err := a.Owner.State()
 	if err != nil {
 		return authorcustody.Epoch{}, err
@@ -146,7 +150,8 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 	if binding == ([32]byte{}) && a == nil {
 		return nil
 	}
-	if binding == ([32]byte{}) || a == nil || a.Owner == nil || a.Authorize == nil || a.Coverage == nil || a.SignOriginal == nil {
+	if binding == ([32]byte{}) || a == nil || a.Owner == nil || a.Coverage == nil ||
+		a.stopped == nil && (a.Authorize == nil || a.SignOriginal == nil) {
 		return ErrAuthorCustodyRequired
 	}
 	state, err := a.Owner.State()
@@ -155,6 +160,12 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 	}
 	if state.Identity.Origin != db.NodeID() || state.Identity.Digest() != binding {
 		return ErrAuthorCustodyRequired
+	}
+	if a.stopped != nil {
+		if state.Phase != authorcustody.Frozen || state.Acknowledged != a.stopped.before {
+			return authorcustody.ErrConflict
+		}
+		return checkSelectedAuthorCoverage(ctx, view.Snapshot, view.Generation, a.Coverage)
 	}
 	if state.Phase == authorcustody.Frozen {
 		return authorcustody.ErrFrozen

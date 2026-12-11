@@ -49,6 +49,13 @@ func (r *Rows[K, V]) sealStagedGraph(ctx context.Context, target *Generation, at
 func (g *Generation) PublishAndPinSealedGraph(
 	ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error,
 ) (view *ReadView, selected bool, err error) {
+	return g.publishAndPinSealedGraph(ctx, validate, nil)
+}
+
+func (g *Generation) publishAndPinSealedGraph(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error,
+	beforeSelect func(GenerationSelectionWitness) error,
+) (view *ReadView, selected bool, err error) {
 	if err := g.InheritRetiredD4(ctx); err != nil {
 		return nil, false, err
 	}
@@ -58,7 +65,7 @@ func (g *Generation) PublishAndPinSealedGraph(
 	if g.graphSeal != generationGraphVerified {
 		return nil, false, ErrGenerationGraphUnverified
 	}
-	if err := g.publishLocked(ctx, validate); err != nil {
+	if err := g.publishLocked(ctx, validate, beforeSelect); err != nil {
 		return nil, false, err
 	}
 	view, err = g.pinSelectedSealedGraphLocked()
@@ -80,7 +87,16 @@ func (g *Generation) PublishAndPinSealedGraphWithVertexTombstoneWitness(ctx cont
 func (g *Generation) PublishAndPinSealedGraphWithTombstoneWitnesses(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
 ) (view *ReadView, witness TombstoneWitnesses, selected bool, err error) {
-	view, selected, err = g.PublishAndPinSealedGraph(ctx, g.tombstoneSelection(ctx, validate, expected, &witness))
+	return g.PublishAndPinSealedGraphWithSelectionWitness(ctx, validate, expected, nil)
+}
+
+// PublishAndPinSealedGraphWithSelectionWitness runs the exact-cut hook before
+// selecting and returns the new read pin and floor witnesses after selection.
+func (g *Generation) PublishAndPinSealedGraphWithSelectionWitness(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
+	beforeSelect func(GenerationSelectionWitness) error,
+) (view *ReadView, witness TombstoneWitnesses, selected bool, err error) {
+	view, selected, err = g.publishAndPinSealedGraph(ctx, g.tombstoneSelection(ctx, validate, expected, &witness), beforeSelect)
 	if !selected {
 		return nil, TombstoneWitnesses{}, false, err
 	}

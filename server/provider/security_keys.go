@@ -14,6 +14,24 @@ import (
 )
 
 func readSecurityOperatorFile(path string, private bool, maxBytes int64) (raw []byte, err error) {
+	file, err := openSecurityOperatorFile(path, private, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil {
+			raw = nil
+			err = errors.Join(err, errors.New("security operator file close failed"))
+		}
+	}()
+	raw, err = io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
+		return nil, errors.New("security operator file unavailable or oversized")
+	}
+	return raw, nil
+}
+
+func openSecurityOperatorFile(path string, private bool, maxBytes int64) (*os.File, error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("security operator file must have an absolute path")
 	}
@@ -25,22 +43,13 @@ func readSecurityOperatorFile(path string, private bool, maxBytes int64) (raw []
 	if err != nil {
 		return nil, errors.New("security operator file unavailable")
 	}
-	defer func() {
-		if closeErr := file.Close(); closeErr != nil {
-			raw = nil
-			err = errors.Join(err, errors.New("security operator file close failed"))
-		}
-	}()
 	opened, err := file.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(before, opened) || private && privatefile.Check(file) != nil {
-		return nil, errors.New("security operator file changed or unsafe")
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(before, opened) || opened.Size() > maxBytes || private && privatefile.Check(file) != nil {
+		return nil, errors.Join(errors.New("security operator file changed or unsafe"), file.Close())
 	}
-	raw, err = io.ReadAll(io.LimitReader(file, maxBytes+1))
-	if err != nil || int64(len(raw)) > maxBytes {
-		return nil, errors.New("security operator file unavailable or oversized")
-	}
-	return raw, nil
+	return file, nil
 }
+
 func loadOperatorPublicKey(path string) (ed25519.PublicKey, error) {
 	raw, err := readSecurityOperatorFile(path, false, 16<<10)
 	if err != nil {

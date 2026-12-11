@@ -129,7 +129,7 @@ func checkDataAuthorLease(ctx context.Context, peer *PeerIdentityRuntime, domain
 	return dataAuthorObservation{cohort: cohort, lower: lower, upper: upper}, nil
 }
 
-func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig) (*dataruntime.AuthorCustodyRuntime, error) {
+func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig, receipt ReceiptConfig) (*dataruntime.AuthorCustodyRuntime, error) {
 	marker, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, db)
 	if err != nil {
 		return nil, err
@@ -151,13 +151,20 @@ func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig) (*d
 	if state.Identity.Origin != db.NodeID() {
 		return nil, errors.Join(authorcustody.ErrConflict, owner.Close())
 	}
-	if state.Phase == authorcustody.Frozen {
-		return nil, errors.Join(authorcustody.ErrFrozen, owner.Close())
+	var coverage *historycoverage.Verified
+	switch state.Phase {
+	case authorcustody.Active:
+		coverage, err = RestoreDataAuthorCoverage(ctx, db, state, cfg.authorStartup.identityConfig)
+	case authorcustody.Selecting:
+		coverage, err = ReconcileDataAuthorSuccessor(ctx, db, owner, receipt, cfg.authorStartup.identityConfig)
+		if err == nil {
+			state, err = owner.State()
+		}
+	case authorcustody.Frozen:
+		err = authorcustody.ErrFrozen
+	default:
+		err = authorcustody.ErrPending
 	}
-	if state.Phase != authorcustody.Active {
-		return nil, errors.Join(authorcustody.ErrPending, owner.Close())
-	}
-	coverage, err := RestoreDataAuthorCoverage(ctx, db, state, cfg.authorStartup.identityConfig)
 	if err != nil {
 		return nil, errors.Join(err, owner.Close())
 	}
@@ -171,14 +178,22 @@ func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig) (*d
 // Stopped fencing needs this exact historical authority after its lease ends.
 func RestoreDataAuthorCoverage(ctx context.Context, db *graphstore.DB, state authorcustody.State,
 	identity PeerIdentityConfig) (*historycoverage.Verified, error) {
-	if db == nil || state.Phase != authorcustody.Active && state.Phase != authorcustody.Frozen {
+	if state.Phase != authorcustody.Active && state.Phase != authorcustody.Frozen {
+		return nil, authorcustody.ErrConflict
+	}
+	return restoreDataAuthorEpoch(ctx, db, state.Identity, state.Epoch, identity)
+}
+
+func restoreDataAuthorEpoch(ctx context.Context, db *graphstore.DB, author authorcustody.Identity,
+	epoch authorcustody.Epoch, identity PeerIdentityConfig) (*historycoverage.Verified, error) {
+	if db == nil {
 		return nil, authorcustody.ErrConflict
 	}
 	marker, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	if marker == ([32]byte{}) || marker != state.Identity.Digest() || db.NodeID() != state.Identity.Origin {
+	if marker == ([32]byte{}) || marker != author.Digest() || db.NodeID() != author.Origin {
 		return nil, authorcustody.ErrConflict
 	}
 	selection, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
@@ -190,15 +205,83 @@ func RestoreDataAuthorCoverage(ctx context.Context, db *graphstore.DB, state aut
 		return nil, err
 	}
 	coverage, err := historycoverage.RestoreSelected(selection.Certificate, domain, operator, selection.Roster, historycoverage.Selection{
-		Epoch: state.Epoch.Number, Certificate: state.Epoch.Certificate, ActiveRoster: state.Epoch.Roster,
+		Epoch: epoch.Number, Certificate: epoch.Certificate, ActiveRoster: epoch.Roster,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := dataruntime.CheckAuthorCoverageEpoch(coverage, state.Identity, state.Epoch); err != nil {
+	if err := dataruntime.CheckAuthorCoverageEpoch(coverage, author, epoch); err != nil {
 		return nil, err
 	}
 	return coverage, nil
+}
+
+// ReconcileDataAuthorSuccessor is shared by startup and stopped operations.
+// It resolves only the independently prepared candidate and obtains qualified
+// time after the selected native proof has been read and verified.
+func ReconcileDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner,
+	receipt ReceiptConfig, identity PeerIdentityConfig) (*historycoverage.Verified, error) {
+	var policy *mutationreceipt.Config
+	switch receipt.Mode {
+	case ReceiptModeGraphOnly:
+	case ReceiptModeRestart:
+		configured := receipt.receiptConfig(time.Time{})
+		policy = &configured
+	default:
+		return nil, authorcustody.ErrInvalid
+	}
+	restore := func(ctx context.Context, author authorcustody.Identity, epoch authorcustody.Epoch) (*historycoverage.Verified, error) {
+		return restoreDataAuthorEpoch(ctx, db, author, epoch, identity)
+	}
+	observe := func(ctx context.Context, author authorcustody.Identity, epoch authorcustody.Epoch) (time.Time, time.Time, error) {
+		return observeDataAuthorSuccessor(ctx, identity, author, epoch)
+	}
+	return dataruntime.ReconcileAuthorSuccessor(ctx, db, owner, keyspace.Version, policy, restore, observe)
+}
+
+func observeDataAuthorSuccessor(ctx context.Context, identity PeerIdentityConfig, author authorcustody.Identity,
+	epoch authorcustody.Epoch) (time.Time, time.Time, error) {
+	manifest, err := dataAuthorSuccessorManifest(identity, author, epoch)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	lease, err := security.OpenWorkloadTime(ctx)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	defer lease.Close()
+	lower, upper, err := lease.TimeBounds()
+	if err != nil || !epoch.ValidAt(lower, upper) ||
+		lower.Before(manifest.IssuedAt) || !upper.Before(manifest.ExpiresAt.Add(-peerauth.ClockMargin)) {
+		return time.Time{}, time.Time{}, errDataAuthorUnbound
+	}
+	return lower, upper, nil
+}
+
+func dataAuthorSuccessorManifest(identity PeerIdentityConfig, author authorcustody.Identity,
+	epoch authorcustody.Epoch) (peerauth.Manifest, error) {
+	domain, operator, err := configuredAuthorTrust(identity)
+	if err != nil {
+		return peerauth.Manifest{}, err
+	}
+	raw, err := readSecurityOperatorFile(identity.ManifestFile, false, peerauth.MaxManifestBytes)
+	if err != nil {
+		return peerauth.Manifest{}, err
+	}
+	manifest, err := peerauth.VerifyManifest(raw, operator, domain)
+	if err != nil || domain.Digest() != author.Domain || manifest.Cohort() != epoch.Cohort ||
+		len(identity.FixedMembers) != 0 && !slices.Equal(manifest.Members, identity.FixedMembers) {
+		return peerauth.Manifest{}, errDataAuthorUnbound
+	}
+	member := slices.IndexFunc(manifest.Members, func(member peerauth.Member) bool { return member.Identity == identity.SelfIdentity })
+	if member < 0 {
+		return peerauth.Manifest{}, errDataAuthorUnbound
+	}
+	binding, err := historycoverage.BindAuthor(manifest.Cohort(), manifest.Members[member], author.Origin, author.Key[:])
+	if err != nil || binding != epoch.Binding {
+		return peerauth.Manifest{}, errDataAuthorUnbound
+	}
+	return manifest, nil
 }
 
 // ReadDataAuthorSigningKey loads the stopped workload's existing Ed25519

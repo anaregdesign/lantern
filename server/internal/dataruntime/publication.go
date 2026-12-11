@@ -332,7 +332,8 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 }
 
 func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func() error, initial *initialTarpGraphSnapshot) (func(verified bool) error, error) {
-	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil {
+	selection := s.stoppedAuthorSelection(ctx)
+	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil && selection == nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errAuthorHistoryProof)
 	}
 	if check == nil {
@@ -417,7 +418,11 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			// admitted faults independently from the Source witness set.
 			initial.coveredAddRepairs = ownerFaults
 		}
-		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
+		at := time.Now()
+		if selection != nil {
+			at = selection.applicationTime
+		}
+		if err := initial.begin(ctx, s.runtime.tarp.db, at); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
 			s.snapshotInstallMu.Unlock()

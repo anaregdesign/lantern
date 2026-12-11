@@ -123,7 +123,7 @@ func (s *Executor) admitIncomingOriginal(ctx context.Context, m *pb.Mutation, re
 		return nil, nil
 	}
 	admission := peerauth.OriginalResponseAdmission(ctx)
-	if r == nil || admission == nil || len(proof) != historycoverage.OriginalProofBytes {
+	if r == nil || r.author.stopped != nil || admission == nil || len(proof) != historycoverage.OriginalProofBytes {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errAuthorHistoryProof)
 	}
 	// Charge canonical encoding to the same bounded native delivery pool as

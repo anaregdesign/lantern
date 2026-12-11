@@ -326,6 +326,9 @@ func (r *ServingRuntime) certifyInstallation(
 	if !r.ownsSurfaces(primary, replication) {
 		return errors.New("service: runtime installation requires both surfaces from the same live serving runtime")
 	}
+	if r.tarp != nil && r.tarp.author != nil && r.tarp.author.stopped != nil {
+		return errors.New("service: stopped author selection cannot install listeners")
+	}
 	if maxSendBytes < 0 {
 		return errors.New("service: replication send limit must be zero (unlimited) or positive")
 	}

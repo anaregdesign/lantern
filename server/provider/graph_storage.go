@@ -66,7 +66,16 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		}
 		return nil, err
 	}
-	author, err := openDataAuthor(ctx, db, cacheConfig)
+	volumeBudget := cacheConfig.StorageVolumeBudget
+	if volumeBudget == nil && cacheConfig.StorageVolumeBudgetBytes != 0 {
+		volumeBudget = scratch.NewVolumeBudget(cacheConfig.StorageVolumeBudgetBytes)
+	}
+	if volumeBudget != nil {
+		if err := db.SetVolumeBudget(volumeBudget); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+	}
+	author, err := openDataAuthor(ctx, db, cacheConfig, receipt)
 	if err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
@@ -76,15 +85,6 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 			cause = errors.Join(cause, author.Owner.Close())
 		}
 		return cause
-	}
-	volumeBudget := cacheConfig.StorageVolumeBudget
-	if volumeBudget == nil && cacheConfig.StorageVolumeBudgetBytes != 0 {
-		volumeBudget = scratch.NewVolumeBudget(cacheConfig.StorageVolumeBudgetBytes)
-	}
-	if volumeBudget != nil {
-		if err := db.SetVolumeBudget(volumeBudget); err != nil {
-			return nil, closeUnowned(err)
-		}
 	}
 	cacheSearch := search
 	cacheSearch.Enabled = false

@@ -1572,3 +1572,81 @@ func (w *captureStartupRowKeys) Put(key, value []byte) {
 	*w.keys = append(*w.keys, append([]byte(nil), key...))
 	w.Writer.Put(key, value)
 }
+
+func TestRestoreStoppedSnapshotSeedPreservesExactExpiredCut(t *testing.T) {
+	for _, receipt := range []bool{false, true} {
+		name := "GraphOnly"
+		if receipt {
+			name = "Receipt"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			node := hlc.NodeID{1}
+			db, err := graphstore.Open(ctx, t.TempDir(), node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			rows, err := graphstore.NewRows[string, string](tarp.StringCodec{}, tarp.StringCodec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			expired := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+			stamp := hlc.Timestamp{NodeID: node, WallNs: 5}
+			edge := graphstore.EdgeKey[string]{Tail: "tail", Head: "head"}
+			if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
+				return errors.Join(
+					rows.PutVertex(writer, gen, edge.Tail, graphstore.Vertex[string]{Value: "tail", Expiration: expired, HLC: stamp}),
+					rows.PutVertex(writer, gen, edge.Head, graphstore.Vertex[string]{Value: "head", HLC: stamp}),
+					putTestResetEdge(rows, writer, gen, edge, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 2, HLC: stamp, Expiration: expired}),
+					rows.MarkSourceOrder(writer, gen),
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTombstoneDeadlines(ctx), db.EnsureTopologyStats(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			var revision, sequence uint64
+			var digest [32]byte
+			graph := NewGraphCacheWithStaging[string, string](0)
+			graph.RetainDanglingEdgeHistory()
+			graph.applicationClock = func() time.Time {
+				t.Fatal("stopped seed preparation sampled the serving clock")
+				return time.Time{}
+			}
+			if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				revision, sequence = view.Revision, view.Snapshot.Sequence()
+				var err error
+				digest, err = graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+				if err != nil {
+					return err
+				}
+				return graph.RestoreStoppedSnapshotSeed(ctx, rows, view, receipt)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(graph.CertifyStoppedSnapshotSeed(ctx), graph.CertifyStorageVertexTombstones(ctx),
+				graph.CertifyStorageContributionTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
+				t.Fatal(err)
+			}
+			if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.edges.count() != 0 ||
+				graph.storage.unprojectedEdgeCount != 1 || graph.storage.vertexCount != 2 {
+				t.Fatal("stopped seed omitted physical state or allocated settled Edge descriptors")
+			}
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				after, err := graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+				if err != nil || after != digest || view.Revision != revision || view.Snapshot.Sequence() != sequence {
+					t.Fatalf("stopped seed changed its selected native cut: digest %x -> %x, revision %d -> %d, sequence %d -> %d; %v",
+						digest, after, revision, view.Revision, sequence, view.Snapshot.Sequence(), err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

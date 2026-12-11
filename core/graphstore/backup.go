@@ -108,6 +108,14 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 	if head.active != generation {
 		return [32]byte{}, ErrInvalidManifest
 	}
+	return stateDigest(ctx, snap, head)
+}
+
+// The selector can also supply the exact manifest it is about to commit.
+// Selection only changes manifest and reservation records, which are outside
+// the row streams. The inherited Source ledger is interpreted by this head.
+func stateDigest(ctx context.Context, snap *tarp.Snapshot, head manifest) ([32]byte, error) {
+	generation := head.active
 	debt, err := readSourceRetirementLedger(ctx, snap, head)
 	if err != nil {
 		return [32]byte{}, err

@@ -325,7 +325,7 @@ func (g *Generation) Publish(ctx context.Context, validate func(active, staged u
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return g.publishLocked(ctx, validate)
+	return g.publishLocked(ctx, validate, nil)
 }
 
 // PublishWithVertexTombstoneWitness verifies the applied D4 witness against
@@ -343,6 +343,17 @@ func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
 func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
 ) (TombstoneWitnesses, error) {
+	return g.PublishWithSelectionWitness(ctx, validate, expected, nil)
+}
+
+// PublishWithSelectionWitness runs beforeSelect with both exact local cuts
+// under the writer gate, after selection validation and before commit. The
+// callback must not acquire the GraphStore writer. Its error leaves the
+// hidden generation available to the caller.
+func (g *Generation) PublishWithSelectionWitness(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
+	beforeSelect func(GenerationSelectionWitness) error,
+) (TombstoneWitnesses, error) {
 	if err := g.InheritRetiredD4(ctx); err != nil {
 		return TombstoneWitnesses{}, err
 	}
@@ -352,7 +363,7 @@ func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
 	g.db.mu.Lock()
 	defer g.db.mu.Unlock()
 	var selected TombstoneWitnesses
-	if err := g.publishLocked(ctx, g.tombstoneSelection(ctx, validate, expected, &selected)); err != nil {
+	if err := g.publishLocked(ctx, g.tombstoneSelection(ctx, validate, expected, &selected), beforeSelect); err != nil {
 		return TombstoneWitnesses{}, err
 	}
 	return selected, nil
@@ -421,7 +432,9 @@ func (g *Generation) tombstoneSelection(ctx context.Context,
 	}
 }
 
-func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
+func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error,
+	beforeSelect func(GenerationSelectionWitness) error,
+) error {
 	db := g.db
 	if db.sourceCandidate != nil {
 		return ErrSourceRetirementPending
@@ -462,30 +475,51 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	next := db.head
-	if err := next.advance(); err != nil {
+	next, err := nextGenerationManifest(db.head, g.id)
+	if err != nil {
 		return err
 	}
-	next.active = g.id
+	if beforeSelect != nil {
+		witness, err := db.generationSelectionWitnessLocked(ctx, snap, next)
+		if err != nil {
+			return err
+		}
+		if err := beforeSelect(witness); err != nil {
+			return err
+		}
+	}
+	return db.selectGenerationLocked(next)
+}
+
+func nextGenerationManifest(before manifest, staged uint64) (manifest, error) {
+	next := before
+	if err := next.advance(); err != nil {
+		return manifest{}, err
+	}
+	next.active = staged
+	return next, nil
+}
+
+func (db *DB) selectGenerationLocked(next manifest) error {
 	// A read can pin either manifest during the commit. Keep both lineage
 	// choices until the commit returns and any in-flight read has classified
 	// its cut. The writer gate prevents a concurrent publication.
 	db.pinMu.Lock()
-	db.publishing = g.id
+	db.publishing = next.active
 	db.pinMu.Unlock()
 	var batch tarp.WriteBatch
-	managedSnapshot := db.snapshotGeneration.Load() == g.id
+	managedSnapshot := db.snapshotGeneration.Load() == next.active
 	predecessor := db.head.active
 	if managedSnapshot {
 		// Transfer the slot in the same transaction as the selector. A pin
 		// can retain the predecessor even after the selected cut moves.
-		batch.Put(generationMarker(g.id), nil)
+		batch.Put(generationMarker(next.active), nil)
 		batch.Put(generationMarker(predecessor), []byte(snapshotGenerationMarker))
 	}
-	err = db.commit(next, &batch)
+	err := db.commit(next, &batch)
 	db.pinMu.Lock()
 	if err == nil {
-		db.lineage = g.id
+		db.lineage = next.active
 	}
 	db.publishing = 0
 	db.pinMu.Unlock()
