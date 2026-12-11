@@ -7,13 +7,27 @@ import select
 import subprocess
 import threading
 import time
+from typing import NamedTuple
 
 from receipt import sha, strict_json
 
 
+class ChildProtocol(NamedTuple):
+    selector: str
+    prefix: bytes
+    nonce_env: str
+    identity_env: str
+    timeout: int
+
+
+OFF_CHILD = ChildProtocol("^TestOFFConfiguredSourceChild$", b"off_source ",
+                          "OFF_SOURCE_CHILD_NONCE", "OFF_SOURCE_CHILD_IDENTITY", 120)
+
+
 class Child:
-    def __init__(self, binary, slot, nonce, directory, started):
+    def __init__(self, binary, slot, nonce, directory, started, protocol=OFF_CHILD):
         self.slot, self.nonce, self.started = slot, nonce, started
+        self.protocol = protocol
         self.records, self.killed, self.error = [], False, None
         self.stop_ns = None
         self.send_lock = threading.Lock()
@@ -21,12 +35,12 @@ class Child:
         self.stdout_path = Path(directory) / f"child-{slot}.stdout"
         self.stderr_path = Path(directory) / f"child-{slot}.stderr"
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("LANTERN_", "CONTROLLED_GOOGLE_", "CONTROLLED_NATIVE_PROVIDER_"))}
-        env["OFF_SOURCE_CHILD_NONCE"] = nonce
-        env.pop("OFF_SOURCE_CHILD_IDENTITY", None)
+        env[protocol.nonce_env] = nonce
+        env.pop(protocol.identity_env, None)
         self.stderr = self.stderr_path.open("xb")
         self.launch_ns = time.monotonic_ns() - started
         try:
-            self.process = subprocess.Popen([str(binary), "-test.run=^TestOFFConfiguredSourceChild$", "-test.parallel=1", "-test.timeout=120s"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, bufsize=-1)
+            self.process = subprocess.Popen([str(binary), "-test.run=" + protocol.selector, "-test.parallel=1", f"-test.timeout={protocol.timeout}s"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr, bufsize=-1)
         except Exception:
             self.stderr.close()
             raise
@@ -53,8 +67,8 @@ class Child:
                     if len(line) > 65536 or size > 4 << 20:
                         raise ValueError("child output limit exceeded")
                     output.write(line)
-                    if line.startswith(b"off_source "):
-                        record = strict_json(line[len(b"off_source "):])
+                    if line.startswith(self.protocol.prefix):
+                        record = strict_json(line[len(self.protocol.prefix):])
                         if record.get("pid") != self.process.pid or record.get("nonce") != self.nonce:
                             raise ValueError("unbound child output")
                         record["received_ns"] = time.monotonic_ns() - self.started

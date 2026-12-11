@@ -39,7 +39,7 @@ type fixtureGraphOnlyProof struct {
 }
 
 func validateOIDCGraphOnlyFixture(f fixture, overrides []map[string]string) error {
-	if len(f.Nodes) != 3 || len(f.launches) != 3 || len(f.dataMembership.Members) != 3 || f.dataMembership.Domain.AuthMode != "oidc" || f.authorityProfile == nil {
+	if !f.hasGraphOnlyLaunchPlan() || len(f.dataMembership.Members) != 3 || f.dataMembership.Domain.AuthMode != "oidc" || f.authorityProfile == nil {
 		return errors.New("OIDC GraphOnly qualification requires three original authority and data members")
 	}
 	for i, node := range f.Nodes {
@@ -58,24 +58,13 @@ func proveOIDCGraphOnlyFixture(ctx context.Context, f fixture) (*fixtureGraphOnl
 	if genesis == nil || len(f.Nodes) != len(genesis.origins) {
 		return nil, errors.New("OIDC GraphOnly proof requires the exact signed genesis")
 	}
-	raw, err := os.ReadFile(f.TokenFile)
-	var tokens []string
-	if err != nil || json.Unmarshal(raw, &tokens) != nil || len(tokens) == 0 {
-		return nil, errors.New("OIDC GraphOnly proof requires its scoped fixture credential")
-	}
-	defer clear(raw)
-	if _, ok := security.MachineTokenDigest(tokens[0]); !ok {
-		return nil, errors.New("invalid OIDC GraphOnly fixture credential")
-	}
-	probes, err := newFixtureReadinessPoll(f, nil)
+	clients, token, closePublic, err := fixtureGraphOnlyPublicClients(f)
 	if err != nil {
 		return nil, err
 	}
-	defer probes.close()
-	var clients [3]graphv1connect.LanternServiceClient
-	for i, node := range f.Nodes {
-		clients[i] = graphv1connect.NewLanternServiceClient(probes.client, node.PublicOrigin)
-		capability, err := clients[i].GetReceiptCapability(ctx, fixtureGraphRequest(tokens[0], &pb.GetReceiptCapabilityRequest{}))
+	defer closePublic()
+	for i := range clients {
+		capability, err := clients[i].GetReceiptCapability(ctx, fixtureGraphRequest(token, &pb.GetReceiptCapabilityRequest{}))
 		if err != nil {
 			return nil, fmt.Errorf("observe OIDC GraphOnly member %d Receipt capability: %w", i+1, err)
 		}
@@ -83,7 +72,7 @@ func proveOIDCGraphOnlyFixture(ctx context.Context, f fixture) (*fixtureGraphOnl
 			capability.Msg.GetServerNowUnixMs() != 0 || len(capability.Msg.GetSupportedMutations()) != 0 {
 			return nil, fmt.Errorf("OIDC GraphOnly member %d disclosed Receipt state", i+1)
 		}
-		status, err := clients[i].GetReplicationStatus(ctx, fixtureGraphRequest(tokens[0], &pb.GetReplicationStatusRequest{}))
+		status, err := clients[i].GetReplicationStatus(ctx, fixtureGraphRequest(token, &pb.GetReplicationStatusRequest{}))
 		if err != nil {
 			return nil, fmt.Errorf("observe OIDC GraphOnly member %d replication identity: %w", i+1, err)
 		}
@@ -92,39 +81,23 @@ func proveOIDCGraphOnlyFixture(ctx context.Context, f fixture) (*fixtureGraphOnl
 		}
 	}
 	vertex := &pb.Vertex{Key: "oidc-graph-only:" + genesis.origins[0], Value: &pb.Vertex_String_{String_: "qualified"}}
-	put, err := clients[0].PutVertex(ctx, fixtureGraphRequest(tokens[0], &pb.PutVertexRequest{Vertex: vertex}))
+	put, err := clients[0].PutVertex(ctx, fixtureGraphRequest(token, &pb.PutVertexRequest{Vertex: vertex}))
 	if err != nil {
 		return nil, fmt.Errorf("write OIDC GraphOnly proof Vertex: %w", err)
 	}
 	if put.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
 		return nil, errors.New("OIDC GraphOnly proof Vertex was not applied")
 	}
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
 	for i, client := range clients {
-		for {
-			get, err := client.GetVertex(ctx, fixtureGraphRequest(tokens[0], &pb.GetVertexRequest{Key: vertex.Key}))
-			if err == nil {
-				if !proto.Equal(get.Msg.GetVertex(), vertex) {
-					return nil, fmt.Errorf("OIDC GraphOnly member %d read a different proof Vertex", i+1)
-				}
-				break
-			}
-			if connect.CodeOf(err) != connect.CodeNotFound {
-				return nil, fmt.Errorf("read OIDC GraphOnly member %d proof Vertex: %w", i+1, err)
-			}
-			select {
-			case <-ctx.Done():
-				return nil, fmt.Errorf("await OIDC GraphOnly member %d replication: %w", i+1, ctx.Err())
-			case <-ticker.C:
-			}
+		if err := waitFixtureGraphValue(ctx, client, token, vertex); err != nil {
+			return nil, fmt.Errorf("GraphOnly member %d did not observe the proof Vertex: %w", i+1, err)
 		}
 	}
 
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 	var writer *pb.OriginState
 	for i := range f.Nodes {
-		status, err := fixtureGraphOnlyPeerStatus(ctx, f, (i+1)%len(f.Nodes), i)
+		status, err := fixtureGraphOnlyPeerStatus(ctx, f, (i+1)%len(f.Nodes), i, 0)
 		if err != nil {
 			return nil, fmt.Errorf("observe OIDC GraphOnly member %d private profile: %w", i+1, err)
 		}
@@ -147,13 +120,59 @@ func proveOIDCGraphOnlyFixture(ctx context.Context, f fixture) (*fixtureGraphOnl
 	}, nil
 }
 
+func fixtureGraphOnlyPublicClients(f fixture) ([graphFaultMembers]graphv1connect.LanternServiceClient, string, func(), error) {
+	var clients [graphFaultMembers]graphv1connect.LanternServiceClient
+	if len(f.Nodes) != len(clients) {
+		return clients, "", nil, errors.New("OIDC GraphOnly public clients require the three original members")
+	}
+	raw, err := os.ReadFile(f.TokenFile)
+	var tokens []string
+	if err != nil || json.Unmarshal(raw, &tokens) != nil || len(tokens) == 0 {
+		return clients, "", nil, errors.New("OIDC GraphOnly proof requires its scoped fixture credential")
+	}
+	defer clear(raw)
+	if _, ok := security.MachineTokenDigest(tokens[0]); !ok {
+		return clients, "", nil, errors.New("invalid OIDC GraphOnly fixture credential")
+	}
+	probes, err := newFixtureReadinessPoll(f, nil)
+	if err != nil {
+		return clients, "", nil, err
+	}
+	for i, node := range f.Nodes {
+		clients[i] = graphv1connect.NewLanternServiceClient(probes.client, node.PublicOrigin)
+	}
+	return clients, tokens[0], probes.close, nil
+}
+
+func waitFixtureGraphValue(ctx context.Context, client graphv1connect.LanternServiceClient, token string, vertex *pb.Vertex) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		get, err := client.GetVertex(ctx, fixtureGraphRequest(token, &pb.GetVertexRequest{Key: vertex.Key}))
+		if err == nil {
+			if !proto.Equal(get.Msg.GetVertex(), vertex) {
+				return errors.New("public Graph read returned a different Vertex")
+			}
+			return nil
+		}
+		if connect.CodeOf(err) != connect.CodeNotFound {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func fixtureGraphRequest[T any](token string, message *T) *connect.Request[T] {
 	request := connect.NewRequest(message)
 	request.Header().Set("Authorization", "Bearer "+token)
 	return request
 }
 
-func fixtureGraphOnlyPeerStatus(ctx context.Context, f fixture, caller, responder int) (*pb.PeerStatusResponse, error) {
+func fixtureGraphOnlyPeerStatus(ctx context.Context, f fixture, caller, responder, writer int) (*pb.PeerStatusResponse, error) {
 	material, err := fixturePeerMaterial(f.Nodes[caller])
 	if err != nil {
 		return nil, err
@@ -167,7 +186,7 @@ func fixtureGraphOnlyPeerStatus(ctx context.Context, f fixture, caller, responde
 	if err != nil || !roots.AppendCertsFromPEM(ca) {
 		return nil, errors.New("cannot open fixture workload trust root")
 	}
-	origin, err := hex.DecodeString(f.graphOnlyGenesis.origins[0])
+	origin, err := hex.DecodeString(f.graphOnlyGenesis.origins[writer])
 	if err != nil || len(origin) != 16 || bytes.Equal(origin, make([]byte, 16)) {
 		return nil, errors.New("invalid fixture writer Origin")
 	}

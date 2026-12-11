@@ -58,19 +58,23 @@ type fixture struct {
 	dataOperator   ed25519.PrivateKey
 	compose        bool
 
-	launches            []*fixtureLaunch
-	receiptLaunch       *receiptHALaunch
-	queryStop           func()
-	qualifyGraphOnly    bool
-	graphOnlyGenesis    *fixtureGraphOnlyGenesis
-	Nodes               []fixtureNode          `json:"nodes"`
-	CAFile              string                 `json:"ca_file"`
-	TokenFile           string                 `json:"token_file"`
-	HeadWriterTokenFile string                 `json:"head_writer_token_file,omitempty"`
-	ClientCertFile      string                 `json:"client_cert_file"`
-	ClientKeyFile       string                 `json:"client_key_file"`
-	Query               *queryFixture          `json:"protected_query,omitempty"`
-	GraphOnlyProof      *fixtureGraphOnlyProof `json:"oidc_graph_only_proof,omitempty"`
+	launches             []*fixtureLaunch
+	receiptLaunch        *receiptHALaunch
+	queryStop            func()
+	qualifyGraphOnly     bool
+	prepareGraphOnly     bool
+	graphOnlyGenesis     *fixtureGraphOnlyGenesis
+	graphOnlyFault       *graphOnlyFault
+	Nodes                []fixtureNode                `json:"nodes"`
+	CAFile               string                       `json:"ca_file"`
+	TokenFile            string                       `json:"token_file"`
+	HeadWriterTokenFile  string                       `json:"head_writer_token_file,omitempty"`
+	ClientCertFile       string                       `json:"client_cert_file"`
+	ClientKeyFile        string                       `json:"client_key_file"`
+	Query                *queryFixture                `json:"protected_query,omitempty"`
+	GraphOnlyProof       *fixtureGraphOnlyProof       `json:"oidc_graph_only_proof,omitempty"`
+	GraphOnlyFaultProof  *fixtureGraphOnlyFaultProof  `json:"oidc_graph_only_fault_proof,omitempty"`
+	GraphOnlyPreparation *fixtureGraphOnlyPreparation `json:"oidc_graph_only_preparation,omitempty"`
 }
 
 func main() {
@@ -86,13 +90,14 @@ func main() {
 	mode := flag.String("mode", "oidc", "off or oidc")
 	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
 	retainAuthorOperator := flag.String("retain-data-author-operator-key", "", "new private offline file for the original three-member OIDC Receipt fixture operator key")
-	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed author inputs using an OFF Server binary or the existing Compose fixture's runner")
+	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed author inputs for first startup using a Server binary or Compose fixture runner")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
 	publicMTLS := flag.Bool("public-mtls", false, "require a separate local client certificate on public listeners")
 	receiptHA := flag.Bool("receipt-ha", false, "four-node native receipt HA with a separate control participant and controlled data relay")
-	qualifyGraphOnly := flag.Bool("qualify-oidc-graph-only", false, "observe signed startup and authenticated Graph replication in exactly three allocated OIDC GraphOnly Apps")
+	qualifyGraphOnly := flag.Bool("qualify-oidc-graph-only", false, "prepare or supervise exactly three OIDC GraphOnly Apps for qualification")
+	qualifyGraphOnlyFault := flag.Bool("qualify-oidc-graph-only-fault", false, "observe data partition, donor departure and intact rejoin in three supervised OIDC GraphOnly Apps")
 	edgeCreate := flag.Bool("edge-create", false, "qualify standalone existing-endpoint Create under Vertex-derived Head authority")
 	headEdge := flag.Bool("head-edge", false, "qualify standalone Head write-only handling with a separate machine Role")
 	transportProbe := flag.Bool("transport-probe", false, "standalone scoped transport probe with a localhost-only certificate")
@@ -102,6 +107,25 @@ func main() {
 	publicFailure := flag.Bool("failure-report-fd3", false, "also write the bounded supervision failure record to inherited descriptor 3")
 	readyTimeout := flag.Duration("ready-timeout", time.Minute, "bounded verified-TLS production readiness wait")
 	flag.Parse()
+	if *qualifyGraphOnlyFault {
+		if *allocatedNodes != graphFaultMembers || *mode != "oidc" || *serverBinary == "" || *receipt || *receiptHA ||
+			*overridesFile != "" || *prepareAuthors != "" {
+			fmt.Fprintln(os.Stderr, "authfixture: GraphOnly fault proof requires the three supervised original OIDC GraphOnly Apps")
+			os.Exit(1)
+		}
+		*qualifyGraphOnly = true
+	}
+	if *qualifyGraphOnly && *prepareAuthors != "" {
+		request := graphOnlyPreparationRequest{
+			directory: *directory, binary: *prepareAuthors, exporter: *authorityProvisioner,
+			mode: *mode, publicPorts: *publicPorts, peerPorts: *peerPorts, timeout: *readyTimeout,
+		}
+		if err := runOIDCGraphOnlyPreparation(request, flag.CommandLine, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "authfixture: OIDC GraphOnly preparation:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *retainAuthorOperator != "" && *bootstrapAuthors == "" {
 		fmt.Fprintln(os.Stderr, "authfixture: retaining the original data-author operator requires author bootstrap")
 		os.Exit(1)
@@ -184,9 +208,14 @@ func main() {
 	public, err := ports(*publicPorts)
 	var launches []*fixtureLaunch
 	var receiptLaunch *receiptHALaunch
+	var graphFault *graphOnlyFault
 	launchCtx, launchCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer launchCancel()
-	defer func() { closeFixtureLaunches(launches); receiptLaunch.close() }()
+	defer func() {
+		closeFixtureLaunches(launches)
+		receiptLaunch.close()
+		graphFault.close()
+	}()
 	if *allocatedNodes != 0 {
 		if *allocatedNodes < 1 || *allocatedNodes > 8 || *publicPorts != "" || *peerPorts != "" || *serverBinary == "" || *compose || *renew || *restartNode != "" || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || flag.NArg() != 0 {
 			err = errors.New("allocated-nodes requires supervised local fixtures and no explicit ports")
@@ -263,6 +292,9 @@ func main() {
 			launches, public, peer, err = reserveFixtureCohort(launchCtx, *serverBinary, *directory, *allocatedNodes, *allocatedNodes > 1 || *mode == "oidc", *readyTimeout)
 		}
 	}
+	if err == nil && *qualifyGraphOnlyFault {
+		graphFault, peer, err = reserveGraphOnlyFault(launchCtx)
+	}
 	if err == nil {
 		if *protectedQuery {
 			result, err = generateQueryFixture(launchCtx, *directory, public, *mode, *serverBinary, *authorityProvisioner)
@@ -273,6 +305,10 @@ func main() {
 	result.launches = launches
 	result.receiptLaunch = receiptLaunch
 	result.qualifyGraphOnly = *qualifyGraphOnly
+	result.graphOnlyFault = graphFault
+	if err == nil && graphFault != nil {
+		err = graphFault.bindNodes(&result)
+	}
 	if *allocatedNodes == 1 && *mode == "oidc" && len(result.Nodes) == 1 {
 		// One fixed data member still requires its owned workload socket. It
 		// remains standalone for existing-endpoint Create and Head fixtures.
@@ -357,6 +393,7 @@ func main() {
 		closeFixtureLaunches(launches)
 		launches = nil
 		receiptLaunch.close()
+		graphFault.close()
 		if *serverBinary != "" {
 			writeFixtureFailure(os.Stderr, err)
 			if report != nil {

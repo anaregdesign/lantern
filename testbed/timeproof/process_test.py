@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import process
 
-from process import Child
+from process import Child, ChildProtocol, OFF_CHILD
 from deadline import Window
 
 
@@ -22,11 +22,11 @@ class ChildTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 
-    def start(self, body):
+    def start(self, body, protocol=OFF_CHILD):
         binary = self.directory / "synthetic-child"
         binary.write_text("#!" + sys.executable + "\n" + body)
         binary.chmod(0o700)
-        child = Child(binary, 1, "1" * 64, self.directory, time.monotonic_ns())
+        child = Child(binary, 1, "1" * 64, self.directory, time.monotonic_ns(), protocol=protocol)
         def cleanup():
             child.terminate(kill=True)
             child.process.wait(timeout=3)
@@ -57,6 +57,19 @@ for line in sys.stdin:
         self.assertFalse(row["killed"])
         self.assertEqual(len(row["records"]), 2)
         self.assertIsNotNone(row["stop_ns"])
+
+    def test_separate_protocol_uses_only_its_nonce_prefix_selector_and_timeout(self):
+        protocol = ChildProtocol("^TestAlternative$", b"alternative ", "ALT_NONCE", "ALT_IDENTITY", 180)
+        with patch.dict(process.os.environ, {"ALT_IDENTITY": "1"}):
+            child = self.start('''import json,os,sys
+assert "ALT_IDENTITY" not in os.environ
+assert sys.argv[1:] == ["-test.run=^TestAlternative$", "-test.parallel=1", "-test.timeout=180s"]
+print('off_source {"pid": 1}',flush=True)
+print("alternative "+json.dumps(dict(event="reserved",pid=os.getpid(),nonce=os.environ["ALT_NONCE"],elapsed_ns=1)),flush=True)
+''', protocol)
+        deadline = limit(3)
+        self.assertEqual(child.receive("reserved", deadline)["nonce"], "1" * 64)
+        self.assertEqual(child.wait(deadline, "synthetic-binary")["exit"], 0)
 
     def test_controlled_provider_controls_cannot_activate_normal_child(self):
         with patch.dict(process.os.environ, {"CONTROLLED_NATIVE_PROVIDER_CHILD_INPUT": "/UNIT_NOT_ACTUAL/native.json",

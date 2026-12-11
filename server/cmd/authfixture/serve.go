@@ -378,28 +378,41 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 	}
 	// Explicit initialization is a distinct native owner for each original node.
 	// Complete all initializations before opening any serving authority.
-	for i, node := range result.Nodes {
-		if node.StartupFile == "" || node.initialized {
-			continue
-		}
-		env, err := fixtureEnvironment(node, fixtureNodeOverrides(overrides, i))
-		if err != nil {
+	if result.prepareGraphOnly {
+		if err := initializePreparedGraphOnlySecurity(ctx, result, binary, dir); err != nil {
 			return err
 		}
-		log, err := privatefile.Create(filepath.Join(dir, node.Name+"-init.log"), os.O_WRONLY)
-		if err != nil {
-			return err
+	} else {
+		for i := range result.Nodes {
+			if err := initializeFixtureSecurityNode(ctx, &result.Nodes[i], binary, dir, fixtureNodeOverrides(overrides, i), args); err != nil {
+				return err
+			}
 		}
-		command := exec.CommandContext(ctx, binary, args...)
-		command.Env, command.Stdout, command.Stderr = env, log, log
-		runErr := command.Run()
-		closeErr := log.Close()
-		if runErr != nil || closeErr != nil {
-			return errors.Join(errors.New("explicit fixture security initialization failed; retain private init log"), runErr, closeErr)
-		}
-		result.Nodes[i].initialized = true
 	}
 	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides, receiptGenesis || graphOnlyGenesis)
+}
+
+func initializeFixtureSecurityNode(ctx context.Context, node *fixtureNode, binary, dir string, overrides map[string]string, args []string) error {
+	if node.StartupFile == "" || node.initialized {
+		return nil
+	}
+	env, err := fixtureEnvironment(*node, overrides)
+	if err != nil {
+		return err
+	}
+	log, err := privatefile.Create(filepath.Join(dir, node.Name+"-init.log"), os.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	command := exec.CommandContext(ctx, binary, args...)
+	command.Env, command.Stdout, command.Stderr = env, log, log
+	runErr := command.Run()
+	closeErr := log.Close()
+	if runErr != nil || closeErr != nil {
+		return errors.Join(errors.New("explicit fixture security initialization failed; retain private init log"), runErr, closeErr)
+	}
+	node.initialized = true
+	return nil
 }
 
 func fixtureNodeOverrides(overrides []map[string]string, i int) map[string]string {
@@ -473,6 +486,11 @@ func serveFixture(ctx context.Context, result fixture, binary, dir, overridesFil
 	if err != nil {
 		return err
 	}
+	if result.graphOnlyFault != nil {
+		if err := result.graphOnlyFault.start(result); err != nil {
+			return err
+		}
+	}
 	for i, node := range result.Nodes {
 		env, err := fixtureEnvironment(node, overrides[i])
 		if err != nil {
@@ -516,6 +534,11 @@ func serveFixture(ctx context.Context, result fixture, binary, dir, overridesFil
 		result.GraphOnlyProof, err = proveOIDCGraphOnlyFixture(startup, result)
 	}
 	cancel()
+	if err == nil && result.graphOnlyFault != nil {
+		fault, stop := context.WithTimeout(ctx, min(readyTimeout, 30*time.Second))
+		result.GraphOnlyFaultProof, err = proveOIDCGraphOnlyFault(fault, result, children)
+		stop()
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -528,7 +551,10 @@ func serveFixture(ctx context.Context, result fixture, binary, dir, overridesFil
 
 	// Also stop the cohort if a child exits after readiness.
 	failure := make(chan struct{}, len(children))
-	for _, child := range children {
+	for i, child := range children {
+		if result.GraphOnlyFaultProof != nil && i == graphFaultFirstDonor {
+			continue // The fault proof joined its orderly departure before publication.
+		}
 		go func() { <-child.done; failure <- struct{}{} }()
 	}
 	select {

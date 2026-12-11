@@ -132,8 +132,8 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 			}
 		}
 	} else if oidcStartup {
-		if len(f.Nodes) != 3 || len(f.launches) != 3 {
-			return errors.New("prepared OIDC GraphOnly authors require three owned Apps")
+		if !f.hasGraphOnlyLaunchPlan() {
+			return errors.New("prepared OIDC GraphOnly authors require three planned Apps")
 		}
 		for _, node := range f.Nodes {
 			mode := node.Environment[envconfig.ReceiptMode.Key()]

@@ -1462,7 +1462,7 @@ def canQualifyOIDCConfiguredGraphOnlyCohort (configuredSource graphRoundTrip : B
     (owners : List ConfiguredSourceOwner) : Prop :=
   configuredSource = true ∧ graphRoundTrip = true ∧ members.map (·.node) = [1, 2, 3] ∧
     (members.map (·.origin)).Nodup ∧
-    (∀ member ∈ members, member.nativeReady = true ∧ member.certificate = certificate ∧
+    (∀ member ∈ members, member.nativeReady = true ∧ 0 < member.origin ∧ member.certificate = certificate ∧
       member.roster = roster ∧ member.authenticatedPrivateGraphOnly = true ∧
       member.publicReceiptDisabled = true) ∧
     configuredSourceOwnerBudget owners
@@ -1472,7 +1472,7 @@ theorem oidc_configured_graph_only_requires_signed_cohort_and_six_owners
     (members : List OIDCGraphOnlyMember) (owners : List ConfiguredSourceOwner)
     (qualified : canQualifyOIDCConfiguredGraphOnlyCohort configuredSource graphRoundTrip certificate roster members owners) :
     configuredSource = true ∧ graphRoundTrip = true ∧ (members.map (·.origin)).Nodup ∧
-      (∀ member ∈ members, member.certificate = certificate ∧ member.roster = roster ∧
+      (∀ member ∈ members, 0 < member.origin ∧ member.certificate = certificate ∧ member.roster = roster ∧
         member.authenticatedPrivateGraphOnly = true ∧ member.publicReceiptDisabled = true) ∧
       owners.length = 6 ∧ (owners.map (·.attempts)).sum ≤ 12 ∧ (owners.map (·.writes)).sum ≤ 12 := by
   obtain ⟨source, roundTrip, _, distinct, memberEvidence, budget⟩ := qualified

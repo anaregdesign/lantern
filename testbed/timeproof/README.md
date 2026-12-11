@@ -1,4 +1,6 @@
-# OFF configured-source proof
+# Configured-source proof
+
+## OFF
 
 This is a separate, opt-in normal-build OFF proof. It does not replace OIDC's
 schema-3 proof, controlled functional validation, or release performance gates.
@@ -106,6 +108,55 @@ other two Origins and their required Receipt Snapshot format. A successful
 run qualifies the OFF Receipt startup, serving and private-wire profile.
 Public authenticated Receipt Originals and interruption through a
 Snapshot selection have their own evidence.
+
+## Three-node OIDC GraphOnly
+
+The OIDC GraphOnly collector uses its own preparation and receipt schema.
+It compiles the normal App child, the authority exporter, and authfixture
+from the same read-only tracked export. Identity mode verifies the selected
+revision, target, pinned Go version, and executable digest before any
+listener, App, or source owner is constructed.
+
+```sh
+python3 -B testbed/timeproof/oidc_graph_only_source.py prepare --root "$PWD" \
+  --prepared /absolute/new/oidc-preparation --go /absolute/pinned/bin/go
+
+python3 -B testbed/timeproof/oidc_graph_only_source.py run --root "$PWD" \
+  --prepared /absolute/new/oidc-preparation --prepared-sha256 PREPARATION_DIGEST \
+  --evidence /absolute/new/oidc-evidence --execute
+
+python3 -B testbed/timeproof/oidc_graph_only_source.py verify --root "$PWD" \
+  --prepared /absolute/new/oidc-preparation --prepared-sha256 PREPARATION_DIGEST \
+  --evidence /absolute/new/oidc-evidence --trusted-receipt-sha256 RECEIPT_DIGEST
+```
+
+The single allocated run owns three stopped security initializers and three
+normal serving Apps with distinct enrolled Graph Origins. The selected
+Linux environment and read-only UTC source are the same as for OFF. Fixture
+execution is limited to 70 seconds and the whole preparation stage to 85
+seconds. Wire checks finish within 155 seconds, normal work stops by 160
+seconds, and graceful stop is sent within 162 seconds. Termination starts
+at 170 seconds and kill at 176 seconds. The absolute run limit is 180 seconds
+on both active and suspend-inclusive clocks. All six terminal owner
+observations together must fit twelve attempts and twelve writes.
+
+The collector checks strict public Health, each member's independently
+provisioned current OIDC profile, disabled Receipt capabilities, one
+acknowledged Graph write, and exact reads on all three members. Each App uses
+its private authenticated clients to certify the other two Origins and their
+GraphOnly Snapshot format. The verifier also binds the exact signed genesis,
+owned listeners, phase order, closed authority, process exits and counters.
+
+The fixture directory and raw process transcripts are private temporary
+state on the same volume as the retained evidence. Keep the prepared and
+evidence directories on native Linux storage. The evidence contains only
+sanitized provisioning and wire observations, phase records, counters, and
+the public signed genesis artifacts. The collector removes its private
+temporary state after joining the children. An interrupted or failed
+allocation cannot be reused. Preserve both digests through a trusted
+same-run channel when collecting qualification evidence.
+
+## Network-free tests
 
 Network-free tests use synthetic receipts/processes, not a real time source:
 

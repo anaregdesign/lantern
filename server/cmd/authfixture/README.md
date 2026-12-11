@@ -28,6 +28,17 @@ metadata identifies the observed Origins and the signed artifacts supplied to
 the children. This scope covers startup, profile and replication. Clock
 provenance depends on the supplied executable and needs its own evidence.
 
+The configured-source collector owns all six listener reservations. It calls
+`-mode oidc -qualify-oidc-graph-only -prepare-data-author-startup /absolute/server`
+with its three public ports, three private peer ports and an absolute same-source
+`-authority-provisioner`. The fixture runs one joined `init-security` per node
+and then builds the signed, unselected GraphOnly genesis. It returns private
+node inputs and an `oidc_graph_only_preparation` record with the certificate and
+roster digests and the three expected Origins. The collector starts and joins
+the Apps, which select the genesis and perform the live checks. Retain the
+fixture directory as private working state. The preparation record contains no
+workload secrets.
+
 For OIDC Receipt, the fixture calls `init-security --data-author` on each
 node with its independent custody directory and established Receipt policy.
 It verifies the stopped state before preparing the signed genesis. The

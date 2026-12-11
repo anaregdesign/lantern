@@ -30,14 +30,17 @@ type receiptHAControl struct {
 }
 
 func (c *receiptHAControl) allowed(caller, recipient int, path string) bool {
-	if path != graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure &&
-		!strings.HasPrefix(path, "/"+graphv1connect.LanternReplicationServiceName+"/") {
+	if !fixtureDataProcedure(path) {
 		return false
 	}
 	if caller == 0 || recipient == 0 {
 		return false
 	}
 	return c.connected.Load() || caller != 3 && recipient != 3
+}
+func fixtureDataProcedure(path string) bool {
+	return path == graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure ||
+		strings.HasPrefix(path, "/"+graphv1connect.LanternReplicationServiceName+"/")
 }
 func (c *receiptHAControl) caller(state *tls.ConnectionState) (int, bool) {
 	if state == nil || len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || len(state.PeerCertificates[0].URIs) != 1 {

@@ -26,6 +26,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -41,6 +42,16 @@ var offSourceRevision = "unprepared"
 // The exact normal-build child also runs the two stopped preparation commands
 // used by its fixture. Final activation belongs exclusively to App startup.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "init-security" {
+		if len(os.Args) != 2 || offSourceRevision == "unprepared" || os.Getenv("LANTERN_AUTH_MODE") != "oidc" || !configuredSourceGraphOnly() {
+			_, _ = fmt.Fprintln(os.Stderr, "configured-source initialization requires prepared OIDC GraphOnly inputs")
+			os.Exit(2)
+		}
+		if !initializeOIDCGraphOnlyConfiguredSource() {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "data-author" {
 		if len(os.Args) < 3 || os.Args[2] != "init" && os.Args[2] != "propose-genesis" {
 			_, _ = fmt.Fprintln(os.Stderr, "configured-source binary allows only stopped author preparation")
@@ -56,13 +67,50 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func configuredSourceGraphOnly() bool {
+	mode := os.Getenv("LANTERN_RECEIPT_MODE")
+	return mode == "" || mode == string(provider.ReceiptModeGraphOnly)
+}
+
+func initializeOIDCGraphOnlyConfiguredSource() bool {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	ctx, deadline := context.WithTimeout(ctx, time.Minute)
+	defer deadline()
+	config, err := provider.LoadSecurityConfig(commandenv.Capture())
+	var counts decisiontrace.AcquisitionCounts
+	if err == nil {
+		counts, err = provider.InitializeSecurity(ctx, config)
+	}
+	if err != nil {
+		decisiontrace.WriteStartupFailure(os.Stderr, err)
+	}
+	proof := map[string]any{"mode": "oidc", "node": config.Node, "revision": offSourceRevision,
+		"pid": os.Getpid(), "ok": err == nil, "counters": offSourceCounterFields(counts)}
+	raw, encodeErr := json.Marshal(proof)
+	if encodeErr != nil {
+		return false
+	}
+	_, writeErr := fmt.Fprintln(os.Stdout, "oidc_graph_only_init "+string(raw))
+	return err == nil && writeErr == nil
+}
+
 // TestOFFConfiguredSourceChild is a dedicated normal-build App child, never a
 // public server entry or a configurable time factory. Its parent owns the pipes,
 // three-child allocation, readiness, wire checks, cancellation and final wait.
 func TestOFFConfiguredSourceChild(t *testing.T) {
-	nonce := os.Getenv("OFF_SOURCE_CHILD_NONCE")
+	runConfiguredSourceChild(t, "off", "OFF_SOURCE_CHILD_", "off_source ", 110*time.Second, 115*time.Second)
+}
+
+func TestOIDCGraphOnlyConfiguredSourceChild(t *testing.T) {
+	runConfiguredSourceChild(t, "oidc", "OIDC_GRAPH_ONLY_SOURCE_CHILD_", "oidc_graph_only_source ", 170*time.Second, 176*time.Second)
+}
+
+func runConfiguredSourceChild(t *testing.T, mode, environment, prefix string, stopAfter, exitAfter time.Duration) {
+	t.Helper()
+	nonce := os.Getenv(environment + "NONCE")
 	if nonce == "" {
-		t.Skip("explicit bounded OFF source supervisor only")
+		t.Skip("explicit bounded configured source supervisor only")
 	}
 	if !listenerlaunch.ValidNonce(nonce) {
 		t.Fatal("invalid source child nonce")
@@ -78,11 +126,11 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 		if err != nil || len(raw) > listenerlaunch.MaxFrame {
 			t.Fatal("invalid source child record")
 		}
-		if _, err = fmt.Fprintln(os.Stdout, "off_source "+string(raw)); err != nil {
+		if _, err = fmt.Fprintln(os.Stdout, prefix+string(raw)); err != nil {
 			t.Fatal("source child output failed")
 		}
 	}
-	if os.Getenv("OFF_SOURCE_CHILD_IDENTITY") == "1" {
+	if os.Getenv(environment+"IDENTITY") == "1" {
 		binary, err := os.Executable()
 		if err != nil {
 			t.Fatal(err)
@@ -101,9 +149,9 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 	}
 	ctx, cancel := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	watchdog := time.AfterFunc(110*time.Second, cancel)
+	watchdog := time.AfterFunc(stopAfter, cancel)
 	defer watchdog.Stop()
-	hardStop := time.AfterFunc(115*time.Second, func() { os.Exit(3) })
+	hardStop := time.AfterFunc(exitAfter, func() { os.Exit(3) })
 	defer hardStop.Stop()
 	interrupt := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
 	defer interrupt()
@@ -132,19 +180,19 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 			t.Fatal("source environment installation failed")
 		}
 	}
-	if os.Getenv("LANTERN_AUTH_MODE") != "off" || offSourceRevision == "unprepared" {
-		t.Fatal("source child requires prepared OFF composition")
+	if os.Getenv("LANTERN_AUTH_MODE") != mode || offSourceRevision == "unprepared" || mode == "oidc" && !configuredSourceGraphOnly() {
+		t.Fatal("source child requires its exact prepared composition")
 	}
 	app, cleanup, err := initializeAppWithListeners(ctx, launch)
 	if err != nil {
 		decisiontrace.WriteStartupFailure(os.Stderr, err)
 		emit("failure", map[string]any{"stage": "construction", "counters_available": false})
-		t.Fatal("OFF App construction failed") // Wire joins partial ownership.
+		t.Fatal("configured source App construction failed") // Wire joins partial ownership.
 	}
 	defer cleanup()
 	security, ok := app.security.(*provider.SecurityRuntime)
 	identity, peerOK := app.peerIdentity.(*provider.PeerIdentityRuntime)
-	if !ok || !peerOK || security.Mode() != "off" || launch.Adopted() != nil {
+	if !ok || !peerOK || security.Mode() != mode || launch.Adopted() != nil {
 		t.Fatal("source App ownership/adoption mismatch")
 	}
 	// Normal serving reloads the independently selected certificate. The parent
@@ -165,6 +213,9 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 	switch receipt := app.cfg.Receipts; receipt.Mode {
 	case provider.ReceiptModeGraphOnly:
 	case provider.ReceiptModeRestart:
+		if mode == "oidc" {
+			t.Fatal("OIDC source child requires the GraphOnly runtime")
+		}
 		format, formatName = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, "receipt"
 		policy, err := mutationreceipt.New(mutationreceipt.Config{Epoch: receipt.Epoch, Retention: receipt.Retention,
 			MaxEntries: receipt.MaxEntries, MaxBytes: uint64(receipt.MaxBytes)})
@@ -186,9 +237,35 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 	}
 	adopted := map[string]any{"mode": security.Mode(), "revision": offSourceRevision, "goos": runtime.GOOS, "goarch": runtime.GOARCH, "initializers": 1,
 		"author_genesis_certificate_sha256": hex.EncodeToString(certificate[:]), "author_genesis_roster_sha256": hex.EncodeToString(roster[:])}
+	if mode == "oidc" {
+		origin := app.runtime.GraphStore().NodeID()
+		author, found := genesis.Origin(origin)
+		workload := app.cfg.PeerPlane.Identity
+		var enrolled bool
+		for _, member := range workload.FixedMembers {
+			if member.Identity == workload.SelfIdentity && member.ID == author.Binding.Member {
+				enrolled = true
+				break
+			}
+		}
+		if !found || !enrolled || genesis.Anchor().Domain != workload.ExpectedDomain.Digest() || app.cfg.Security.Node == "" {
+			t.Fatal("source App did not select its signed OIDC GraphOnly Origin")
+		}
+		adopted["origin"], adopted["node"] = hex.EncodeToString(origin[:]), app.cfg.Security.Node
+	}
 	var priorClock int64
 	var localOrigin hlc.NodeID
 	capture := func(ctx context.Context, fields map[string]any) error {
+		if mode == "oidc" {
+			origin := app.runtime.GraphStore().NodeID()
+			selected, err := dataruntime.ReadAuthorCoverageSelection(ctx, app.runtime.GraphStore())
+			if err != nil || hex.EncodeToString(origin[:]) != adopted["origin"] || sha256.Sum256(selected.Certificate) != certificate ||
+				historycoverage.RosterDigest(selected.Roster) != roster {
+				return fmt.Errorf("source App no longer owns the selected GraphOnly cut")
+			}
+			fields["origin"] = adopted["origin"]
+			return nil
+		}
 		if publicClient == nil {
 			return nil
 		}
@@ -214,13 +291,22 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- app.Run(ctx) }()
+	joined := false
+	var runErr error
+	join := func() {
+		if !joined {
+			cancel()
+			runErr = <-done
+			joined = true
+		}
+	}
+	defer join()
 	emit("adopted", adopted)
 	stopped := false
 	for !stopped {
 		command, readErr := listenerlaunch.Read(input)
 		if readErr != nil {
-			cancel()
-			<-done
+			join()
 			t.Fatal("source parent ended without stop")
 		}
 		switch {
@@ -245,6 +331,8 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 					fields["public_receipt_capability_disabled"] = true
 					probeErr = capture(probeCtx, fields)
 				}
+			} else if probeErr == nil && mode == "oidc" {
+				probeErr = capture(probeCtx, fields)
 			}
 			stop()
 			fields["ok"] = probeErr == nil
@@ -255,16 +343,14 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 		case command.Control("stop", nonce):
 			stopped = true
 		default:
-			cancel()
-			<-done
+			join()
 			t.Fatal("invalid source child command")
 		}
 	}
 	emit("stop_requested", nil)
 	terminal := map[string]any{}
 	terminalErr := capture(ctx, terminal)
-	cancel()
-	runErr := <-done // App joins workers, then peer/time, security and data.
+	join() // App joins workers, then peer/time, security and data.
 	emit("app_returned", map[string]any{"ok": runErr == nil})
 	cleanup() // Preserve the production idempotent Wire listener cleanup too.
 	emit("cleanup_returned", nil)
@@ -273,7 +359,7 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 	terminal["closed_refused"], terminal["app_ok"] = identity.CheckWorkload(context.Background()) != nil, runErr == nil
 	emit("final", terminal)
 	if runErr != nil {
-		t.Fatal("OFF App shutdown failed")
+		t.Fatal("configured source App shutdown failed")
 	}
 	if terminalErr != nil {
 		t.Fatal("source App terminal physical adoption evidence", terminalErr)
