@@ -2,6 +2,7 @@ package authorcustody
 
 import (
 	"errors"
+	"os"
 	"testing"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -147,7 +148,20 @@ func TestRecoveryDirectorySyncFailureRequiresReopen(t *testing.T) {
 	before := state.Acknowledged
 	after := recoveryAfter(before)
 	failure := errors.New("injected recovery checkpoint directory sync failure")
-	owner.disk.syncDir = func(string) error { return failure }
+	normal := owner.disk
+	checkpoint := owner.lease.Path()
+	published := false
+	owner.disk.rename = func(from, to string) error {
+		err := normal.rename(from, to)
+		published = err == nil && to == checkpoint
+		return err
+	}
+	owner.disk.syncDir = func(dir string) error {
+		if published {
+			return failure
+		}
+		return normal.syncDir(dir)
+	}
 	if err := owner.BeginRecovery(state.Epoch, [32]byte{1}, before, after); !errors.Is(err, ErrUncertain) || !errors.Is(err, failure) {
 		t.Fatalf("failed durability returned the native selector authority: %v", err)
 	}
@@ -164,6 +178,118 @@ func TestRecoveryDirectorySyncFailureRequiresReopen(t *testing.T) {
 	defer reopened.Close()
 	if err := reopened.CheckActive(state.Epoch, before); !errors.Is(err, ErrPending) {
 		t.Fatalf("reopened owner served before resolving the exact candidate: %v", err)
+	}
+	if err := reopened.FinishRecovery(state.Epoch, after); err != nil {
+		t.Fatalf("prepared postimage was not recoverable after selector uncertainty: %v", err)
+	}
+}
+
+func TestRecoveryPreparationFailurePreservesPredecessor(t *testing.T) {
+	f := newCustodyFixture(t)
+	owner, state := f.createActive(t)
+	normal := owner.disk
+	failure := errors.New("injected custody preparation failure")
+	calls := 0
+	owner.disk.syncDir = func(dir string) error {
+		calls++
+		if calls == 2 {
+			return failure
+		}
+		return normal.syncDir(dir)
+	}
+	before, after := state.Acknowledged, recoveryAfter(state.Acknowledged)
+	if err := owner.BeginRecovery(state.Epoch, [32]byte{1}, before, after); !errors.Is(err, failure) ||
+		errors.Is(err, ErrUncertain) {
+		t.Fatalf("fresh preparation failure changed selector outcome: %v", err)
+	}
+	if err := owner.CheckActive(state.Epoch, before); err != nil {
+		t.Fatalf("a preselection write faulted the predecessor: %v", err)
+	}
+	actual, err := readCheckpoint(f.path)
+	if err != nil || actual.Revision != state.Revision || actual.Acknowledged != before || actual.Recovery != nil {
+		t.Fatalf("preparation changed the durable predecessor: %+v, %v", actual, err)
+	}
+	owner.disk = normal
+	if err := owner.BeginRecovery(state.Epoch, [32]byte{1}, before, after); err != nil {
+		t.Fatalf("retry could not replace the incomplete preparation: %v", err)
+	}
+	if err := owner.AbortRecovery(state.Epoch, before); err != nil {
+		t.Fatalf("exact refusal did not select the prepared predecessor: %v", err)
+	}
+}
+
+func TestRecoverySettlementSyncFailureFencesUntilReopen(t *testing.T) {
+	f := newCustodyFixture(t)
+	owner, state := f.createActive(t)
+	before, after := state.Acknowledged, recoveryAfter(state.Acknowledged)
+	if err := owner.BeginRecovery(state.Epoch, [32]byte{1}, before, after); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("injected custody settlement sync failure")
+	owner.disk.syncDir = func(string) error { return failure }
+	if err := owner.FinishRecovery(state.Epoch, after); !errors.Is(err, ErrUncertain) || !errors.Is(err, failure) {
+		t.Fatalf("failed settlement durability permitted publication: %v", err)
+	}
+	if err := owner.CheckActive(state.Epoch, after); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("live owner acknowledged an uncertain settlement: %v", err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(f.path, f.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	selected, err := reopened.State()
+	if err != nil || selected.Phase != Active || selected.Acknowledged != after || selected.Recovery != nil {
+		t.Fatalf("reopen did not certify the exact observed settlement: %+v, %v", selected, err)
+	}
+}
+
+func TestRecoveryRejectsMissingOrMismatchedPreparedCheckpoint(t *testing.T) {
+	for _, mismatch := range []bool{false, true} {
+		name := "missing"
+		if mismatch {
+			name = "mismatched"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newCustodyFixture(t)
+			owner, state := f.createActive(t)
+			before, after := state.Acknowledged, recoveryAfter(state.Acknowledged)
+			if err := owner.BeginRecovery(state.Epoch, [32]byte{1}, before, after); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			canonical, err := readCheckpoint(f.path)
+			if err != nil || canonical.Phase != Recovering {
+				t.Fatalf("no durable reservation: %+v, %v", canonical, err)
+			}
+			prepared := recoveryCheckpoint(f.path, recoveryAfterImage)
+			if err := os.Remove(prepared); err != nil {
+				t.Fatal(err)
+			}
+			if mismatch {
+				if err := writeCheckpoint(prepared, settledRecovery(canonical, before), true, owner.disk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reopened, err := Open(f.path, f.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			if err := reopened.FinishRecovery(state.Epoch, after); !errors.Is(err, ErrUncertain) {
+				t.Fatalf("incomplete reservation released the exact native postimage: %v", err)
+			}
+			actual, err := readCheckpoint(f.path)
+			if err != nil || actual.Revision != canonical.Revision || actual.Recovery == nil ||
+				*actual.Recovery != *canonical.Recovery {
+				t.Fatalf("incomplete reservation changed the custody checkpoint: %+v, %v", actual, err)
+			}
+		})
 	}
 }
 

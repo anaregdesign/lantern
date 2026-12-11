@@ -527,6 +527,10 @@ func TestEnrolledReceiptSnapshotPhysicalCustodyENOSPC(t *testing.T) {
 		}
 	}
 	before := readPhysicalReceiptCustodyFile(t, filepath.Join(volume, "custody"), 64<<10)
+	entriesBefore, err := os.ReadDir(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
 	release := exhaust()
 	if _, err := stdin.Write([]byte{1}); err != nil {
 		t.Fatal(err)
@@ -539,29 +543,44 @@ func TestEnrolledReceiptSnapshotPhysicalCustodyENOSPC(t *testing.T) {
 		writerJoined = true
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != receiptCustodyExit {
-			t.Fatalf("writer did not exit at confirmed Graph selection and failed custody settlement: %v\n%s", err, output.String())
+			t.Fatalf("writer did not exit after exact Graph and custody settlement under pressure: %v\n%s", err, output.String())
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 	t.Logf("writer PID %d exited without cleanup:\n%s", writer.ProcessState.Pid(), output.String())
-	if after := readPhysicalReceiptCustodyFile(t, filepath.Join(volume, "custody"), 64<<10); !bytes.Equal(after, before) {
-		t.Fatal("kernel ENOSPC replaced the independent Recovering checkpoint")
+	if after := readPhysicalReceiptCustodyFile(t, filepath.Join(volume, "custody"), 64<<10); bytes.Equal(after, before) {
+		t.Fatal("writer did not replace the independent Recovering checkpoint while the filler was held")
 	}
+	entriesAfter, err := os.ReadDir(volume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known := make(map[string]struct{}, len(entriesBefore))
+	for _, entry := range entriesBefore {
+		known[entry.Name()] = struct{}{}
+	}
+	for _, entry := range entriesAfter {
+		if _, existed := known[entry.Name()]; !existed && entry.Name() != "filler" {
+			t.Fatalf("settlement allocated a new custody directory entry: %s", entry.Name())
+		}
+	}
+	t.Log("settlement required no additional custody directory entry")
 	release()
 	reopen := newChild("reopen")
 	after, err := reopen.CombinedOutput()
 	if err != nil {
-		t.Fatalf("separate runtime could not settle the exact committed postimage: %v\n%s", err, after)
+		t.Fatalf("separate runtime could not reopen the exact settled postimage: %v\n%s", err, after)
 	}
 	if reopen.ProcessState.Pid() == writer.ProcessState.Pid() {
-		t.Fatal("cold settlement did not use an independent process")
+		t.Fatal("cold reopen did not use an independent process")
 	}
 	t.Logf("cold verifier PID %d:\n%s", reopen.ProcessState.Pid(), after)
 }
 
 type physicalReceiptCustodyOracle struct {
 	Recovery     authorcustody.State
+	AfterReads   authorcustody.Cut
 	Domain       peerauth.Domain
 	Operator     ed25519.PublicKey
 	Member       peerauth.Member
@@ -645,7 +664,7 @@ func testPhysicalReceiptCustodyWriter(t *testing.T, volume, evidence string) {
 			return err
 		},
 	}, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT)
-	localReq, local := putEnrolledSnapshotReceipt(t, ctx, receiver, policy, 1, "custody-local")
+	_, local := putEnrolledSnapshotReceipt(t, ctx, receiver, policy, 1, "custody-local")
 	select {
 	case err := <-localApplied:
 		if err != nil {
@@ -667,7 +686,7 @@ func testPhysicalReceiptCustodyWriter(t *testing.T, volume, evidence string) {
 	if err != nil || donorState.Acknowledged.LocalSeq != 14 {
 		t.Fatalf("unexpected signed donor cutoff: %+v, %v", donorState.Acknowledged, err)
 	}
-	flight, _ := startPhysicalReceiptSnapshotPump(t, ctx, donor, receiver, policy, t.TempDir())
+	flight, stopFlight := startPhysicalReceiptSnapshotPump(t, ctx, donor, receiver, policy, t.TempDir())
 	var state authorcustody.State
 	select {
 	case state = <-reserved:
@@ -687,8 +706,43 @@ func testPhysicalReceiptCustodyWriter(t *testing.T, volume, evidence string) {
 	if err := errors.Join(localErr, remoteErr); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(evidence, "recovering"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var instruction [1]byte
+	if _, err := io.ReadFull(os.Stdin, instruction[:]); err != nil || instruction[0] != 1 {
+		t.Fatalf("custody-pressure rendezvous failed: %v", err)
+	}
+	close(resume)
+	installed := flight.await(t, ctx)
+	stopFlight()
+	if installed.err != nil || installed.result.Header == nil || installed.cut.Proof != state.Recovery.Proof ||
+		installed.cut.Generation != donorState.Acknowledged.Generation || installed.cut.Revision != donorState.Acknowledged.Revision {
+		t.Fatalf("snapshot could not settle the signed postimage while the custody filler was held: %v", installed.err)
+	}
+	expected := state.Recovery.After
+	if cut := readPhysicalReceiptCustodyCut(t, ctx, receiver.db); cut != expected {
+		t.Fatalf("selected native postimage = %+v, want %+v", cut, expected)
+	}
+	active, err := receiver.custody.State()
+	if err != nil || active.Phase != authorcustody.Active || active.Recovery != nil || active.Epoch != state.Epoch ||
+		active.Revision != state.Revision+1 || active.Acknowledged != expected {
+		t.Fatalf("writer did not acknowledge the exact selected cut under pressure: %+v, %v", active, err)
+	}
+	assertPhysicalReceiptCustodyVisible(t, ctx, receiver.runtime.Executor().Public(), expected, localRaw, remoteRaw)
+	afterReads := readPhysicalReceiptCustodyCut(t, ctx, receiver.db)
+	// Receipt reads can durably advance the clock. Record the exact final
+	// selected rows and confirm that only clock publication advanced the cut.
+	clockOnly := expected
+	clockOnly.Revision, clockOnly.Rows = afterReads.Revision, afterReads.Rows
+	clockOnly.Receipt.HighWaterMillis = afterReads.Receipt.HighWaterMillis
+	if afterReads != clockOnly || afterReads.Revision < expected.Revision ||
+		afterReads.Receipt.HighWaterMillis < expected.Receipt.HighWaterMillis ||
+		receiver.custody.CheckActive(state.Epoch, afterReads) != nil {
+		t.Fatalf("live Receipt reads changed the acknowledged Graph and Original: %+v", afterReads)
+	}
 	proof, err := json.Marshal(physicalReceiptCustodyOracle{
-		Recovery: state, Domain: receiver.storeOptions.Domain, Operator: receiver.storeOptions.Key,
+		Recovery: state, AfterReads: afterReads, Domain: receiver.storeOptions.Domain, Operator: receiver.storeOptions.Key,
 		Member: receiver.member, Certificates: receiver.storeOptions.SelfCertificates, Workload: receiver.key,
 		Local: localRaw, Remote: remoteRaw,
 	})
@@ -698,43 +752,22 @@ func testPhysicalReceiptCustodyWriter(t *testing.T, volume, evidence string) {
 	if err := os.WriteFile(filepath.Join(evidence, "oracle.json"), proof, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(evidence, "recovering"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var instruction [1]byte
-	if _, err := io.ReadFull(os.Stdin, instruction[:]); err != nil || instruction[0] != 1 {
-		t.Fatalf("custody-pressure rendezvous failed: %v", err)
-	}
-	close(resume)
-	failed := flight.await(t, ctx)
-	var interrupted *mutationlog.CommittedWALInterruption
-	var fileErr *os.PathError
-	if !errors.As(failed.err, &interrupted) || !errors.Is(failed.err, authorcustody.ErrUncertain) || !errors.Is(failed.err, syscall.ENOSPC) ||
-		!errors.As(failed.err, &fileErr) || filepath.Dir(fileErr.Path) != volume || !strings.HasPrefix(filepath.Base(fileErr.Path), ".author-custody-") ||
-		failed.cut.Proof != state.Recovery.Proof || failed.cut.Generation != donorState.Acknowledged.Generation || failed.cut.Revision != donorState.Acknowledged.Revision {
-		t.Fatalf("expected the signed selected postimage and actual custody checkpoint ENOSPC: %v", failed.err)
-	}
-	assertPhysicalReceiptCustodyCut(t, ctx, receiver.db, state.Recovery.After)
-	if got, err := receiver.runtime.Executor().Public().GetReceiptStatus(ctx, localReq); got != nil || err == nil {
-		t.Fatalf("writer disclosed a Receipt before the live settlement finished: %v, %v", got, err)
-	}
-	fmt.Printf("actual syscall.ENOSPC at custody checkpoint %s after Graph selection generation=%d revision=%d; Writer Receipt visibility fenced\n",
-		fileErr.Op, state.Recovery.After.Generation, state.Recovery.After.Revision)
+	fmt.Printf("settled Graph generation=%d revision=%d and disclosed both exact Receipts while the custody filler was held\n",
+		expected.Generation, expected.Revision)
 	// Intentionally lose every live owner, transport and in-memory proof.
 	os.Exit(receiptCustodyExit)
 }
 
-func assertPhysicalReceiptCustodyCut(t *testing.T, ctx context.Context, db *graphstore.DB, expected authorcustody.Cut) {
+func readPhysicalReceiptCustodyCut(t *testing.T, ctx context.Context, db *graphstore.DB) (cut authorcustody.Cut) {
 	t.Helper()
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		cut, err := dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
-		if err != nil || cut != expected {
-			return fmt.Errorf("selected native postimage = %+v, want %+v: %v", cut, expected, err)
-		}
-		return nil
+		var err error
+		cut, err = dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return cut
 }
 
 func testPhysicalReceiptCustodyReopen(t *testing.T, volume, evidence string) {
@@ -758,73 +791,43 @@ func testPhysicalReceiptCustodyReopen(t *testing.T, volume, evidence string) {
 	}
 	defer owner.Close()
 	state, err := owner.State()
-	if err != nil || state.Phase != authorcustody.Recovering || state.Recovery == nil || *state.Recovery != *proof.Recovery.Recovery ||
-		state.Revision != proof.Recovery.Revision || state.Epoch != epoch || !errors.Is(owner.CheckActive(epoch, expected), authorcustody.ErrPending) {
-		t.Fatalf("cold owner did not retain the exact pending settlement: %+v, %v", state, err)
+	if err != nil || state.Phase != authorcustody.Active || state.Recovery != nil || state.Acknowledged != expected ||
+		state.Revision != proof.Recovery.Revision+1 || state.Epoch != epoch || owner.CheckActive(epoch, expected) != nil {
+		t.Fatalf("cold owner did not retain the exact selected custody cut: %+v, %v", state, err)
 	}
-	assertPhysicalReceiptCustodyCut(t, ctx, db, expected)
 	policy := physicalReceiptCustodyPolicy()
+	retained, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverage, err := historycoverage.RestoreSelected(retained.Certificate, proof.Domain, proof.Operator, retained.Roster,
+		historycoverage.Selection{Epoch: epoch.Number, Certificate: epoch.Certificate, ActiveRoster: epoch.Roster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dataruntime.CheckAuthorCoverageEpoch(coverage, identity, epoch); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := dataruntime.VerifyStoppedAuthorCut(ctx, db, keyspace.Version, coverage, &policy, false); err != nil ||
+		selected != proof.AfterReads || owner.CheckActive(epoch, selected) != nil {
+		t.Fatalf("cold Graph and Receipt certification differs from selected custody: %+v, %v", selected, err)
+	}
 	opts := peerauth.StoreOptions{Path: filepath.Join(evidence, "lease-1"), Domain: proof.Domain, Key: proof.Operator,
 		Self: proof.Member, SelfCertificates: proof.Certificates, Now: time.Now}
-	var lease *peerauth.Store
-	coverage, err := dataruntime.ReconcileAuthorRecovery(ctx, db, owner, keyspace.Version, &policy,
-		func(ctx context.Context, author authorcustody.Identity, selected authorcustody.Epoch) (*historycoverage.Verified, error) {
-			if author != identity || selected != epoch || author.Domain != proof.Domain.Digest() {
-				return nil, authorcustody.ErrConflict
-			}
-			retained, err := dataruntime.ReadAuthorCoverageSelection(ctx, db)
-			if err != nil {
-				return nil, err
-			}
-			return historycoverage.RestoreSelected(retained.Certificate, proof.Domain, proof.Operator, retained.Roster,
-				historycoverage.Selection{Epoch: epoch.Number, Certificate: epoch.Certificate, ActiveRoster: epoch.Roster})
-		}, func(ctx context.Context, author authorcustody.Identity, selected authorcustody.Epoch) (time.Time, time.Time, error) {
-			var err error
-			lease, err = peerauth.ResumeStore(opts)
-			if err != nil {
-				return time.Time{}, time.Time{}, err
-			}
-			self, roster, low, high, err := lease.CheckLocalTimeBounds(ctx)
-			if err != nil || self != proof.Member || self.ID != author.Member || roster != selected.Cohort {
-				return time.Time{}, time.Time{}, errors.Join(peerauth.ErrMembership, err)
-			}
-			return low, high, nil
-		})
-	if lease != nil {
-		defer lease.Close()
+	lease, err := peerauth.ResumeStore(opts)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err != nil || coverage.Digest() != epoch.Certificate {
-		t.Fatalf("failed to settle the exact D4 Receipt postimage: %v", err)
-	}
-	active, err := owner.State()
-	if err != nil || active.Phase != authorcustody.Active || active.Recovery != nil || active.Epoch != epoch ||
-		active.Revision != state.Revision+1 || active.Acknowledged != expected {
-		t.Fatalf("cold settlement did not acknowledge the exact selected cut: %+v, %v", active, err)
+	defer lease.Close()
+	self, roster, low, high, err := lease.CheckLocalTimeBounds(ctx)
+	if err != nil || self != proof.Member || self.ID != identity.Member || roster != epoch.Cohort || !coverage.ValidAt(low, high) {
+		t.Fatalf("cold reopen did not prove current signed authority: %v", err)
 	}
 	peer := &enrolledGraphPeer{db: db, custody: owner, identity: identity, member: proof.Member, store: lease, key: proof.Workload}
 	peer.openRuntimeAt(t, ctx, coverage, &policy, time.UnixMilli(expected.Receipt.HighWaterMillis))
 	defer peer.runtime.Close()
 	public := peer.runtime.Executor().Public()
-	endpoint, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
-	if err != nil || !endpoint.GetEnabled() || !bytes.Equal(endpoint.GetEndpoint().GetGeneration(), expected.Receipt.Generation[:]) {
-		t.Fatalf("cold runtime did not expose the selected Receipt endpoint: %v, %v", endpoint, err)
-	}
-	for _, test := range []struct {
-		key string
-		raw []byte
-	}{{"custody-local", proof.Local}, {"custody-remote", proof.Remote}} {
-		want := new(pb.GetReceiptStatusResponse)
-		if err := proto.Unmarshal(test.raw, want); err != nil {
-			t.Fatal(err)
-		}
-		got, err := public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: want.GetStatus().GetOperationId()})
-		if err != nil || !proto.Equal(got, want) {
-			t.Fatalf("cold settlement changed %s exact Receipt: %v, %v", test.key, got, err)
-		}
-		if vertex, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: test.key}); err != nil || vertex.GetVertex().GetString_() != test.key {
-			t.Fatalf("cold settlement lost %s Graph effect: %v, %v", test.key, vertex, err)
-		}
-	}
+	assertPhysicalReceiptCustodyVisible(t, ctx, public, expected, proof.Local, proof.Remote)
 	if _, err := public.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "cold-custody-next"}}); err != nil {
 		t.Fatalf("cold runtime failed to continue with its selected author identity: %v", err)
 	}
@@ -832,8 +835,32 @@ func testPhysicalReceiptCustodyReopen(t *testing.T, volume, evidence string) {
 	if err != nil || next.Epoch != epoch || next.Acknowledged.Origin.LastSeq != expected.Origin.LastSeq+1 || next.Acknowledged.Original == expected.Original {
 		t.Fatalf("cold runtime failed to acknowledge its next Original: %v, %v", next.Acknowledged.Origin, err)
 	}
-	t.Logf("settled generation=%d revision=%d under current signed authority, verified both exact Receipts and continued Original sequence=%d",
-		expected.Generation, expected.Revision, next.Acknowledged.Origin.LastSeq)
+	t.Logf("reopened generation=%d revision=%d with acknowledged Graph revision=%d, verified both exact Receipts under current signed authority and continued Original sequence=%d",
+		proof.AfterReads.Generation, proof.AfterReads.Revision, expected.Revision, next.Acknowledged.Origin.LastSeq)
+}
+
+func assertPhysicalReceiptCustodyVisible(t *testing.T, ctx context.Context, public *dataruntime.PublicAPI, expected authorcustody.Cut, local, remote []byte) {
+	t.Helper()
+	endpoint, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+	if err != nil || !endpoint.GetEnabled() || !bytes.Equal(endpoint.GetEndpoint().GetGeneration(), expected.Receipt.Generation[:]) {
+		t.Fatalf("runtime did not expose the selected Receipt endpoint: %v, %v", endpoint, err)
+	}
+	for _, test := range []struct {
+		key string
+		raw []byte
+	}{{"custody-local", local}, {"custody-remote", remote}} {
+		want := new(pb.GetReceiptStatusResponse)
+		if err := proto.Unmarshal(test.raw, want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: want.GetStatus().GetOperationId()})
+		if err != nil || !proto.Equal(got, want) {
+			t.Fatalf("settlement changed %s exact Receipt: %v, %v", test.key, got, err)
+		}
+		if vertex, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: test.key}); err != nil || vertex.GetVertex().GetString_() != test.key {
+			t.Fatalf("settlement lost %s Graph effect: %v, %v", test.key, vertex, err)
+		}
+	}
 }
 
 func putEnrolledSnapshotReceipt(t *testing.T, ctx context.Context, peer *enrolledGraphPeer, policy mutationreceipt.Config, nonce byte, key string) (*pb.GetReceiptStatusRequest, *pb.GetReceiptStatusResponse) {

@@ -1,9 +1,17 @@
 package authorcustody
 
 import (
+	"bytes"
+	"errors"
 	"math"
 
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+)
+
+const (
+	recoveryBefore      = "before"
+	recoveryAfterImage  = "after"
+	recoveryReservation = "reservation"
 )
 
 // Recovery pins the verified same-epoch donor proof and both exact native
@@ -39,13 +47,36 @@ func (o *Owner) BeginRecovery(epoch Epoch, proof [32]byte, before, after Cut) er
 	}
 	recovery := Recovery{Proof: proof, Before: before, After: after}
 	state := o.state
+	if state.Revision > math.MaxUint64-2 {
+		return ErrInvalid
+	}
 	if !recovery.valid(state.Identity) {
 		return ErrConflict
 	}
 	state.Phase, state.Acknowledged, state.Recovery = Recovering, before, &recovery
-	if err := o.persistLocked(state); err != nil {
+	state.Revision++
+	if err := o.lease.WithPath(func(path string) error {
+		for _, candidate := range []struct {
+			slot string
+			data State
+		}{
+			{recoveryBefore, settledRecovery(state, before)},
+			{recoveryAfterImage, settledRecovery(state, after)},
+			{recoveryReservation, state},
+		} {
+			if err := writeRecoveryCheckpoint(recoveryCheckpoint(path, candidate.slot), candidate.data, o.disk); err != nil {
+				return err
+			}
+		}
+		if err := selectRecoveryCheckpoint(recoveryCheckpoint(path, recoveryReservation), path, o.disk); err != nil {
+			o.faulted = true
+			return errors.Join(ErrUncertain, err)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
+	o.state = state
 	o.liveRecovery = true
 	return nil
 }
@@ -63,7 +94,7 @@ func (o *Owner) FinishRecovery(epoch Epoch, observed Cut) error {
 	if state.Phase != Recovering || state.Epoch != epoch || state.Recovery.After != observed {
 		return ErrConflict
 	}
-	return o.completeRecoveryLocked(state, observed)
+	return o.completeRecoveryLocked(state, observed, recoveryAfterImage)
 }
 
 // AbortRecovery clears an exact live reservation when its caller has proof the
@@ -79,14 +110,40 @@ func (o *Owner) AbortRecovery(epoch Epoch, observed Cut) error {
 	if !o.liveRecovery || state.Phase != Recovering || state.Epoch != epoch || state.Recovery.Before != observed {
 		return ErrConflict
 	}
-	return o.completeRecoveryLocked(state, observed)
+	return o.completeRecoveryLocked(state, observed, recoveryBefore)
 }
 
-func (o *Owner) completeRecoveryLocked(state State, observed Cut) error {
+func settledRecovery(state State, observed Cut) State {
 	state.Phase, state.Acknowledged, state.Recovery = Active, observed, nil
-	if err := o.persistLocked(state); err != nil {
-		return err
+	state.Revision++
+	return state
+}
+
+func (o *Owner) completeRecoveryLocked(state State, observed Cut, slot string) error {
+	if state.Revision == math.MaxUint64 {
+		return ErrInvalid
 	}
+	next := settledRecovery(state, observed)
+	if err := o.lease.WithPath(func(path string) error {
+		prepared := recoveryCheckpoint(path, slot)
+		stored, err := readCheckpoint(prepared)
+		if err != nil {
+			return err
+		}
+		want, err := encodeCheckpoint(next)
+		if err != nil {
+			return err
+		}
+		have, err := encodeCheckpoint(stored)
+		if err != nil || !bytes.Equal(have, want) {
+			return ErrConflict
+		}
+		return selectRecoveryCheckpoint(prepared, path, o.disk)
+	}); err != nil {
+		o.faulted = true
+		return errors.Join(ErrUncertain, err)
+	}
+	o.state = next
 	o.liveRecovery = false
 	return nil
 }

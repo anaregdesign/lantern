@@ -884,26 +884,39 @@ structure D4LiveAuthorWitness where
   receiptEpoch : Option Nat
   deriving DecidableEq
 
-/-- The independent intent owns both verified native cuts. Capture writes
-and native selection cannot turn a donor frontier into a receiver Original. -/
+/-- The independent intent owns both verified native cuts. Each prepared
+checkpoint binds its exact settlement cut. The disk adapter establishes
+durability before providing those bindings. -/
 def maySelectD4LiveRepair (coverage : D4LiveSnapshotCoverage) (exact : D4PreparedSelection)
-    (persisted : Option D4PreparedSelection) (before after : D4LiveAuthorWitness)
+    (persisted : Option D4PreparedSelection) (refusalCheckpoint commitCheckpoint : Option D4NativeSelectionPoint)
+    (before after : D4LiveAuthorWitness)
     (provedCapture : Prop) : Prop :=
   provedCapture ∧ persisted = some exact ∧ exact.certificate = coverage.certificate ∧
     exact.predecessor.generation < exact.successor.generation ∧
-    exact.successor.revision = exact.predecessor.revision + 1 ∧ before = after
+    exact.successor.revision = exact.predecessor.revision + 1 ∧ before = after ∧
+    refusalCheckpoint = some exact.predecessor ∧ commitCheckpoint = some exact.successor
 
 theorem d4_live_repair_requires_same_author_and_exact_persisted_cuts
     (coverage : D4LiveSnapshotCoverage) (exact : D4PreparedSelection) (persisted : Option D4PreparedSelection)
+    (refusalCheckpoint commitCheckpoint : Option D4NativeSelectionPoint)
     (before after : D4LiveAuthorWitness) (provedCapture : Prop)
-    (allowed : maySelectD4LiveRepair coverage exact persisted before after provedCapture) :
+    (allowed : maySelectD4LiveRepair coverage exact persisted refusalCheckpoint commitCheckpoint before after provedCapture) :
     persisted = some exact ∧ exact.certificate = coverage.certificate ∧
       exact.predecessor.generation < exact.successor.generation ∧ exact.successor.revision = exact.predecessor.revision + 1 ∧
       before.origin = after.origin ∧ before.lastSequence = after.lastSequence ∧
       before.lastHLC = after.lastHLC ∧ before.original = after.original ∧ before.receiptEpoch = after.receiptEpoch := by
-  obtain ⟨_, exactCuts, sameCertificate, advancedGeneration, advancedRevision, sameAuthor⟩ := allowed
+  obtain ⟨_, exactCuts, sameCertificate, advancedGeneration, advancedRevision, sameAuthor, _⟩ := allowed
   cases sameAuthor
   exact ⟨exactCuts, sameCertificate, advancedGeneration, advancedRevision, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem d4_live_repair_requires_both_prepared_checkpoints
+    (coverage : D4LiveSnapshotCoverage) (exact : D4PreparedSelection) (persisted : Option D4PreparedSelection)
+    (refusalCheckpoint commitCheckpoint : Option D4NativeSelectionPoint)
+    (before after : D4LiveAuthorWitness) (provedCapture : Prop)
+    (allowed : maySelectD4LiveRepair coverage exact persisted refusalCheckpoint commitCheckpoint before after provedCapture) :
+    refusalCheckpoint = some exact.predecessor ∧ commitCheckpoint = some exact.successor := by
+  obtain ⟨_, _, _, _, _, _, settlements⟩ := allowed
+  exact settlements
 
 structure D4AuthorLease where
   cohort : DataCohort

@@ -3,6 +3,7 @@ package authorcustody
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +16,7 @@ import (
 const (
 	checkpointMagic = "LNT-DATA-AUTHOR\x00\x01"
 	checkpointLimit = 32 << 10
+	recoveryPrefix  = ".author-recovery-"
 )
 
 func encodeCheckpoint(state State) ([]byte, error) {
@@ -28,6 +30,35 @@ func encodeCheckpoint(state State) ([]byte, error) {
 	digest := sha256.Sum256(body)
 	result := append([]byte(checkpointMagic), digest[:]...)
 	return append(result, body...), nil
+}
+
+// The custody lease protects these fixed sibling names and bounds orphaned
+// state when a process dies before publishing a recovery reservation.
+func recoveryCheckpoint(path, step string) string {
+	name := sha256.Sum256([]byte(filepath.Base(path)))
+	return filepath.Join(filepath.Dir(path), recoveryPrefix+hex.EncodeToString(name[:])+"-"+step)
+}
+
+func writeRecoveryCheckpoint(path string, state State, disk checkpointIO) error {
+	info, err := os.Lstat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return ErrInvalid
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeCheckpoint(path, state, true, disk)
+}
+
+func selectRecoveryCheckpoint(from, path string, disk checkpointIO) error {
+	if err := disk.rename(from, path); err != nil {
+		return err
+	}
+	return disk.syncDir(filepath.Dir(path))
 }
 
 func readCheckpoint(path string) (State, error) {

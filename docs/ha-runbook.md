@@ -117,7 +117,9 @@ receipt peer requires the receipt-preserving Snapshot format.
 Use the stopped-node `data-author` commands for every native data peer,
 including a provisioned one-member OIDC cohort.
 Set each node's absolute `LANTERN_DATA_AUTHOR_CUSTODY_FILE` on an independently
-owned persistent path outside the Graph, Search and Backup trees. Use the node's
+owned persistent path outside the Graph, Search and Backup trees. Retain the
+entire custody directory, including the checkpoint, its lease and the reserved
+`.author-recovery-*` siblings under their existing names. Use the node's
 current signed workload configuration throughout. For Receipt, initialize with
 the shared durable `restart` configuration and qualified UTC.
 
@@ -792,7 +794,8 @@ Managed Snapshot installation builds and checks a hidden generation. It
 selects Graph, Origin, Relay and applicable Receipt state together. For an
 enrolled Author, the selector preserves its exact local Origin and Original
 evidence, verifies the original response admission again and synchronizes a
-separate custody reservation. A refusal before native selection preserves the
+separate custody reservation with both possible settlement checkpoints on the
+custody filesystem. A refusal before native selection preserves the
 prior cut. An uncertain outcome keeps the affected runtime fenced for exact
 reopen. The installer releases payload and index files before verified finish
 reopens serving.

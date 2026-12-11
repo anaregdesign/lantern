@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/anaregdesign/lantern/core/filewal"
@@ -45,7 +46,8 @@ func OpenBound(path string, digest [32]byte) (*Owner, error) {
 }
 
 func open(path string, digest [32]byte, create *Identity) (*Owner, error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || digest == ([32]byte{}) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || digest == ([32]byte{}) ||
+		strings.HasPrefix(strings.ToLower(filepath.Base(path)), recoveryPrefix) {
 		return nil, ErrInvalid
 	}
 	lease, err := filewal.AcquireFileWALLease(path)

@@ -312,7 +312,14 @@ last Original digest even when the donor's frontier is behind. Merge retired D4
 cells from the donor, receiver and normalization by maximum. Keep the selected
 certificate unchanged and bind the exact native predecessor and hidden
 candidate to an independently durable selection record before publishing the
-candidate. A Receipt baseline preserves the Receipt deployment epoch and the
+candidate. Before the native selector can run, write and synchronize the exact
+custody checkpoints for both a definite refusal and a committed selection on
+the independent custody filesystem. Reject if preparation fails and preserve
+the currently selected cut. The authorized outcome selects its prepared
+checkpoint through a same-directory replacement and synchronization. Keep
+the custody checkpoint, lease and bounded companion files together across
+restarts. The prepared files do not establish the outcome. A Receipt baseline
+preserves the Receipt deployment epoch and the
 exact retained Originals while rotating its local endpoint generation. Settle
 custody to the candidate only from exact committed selector evidence. The live
 owner may settle custody to the exact predecessor when its reserved selector
@@ -481,6 +488,7 @@ configured time source.
 - `Lantern.HA.Membership.authored_artifact_rejects_replacements_and_incomplete_bytes` and `Lantern.HA.Membership.authored_artifact_selection_retains_original_deadline` check the stopped peer selection boundary.
 - `Lantern.HA.d4_live_snapshot_refuses_unproved_bytes_or_changed_authority` and `Lantern.HA.d4_live_snapshot_retains_coverage_and_response_deadlines` check the complete signed record, response and selected history interval at live selection.
 - `Lantern.HA.d4_live_capture_keeps_current_epoch_delete_floor` and `Lantern.HA.d4_live_repair_requires_same_author_and_exact_persisted_cuts` check qualified normalization, preservation of local Original evidence and independent selection custody.
+- `Lantern.HA.d4_live_repair_requires_both_prepared_checkpoints` requires exact prepared custody for each possible settlement before live selection.
 - `Lantern.HA.Membership.strictMajoritiesIntersect`, `Lantern.HA.Membership.insufficientFixedVotersCannotAuthorize` and `Lantern.HA.Membership.laterPreparePreservesChosenValue` verify fixed-cohort authority constraints.
 - `Lantern.HA.missing_evidence_cannot_authorize_snapshot`, `Lantern.HA.relay_gap_requires_snapshot`, `Lantern.HA.partial_replay_retains_lag` and `Lantern.HA.contiguous_committed_replay_decreases_distance` check recovery evidence and conditional progress.
 - `Lantern.HA.foreign_or_retired_original_cannot_acknowledge` and `Lantern.HA.indexed_original_ack_requires_exact_selected_evidence` verify the selected Relay witness for acknowledging a duplicate.
