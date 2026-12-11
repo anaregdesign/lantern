@@ -21,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
+	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -752,12 +753,13 @@ func TestNativeGraphSnapshotStreamsRetiredAndNormalizedD4(t *testing.T) {
 			t.Fatalf("Snapshot Graph or Origin cuts differ from actual published state: %v", frames)
 		}
 		var expected []byte
+		families := []snapshotretirement.Family{snapshotretirement.VertexD4, snapshotretirement.EdgeD4}
 		for i, key := range []graphstore.FloorKey[string]{retiredKey, elapsedKey} {
 			cell, err := rows.D4RetirementCell(key, []hlc.Timestamp{originalVertexStamp, edgeStamp}[i])
 			if err != nil {
 				t.Fatal(err)
 			}
-			expected, err = cell.AppendBinary(expected)
+			expected, err = (snapshotretirement.Cell{Family: families[i], Bucket: cell.Bucket, HLC: cell.HLC}).AppendBinary(expected)
 			if err != nil {
 				t.Fatal(err)
 			}

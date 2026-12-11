@@ -23,13 +23,6 @@ const (
 	retiredD4PageRows      = 512
 )
 
-// Each generation has one cell per family and bucket. The fixed wire encoding
-// is family, big-endian bucket and the exact total-order HLC.
-const (
-	RetiredD4CellSize = 3 + rowcodec.HLCSize
-	MaxRetiredD4Cells = 3 * (1 << 16)
-)
-
 // RetiredD4Cell holds the greatest exact retired HLC for one fixed bucket.
 type RetiredD4Cell struct {
 	Family FloorKind
@@ -59,27 +52,6 @@ func (cell RetiredD4Cell) validate() error {
 		return fmt.Errorf("%w: invalid D4 retirement cell", ErrInvalidRow)
 	}
 	return nil
-}
-
-// AppendBinary appends one fixed-width cell without a generation identifier.
-func (cell RetiredD4Cell) AppendBinary(dst []byte) ([]byte, error) {
-	if err := cell.validate(); err != nil {
-		return dst, err
-	}
-	dst = binary.BigEndian.AppendUint16(append(dst, byte(cell.Family)), cell.Bucket)
-	return rowcodec.AppendHLC(dst, cell.HLC), nil
-}
-
-// ParseRetiredD4Cell checks the exact shape of a portable retirement cell.
-func ParseRetiredD4Cell(raw []byte) (RetiredD4Cell, error) {
-	if len(raw) != RetiredD4CellSize {
-		return RetiredD4Cell{}, fmt.Errorf("%w: invalid D4 retirement cell width", ErrInvalidRow)
-	}
-	cell := RetiredD4Cell{Family: FloorKind(raw[0]), Bucket: binary.BigEndian.Uint16(raw[1:3]), HLC: rowcodec.DecodeHLC(raw[3:])}
-	if err := cell.validate(); err != nil {
-		return RetiredD4Cell{}, err
-	}
-	return cell, nil
 }
 
 func rejectDirectRetiredD4Edit(key []byte) error {

@@ -1,7 +1,6 @@
 package graphstore
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
@@ -119,26 +118,6 @@ func TestRetiredD4MonotoneAcrossExpirySelectionAndReopen(t *testing.T) {
 	}
 	defer reopened.Close()
 	assert(reopened)
-}
-
-func TestRetiredD4CellBinary(t *testing.T) {
-	cell := RetiredD4Cell{Family: ContributionTombstone, Bucket: 65432, HLC: hlc.Timestamp{
-		WallNs: 1234, Logical: 42, NodeID: hlc.NodeID{0x12, 0x34},
-	}}
-	raw, err := cell.AppendBinary([]byte{0xff})
-	if err != nil || len(raw) != RetiredD4CellSize+1 || raw[0] != 0xff ||
-		raw[1] != byte(cell.Family) || binary.BigEndian.Uint16(raw[2:4]) != cell.Bucket {
-		t.Fatalf("encoded retirement: %x/%v", raw, err)
-	}
-	decoded, err := ParseRetiredD4Cell(raw[1:])
-	if err != nil || decoded != cell {
-		t.Fatalf("decoded retirement = %+v/%v", decoded, err)
-	}
-	for _, malformed := range [][]byte{raw, raw[2:], make([]byte, RetiredD4CellSize)} {
-		if _, err := ParseRetiredD4Cell(malformed); !errors.Is(err, ErrInvalidRow) {
-			t.Fatalf("malformed retirement accepted: %x/%v", malformed, err)
-		}
-	}
 }
 
 func TestRetiredD4ImportSelectsOnlyCompleteMonotoneUnion(t *testing.T) {

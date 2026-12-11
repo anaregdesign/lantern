@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"iter"
 
-	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
@@ -20,9 +19,9 @@ type sealedReceiptRetirement struct {
 	spool   receiptSpoolSection
 }
 
-func (g *sealedReceiptGraph) retiredD4(ctx context.Context) iter.Seq2[graphstore.RetiredD4Cell, error] {
-	return func(yield func(graphstore.RetiredD4Cell, error) bool) {
-		fail := func(err error) { yield(graphstore.RetiredD4Cell{}, err) }
+func (g *sealedReceiptGraph) retiredD4(ctx context.Context) iter.Seq2[snapshotretirement.Cell, error] {
+	return func(yield func(snapshotretirement.Cell, error) bool) {
+		fail := func(err error) { yield(snapshotretirement.Cell{}, err) }
 		r := g.retirement
 		verifier, err := snapshotretirement.NewVerifier(r.section, r.cutoff)
 		if err != nil {
@@ -35,7 +34,7 @@ func (g *sealedReceiptGraph) retiredD4(ctx context.Context) iter.Seq2[graphstore
 				return
 			}
 			stopped := false
-			if err := verifier.Append(frame.GetRetiredD4Chunk(), func(cell graphstore.RetiredD4Cell) error {
+			if err := verifier.Append(frame.GetRetiredD4Chunk(), func(cell snapshotretirement.Cell) error {
 				if !yield(cell, nil) {
 					stopped = true
 					return errStopReceiptGraphIteration

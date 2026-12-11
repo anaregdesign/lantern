@@ -28,6 +28,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
+	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
 )
 
 type receiptSnapshotTestStream struct {
@@ -1277,6 +1278,7 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 		{Origin: stamp.NodeID, LastSeq: first.GetLastSeq(), LastHLC: stamp},
 		{Origin: second.NodeID, LastSeq: 2, LastHLC: second},
 	}
+	legacy[1].GetReceipt().Resource = &pb.SnapshotReceiptResource{LogicalKey: "tail", LogicalHead: "head"}
 	legacy[2].GetVertex().Vertex.Key = "data:head"
 	legacy[3].GetVertex().Vertex.Key = "data:tail"
 	edge := legacy[4].GetEdge()
@@ -1443,7 +1445,7 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 	t.Run("selects verified retirement with the graph", func(t *testing.T) {
 		ctx := t.Context()
 		cell := graphstore.RetiredD4Cell{Family: graphstore.VertexTombstone, Bucket: 7, HLC: stamp}
-		raw, err := cell.AppendBinary(nil)
+		raw, err := (snapshotretirement.Cell{Family: snapshotretirement.VertexD4, Bucket: cell.Bucket, HLC: cell.HLC}).AppendBinary(nil)
 		if err != nil {
 			t.Fatal(err)
 		}

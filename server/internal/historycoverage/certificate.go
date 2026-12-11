@@ -14,10 +14,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
 )
 
 const MaxAuthors = peerauth.MaxMembers
@@ -509,5 +509,5 @@ func (cut Cut) valid() bool {
 	return (cut.Format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 || cut.Format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT) &&
 		cut.Generation != 0 && cut.Revision != 0 && validHLC(cut.HLC) &&
 		cut.OriginDigest != ([32]byte{}) && cut.RetirementDigest != ([32]byte{}) && cut.SnapshotDigest != ([32]byte{}) &&
-		cut.RetirementCount <= graphstore.MaxRetiredD4Cells
+		cut.RetirementCount <= snapshotretirement.MaxCells
 }

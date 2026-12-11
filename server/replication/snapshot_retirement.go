@@ -5,7 +5,6 @@ import (
 	"io"
 	"iter"
 
-	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
@@ -41,7 +40,7 @@ func (s *graphSnapshotStage) admitRetiredD4(frame *pb.SnapshotResponse) (bool, e
 		}
 		retirement := &graphSnapshotRetirement{section: proto.CloneOf(section), cutoff: cutoff, verifier: verifier}
 		if count := section.GetCount(); count != 0 {
-			retirement.file, err = s.scratch.createForSize(count * graphstore.RetiredD4CellSize)
+			retirement.file, err = s.scratch.createForSize(count * snapshotretirement.CellBytes)
 			if err != nil {
 				return false, err
 			}
@@ -78,9 +77,9 @@ func (s *graphSnapshotStage) admitRetiredD4(frame *pb.SnapshotResponse) (bool, e
 
 // RetiredD4 yields the authenticated, sealed retirement rows. The target
 // must consume them before Graph replay releases the captured scratch owner.
-func (s *InitialGraphSnapshotSource) RetiredD4(ctx context.Context) iter.Seq2[graphstore.RetiredD4Cell, error] {
-	return func(yield func(graphstore.RetiredD4Cell, error) bool) {
-		fail := func(err error) { yield(graphstore.RetiredD4Cell{}, err) }
+func (s *InitialGraphSnapshotSource) RetiredD4(ctx context.Context) iter.Seq2[snapshotretirement.Cell, error] {
+	return func(yield func(snapshotretirement.Cell, error) bool) {
+		fail := func(err error) { yield(snapshotretirement.Cell{}, err) }
 		if err := s.Check(); err != nil {
 			fail(err)
 			return
@@ -99,20 +98,20 @@ func (s *InitialGraphSnapshotSource) RetiredD4(ctx context.Context) iter.Seq2[gr
 			return
 		}
 		const perRead = 128
-		var raw [perRead * graphstore.RetiredD4CellSize]byte
+		var raw [perRead * snapshotretirement.CellBytes]byte
 		for start := uint64(0); start < r.section.GetCount(); {
 			if err := ctx.Err(); err != nil {
 				fail(err)
 				return
 			}
 			count := min(perRead, r.section.GetCount()-start)
-			data := raw[:count*graphstore.RetiredD4CellSize]
-			if _, err := r.file.ReadAt(data, int64(start*graphstore.RetiredD4CellSize)); err != nil {
+			data := raw[:count*snapshotretirement.CellBytes]
+			if _, err := r.file.ReadAt(data, int64(start*snapshotretirement.CellBytes)); err != nil {
 				fail(err)
 				return
 			}
 			stopped := false
-			if err := verifier.Append(&pb.SnapshotRetiredD4Chunk{Start: start, Rows: data}, func(cell graphstore.RetiredD4Cell) error {
+			if err := verifier.Append(&pb.SnapshotRetiredD4Chunk{Start: start, Rows: data}, func(cell snapshotretirement.Cell) error {
 				if !yield(cell, nil) {
 					stopped = true
 					return io.EOF

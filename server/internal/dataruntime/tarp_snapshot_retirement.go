@@ -13,11 +13,9 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
 )
 
-const retirementBucketsPerFamily = 1 << 16
-
 // The producer can hold three dense arrays during fold and emission. Each
 // HLC occupies at most 40 bytes including alignment on supported targets.
-const snapshotRetiredD4Workspace = 3 * retirementBucketsPerFamily * 40
+const snapshotRetiredD4Workspace = snapshotretirement.MaxCells * 40
 
 type snapshotRetiredD4 struct {
 	families [3][]hlc.Timestamp
@@ -99,7 +97,7 @@ func collectSnapshotRetiredD4(ctx context.Context, rows *graphstore.Rows[string,
 func (s *snapshotRetiredD4) add(cell graphstore.RetiredD4Cell) {
 	family := &s.families[cell.Family-graphstore.VertexTombstone]
 	if *family == nil {
-		*family = make([]hlc.Timestamp, retirementBucketsPerFamily)
+		*family = make([]hlc.Timestamp, snapshotretirement.BucketsPerFamily)
 	}
 	slot := &(*family)[cell.Bucket]
 	if slot.Less(cell.HLC) {
@@ -107,16 +105,16 @@ func (s *snapshotRetiredD4) add(cell graphstore.RetiredD4Cell) {
 	}
 }
 
-func (s *snapshotRetiredD4) rows(ctx context.Context) iter.Seq2[graphstore.RetiredD4Cell, error] {
-	return func(yield func(graphstore.RetiredD4Cell, error) bool) {
+func (s *snapshotRetiredD4) rows(ctx context.Context) iter.Seq2[snapshotretirement.Cell, error] {
+	return func(yield func(snapshotretirement.Cell, error) bool) {
 		for i, family := range s.families {
 			for bucket, stamp := range family {
 				if err := ctx.Err(); err != nil {
-					yield(graphstore.RetiredD4Cell{}, err)
+					yield(snapshotretirement.Cell{}, err)
 					return
 				}
-				if stamp != (hlc.Timestamp{}) && !yield(graphstore.RetiredD4Cell{
-					Family: graphstore.VertexTombstone + graphstore.FloorKind(i), Bucket: uint16(bucket), HLC: stamp,
+				if stamp != (hlc.Timestamp{}) && !yield(snapshotretirement.Cell{
+					Family: snapshotretirement.VertexD4 + snapshotretirement.Family(i), Bucket: uint16(bucket), HLC: stamp,
 				}, nil) {
 					return
 				}
@@ -128,7 +126,7 @@ func (s *snapshotRetiredD4) rows(ctx context.Context) iter.Seq2[graphstore.Retir
 func (s *snapshotRetiredD4) describe(ctx context.Context, cutoff hlc.Timestamp) (*pb.SnapshotRetiredD4Section, error) {
 	digest := sha256.New()
 	var count uint64
-	var scratch [graphstore.RetiredD4CellSize]byte
+	var scratch [snapshotretirement.CellBytes]byte
 	for cell, err := range s.rows(ctx) {
 		if err != nil {
 			return nil, err
@@ -147,7 +145,7 @@ func (s *snapshotRetiredD4) describe(ctx context.Context, cutoff hlc.Timestamp) 
 }
 
 func (s *snapshotRetiredD4) send(ctx context.Context, maxFrame int, send func(*pb.SnapshotResponse) error) error {
-	const record = graphstore.RetiredD4CellSize
+	const record = snapshotretirement.CellBytes
 	limit := (min(maxFrame-32, snapshotretirement.MaxChunkBytes) / record) * record
 	if limit < record {
 		return snapshotretirement.ErrInvalid

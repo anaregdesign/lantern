@@ -26,7 +26,7 @@ func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, 
 		now = time.Now()
 	}
 	if source.retirement != nil && source.retirement.section.GetCount() != 0 {
-		if err := target.MergeRetiredD4(ctx, source.retiredD4(ctx)); err != nil {
+		if err := graphstorage.MergeSnapshotRetiredD4(ctx, target, source.retiredD4(ctx)); err != nil {
 			return time.Time{}, err
 		}
 	}
