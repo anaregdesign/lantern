@@ -44,44 +44,10 @@ func TestStandaloneGraphOnlyServiceEnvelope(t *testing.T) {
 	if os.Getenv("LANTERN_TEST_NATIVE_SERVICE_ENVELOPE") != "1" {
 		t.Skip("set LANTERN_TEST_NATIVE_SERVICE_ENVELOPE=1 for the standalone service envelope")
 	}
-	binary := os.Getenv("LANTERN_TEST_NATIVE_SERVICE_ENVELOPE_BINARY")
-	prebuilt := binary != ""
-	if !prebuilt {
-		binary = filepath.Join(t.TempDir(), "lantern")
-		build := exec.CommandContext(t.Context(), "go", "build", "-tags=", "-buildvcs=true", "-o", binary, ".")
-		if output, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build normal Server CLI: %v\n%s", err, output)
-		}
-	}
-	logEnvelopeBinary(t, binary, prebuilt)
+	binary := envelopeCLI(t)
 	for _, count := range []int{4096, 32768} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			probe, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			metricsAddress := probe.Addr().String()
-			if err := probe.Close(); err != nil {
-				t.Fatal(err)
-			}
-			settings := map[string]string{
-				"LANTERN_AUTH_MODE":                             "off",
-				"LANTERN_RECEIPT_MODE":                          "graph-only",
-				"LANTERN_DATA_DIR":                              filepath.Join(t.TempDir(), "graph"),
-				"LANTERN_BACKUP_ENABLED":                        "false",
-				"LANTERN_BACKUP_RESTORE_ON_START":               "false",
-				"LANTERN_METRICS_ADDR":                          metricsAddress,
-				"LANTERN_NODE_ID":                               "20000000000000000000000000000001",
-				"LANTERN_DRAIN_DELAY_SECONDS":                   "0",
-				"LANTERN_MAX_BATCH_SIZE":                        "64",
-				"LANTERN_MAX_CONCURRENT_STREAMS":                "16",
-				"LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES":  "4194304",
-				"LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES":   "41943040",
-				"LANTERN_SEARCH_ENABLED":                        "false",
-				"LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES": "4194304",
-				"LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES":  "8388608",
-				"LANTERN_STORAGE_VOLUME_BUDGET_BYTES":           "134217728",
-			}
+			settings, metrics := envelopeStandaloneSettings(t)
 			t.Logf("Envelope contract: vertices=%d edges=%d outDegree=1 topology=directed-ring transport=h2c+Connect+protobuf hotSet=%d valueBytes=%d "+
 				"maxWorkersPerProducer=%d deadline=%v warmup=2s steady=2x6s recovery=2s getRate=100/s scanRate=50/s minimumSteadySuccessRatio=0.99 maximumP99=%v "+
 				"noClientRetries scheduledLatency=true concurrentMaintenance=normal-server configuration=%v",
@@ -92,7 +58,6 @@ func TestStandaloneGraphOnlyServiceEnvelope(t *testing.T) {
 			httpClient := envelopeHTTPClient(t, 0)
 			waitStandaloneOFFHealth(t, httpClient, origin)
 			t.Logf("cold initial readiness pid=%d elapsed=%v", pid, time.Since(opened))
-			metrics := "http://" + metricsAddress + "/metrics"
 			sample := func() map[string]uint64 { return sampleEnvelopeResources(t.Context(), metrics, pid) }
 			t.Logf("STANDALONE_SERVICE_RESOURCES initial %v", sample())
 			rpc := graphv1connect.NewLanternServiceClient(httpClient, origin)
@@ -118,6 +83,51 @@ func TestStandaloneGraphOnlyServiceEnvelope(t *testing.T) {
 				restartedPID, time.Since(opened), sampleEnvelopeResources(t.Context(), metrics, restartedPID))
 		})
 	}
+}
+
+func envelopeCLI(t *testing.T) string {
+	t.Helper()
+	binary := os.Getenv("LANTERN_TEST_NATIVE_SERVICE_ENVELOPE_BINARY")
+	prebuilt := binary != ""
+	if !prebuilt {
+		binary = filepath.Join(t.TempDir(), "lantern")
+		build := exec.CommandContext(t.Context(), "go", "build", "-tags=", "-buildvcs=true", "-o", binary, ".")
+		if output, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build normal Server CLI: %v\n%s", err, output)
+		}
+	}
+	logEnvelopeBinary(t, binary, prebuilt)
+	return binary
+}
+
+func envelopeStandaloneSettings(t *testing.T) (map[string]string, string) {
+	t.Helper()
+	probe, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := probe.Addr().String()
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{
+		"LANTERN_AUTH_MODE":                             "off",
+		"LANTERN_RECEIPT_MODE":                          "graph-only",
+		"LANTERN_DATA_DIR":                              filepath.Join(t.TempDir(), "graph"),
+		"LANTERN_BACKUP_ENABLED":                        "false",
+		"LANTERN_BACKUP_RESTORE_ON_START":               "false",
+		"LANTERN_METRICS_ADDR":                          address,
+		"LANTERN_NODE_ID":                               "20000000000000000000000000000001",
+		"LANTERN_DRAIN_DELAY_SECONDS":                   "0",
+		"LANTERN_MAX_BATCH_SIZE":                        "64",
+		"LANTERN_MAX_CONCURRENT_STREAMS":                "16",
+		"LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES":  "4194304",
+		"LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES":   "41943040",
+		"LANTERN_SEARCH_ENABLED":                        "false",
+		"LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES": "4194304",
+		"LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES":  "8388608",
+		"LANTERN_STORAGE_VOLUME_BUDGET_BYTES":           "134217728",
+	}, "http://" + address + "/metrics"
 }
 
 func envelopeHTTPClient(t *testing.T, window int) *http.Client {
@@ -168,6 +178,11 @@ func sampleEnvelopeResources(ctx context.Context, metrics string, pid int) map[s
 		"lantern_export_work_reserved_logical_bytes",
 		`lantern_export_work_active_owners{kind="logical_backup"}`,
 		"lantern_export_work_capacity_refusals_total",
+		`lantern_tarp_btree_memory_budget_bytes{store="graph"}`,
+		`lantern_tarp_value_cache_limit_bytes{store="graph"}`,
+		`lantern_tarp_value_cache_used_bytes{store="graph"}`,
+		`lantern_tarp_value_cache_hits_total{store="graph"}`,
+		`lantern_tarp_value_cache_misses_total{store="graph"}`,
 	}
 	probe, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
@@ -180,7 +195,7 @@ func sampleEnvelopeResources(ctx context.Context, metrics string, pid int) map[s
 				scanner := bufio.NewScanner(io.LimitReader(response.Body, 1<<20))
 				for scanner.Scan() {
 					fields := strings.Fields(scanner.Text())
-					if len(fields) != 2 || !slices.Contains(want, fields[0]) {
+					if len(fields) != 2 || (!slices.Contains(want, fields[0]) && !strings.HasPrefix(fields[0], "lantern_vertex_decode_cache_")) {
 						continue
 					}
 					if sample, err := strconv.ParseFloat(fields[1], 64); err == nil && sample >= 0 {

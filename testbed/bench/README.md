@@ -28,6 +28,17 @@ LANTERN_TEST_NATIVE_SERVICE_ENVELOPE=1 go test ./server/cmd \
   -run '^TestStandaloneGraphOnlyServiceEnvelope$' -count=1 -v
 ```
 
+Run the decoded Vertex cache comparison after functional cutover on the same
+reviewed source. Both arms allocate 44 MiB for Graph cache workspaces. Tarp
+alone gets 40 MiB for values and 4 MiB for B+tree. The second arm moves 4 MiB
+of the value budget to the Lantern decoded LRU, keeps the B+tree budget, and
+replays the same trace of hot and rotating cold keys.
+
+```sh
+LANTERN_TEST_NATIVE_DECODE_CACHE_COMPARISON=1 go test ./server/cmd \
+  -run '^TestStandaloneGraphOnlyDecodedCacheComparison$' -count=1 -v
+```
+
 > **PR CI does not run the wall-clock scenarios.** The default PR pipeline
 > runs their schema/contract tests, but not a Compose load run. On a root
 > `vX.Y.Z` tag, however, `docker-publish.yml` runs the short
