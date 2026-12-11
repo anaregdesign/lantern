@@ -4,10 +4,13 @@ package graphstorage
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -37,6 +40,35 @@ func validateVertex(key string, value *pb.Vertex, expiry time.Time) error {
 	}
 	if !deadline.Equal(expiry) {
 		return errors.New("vertex expiration differs from graph row")
+	}
+	return ValidateVertexValue(value)
+}
+
+// ValidateVertexValue checks a Vertex's selected value without rewriting its
+// variant, floating-point bits or unknown fields. Implicit and unset values
+// have no value payload to check.
+func ValidateVertexValue(vertex *pb.Vertex) error {
+	value := vertex.GetValue()
+	if protoschema.IsNilPointer(value) {
+		return errors.New("vertex value contains a typed nil")
+	}
+	switch value := value.(type) {
+	case *pb.Vertex_String_:
+		if !utf8.ValidString(value.String_) {
+			return errors.New("vertex string value must be UTF-8")
+		}
+	case *pb.Vertex_Timestamp:
+		if err := value.Timestamp.CheckValid(); err != nil {
+			return fmt.Errorf("invalid vertex timestamp value: %w", err)
+		}
+	case *pb.Vertex_Duration:
+		if err := value.Duration.CheckValid(); err != nil {
+			return fmt.Errorf("invalid vertex duration value: %w", err)
+		}
+	case *pb.Vertex_Nil:
+		if !value.Nil {
+			return errors.New("vertex nil marker must be true")
+		}
 	}
 	return nil
 }

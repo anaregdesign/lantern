@@ -61,7 +61,10 @@ specification and model together.
   OFF accepts no security JSON, even an empty present value.
 
 - **Minimize external dependencies.** Lantern is the database; do not add
-  PostgreSQL as a runtime dependency. Core uses Tarp for durable storage. Server owns replication. ADR 0012 (#1599/#1615) uses internal `sys:` metadata and
+  PostgreSQL as a runtime dependency. Tarp provides generic durable storage.
+  Keep all application features and business rules in Lantern, including Graph,
+  expiry and replication. See the [storage engine contract](docs/specification.md#storage-engine-and-application-authority).
+  ADR 0012 (#1599/#1615) uses internal `sys:` metadata and
   physical `data:` keys behind unchanged logical keys in the in-flight implementation;
   final exact-source runtime qualification is still pending. Namespace isolation does not prove policy
   freshness. The Dart SDK SQLite route, including `offline_sqlite`, is approved.

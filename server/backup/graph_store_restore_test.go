@@ -40,6 +40,51 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestRestoreGraphPointRejectsInvalidVertexWithMatchingImageWitness(t *testing.T) {
+	cfg := testConfig(t.TempDir())
+	cfg.NamespaceFormat = keyspace.Version
+	b := testBackupper(t, cfg)
+	key := "data:invalid-value"
+	raw, err := proto.MarshalOptions{Deterministic: true}.MarshalAppend([]byte{1},
+		&pb.Vertex{Key: key, Value: &pb.Vertex_Nil{Nil: false}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a physically valid image produced without Lantern's value check.
+	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.graphStore.UpdateRows(t.Context(), func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		return rows.PutVertex(w, gen, key, graphstore.Vertex[[]byte]{Value: raw})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := b.BackupNow(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(stats.PointID))
+	_, witness, _, err := loadGraphPoint(t.Context(), source, cfg.InstanceID, stats.PointID, cfg.NamespaceFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "destination")
+	err = RestoreGraphStore(t.Context(), source, target, cfg.InstanceID, b.graphStore.NodeID(), sha256.Sum256(witness))
+	if !errors.Is(err, graphstore.ErrInvalidRow) || !strings.Contains(err.Error(), "vertex nil marker must be true") {
+		t.Fatalf("restore malformed Vertex: %v", err)
+	}
+	stage, err := graphRestoreStagePath(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{target, stage} {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("invalid restore left destination member %s: %v", path, err)
+		}
+	}
+}
+
 func TestRestoreGraphPointStageCleanup(t *testing.T) {
 	cfg := testConfig(t.TempDir())
 	cfg.NamespaceFormat = keyspace.Version

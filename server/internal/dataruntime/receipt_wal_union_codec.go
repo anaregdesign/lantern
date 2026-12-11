@@ -367,8 +367,8 @@ func validateReceiptWALGraph(m *pb.Mutation) error {
 	if err := validateMutationEdgeSourceWeights(m.GetOp()); err != nil {
 		return walwire.Invalidf("graph edge source: %v", err)
 	}
-	if err := validateGraphMutationTimeFields(m); err != nil {
-		return walwire.Invalidf("graph timestamp: %v", err)
+	if err := validateGraphMutationFields(m); err != nil {
+		return walwire.Invalidf("graph value or deadline: %v", err)
 	}
 	if err := validateSyntheticAddMutationBounds(m); err != nil {
 		return walwire.Invalidf("graph Add identity: %v", err)

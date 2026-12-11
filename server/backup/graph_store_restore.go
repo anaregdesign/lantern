@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
@@ -425,6 +426,15 @@ func checkRestoredGraph(ctx context.Context, db *graphstore.DB, cut graphStoreCu
 	}
 	if hash != cut.Rows {
 		return errors.New("backup: restored graph or service rows differ from source cut")
+	}
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		return err
+	}
+	for _, err := range rows.Recovery(view.Rows()).Vertices(ctx) {
+		if err != nil {
+			return fmt.Errorf("backup: validate restored Vertex rows: %w", err)
+		}
 	}
 	return nil
 }

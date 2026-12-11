@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
@@ -941,20 +942,15 @@ func checkedVertexExpiration(vertex *pb.Vertex) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	if value, ok := vertex.GetValue().(*pb.Vertex_Timestamp); ok {
-		if value == nil || value.Timestamp == nil {
-			return time.Time{}, errors.New("vertex timestamp value is nil")
-		}
-		if err := value.Timestamp.CheckValid(); err != nil {
-			return time.Time{}, fmt.Errorf("invalid vertex timestamp value: %w", err)
-		}
+	if err := graphstorage.ValidateVertexValue(vertex); err != nil {
+		return time.Time{}, err
 	}
 	return expiration, nil
 }
 
-// validateGraphMutationTimeFields runs before any graph, origin, or WAL
-// mutation. Receipt envelopes validate their own original items and effects.
-func validateGraphMutationTimeFields(m *pb.Mutation) error {
+// validateGraphMutationFields checks deadlines and Vertex values before any
+// graph, origin, or WAL mutation. Receipt envelopes validate their own items.
+func validateGraphMutationFields(m *pb.Mutation) error {
 	if m == nil || m.GetOp() == nil {
 		return nil
 	}
