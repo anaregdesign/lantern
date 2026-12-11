@@ -423,3 +423,20 @@ func TestInitialGraphSnapshotDispatchFailsClosedAfterReplayStarts(t *testing.T) 
 		})
 	}
 }
+
+func TestCertifiedGraphSnapshotRefusesDeclinedHiddenSeed(t *testing.T) {
+	targetCalled := false
+	target := initialGraphSnapshotTestTarget(func(_ context.Context, source *InitialGraphSnapshotSource) (bool, error, error) {
+		targetCalled = true
+		if err := source.Check(); err != nil {
+			t.Fatalf("certified target received an unsealed source: %v", err)
+		}
+		return false, nil, nil
+	})
+	installer := NewCertifiedGraphOnlySnapshotInstaller(target, testGraphSnapshotSpoolConfig(t), nil)
+	stream := &snapshotSliceStream{frames: snapshotStageTestFramesWithEdge()}
+	result, err := installer.Install(t.Context(), stream)
+	if !targetCalled || connect.CodeOf(err) != connect.CodeUnavailable || result.Header != nil {
+		t.Fatalf("declined hidden seed returned target=%t, result=%+v, err=%v", targetCalled, result, err)
+	}
+}

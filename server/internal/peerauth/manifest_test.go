@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +57,8 @@ func TestManifestBoundsAndExplicitWorkloadIdentity(t *testing.T) {
 		func(m *Manifest) { m.Members[0].Identity = "spiffe://lantern.test/node/" },
 		func(m *Manifest) { m.Members[0].SPKI = [32]byte{} },
 		func(m *Manifest) { m.Version = 0 },
+		func(m *Manifest) { m.CohortRevision = 0 },
+		func(m *Manifest) { m.CohortRevision = ^uint64(0) },
 	} {
 		candidate := m
 		candidate.Members = append([]Member(nil), m.Members...)
@@ -81,5 +85,62 @@ func TestManifestCurrentDomainCannotBorrowLegacyWriter(t *testing.T) {
 		if copy.valid() {
 			t.Fatal("mixed or incomplete domain accepted", copy)
 		}
+	}
+}
+
+func TestDataCohortBindsTopologyIndependentlyOfLease(t *testing.T) {
+	m, _, _, _ := membershipFixture(t)
+	want := m.Cohort()
+	m.Version += 10
+	m.IssuedAt = m.IssuedAt.Add(10 * time.Second)
+	m.ExpiresAt = m.ExpiresAt.Add(time.Minute)
+	if got := m.Cohort(); got != want {
+		t.Fatalf("lease changes produced a different cohort: %+v != %+v", got, want)
+	}
+	for _, edit := range []func(*Manifest){
+		func(m *Manifest) { m.CohortRevision++ },
+		func(m *Manifest) { m.Domain.Deployment[0]++ },
+		func(m *Manifest) { m.Members[0].Identity += "-replacement" },
+		func(m *Manifest) { m.Members[0].Origin = "https://localhost:6382" },
+		func(m *Manifest) { m.Members[0].ID[0]++ },
+		func(m *Manifest) { m.Members[0].SPKI[0]++ },
+	} {
+		changed := m
+		changed.Members = append([]Member(nil), m.Members...)
+		edit(&changed)
+		if changed.Cohort().Digest == want.Digest {
+			t.Fatal("changed topology authenticated the previous cohort", changed)
+		}
+	}
+}
+
+func TestResumeRefusesSignedDataCheckpointWithoutCohort(t *testing.T) {
+	m, key, options, _ := membershipFixture(t)
+	oldPayload, err := json.Marshal(struct {
+		Version   uint64    `json:"version"`
+		Domain    Domain    `json:"domain"`
+		IssuedAt  time.Time `json:"issued_at"`
+		ExpiresAt time.Time `json:"expires_at"`
+		Members   []Member  `json:"members"`
+	}{m.Version, m.Domain, m.IssuedAt, m.ExpiresAt, m.Members})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := append([]byte("lantern.peer.membership.v1\x00"), oldPayload...)
+	old, err := json.Marshal(signedManifest{Payload: oldPayload, Signature: ed25519.Sign(key, message)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCheckpoint(options.Path, old, true); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := ResumeStore(options); store != nil || !errors.Is(err, ErrMembership) {
+		if store != nil {
+			closeStoreForTest(t, store)
+		}
+		t.Fatalf("resumed data membership with no durable cohort evidence: %v", err)
+	}
+	if raw, err := readCheckpoint(options.Path); err != nil || !bytes.Equal(raw, old) {
+		t.Fatalf("refused resume changed the original native checkpoint: %v", err)
 	}
 }

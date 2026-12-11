@@ -27,7 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-const privateGraphBackupFormat = "lantern-graph-store-2"
+const privateGraphBackupFormat = "lantern-graph-store-3"
 const cutFile = "cut.json"
 const nativeImage = "image"
 const maxGraphCutBytes = 8192
@@ -284,7 +284,7 @@ func (b *Backupper) publishGraphPoint(ctx context.Context, source string, start 
 		return stage.reserveImage(ctx, b.graphStore.VolumeBudget(), imageBytes)
 	}
 	bind := func(gen, rev uint64, s *tarp.Snapshot) error {
-		app, err := dataruntime.ReadTarpBackupWitness(b.graphStore.NodeID(), gen, s, cut.Namespace)
+		app, err := dataruntime.ReadTarpBackupWitness(ctx, b.graphStore.NodeID(), gen, s, cut.Namespace)
 		if err != nil {
 			return err
 		}

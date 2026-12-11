@@ -496,7 +496,7 @@ func generateTopologyProfile(dir string, publicPorts, peerPorts []int, mode, tok
 		return fixture{}, err
 	}
 	domain := peerauth.Domain{Deployment: deployment, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: sha256.Sum256(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caRaw}))}
-	membership := peerauth.Manifest{Version: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(peerauth.MaxMembershipLifetime)}
+	membership := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(peerauth.MaxMembershipLifetime)}
 	for index, port := range publicPorts {
 		name := fmt.Sprintf("node-%d", index)
 		publicOrigin := "https://localhost:" + strconv.Itoa(port)

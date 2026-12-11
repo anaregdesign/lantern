@@ -158,7 +158,7 @@ func TestSecurityWorkersDrivePermissionAndJoinOnShutdown(t *testing.T) {
 func TestSecurityWorkersReloadDataDespiteControlFailureAndExpiredReadiness(t *testing.T) {
 	clock := &securityTestClock{now: time.Now()}
 	public, key, _ := ed25519.GenerateKey(rand.Reader)
-	m := peerauth.Manifest{Version: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: [32]byte{2}}, IssuedAt: clock.Now(), ExpiresAt: clock.Now().Add(time.Minute), Members: []peerauth.Member{{ID: [16]byte{3}, Identity: "spiffe://worker.test/self", SPKI: [32]byte{4}, Origin: "https://127.0.0.1:17443"}}}
+	m := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: [32]byte{2}}, IssuedAt: clock.Now(), ExpiresAt: clock.Now().Add(time.Minute), Members: []peerauth.Member{{ID: [16]byte{3}, Identity: "spiffe://worker.test/self", SPKI: [32]byte{4}, Origin: "https://127.0.0.1:17443"}}}
 	raw, err := peerauth.SignManifest(m, key)
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +222,7 @@ func TestSecurityWorkersLogOnlyFixedPrivateFaultCategory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := peerauth.Manifest{Version: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: [32]byte{2}}, IssuedAt: clock.Now(), ExpiresAt: clock.Now().Add(time.Minute), Members: []peerauth.Member{{ID: [16]byte{3}, Identity: "spiffe://private.test/member", SPKI: [32]byte{4}, Origin: "https://private.example:6391"}}}
+	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: [32]byte{2}}, IssuedAt: clock.Now(), ExpiresAt: clock.Now().Add(time.Minute), Members: []peerauth.Member{{ID: [16]byte{3}, Identity: "spiffe://private.test/member", SPKI: [32]byte{4}, Origin: "https://private.example:6391"}}}
 	raw, err := peerauth.SignManifest(manifest, key)
 	if err != nil {
 		t.Fatal(err)

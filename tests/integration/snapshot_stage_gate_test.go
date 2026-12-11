@@ -756,3 +756,142 @@ func TestSnapshotStageNativeSpoolBeyondMemoryBoundary(t *testing.T) {
 	assertGraphSnapshotSpoolReleased(t, spool)
 	t.Logf("native Snapshot accepted %d protobuf payload bytes across %d frames using explicit %d-byte disk quota; verified once, owners joined; no configured-source or load qualification", observed.transportBytes, observed.vertices, spool.MaxDiskBytes)
 }
+
+func TestManagedGraphOnlyMixedSnapshotUsesHiddenGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	const namespace = "namespaced-v1"
+	var configs [2]*provider.Config
+	open := func(cfg *provider.Config) (*service.ServingRuntime, error) {
+		node, cleanup, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+		if err == nil {
+			t.Cleanup(cleanup)
+		}
+		return node, err
+	}
+	fixture := newPeerSecurityFixture(t, peerSecurityOptions{
+		OpenData: func(i int, path string, id hlc.NodeID, _ mutationlog.Options) (*service.ServingRuntime, error) {
+			cfg, err := provider.NewConfig([]string{
+				"LANTERN_AUTH_MODE=off", "LANTERN_RECEIPT_MODE=graph-only", fmt.Sprintf("LANTERN_NODE_ID=%x", id[:]),
+			})
+			if err != nil {
+				return nil, err
+			}
+			cfg.Cache.DataDir, cfg.Search.Enabled, cfg.MutationLog.Capacity = path, false, 1
+			configs[i] = cfg
+			return open(cfg)
+		},
+	})
+	put := func(node *service.LanternService, key, value string) {
+		t.Helper()
+		result, err := node.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: key, Value: &pb.Vertex_String_{String_: value},
+		}})
+		if err != nil || result.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("put %q: %v/%v", key, result, err)
+		}
+	}
+	putEdge := func(node *service.LanternService, tail, head string, weight float32) {
+		t.Helper()
+		result, err := node.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: &pb.Edge{Tail: tail, Head: head, Weight: weight}})
+		if err != nil || result.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("put Edge %q to %q: %v/%v", tail, head, result, err)
+		}
+	}
+	put(fixture.primary[1], "resident", "receiver-only")
+	putEdge(fixture.primary[1], "old-tail", "old-head", 3.5)
+	put(fixture.primary[0], "tail", "donor-payload")
+	put(fixture.primary[0], "head", "donor-head")
+	putEdge(fixture.primary[0], "tail", "head", 7.5)
+	if first, ok := fixture.firstSeq(0); !ok || first != 3 {
+		t.Fatalf("donor did not retain a gapped suffix: first=%d present=%t", first, ok)
+	}
+	target := fixture.data[1]
+	old, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = old.Close() }()
+	prior, err := target.TarpBackupWitness(old.Snapshot, old.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, err := provider.NewWorkloadPeerTransport(fixture.runtimes[1], provider.NetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pumpCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	delegate := replication.NewCertifiedGraphOnlySnapshotInstaller(fixture.primary[1], graphSnapshotSpoolConfig(t), target.GraphStore().VolumeBudget())
+	bounded := delegate.(interface {
+		SnapshotTransportLimits() replication.SnapshotTransportLimits
+	})
+	installer := &snapshotStageGateInstaller{
+		SnapshotInstaller: delegate, limits: bounded.SnapshotTransportLimits(), stop: stop,
+		headers: make(chan struct{}, 1), results: make(chan snapshotStageGateResult, 1),
+	}
+	pump := replication.NewPump(replication.Config{
+		NodeID: target.NodeID(), NamespaceFormat: namespace, PeerTransport: transport,
+		Peers: []string{fixture.servers[0].URL}, BackoffMin: 10 * time.Millisecond,
+	}, fixture.primary[1], installer)
+	done := make(chan error, 1)
+	go func() { done <- pump.Run(pumpCtx) }()
+	result := receiveWithdrawalPhase(t, ctx, installer.results, "managed mixed Snapshot")
+	if result.err != nil || !result.completeEOF || result.header.GetGraphOriginSection().GetCount() != 1 ||
+		result.header.GetRetiredD4Section() == nil || result.footer.GetEdgeCount() != 1 || result.vertices != 2 {
+		t.Fatalf("signed counted mixed Snapshot = %+v", result)
+	}
+	if err := receiveWithdrawalPhase(t, ctx, done, "Snapshot receiver shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := target.TarpBackupWitness(old.Snapshot, old.Generation); err != nil || got != prior {
+		t.Fatalf("movement of the selector changed the pinned predecessor: %+v/%v", got, err)
+	}
+
+	donorID := fixture.data[0].NodeID()
+	check := func(node *service.ServingRuntime) service.TarpBackupWitness {
+		t.Helper()
+		primary := node.Executor()
+		if seq := requireOriginSequence(t, primary, donorID); seq != 3 || primary.SnapshotRepairRequired() {
+			t.Fatalf("selected donor Origin=%d, repair=%t", seq, primary.SnapshotRepairRequired())
+		}
+		for key, want := range map[string]string{"resident": "receiver-only", "tail": "donor-payload"} {
+			vertex, err := primary.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+			if err != nil || vertex.GetVertex().GetString_() != want {
+				t.Fatalf("selected Vertex %q = %v/%v", key, vertex, err)
+			}
+		}
+		for _, want := range []struct {
+			tail, head string
+			weight     float32
+		}{{"old-tail", "old-head", 3.5}, {"tail", "head", 7.5}} {
+			edge, err := primary.Public().GetEdge(ctx, &pb.GetEdgeRequest{Tail: want.tail, Head: want.head})
+			if err != nil || edge.GetEdge().GetWeight() != want.weight {
+				t.Fatalf("selected Edge %+v = %v/%v", want, edge, err)
+			}
+		}
+		var selected service.TarpBackupWitness
+		if err := node.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			if view.Generation <= old.Generation {
+				return fmt.Errorf("hidden Snapshot generation %d did not replace %d", view.Generation, old.Generation)
+			}
+			var err error
+			selected, err = node.TarpBackupWitness(view.Snapshot, view.Generation)
+			return errors.Join(err, view.Rows().VerifyGraphMetadata(ctx))
+		}); err != nil || selected.LocalSeq != prior.LocalSeq+1 {
+			t.Fatalf("selected publication witness = %+v/%v", selected, err)
+		}
+		return selected
+	}
+	selected := check(target)
+	if err := errors.Join(old.Close(), target.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := open(configs[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := check(reopened); got != selected {
+		t.Fatalf("restart changed the selected publication witness: %+v, want %+v", got, selected)
+	}
+}

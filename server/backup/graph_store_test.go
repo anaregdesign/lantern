@@ -80,6 +80,16 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	put("first")
 	old, firstHash := point()
 	put("second")
+	remote := hlc.NodeID{8}
+	if err := svc.ApplyMutation(ctx, &pb.Mutation{
+		Seq: 1, Origin: remote[:], NamespaceFormat: keyspace.Version,
+		Hlc: &pb.HLCTimestamp{WallNs: time.Now().UnixNano(), NodeId: remote[:]},
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "data:remote"},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	newest, newHash := point()
 	if _, err = b.PreviewRetention(ctx, 1); err != nil {
 		t.Fatal(err)
@@ -112,8 +122,10 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	if err != nil || !ok || row.Value.GetString_() != "second" {
 		t.Fatalf("restored vertex %+v ok=%v err=%v", row, ok, err)
 	}
-	w, err := dataruntime.ReadTarpBackupWitness(node, v.Generation, v.Snapshot, cfg.NamespaceFormat)
-	if err != nil || w.LocalSeq != 2 {
+	w, err := dataruntime.ReadTarpBackupWitness(ctx, node, v.Generation, v.Snapshot, cfg.NamespaceFormat)
+	if err != nil || w.LocalSeq != 3 || w.Author.Origin != node || w.Author.LastSeq != 2 ||
+		w.Author.LastHLC.NodeID != node || w.Author.LastHLC.WallNs <= 0 || w.OriginCount != 2 ||
+		w.OriginRoot == ([32]byte{}) || w.LocalOriginalDigest == ([32]byte{}) {
 		t.Fatal(w, err)
 	}
 	v.Close()

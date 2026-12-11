@@ -137,7 +137,7 @@ func checkRestoredGraph(ctx context.Context, db *graphstore.DB, cut graphStoreCu
 	if view.Revision != cut.Revision || view.Generation != cut.Application.Generation || view.Snapshot.Sequence() != cut.StorageSequence {
 		return errors.New("backup: restored graph manifest differs from source cut")
 	}
-	app, err := dataruntime.ReadTarpBackupWitness(db.NodeID(), view.Generation, view.Snapshot, cut.Namespace)
+	app, err := dataruntime.ReadTarpBackupWitness(ctx, db.NodeID(), view.Generation, view.Snapshot, cut.Namespace)
 	if err != nil {
 		return err
 	}

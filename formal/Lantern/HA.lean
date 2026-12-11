@@ -539,20 +539,48 @@ theorem accepted_d4_delete_deadline_covers_trusted_interval (active : D4Coverage
   rw [isDelete] at covers
   exact Nat.lt_of_lt_of_le before covers
 
+structure DataCohort where
+  revision : Nat
+  roster : Nat
+  deriving DecidableEq
+
+structure DataLeaseCut where
+  version : Nat
+  cohort : DataCohort
+
+/-- Both cuts have passed signature and domain checks. The durable data lease
+version and independent cohort revision must advance without rollback. -/
+def canAdvanceDataLease (prior next : DataLeaseCut) : Prop :=
+  prior.version < next.version ∧
+    (prior.cohort = next.cohort ∨ prior.cohort.revision < next.cohort.revision)
+
+theorem same_cohort_renewal_preserves_data_authority (prior next : DataLeaseCut)
+    (advance : canAdvanceDataLease prior next) (sameRevision : prior.cohort.revision = next.cohort.revision) :
+    next.cohort = prior.cohort := by
+  rcases advance.2 with sameCohort | newCohort
+  · exact sameCohort.symm
+  · omega
+
+theorem advanced_lease_cannot_roll_back_cohort (prior next : DataLeaseCut)
+    (rollback : next.cohort.revision < prior.cohort.revision) : ¬ canAdvanceDataLease prior next := by
+  rintro ⟨_, sameCohort | newCohort⟩
+  · exact (Nat.ne_of_lt rollback) (congrArg DataCohort.revision sameCohort.symm)
+  · omega
+
 structure D4AuthorLease where
-  cohort : Nat
+  cohort : DataCohort
   author : D4Author
   starts : Nat
   deadline : Nat
 
 def canAdmitRelayedD4Original (active : D4CoverageEpoch) (selected : D4ReconciliationCut)
-    (cohort : Nat) (lease : D4AuthorLease) (signatureVerified : Bool) (fence : D4AuthorFence)
+    (cohort : DataCohort) (lease : D4AuthorLease) (signatureVerified : Bool) (fence : D4AuthorFence)
     (low high : Nat) (original : D4CoveredOriginal) : Prop :=
   signatureVerified = true ∧ lease.cohort = cohort ∧ lease.starts ≤ low ∧ high < lease.deadline ∧
     canAdmitD4EpochOriginal active selected lease.author fence low high original
 
 theorem unsigned_or_changed_cohort_cannot_relay_d4_original (active : D4CoverageEpoch)
-    (selected : D4ReconciliationCut) (cohort : Nat) (lease : D4AuthorLease) (signed : Bool)
+    (selected : D4ReconciliationCut) (cohort : DataCohort) (lease : D4AuthorLease) (signed : Bool)
     (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal)
     (unverified : signed = false ∨ lease.cohort ≠ cohort) :
     ¬ canAdmitRelayedD4Original active selected cohort lease signed fence low high original := by
@@ -561,8 +589,16 @@ theorem unsigned_or_changed_cohort_cannot_relay_d4_original (active : D4Coverage
   · simp [unsigned] at signature
   · exact changed cohortMatches
 
+theorem missed_withdrawal_cannot_reuse_prior_data_authority (active : D4CoverageEpoch)
+    (selected : D4ReconciliationCut) (prior : DataCohort) (recoveredLease : D4AuthorLease)
+    (signed : Bool) (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal)
+    (readded : prior.revision < recoveredLease.cohort.revision) :
+    ¬ canAdmitRelayedD4Original active selected prior recoveredLease signed fence low high original := by
+  apply unsigned_or_changed_cohort_cannot_relay_d4_original
+  exact Or.inr (fun reused => (Nat.ne_of_lt readded) (congrArg DataCohort.revision reused.symm))
+
 theorem current_roster_lease_does_not_extend_d4_coverage (active : D4CoverageEpoch)
-    (selected : D4ReconciliationCut) (cohort : Nat) (lease : D4AuthorLease) (signed : Bool)
+    (selected : D4ReconciliationCut) (cohort : DataCohort) (lease : D4AuthorLease) (signed : Bool)
     (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal) (expired : active.deadline ≤ high) :
     ¬ canAdmitRelayedD4Original active selected cohort lease signed fence low high original :=
   fun ⟨_, _, _, _, admitted⟩ =>

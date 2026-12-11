@@ -19,8 +19,10 @@ import (
 
 	"connectrpc.com/connect"
 
+	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -134,22 +136,30 @@ func (c snapshotSeedCheckContext) Err() error {
 	return c.Context.Err()
 }
 
-func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
+func TestSnapshotInstallerSelectionPublishesCheckedGraphOnlyFloors(t *testing.T) {
 	ctx := t.Context()
 	limits := NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20}
 	donorID, targetID := hlc.NodeID{1}, hlc.NodeID{2}
-	donor := openCountedPumpTestNode(t, t.TempDir(), donorID, false, true, limits)
+	// An embedded donor supplies the isolated floor image for the recapture
+	// interleaving. Managed peer capture has its own signed counted test.
+	donorGraph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	donorGraph.RetainDanglingEdgeHistory()
+	donor, err := dataruntime.OpenGraphDatabase(ctx, t.TempDir(), donorID, donorGraph, mutationlog.Options{Capacity: 3}, keyspace.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = donor.Close() })
 	targetPath := t.TempDir()
 	target := openCountedPumpTestNode(t, targetPath, targetID, false, true, limits)
-	putEdge := func(node countedPumpTestNode, edge *pb.Edge, want pb.PutOutcome) {
+	putEdge := func(node *dataruntime.Executor, edge *pb.Edge, want pb.PutOutcome) {
 		t.Helper()
-		resp, err := node.primary.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge})
+		resp, err := node.Public().PutEdge(ctx, &pb.PutEdgeRequest{Edge: edge})
 		if err != nil || resp.GetOutcome() != want {
 			t.Fatalf("PutEdge %v = %v/%v, want %v", edge, resp, err, want)
 		}
 	}
-	putEdge(target, &pb.Edge{Tail: "keep", Head: "edge", Weight: 3.5}, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE)
-	putEdge(donor, &pb.Edge{Tail: "floor", Head: "only", Weight: 5, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
+	putEdge(target.primary, &pb.Edge{Tail: "keep", Head: "edge", Weight: 3.5}, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE)
+	putEdge(donor.Executor(), &pb.Edge{Tail: "floor", Head: "only", Weight: 5, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
 		pb.PutOutcome_PUT_OUTCOME_EXPIRED)
 	target.close()
 	target = openCountedPumpTestNode(t, targetPath, targetID, false, false, limits)
@@ -169,7 +179,7 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 	}
 
 	source := new(providerReceiptSnapshotStream)
-	if err := donor.data.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
 		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
 	}, source); err != nil {
 		t.Fatal(err)
@@ -231,7 +241,7 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 	if err != nil || result.Graph.EdgeCausalBarriers != 1 || advanced != old.Revision+1 ||
 		db.CommittedRevision() != advanced+1 || target.primary.SnapshotRepairRequired() ||
 		strings.Count(history.String(), "result=verified_clear") != 1 {
-		t.Fatalf("live floor replay did not select once: result=%+v/%v, old=%d drift=%d current=%d; %s",
+		t.Fatalf("checked floor replay did not select once: result=%+v/%v, old=%d drift=%d current=%d; %s",
 			result, err, old.Revision, advanced, db.CommittedRevision(), history.String())
 	}
 	checkScratch()
@@ -277,7 +287,7 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 	if got := check(openCountedPumpTestNode(t, targetPath, targetID, false, false, limits)); got != selected {
 		t.Fatal("Full reopen changed the selected Relay witness")
 	}
-	t.Logf("preflight rejected before custody; live floor selected at %d after seed drift %d -> %d; donor/local Origin=1/2, Relay tip=%d, old pin and Full reopen exact",
+	t.Logf("preflight rejected before custody; hidden floor selected at %d after seed drift %d -> %d; donor/local Origin=1/2, Relay tip=%d, old pin and Full reopen exact",
 		advanced+1, old.Revision, advanced, selected.LocalSeq)
 }
 

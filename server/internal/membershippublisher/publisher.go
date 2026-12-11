@@ -14,7 +14,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -329,7 +328,7 @@ func (p *Publisher) verify(i int, raw []byte) (uint64, time.Time, time.Time, err
 		return m.Version, m.IssuedAt, m.ExpiresAt, nil
 	}
 	m, e := peerauth.VerifyManifest(raw, pub, s.data.Domain)
-	if e != nil || !reflect.DeepEqual(m.Members, s.data.Members) {
+	if e != nil || m.Cohort() != s.data.Cohort() {
 		return 0, time.Time{}, time.Time{}, ErrState
 	}
 	return m.Version, m.IssuedAt, m.ExpiresAt, nil

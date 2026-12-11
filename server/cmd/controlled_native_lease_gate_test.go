@@ -433,7 +433,7 @@ func unitControlledNativeLeases(t *testing.T) (controlledNativeLeaseAuthority, f
 		if err != nil {
 			t.Fatal(err)
 		}
-		data, err := peerauth.SignManifest(peerauth.Manifest{Version: version, Domain: domain, IssuedAt: issued, ExpiresAt: issued.Add(lifetime), Members: members}, dataKey)
+		data, err := peerauth.SignManifest(peerauth.Manifest{Version: version, CohortRevision: 1, Domain: domain, IssuedAt: issued, ExpiresAt: issued.Add(lifetime), Members: members}, dataKey)
 		if err != nil {
 			t.Fatal(err)
 		}

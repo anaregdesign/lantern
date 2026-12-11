@@ -64,7 +64,7 @@ func exportCurrentDataHA(t *testing.T, dir string, hosts []string, driver string
 	if _, err := rand.Read(deployment[:]); err != nil {
 		t.Fatal(err)
 	}
-	manifest := peerauth.Manifest{Version: 1, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(-time.Second).Add(peerauth.MaxMembershipLifetime), Domain: peerauth.Domain{Deployment: deployment, NamespaceFormat: keyspace.Version, AuthMode: "oidc", SecurityGeneration: profile.Generation, CurrentProfile: profile.Binding(), TrustDigest: sha256.Sum256(caPEM)}}
+	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(-time.Second).Add(peerauth.MaxMembershipLifetime), Domain: peerauth.Domain{Deployment: deployment, NamespaceFormat: keyspace.Version, AuthMode: "oidc", SecurityGeneration: profile.Generation, CurrentProfile: profile.Binding(), TrustDigest: sha256.Sum256(caPEM)}}
 	for i, host := range hosts {
 		pub, priv := key()
 		identity := fmt.Sprintf("spiffe://lantern.fixture/data-%d", i+1)

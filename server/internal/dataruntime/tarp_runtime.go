@@ -110,7 +110,7 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	if err != nil {
 		return nil, err
 	}
-	acknowledged := tarpAcknowledgedOrigins{tarpOriginWitness: resumed.cut.originWitness(), localSeq: resumed.localSeq}
+	acknowledged := tarpAcknowledgedOrigins{tarpOriginWitness: resumed.cut.originWitness(), localSeq: resumed.localSeq, localOriginal: resumed.cut.localOriginal}
 	relay.acknowledgedOrigins.Store(&acknowledged)
 	relay.startupFirst = resumed.cut.first
 	if resumed.retiring {
@@ -176,6 +176,11 @@ type TarpBackupWitness struct {
 	NodeID                 hlc.NodeID
 	Generation, LocalSeq   uint64
 	Digest                 [32]byte
+	OriginCount            uint64
+	OriginRoot             [32]byte
+	Author                 OriginState
+	LocalOriginalDigest    [32]byte
+	Clock                  hlc.Timestamp
 	ReceiptEpoch           mutationreceipt.Epoch
 	ReceiptGeneration      [16]byte
 	ReceiptHighWaterMillis int64
@@ -190,19 +195,37 @@ func (r *ServingRuntime) TarpBackupWitness(snapshot *tarp.Snapshot, gen uint64) 
 	if r.GraphStore() == nil || snapshot == nil {
 		return TarpBackupWitness{}, errors.New("missing Tarp backup view")
 	}
-	return ReadTarpBackupWitness(r.tarp.db.NodeID(), gen, snapshot, r.namespaceFormat)
+	return ReadTarpBackupWitness(context.Background(), r.tarp.db.NodeID(), gen, snapshot, r.namespaceFormat)
 }
 
-// ReadTarpBackupWitness checks a detached or restored store before admitting a server.
-func ReadTarpBackupWitness(node hlc.NodeID, gen uint64, snapshot *tarp.Snapshot, namespace string) (TarpBackupWitness, error) {
+// ReadTarpBackupWitness checks the detached or restored application cut. It
+// proves the author point through the selected Origin root, independently of
+// the replica-local Relay position or its retained suffix.
+func ReadTarpBackupWitness(ctx context.Context, node hlc.NodeID, gen uint64, snapshot *tarp.Snapshot, namespace string) (TarpBackupWitness, error) {
 	if node == (hlc.NodeID{}) || gen == 0 || snapshot == nil {
 		return TarpBackupWitness{}, errors.New("invalid Tarp backup identity or view")
 	}
-	cut, err := readTarpRelayCut(snapshot, gen, namespace, node)
+	cut, err := readTarpRelayCutContext(ctx, snapshot, gen, namespace, node)
 	if err != nil {
 		return TarpBackupWitness{}, err
 	}
-	w := TarpBackupWitness{NodeID: node, Generation: gen, LocalSeq: cut.last, Digest: cut.digest}
+	author, err := readTarpOriginProof(ctx, snapshot, gen, cut.originProof, node, nil)
+	if err != nil {
+		return TarpBackupWitness{}, err
+	}
+	if author.LastSeq != 0 && author.LastHLC.NodeID != node {
+		if cut.receipts {
+			return TarpBackupWitness{}, errInvalidTarpOriginProof
+		}
+		// A sequence-only GraphOnly recovery point cannot supply an author HLC.
+		author.LastHLC = hlc.Timestamp{}
+	}
+	if cut.localOriginal.seq != 0 && (cut.localOriginal.seq != author.LastSeq || author.LastHLC.NodeID != node) {
+		return TarpBackupWitness{}, errInvalidTarpOriginProof
+	}
+	w := TarpBackupWitness{NodeID: node, Generation: gen, LocalSeq: cut.last, Digest: cut.digest,
+		OriginCount: cut.origins, OriginRoot: cut.originProof.digest, Author: author,
+		LocalOriginalDigest: cut.localOriginal.digest, Clock: cut.floor}
 	ledger, e := readTarpReceiptCut(snapshot, gen)
 	if cut.receipts {
 		if e != nil {
@@ -315,7 +338,9 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	if boundedOrigins {
 		relayTerminals = make(map[hlc.NodeID]originRow, cut.origins)
 	}
-	var unmatchedRelayOrigins uint64
+	var unmatchedRelayOrigins, retainedLocalSeq uint64
+	var invalidLocalOriginal bool
+	var exactLocalHLC bool
 	physicalFirst, err := readRelayPhysicalFirst(ctx, view.Snapshot, view.Generation, cut.first)
 	if err != nil {
 		return tarpRelayStartup{}, err
@@ -377,6 +402,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 			id, seq := hlc.NodeID(m.GetOrigin()), m.GetSeq()
 			if seq == 0 {
 				return errors.New("relay has a noncontiguous origin sequence")
+			}
+			if id == r.db.NodeID() {
+				retainedLocalSeq = seq
+				if seq == cut.localOriginal.seq {
+					original, err := tarpLocalOriginalForRecord(op, raw[sha256.Size:], m)
+					invalidLocalOriginal = err != nil || original != cut.localOriginal
+				}
 			}
 			if nativeOrigins {
 				identity := relayOriginalIdentity(id, seq)
@@ -464,6 +496,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 		}
 		if row.Origin == local {
 			restored.localSeq = row.LastSeq
+			exactLocalHLC = row.LastHLC.NodeID == local
 		}
 		if scratchErr == nil {
 			switch {
@@ -485,6 +518,13 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	}
 	if unmatchedRelayOrigins != 0 {
 		return tarpRelayStartup{}, errors.New("relay terminal origin is missing from frontier")
+	}
+	if cut.localOriginal.seq != 0 {
+		if invalidLocalOriginal || cut.localOriginal.seq != restored.localSeq || !exactLocalHLC {
+			return tarpRelayStartup{}, errInvalidTarpLocalOriginal
+		}
+	} else if retainedLocalSeq != 0 && retainedLocalSeq == restored.localSeq {
+		return tarpRelayStartup{}, errInvalidTarpLocalOriginal
 	}
 	if scratchErr == nil {
 		if restored.recoveryDelta != nil {

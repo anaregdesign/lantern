@@ -458,7 +458,7 @@ func physicalBackupApplication(t *testing.T, db *graphstore.DB, namespace string
 	var application dataruntime.TarpBackupWitness
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		var err error
-		application, err = dataruntime.ReadTarpBackupWitness(db.NodeID(), view.Generation, view.Snapshot, namespace)
+		application, err = dataruntime.ReadTarpBackupWitness(t.Context(), db.NodeID(), view.Generation, view.Snapshot, namespace)
 		return err
 	}); err != nil {
 		t.Fatal(err)

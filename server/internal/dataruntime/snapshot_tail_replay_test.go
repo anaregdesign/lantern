@@ -277,6 +277,7 @@ func TestSnapshotTailReplayPreservesPeerCursorAndGenerationGuards(t *testing.T) 
 				current, _ = auth.context(t, 0, 10*time.Second)
 			case "revoked membership":
 				auth.manifest.Version++
+				auth.manifest.CohortRevision++
 				auth.manifest.Members = auth.manifest.Members[1:]
 				raw, err := peerauth.SignManifest(auth.manifest, auth.key)
 				if err != nil {
@@ -508,6 +509,7 @@ func TestSnapshotTailReplayFinishRechecksAdmissionAfterCoreWait(t *testing.T) {
 				cancel()
 			} else {
 				auth.manifest.Version++
+				auth.manifest.CohortRevision++
 				auth.manifest.Members = auth.manifest.Members[1:]
 				raw, err = peerauth.SignManifest(auth.manifest, auth.key)
 				if err != nil {

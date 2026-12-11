@@ -87,7 +87,7 @@ func securityWorkloadFixture(t *testing.T, now func() time.Time) *PeerIdentityRu
 	}
 	instant := now()
 	member := peerauth.Member{ID: [16]byte{3}, Identity: "spiffe://worker.test/self", SPKI: [32]byte{4}, Origin: "https://127.0.0.1:17443"}
-	manifest := peerauth.Manifest{Version: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: [32]byte{2}}, IssuedAt: instant.Add(-time.Second * 3), ExpiresAt: instant.Add(time.Minute), Members: []peerauth.Member{member}}
+	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: [32]byte{2}}, IssuedAt: instant.Add(-time.Second * 3), ExpiresAt: instant.Add(time.Minute), Members: []peerauth.Member{member}}
 	raw, err := peerauth.SignManifest(manifest, key)
 	if err != nil {
 		t.Fatal(err)

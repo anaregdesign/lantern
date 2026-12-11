@@ -899,7 +899,7 @@ func exportCurrentRenewalFixture(t *testing.T, dir string, n *s3aTestNetwork, co
 	}
 	publicPath := filepath.Join(dir, "data-operator.pub")
 	write(publicPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER}))
-	m := peerauth.Manifest{Version: 1, Domain: peerauth.Domain{Deployment: [16]byte{99}, NamespaceFormat: "namespaced-v1", AuthMode: "oidc", SecurityGeneration: p.profile.Generation, CurrentProfile: p.profile.Binding(), TrustDigest: n.manifest.Profile.TrustDigest}, IssuedAt: n.manifest.IssuedAt, ExpiresAt: n.manifest.ExpiresAt}
+	m := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: peerauth.Domain{Deployment: [16]byte{99}, NamespaceFormat: "namespaced-v1", AuthMode: "oidc", SecurityGeneration: p.profile.Generation, CurrentProfile: p.profile.Binding(), TrustDigest: n.manifest.Profile.TrustDigest}, IssuedAt: n.manifest.IssuedAt, ExpiresAt: n.manifest.ExpiresAt}
 	var controlTargets, dataTargets, certificates []string
 	for id := 1; id <= 3; id++ {
 		node := filepath.Join(dir, fmt.Sprintf("node-%d", id))

@@ -499,7 +499,7 @@ func startTailMetadataPeer(t *testing.T, peer graphv1connect.LanternReplicationS
 	self := peerauth.Member{ID: [16]byte{1}, Identity: clientLeaf.URIs[0].String(), SPKI: sha256.Sum256(clientLeaf.RawSubjectPublicKeyInfo), Origin: "https://localhost:1"}
 	remote := peerauth.Member{ID: [16]byte{2}, Identity: serverLeaf.URIs[0].String(), SPKI: sha256.Sum256(serverLeaf.RawSubjectPublicKeyInfo), Origin: server.URL}
 	domain := peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: sha256.Sum256(caDER)}
-	manifest := peerauth.Manifest{Version: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), Members: []peerauth.Member{self, remote}}
+	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), Members: []peerauth.Member{self, remote}}
 	operatorPublic, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

@@ -82,7 +82,7 @@ func publisherTrustFixture(t *testing.T, lifetime time.Duration) (string, string
 			m := peerauth.ControlManifest{Version: 1, Profile: peerauth.ControlProfile{Version: 1, Lineage: peerauth.ControlLineage{Deployment: [16]byte{1}, Instance: [16]byte{2}}, NamespaceFormat: "namespaced-v1", ProtocolScope: [32]byte{3}, TrustDigest: trust, Voters: voters}, IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(-30 * time.Second)}
 			raw, e = peerauth.SignControlManifest(m, key)
 		} else {
-			m := peerauth.Manifest{Version: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: trust}, Members: members, IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(-30 * time.Second)}
+			m := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: trust}, Members: members, IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(-30 * time.Second)}
 			raw, e = peerauth.SignManifest(m, key)
 		}
 		if e != nil {

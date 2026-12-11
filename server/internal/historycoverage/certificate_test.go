@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"net/url"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
 
 func TestVerifyCoverageRequiresEveryPredecessorAndExactSelectedCut(t *testing.T) {
@@ -155,5 +160,103 @@ func TestCoverageRejectsWrongTimeLineageAndSignatures(t *testing.T) {
 	badFence.Fences[2].Signature[0] ^= 1
 	if _, err := Verify(fixture.sign(t, badFence), fixture.trust, fixture.now, fixture.now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("donor and operator accepted a missing predecessor signature: %v", err)
+	}
+}
+
+func TestCoverageFollowsLiveLeaseWithoutRenewingAuthorOrHistory(t *testing.T) {
+	fixture := makeCoverageFixture(t)
+	certificate := fixture.certificate
+	certificate.Ends = fixture.now.Add(10 * time.Minute).UnixNano()
+	certificate.Fences = slices.Clone(certificate.Fences)
+	for i := range certificate.Fences {
+		fence := &certificate.Fences[i]
+		copy(fence.Signature[:], ed25519.Sign(fixture.keys[fence.Binding.Member], certificate.FenceSigningMessage(*fence)))
+	}
+	raw := fixture.sign(t, certificate)
+	operator, domain := fixture.trust.OperatorKey, fixture.trust.Domain
+	manifest, err := peerauth.VerifyManifest(fixture.trust.ActiveRoster, operator, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := fixture.now
+	options := peerauth.StoreOptions{Path: filepath.Join(t.TempDir(), "lease"), Key: operator,
+		Domain: domain, Now: func() time.Time { return now }}
+	store, err := peerauth.CreateStore(options, fixture.trust.ActiveRoster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	verify := func() *Verified {
+		t.Helper()
+		verified, err := Verify(raw, fixture.trust, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return verified
+	}
+	verified := verify()
+	donor := verified.Donor()
+	uri, err := url.Parse(donor.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(fixture.keys[donor.ID].Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := &x509.Certificate{RawSubjectPublicKeyInfo: spki, URIs: []*url.URL{uri},
+		NotBefore: fixture.now.Add(-time.Hour), NotAfter: fixture.now.Add(time.Hour)}
+	connection := &tls.ConnectionState{Version: tls.VersionTLS13,
+		PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	admit := func() *peerauth.Admission {
+		t.Helper()
+		admission, err := store.Admit(connection, donor.Origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return admission
+	}
+	old := admit()
+	first, err := verified.CheckAdmission(t.Context(), old)
+	if err != nil || first.Binding.Origin != verified.Cut().HLC.NodeID {
+		t.Fatalf("initial short lease did not admit the certified donor: %+v, %v", first, err)
+	}
+	apply := func(revision uint64, issued time.Time) {
+		t.Helper()
+		manifest.CohortRevision = revision
+		manifest.Version++
+		manifest.IssuedAt, manifest.ExpiresAt = issued, issued.Add(5*time.Minute)
+		signed, err := peerauth.SignManifest(manifest, fixture.operator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Apply(signed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stable := manifest.CohortRevision
+	issued := manifest.ExpiresAt.Add(-30 * time.Second)
+	now = manifest.ExpiresAt.Add(time.Second)
+	apply(stable, issued)
+	verified = verify()
+	if _, err := verified.CheckAdmission(t.Context(), old); err == nil {
+		t.Fatal("renewal extended an already expired transport admission")
+	}
+	if got, err := verified.CheckAdmission(t.Context(), admit()); err != nil || got != first {
+		t.Fatalf("same-cohort renewal changed the signed author binding: %+v, %v", got, err)
+	}
+
+	// The store observes a return to the same members without seeing the
+	// intervening removal. The persisted revision prevents old epoch reuse.
+	apply(stable+2, issued.Add(time.Second))
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = peerauth.ResumeStore(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verified.CheckAdmission(t.Context(), admit()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("old history attached to a later cohort after restart: %v", err)
 	}
 }

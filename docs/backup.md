@@ -35,7 +35,7 @@ backup and private Snapshot construct its wire Vertex from the header.
 Lantern graph format `LGS7` stores each Edge contribution and expiration in a
 Source row selected by the Edge header's Source incarnation. The header
 also retains the causal reset HLC and local Add ordinal. The native
-`lantern-graph-store-2` image includes the outstanding Source retirement ledger
+`lantern-graph-store-3` image includes the outstanding Source retirement ledger
 and verifies the exact rows of each of its scopes, including those in an inactive
 generation. A logical Snapshot transfers the selected Sources.
 Directories and native recovery points in `LGS5` or earlier require their
@@ -62,9 +62,12 @@ The current binary rejects older Receipt manifests. Keep a verified physical
 recovery point and its matching binary for rollback. A private Receipt Snapshot requires the same current, verified transfer
 contract at both endpoints, including matching scope and history bindings.
 
-The Tarp relay manifest `LNRR3` binds the released Origin frontier to its
+The Lantern relay manifest `LNRR4` binds the released Origin frontier to its
 durable proof root and certifies an ordered index of retained Originals by
-Origin and sequence. Earlier relay manifests require their matching binary.
+Origin and sequence. One fixed 40-byte witness co-commits the latest known
+local Origin sequence and Original digest. It survives retention and preserves
+the separate Relay position. The private recovery point verifies this witness
+with the local HLC and proof root. Earlier relay manifests require their matching binary.
 Keep a verified pre-upgrade physical recovery point and the binary that
 produced it. A transfer to fresh storage that must preserve Origin history and
 Receipt outcomes needs a private Snapshot and its same-responder tail. Verify

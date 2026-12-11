@@ -52,6 +52,7 @@ type membershipSnapshot struct {
 	manifest Manifest
 	raw      []byte
 	digest   [32]byte
+	cohort   Cohort
 	members  map[string]*appliedMember
 }
 
@@ -136,7 +137,12 @@ func ResumeStore(options StoreOptions) (*Store, error) {
 }
 
 func snapshot(m Manifest, raw []byte, previous *membershipSnapshot) *membershipSnapshot {
-	result := &membershipSnapshot{manifest: m, raw: bytes.Clone(raw), digest: sha256.Sum256(raw), members: make(map[string]*appliedMember, len(m.Members))}
+	cohort := m.Cohort()
+	if previous != nil && previous.cohort != cohort {
+		previous = nil
+	}
+	result := &membershipSnapshot{manifest: m, raw: bytes.Clone(raw), digest: sha256.Sum256(raw),
+		cohort: cohort, members: make(map[string]*appliedMember, len(m.Members))}
 	for _, member := range m.Members {
 		var current *appliedMember
 		if previous != nil {
@@ -271,7 +277,9 @@ func (s *Store) ApplyWithPeerObservation(raw []byte, observe func(peers []Member
 	if m.Version == s.current.manifest.Version && bytes.Equal(raw, s.current.raw) {
 		return nil
 	}
-	if m.Version <= s.current.manifest.Version {
+	previousCohort, nextCohort := s.current.cohort, m.Cohort()
+	if m.Version <= s.current.manifest.Version || nextCohort.Revision < previousCohort.Revision ||
+		nextCohort.Revision == previousCohort.Revision && nextCohort != previousCohort {
 		return ErrMembership
 	}
 	if err := writeCheckpoint(s.options.Path, raw, false); err != nil {
@@ -317,6 +325,21 @@ func (s *Store) Member(identity string) (Member, time.Time, error) {
 		return Member{}, time.Time{}, ErrMembership
 	}
 	return member, s.current.manifest.ExpiresAt.Add(-ClockMargin), nil
+}
+
+// LiveCohort returns the current, self-admitted data cohort. The complete
+// signed checkpoint restores this identity after process restart.
+func (s *Store) LiveCohort() (Cohort, error) {
+	if s == nil || s.controlBinding != nil {
+		return Cohort{}, ErrMembership
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now, valid := s.nowLocked()
+	if !valid || !s.liveLocked(now) {
+		return Cohort{}, ErrMembership
+	}
+	return s.current.cohort, nil
 }
 
 func (s *Store) Domain() Domain { return s.options.Domain }

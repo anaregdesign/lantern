@@ -427,6 +427,37 @@ theorem reclaimCapacityFailureFencesAndKeepsOwnership (before : RetirementState)
     (fenceFailedReclaim before).storageHealthy = false := by
   exact ⟨rfl, rfl, rfl, rfl⟩
 
+structure LocalAuthorEvidence where
+  sequence : Nat
+  hlc : Nat
+  originalDigest : Nat
+  deriving DecidableEq
+
+structure NativeRelayWitness where
+  tip : Nat
+  firstRetained : Nat
+  localAuthor : Option LocalAuthorEvidence
+
+/-- A remote publication can advance and truncate the Relay. The separately
+selected last local Original survives that change. -/
+def appendRemoteRelay (previous : NativeRelayWitness) (retainFrom : Nat) : NativeRelayWitness :=
+  { previous with tip := previous.tip + 1, firstRetained := max previous.firstRetained retainFrom }
+
+theorem advancing_and_pruning_relay_preserves_local_original (previous : NativeRelayWitness)
+    (retainFrom : Nat) :
+    (appendRemoteRelay previous retainFrom).tip = previous.tip + 1 ∧
+    retainFrom ≤ (appendRemoteRelay previous retainFrom).firstRetained ∧
+    (appendRemoteRelay previous retainFrom).localAuthor = previous.localAuthor := by
+  exact ⟨rfl, Nat.le_max_right _ _, rfl⟩
+
+def couldReopenWitnessedAuthor (acknowledged : LocalAuthorEvidence) (restored : NativeRelayWitness) : Prop :=
+  restored.localAuthor = some acknowledged
+
+theorem unknown_local_original_cannot_resume_author (acknowledged : LocalAuthorEvidence)
+    (restored : NativeRelayWitness) (missing : restored.localAuthor = none) :
+    ¬ couldReopenWitnessedAuthor acknowledged restored := by
+  simp [couldReopenWitnessedAuthor, missing]
+
 structure Backup where
   image : Cut
   nativeVerified : Bool

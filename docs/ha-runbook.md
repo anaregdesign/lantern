@@ -66,6 +66,10 @@ from fixed material and current intent. Distinct per-node TLS 1.3/mTLS identitie
 homogeneous mode/domain/generation/namespace are mandatory. DNS locates only
 approved peers. Renew the signed manifest before expiry (at most ten minutes);
 a lost renewal stops serving and peer work after bounded admission expires.
+The signed data manifest carries separate lease and cohort revisions. Renewing
+an unchanged roster advances the lease only. A topology change advances the
+cohort, including removal followed by a return to the earlier roster. The
+current data manifest and checkpoint require the signed cohort revision.
 
 The data pump obtains a certified Snapshot and tails each private Subscribe
 from the responder-local and per-origin cutoffs described in RFC §9. Data-lag

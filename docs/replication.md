@@ -954,12 +954,11 @@ that cannot be published must force existing and new CDC streams into a
 detectable fail-closed recovery state. #1282 closes the remote relay
 boundary, and #1293 closes local Put/Delete graph-first publication. The
 Pump and anti-entropy stage a graph-only Snapshot without changing the current
-CDC generation. Only after the complete source stream, final status and original
-native admission are verified does the live installer close that generation
-before replaying graph frames: those changes have no individual local-log
-entries. This still invalidates locally owned tokens from the old generation;
-staging does not preserve them across a later live install. New streams remain
-gapped throughout live replay, and an interrupted live install keeps that gap.
+CDC generation. The installer verifies the complete source stream, final
+status and original native admission before replaying into a hidden generation.
+A new selection invalidates locally owned tokens from the old generation because
+the Snapshot effects have no individual local-log entries. An uncertain selection
+keeps publication fenced until recovery proves the selected cut.
 After recovery a fresh bootstrap revalidates resident identities against the
 repaired responder. The server
 identity projection, typed SDK facades, and storage-neutral mobile consumer are
@@ -968,13 +967,12 @@ gate.
 
 Graph-only staging writes the encoded candidate and identity indexes to an
 owned disk spool, using bounded buffers and external-sort work files.
-Framing/body-validation failures, exceeded staging limits,
-incomplete streams and non-OK source status are rejected before live Snapshot
-admission, preserving an existing healthy generation and its tokens; staging
-does not clear a pre-existing repair fault. Runtime application and watermark
-validation can still fail during live replay and retain the repair fault.
-The subsequent live replay applies the validated frames to the serving cache
-under the existing fail-closed install gate. Public graph-data reads
+Framing/body-validation failures, exceeded staging limits, incomplete streams
+and non-OK source status are rejected before Snapshot publication admission.
+The hidden attempt verifies application effects and watermarks before selection.
+A definite refusal preserves a certified predecessor and its tokens. A pre-existing
+publication fault stays active until an attempt actually selects verified state.
+Public graph-data reads
 (including prefix/dry-run queries, search, traversal, degree ranking,
 and backup) hold a Snapshot-admission read latch across their GraphCache
 access, detach returned Vertex values before releasing it, and return
@@ -987,7 +985,7 @@ view after releasing the publication gate.
 Public graph writes, including conditional/outcome-bearing Puts, effective
 Adds, exact/prefix Deletes, and receipt commits, reject the same fault before
 reading or changing graph, receipt Store, origin, or log state.
-The public Connect unary adapter first waits for the one live install active
+The public Connect unary adapter first waits for the one admitted install active
 after initial authorization, subject to the caller's context, before running
 its original final admission checks and operation (#1933). Completion alone
 does not authorize access: an unsuccessful install, persistent fault, expired
@@ -1278,7 +1276,7 @@ Framing contract:
 - The graph-only installer first stages the complete stream in a configured
   private disk spool and
   verifies frame validity, counts, EOF and the source's final status before
-  beginning live replay. It rechecks the original native admission and request
+  beginning hidden replay. It rechecks the original native admission and request
   deadline at that boundary; staging never grants a fresh deadline or admission.
   Graph-only HA requires all three `LANTERN_GRAPH_SNAPSHOT_SPOOL_*` settings:
   `DIR`, `MAX_DISK_BYTES`, and `MAX_FRAME_BYTES`. The directory must already
@@ -1408,7 +1406,7 @@ Implementation notes:
 - Provider selection is runtime-aware. Graph-only mode creates one bounded
   staging `GRAPH_ONLY_V1` installer after service/runtime certification and
   injects that same instance into Pump and anti-entropy. One single-flight guard
-  covers collection and live replay, rejecting a competing installer before it
+  covers collection and hidden selection, rejecting a competing installer before it
   changes serving state. Receipt mode creates one bounded
   collector-backed installer and likewise shares the exact instance between
   both consumers, preventing their format policy or install serialization from

@@ -197,7 +197,12 @@ admission and authority from restart. Do not fall back to a fresh state after
 failed recovery.
 
 Native physical Backup is a Tarp image plus a Lantern witness binding the exact
-pinned cut, scope, node, generation and ordered application evidence. Lantern
+pinned cut, scope, node, generation and ordered application evidence. Bind the
+Origin count and proof root, the exact local author point, the latest local
+Original digest and the independent Relay position. Prove the local point
+from the selected root even when the author's last entry has left the retained
+Relay window. An unknown local Original digest cannot authorize a same-Origin
+continuation under D4 custody. Lantern
 owns producer admission, retention and verified cleanup. Before copy it must
 charge the encoded size of the same frozen Tarp image, witness and overlapping
 catalog workspace against the configured budget. An underfit attempt leaves
@@ -270,6 +275,7 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.tailAdvancesOnlyOnePosition` preserves scope and advances the tail by one position for each admitted frame.
 - `Lantern.Durability.pinnedGenerationCannotBeReclaimed` forbids collection while an old generation is pinned.
 - `Lantern.Durability.receiptEpochRequiresIndependentlyWitnessedCut` rules out retaining an epoch from an unwitnessed physical recovery point.
+- `Lantern.Durability.advancing_and_pruning_relay_preserves_local_original` and `Lantern.Durability.unknown_local_original_cannot_resume_author` check the independent local author witness.
 - `Lantern.Durability.underfitBackupLeavesRetentionUnchanged` preserves every prior recovery point on capacity refusal.
 
 [Lean model](../../formal/Lantern/Durability.lean)

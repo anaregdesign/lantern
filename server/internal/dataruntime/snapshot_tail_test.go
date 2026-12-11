@@ -279,6 +279,7 @@ func TestSnapshotTailFailureExpiryAndShutdownReleaseOwners(t *testing.T) {
 				switch name {
 				case "membership removal":
 					auth.manifest.Version++
+					auth.manifest.CohortRevision++
 					auth.manifest.Members = auth.manifest.Members[1:]
 					raw, err := peerauth.SignManifest(auth.manifest, auth.key)
 					if err != nil {

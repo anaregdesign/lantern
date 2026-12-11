@@ -428,7 +428,7 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 		{name: "Origin after retained suffix", seq: 3, mismatch: "terminal sequence differs"},
 		{name: "different HLC at the same sequence", seq: 2, mismatch: "terminal HLC differs"},
 		{name: "wrong root with a matching terminal", wrongRoot: true, mismatch: "invalid Tarp Origin proof"},
-		{name: "duplicate sequence before recovered ring", relayFault: "duplicate", mismatch: "noncontiguous origin sequence"},
+		{name: "duplicate sequence before recovered ring", relayFault: "duplicate", mismatch: "invalid retained Original reference"},
 		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "more origins than its manifest"},
 		{name: "extra interleaved Origin before recovered ring", interleaved: true, relayFault: "other", mismatch: "more origins than its manifest"},
 		{name: "interleaved sequence gap before recovered ring", interleaved: true, relayFault: "gap", mismatch: "noncontiguous origin sequence"},
@@ -488,6 +488,20 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 						wal := raw[sha256.Size:]
 						if i == pos {
 							predecessor, wal = [32]byte(raw[:sha256.Size]), replacement
+							// A duplicate cannot have two unique forward index rows.
+							// The other substitutions preserve the exact index pair
+							// so startup reaches the intended Origin validation.
+							if tc.relayFault != "duplicate" {
+								oldIdentity, err := snap.Get(tarpOriginalPositionKey(gen, i))
+								if err != nil {
+									return err
+								}
+								newIdentity := relayOriginalIdentity(id, seq)
+								if !bytes.Equal(oldIdentity, newIdentity[:]) {
+									batch.Delete(tarpOriginalKey(gen, oldIdentity))
+									stageRelayOriginal(gen, batch, id, seq, i)
+								}
+							}
 						}
 						batch.Put(entryKey, append(predecessor[:], wal...))
 						predecessor = tarpEntryDigest(predecessor, i, wal)

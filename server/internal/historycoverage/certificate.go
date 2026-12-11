@@ -5,6 +5,7 @@ package historycoverage
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -23,7 +24,7 @@ const MaxAuthors = peerauth.MaxMembers
 
 var ErrInvalid = errors.New("invalid D4 history coverage evidence")
 
-// Binding identifies one author in the exact signed data workload roster.
+// Binding identifies one author within the signed data workload cohort.
 // Key is the raw Ed25519 public key whose PKIX SPKI digest is pinned there.
 type Binding struct {
 	Member      [16]byte
@@ -79,6 +80,7 @@ type Certificate struct {
 // Keeping this bounded image avoids walking a history of certificates.
 type Anchor struct {
 	Domain, Certificate, Roster [32]byte
+	Cohort                      peerauth.Cohort
 	Epoch                       uint64
 	Starts                      int64
 	Authors                     []Author
@@ -101,20 +103,21 @@ type Verified struct {
 	certificate Certificate
 	digest      [32]byte
 	raw         []byte
+	cohort      peerauth.Cohort
 	donor       peerauth.Member
 	members     map[[16]byte]peerauth.Member
 }
 
 func invalid(reason string) error { return fmt.Errorf("%w: %s", ErrInvalid, reason) }
 
-// RosterDigest binds the exact operator-signed canonical manifest, including
-// its version and validity. Renewal never rewrites an existing incarnation.
+// RosterDigest binds the exact operator-signed lease used to authorize the
+// certificate. The stable cohort separately binds author incarnations.
 func RosterDigest(raw []byte) [32]byte { return sha256.Sum256(raw) }
 
-func Incarnation(roster [32]byte, member [16]byte) [32]byte {
+func Incarnation(cohort [32]byte, member [16]byte) [32]byte {
 	h := sha256.New()
 	_, _ = h.Write([]byte("lantern/d4/workload-incarnation/v1\x00"))
-	_, _ = h.Write(roster[:])
+	_, _ = h.Write(cohort[:])
 	_, _ = h.Write(member[:])
 	var result [32]byte
 	h.Sum(result[:0])
@@ -123,11 +126,11 @@ func Incarnation(roster [32]byte, member [16]byte) [32]byte {
 
 // BindAuthor derives the portable binding from a verified signed roster
 // member. The caller supplies the registered Graph Origin from node storage.
-func BindAuthor(roster [32]byte, member peerauth.Member, origin hlc.NodeID, public ed25519.PublicKey) (Binding, error) {
-	if roster == ([32]byte{}) || len(public) != ed25519.PublicKeySize {
+func BindAuthor(cohort peerauth.Cohort, member peerauth.Member, origin hlc.NodeID, public ed25519.PublicKey) (Binding, error) {
+	if cohort.Revision == 0 || cohort.Digest == ([32]byte{}) || len(public) != ed25519.PublicKeySize {
 		return Binding{}, invalid("missing workload roster or Ed25519 key")
 	}
-	binding := Binding{Member: member.ID, Incarnation: Incarnation(roster, member.ID), Origin: origin, Key: [ed25519.PublicKeySize]byte(public)}
+	binding := Binding{Member: member.ID, Incarnation: Incarnation(cohort.Digest, member.ID), Origin: origin, Key: [ed25519.PublicKeySize]byte(public)}
 	spki, err := x509.MarshalPKIXPublicKey(public)
 	if err != nil || sha256.Sum256(spki) != member.SPKI || !binding.valid() {
 		return Binding{}, invalid("workload Ed25519 key or Graph Origin differs from its signed roster slot")
@@ -155,15 +158,15 @@ func Verify(raw []byte, trust Trust, lower, upper time.Time) (*Verified, error) 
 	}
 	issued, issuedOK := unixNanos(active.IssuedAt)
 	expires, expiresOK := unixNanos(active.ExpiresAt.Add(-peerauth.ClockMargin))
-	if !issuedOK || !expiresOK || certificate.Starts < issued || certificate.Ends > expires ||
+	if !issuedOK || !expiresOK || certificate.Starts < issued || certificate.Starts >= expires ||
 		!containsTime(certificate.Starts, certificate.Ends, lower, upper) {
-		return nil, invalid("coverage interval falls outside trusted time or active roster validity")
+		return nil, invalid("coverage interval or its authorization instant is outside the trusted window")
 	}
 	bindings := make([]Binding, len(certificate.Authors))
 	for i, author := range certificate.Authors {
 		bindings[i] = author.Binding
 	}
-	activeMembers, err := verifyCohort(bindings, active, certificate.ActiveRoster, trust.OperatorKey)
+	activeMembers, err := verifyCohort(bindings, active, trust.OperatorKey)
 	if err != nil {
 		return nil, err
 	}
@@ -181,14 +184,16 @@ func Verify(raw []byte, trust Trust, lower, upper time.Time) (*Verified, error) 
 	if err := verifyPredecessor(certificate, trust, active, activeMembers); err != nil {
 		return nil, err
 	}
-	return &Verified{certificate: certificate, digest: sha256.Sum256(raw), raw: bytes.Clone(raw), donor: donor, members: activeMembers}, nil
+	return &Verified{certificate: certificate, digest: sha256.Sum256(raw), raw: bytes.Clone(raw),
+		cohort: active.Cohort(), donor: donor, members: activeMembers}, nil
 }
 
 func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, activeMembers map[[16]byte]peerauth.Member) error {
 	prior := trust.Prior
 	if prior.Epoch == 0 {
 		if !trust.Genesis || prior.Domain != ([32]byte{}) || prior.Certificate != ([32]byte{}) ||
-			prior.Roster != ([32]byte{}) || prior.Starts != 0 || len(prior.Authors) != 0 || len(trust.PredecessorRoster) != 0 ||
+			prior.Roster != ([32]byte{}) || prior.Cohort != (peerauth.Cohort{}) || prior.Starts != 0 ||
+			len(prior.Authors) != 0 || len(trust.PredecessorRoster) != 0 ||
 			c.PredecessorRoster != ([32]byte{}) || len(c.Fences) != 0 {
 			return invalid("genesis lacks independently selected empty history")
 		}
@@ -205,7 +210,10 @@ func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, act
 		return invalid("predecessor authority differs from selected history")
 	}
 	predecessor, err := peerauth.VerifyManifest(trust.PredecessorRoster, trust.OperatorKey, trust.Domain)
-	if err != nil || active.Version < predecessor.Version ||
+	predecessorCohort, activeCohort := predecessor.Cohort(), active.Cohort()
+	if err != nil || prior.Cohort != predecessorCohort || activeCohort.Revision < predecessorCohort.Revision ||
+		activeCohort.Revision == predecessorCohort.Revision && activeCohort != predecessorCohort ||
+		active.Version < predecessor.Version ||
 		active.Version == predecessor.Version && c.ActiveRoster != c.PredecessorRoster {
 		return invalid("predecessor roster signature or active roster rollback")
 	}
@@ -213,7 +221,7 @@ func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, act
 	for i, fence := range c.Fences {
 		bindings[i] = fence.Binding
 	}
-	predecessorMembers, err := verifyCohort(bindings, predecessor, c.PredecessorRoster, trust.OperatorKey)
+	predecessorMembers, err := verifyCohort(bindings, predecessor, trust.OperatorKey)
 	if err != nil {
 		return err
 	}
@@ -240,7 +248,7 @@ func verifyPredecessor(c Certificate, trust Trust, active peerauth.Manifest, act
 	return nil
 }
 
-func verifyCohort(bindings []Binding, roster peerauth.Manifest, digest [32]byte, operator ed25519.PublicKey) (map[[16]byte]peerauth.Member, error) {
+func verifyCohort(bindings []Binding, roster peerauth.Manifest, operator ed25519.PublicKey) (map[[16]byte]peerauth.Member, error) {
 	if len(bindings) != len(roster.Members) {
 		return nil, invalid("certificate does not represent every signed roster member")
 	}
@@ -249,13 +257,14 @@ func verifyCohort(bindings []Binding, roster peerauth.Manifest, digest [32]byte,
 		members[member.ID] = member
 	}
 	seenKeys := make(map[[ed25519.PublicKeySize]byte]bool, len(bindings))
+	cohort := roster.Cohort()
 	for _, binding := range bindings {
 		member, found := members[binding.Member]
-		if !found || binding.Incarnation != Incarnation(digest, binding.Member) ||
+		if !found || binding.Incarnation != Incarnation(cohort.Digest, binding.Member) ||
 			seenKeys[binding.Key] || bytes.Equal(binding.Key[:], operator) {
 			return nil, invalid("workload incarnation or independent signing key differs from roster")
 		}
-		if _, err := BindAuthor(digest, member, binding.Origin, binding.Key[:]); err != nil {
+		if _, err := BindAuthor(cohort, member, binding.Origin, binding.Key[:]); err != nil {
 			return nil, err
 		}
 		seenKeys[binding.Key] = true
@@ -280,12 +289,24 @@ func findAuthor(authors []Author, id [16]byte) (int, bool) {
 	})
 }
 
-func (v *Verified) Bytes() []byte          { return bytes.Clone(v.raw) }
-func (v *Verified) Digest() [32]byte       { return v.digest }
-func (v *Verified) Epoch() uint64          { return v.certificate.Epoch }
-func (v *Verified) Cut() Cut               { return v.certificate.Cut }
-func (v *Verified) Donor() peerauth.Member { return v.donor }
-func (v *Verified) Deadline() time.Time    { return time.Unix(0, v.certificate.Ends).UTC() }
+func (v *Verified) Bytes() []byte                 { return bytes.Clone(v.raw) }
+func (v *Verified) Digest() [32]byte              { return v.digest }
+func (v *Verified) Epoch() uint64                 { return v.certificate.Epoch }
+func (v *Verified) Cut() Cut                      { return v.certificate.Cut }
+func (v *Verified) Donor() peerauth.Member        { return v.donor }
+func (v *Verified) Deadline() time.Time           { return time.Unix(0, v.certificate.Ends).UTC() }
+func (v *Verified) Transition() Transition        { return v.certificate.Transition() }
+func (v *Verified) ActiveCohort() peerauth.Cohort { return v.cohort }
+
+func (v *Verified) PredecessorFence(member [16]byte) (Fence, bool) {
+	i, found := slices.BinarySearchFunc(v.certificate.Fences, member, func(fence Fence, target [16]byte) int {
+		return bytes.Compare(fence.Binding.Member[:], target[:])
+	})
+	if !found {
+		return Fence{}, false
+	}
+	return v.certificate.Fences[i], true
+}
 func (v *Verified) Author(member [16]byte) (Author, bool) {
 	i, found := findAuthor(v.certificate.Authors, member)
 	if !found {
@@ -294,12 +315,32 @@ func (v *Verified) Author(member [16]byte) (Author, bool) {
 	return v.certificate.Authors[i], true
 }
 
-// Member joins an already admitted workload to the exact signed active slot.
+// Member resolves the signed active slot. Live admission is checked separately.
 func (v *Verified) Member(member peerauth.Member) (Author, bool) {
 	if member.ID == ([16]byte{}) || v.members[member.ID] != member {
 		return Author{}, false
 	}
 	return v.Author(member.ID)
+}
+
+// CheckAdmission joins a live transport hop to the selected history cohort.
+// The returned slot identifies the hop. Relayed Originals retain their own
+// author signature and can have a different Origin.
+func (v *Verified) CheckAdmission(ctx context.Context, admission *peerauth.Admission) (Author, error) {
+	if v == nil || admission == nil || admission.Cohort() != v.cohort {
+		return Author{}, invalid("current admission differs from the active history cohort")
+	}
+	lower, upper, err := admission.CheckTimeBounds(ctx)
+	if err != nil {
+		return Author{}, err
+	}
+	if !v.ValidAt(lower, upper) {
+		return Author{}, invalid("live admission lies outside the history interval")
+	}
+	if author, found := v.Member(admission.Member()); found {
+		return author, nil
+	}
+	return Author{}, invalid("current admission does not match a certified workload")
 }
 
 func (v *Verified) ActiveRosterDigest() [32]byte { return v.certificate.ActiveRoster }
@@ -315,7 +356,7 @@ func (v *Verified) Origin(origin hlc.NodeID) (Author, bool) {
 
 func (v *Verified) Anchor() Anchor {
 	c := v.certificate
-	return Anchor{Domain: c.Domain, Certificate: v.digest, Roster: c.ActiveRoster, Epoch: c.Epoch,
+	return Anchor{Domain: c.Domain, Certificate: v.digest, Roster: c.ActiveRoster, Cohort: v.cohort, Epoch: c.Epoch,
 		Starts: c.Starts, Authors: slices.Clone(c.Authors)}
 }
 

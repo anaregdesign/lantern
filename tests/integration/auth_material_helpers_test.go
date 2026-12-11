@@ -187,7 +187,7 @@ func prepareAuthorityWireSecurityMaterial(t *testing.T, dir string) {
 	var public ed25519.PublicKey
 	var signing ed25519.PrivateKey
 	var publicPEM, dataManifest []byte
-	manifest := peerOperatorManifest{Version: 1, Domain: peerOperatorDomain{NamespaceFormat: "namespaced-v1", AuthMode: "oidc", SecurityGeneration: metadata.Profile.Generation, CurrentProfile: metadata.ProfileBinding}}
+	manifest := peerOperatorManifest{Version: 1, CohortRevision: 1, Domain: peerOperatorDomain{NamespaceFormat: "namespaced-v1", AuthMode: "oidc", SecurityGeneration: metadata.Profile.Generation, CurrentProfile: metadata.ProfileBinding}}
 	publisherRaw, err := os.ReadFile(filepath.Join(dir, "publisher.json"))
 	if err == nil {
 		publisher = new(authorityWirePublisher)

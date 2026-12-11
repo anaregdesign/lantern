@@ -158,7 +158,7 @@ func GenerateProvisioning(options ProvisioningOptions) (*ProvisioningBundle, err
 	}
 	current := CurrentProfile{CurrentPublicVersion, g.Domain, g.Cohort, g.Generation, trust.scope, g.TimeProfile, profile.Digest(), state.configuration.Digest()}
 	domain := peerauth.Domain{Deployment: lineage.Deployment, NamespaceFormat: keyspace.Version, AuthMode: "oidc", SecurityGeneration: g.Generation, TrustDigest: ca.digest, CurrentProfile: current.Binding()}
-	dataManifest := peerauth.Manifest{Version: 1, Domain: domain, IssuedAt: issued, ExpiresAt: expires}
+	dataManifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: issued, ExpiresAt: expires}
 	for _, member := range members {
 		dataManifest.Members = append(dataManifest.Members, member.data)
 	}

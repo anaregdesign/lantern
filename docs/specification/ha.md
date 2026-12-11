@@ -35,7 +35,9 @@ private peer. Their contract is in [Authentication and authorization](security.m
 Keep the incarnation of a member only across uninterrupted, unchanged roster
 membership. Removal withdraws admission and invalidates streams and
 reservations for that incarnation. Re-adding identical credentials creates a
-new incarnation. Check admission at protected receive, apply and send
+new incarnation. A new signed data cohort retires the preceding cohort's
+admissions across both observed and missed membership changes. Check admission
+at protected receive, apply and send
 boundaries. Keep the old handler's charge until it drains. A renewed unchanged
 member can start a new admission. An admitted operation keeps its original
 expiry and elapsed-time cap.
@@ -205,7 +207,12 @@ revision. A remove and re-add advances it even when the final member set is
 identical. Persist the cohort through missed lease updates and restart. Retain
 the signed roster used to authorize the history epoch. At admission, also
 verify that the current live lease attests the same cohort and workload.
-The lease and the D4 interval have independent deadlines.
+The lease and the D4 interval have independent deadlines. Authorize the start
+of a D4 interval within the exact signed lease named by the certificate. A
+renewed lease over the same signed cohort can admit later work while the D4
+interval still holds. Use the trusted-time interval from the same lease check
+to verify D4 coverage. The fixed publisher carries the cohort through ordinary
+lease renewals and restarts. Explicit membership transitions advance its revision.
 
 Admit an Original after the fence only when its authenticated author binding,
 Graph Origin and epoch match the selected certificate, its sequence follows
@@ -284,9 +291,11 @@ under the operator-signed membership manifest, counted Origin and retirement
 digests, and receiver-local canonical spool checksums. The portable signed
 certificate codec verifies the signed predecessor and active rosters,
 individual fences, donor and operator signatures, and exact Origin points.
-GraphOnly and Receipt selection still need the independent author custody,
-certificate transport and durable installation, and binding to freshly
-authenticated admissions across unchanged roster renewals.
+The independent author custody checkpoint verifies the exact local Original
+intent, durable freeze and successor cut. GraphOnly and Receipt selection
+still need to bind this checkpoint, transport and persist the certificate,
+and enforce the selected certificate and author evidence at publication. The
+data lease exposes the signed cohort and exact admission interval to that check.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -313,6 +322,7 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.sequence_only_cut_cannot_cover_d4_fence` refuses a positive-sequence author fence when the donor has no exact Origin HLC.
 - `Lantern.HA.restoring_graph_image_preserves_d4_author_fence` and `Lantern.HA.reopening_d4_author_requires_selected_successor` check the independent custody and successor cut requirements.
 - `Lantern.HA.unsigned_or_changed_cohort_cannot_relay_d4_original` and `Lantern.HA.current_roster_lease_does_not_extend_d4_coverage` check the separate Original signature, signed cohort and lease requirements.
+- `Lantern.HA.same_cohort_renewal_preserves_data_authority`, `Lantern.HA.advanced_lease_cannot_roll_back_cohort` and `Lantern.HA.missed_withdrawal_cannot_reuse_prior_data_authority` check the independent version floors and restarted cohort binding.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
 - `Lantern.HA.replicated_graph_only_start_requires_initialized_graph` verifies startup refuses a missing or uncertified Graph even with a scheduled recovery point.

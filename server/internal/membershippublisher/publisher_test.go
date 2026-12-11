@@ -3,6 +3,7 @@ package membershippublisher
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -146,6 +147,20 @@ func TestPublisherDataOnlyOFFExactResume(t *testing.T) {
 	}
 	if err = p.Step(now.Add(time.Minute + time.Second)); err != nil || p.state.Streams[0].Version != 3 {
 		t.Fatal("OFF renewal did not advance after exact delivery", err)
+	}
+	signer := p.signers[0]
+	current, err := peerauth.VerifyManifest(p.state.Streams[0].Current, signer.key.Public().(ed25519.PublicKey), signer.data.Domain)
+	if err != nil || current.Cohort() != signer.data.Cohort() || bytes.Equal(p.state.Streams[0].Current, exact) {
+		t.Fatalf("publisher resume changed its cohort or failed to advance its lease: %v", err)
+	}
+	current.Version++
+	current.CohortRevision++
+	foreign, err := peerauth.SignManifest(current, signer.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := p.verify(0, foreign); !errors.Is(err, ErrState) {
+		t.Fatalf("fixed publisher accepted an independently advanced cohort: %v", err)
 	}
 }
 

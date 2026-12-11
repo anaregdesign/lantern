@@ -472,7 +472,8 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 			return nil, err
 		}
 	}
-	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest, originProof: origins.proof}
+	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest, originProof: origins.proof,
+		localOriginal: base.relay.localOriginal.carry(origins.seal.localSeq)}
 	keepRecovery = true
 	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, tombstoneAdmission: tombstoneAdmission}, nil
 }
@@ -716,7 +717,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 	}); err != nil {
 		return nil, err
 	}
-	originWitness := tarpAcknowledgedOrigins{tarpOriginWitness: next.originWitness(), localSeq: prepared.origins.seal.localSeq}
+	originWitness := tarpAcknowledgedOrigins{tarpOriginWitness: next.originWitness(), localSeq: prepared.origins.seal.localSeq, localOriginal: next.localOriginal}
 	var retiredRecoveryImage *originRecoveryImage
 	defer func() {
 		if retiredRecoveryImage != nil {
@@ -1312,7 +1313,8 @@ func (s *Executor) publishTarpReceiptBaseline(
 	if err != nil {
 		return err
 	}
-	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: stage.origins.count, floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw), originProof: stage.origins.root}
+	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: stage.origins.count, floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw), originProof: stage.origins.root,
+		localOriginal: base.relay.localOriginal.carry(stage.origins.localSeq)}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
 	err = projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
@@ -1330,7 +1332,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 		return err
 	}
 	defer func() { attempt.finish(err) }()
-	attempt.prepared = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: stage.origins.localSeq}
+	attempt.prepared = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: stage.origins.localSeq, localOriginal: cut.localOriginal}
 	var retiredRecoveryImage *originRecoveryImage
 	defer func() {
 		if retiredRecoveryImage != nil {

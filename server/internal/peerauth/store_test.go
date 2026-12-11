@@ -47,6 +47,7 @@ func TestStoreFixedTopologyRenewalRejectsLiveExpansionAndRemoval(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.Version++
+			m.CohortRevision++
 			switch change {
 			case "expand":
 				m.Members = append(m.Members, other)
@@ -193,6 +194,7 @@ func TestStoreLocalRemovalStopsAllPeerAuthority(t *testing.T) {
 		t.Fatal("self-filter failed", origins, err)
 	}
 	m.Version++
+	m.CohortRevision++
 	m.Members = []Member{other}
 	if err := s.Apply(signFixture(t, m, key)); err != nil {
 		t.Fatal(err)
@@ -249,6 +251,7 @@ func TestStorePumpOriginsOnSelectedWithdrawal(t *testing.T) {
 
 			expect("enrolled", nil, remote.Origin)
 			m.Version++
+			m.CohortRevision++
 			m.Members = []Member{remote}
 			if tc.replace {
 				replacement := options.Self
@@ -484,5 +487,73 @@ func TestCurrentDataIntervalCannotRepairPermanentStoreFault(t *testing.T) {
 				t.Fatal("valid interval cleared permanent fault", fault, err)
 			}
 		})
+	}
+}
+
+func TestStorePreservesSignedCohortAcrossMissedWithdrawalAndRestart(t *testing.T) {
+	initial, key, options, now := membershipFixture(t)
+	store, err := CreateStore(options, signFixture(t, initial, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStoreForTest(t, store)
+	origin := initial.Members[0].Origin
+	previous, err := store.admitOrigin(origin, time.Now())
+	if err != nil || previous.Cohort() != initial.Cohort() {
+		t.Fatalf("initial cohort admission: %v", err)
+	}
+	deadline := previous.ExpiresAt()
+	renewal := initial
+	renewal.Version++
+	*now = now.Add(time.Second)
+	renewal.IssuedAt, renewal.ExpiresAt = *now, now.Add(4*time.Minute)
+	if err := store.Apply(signFixture(t, renewal, key)); err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := store.admitOrigin(origin, time.Now())
+	if err != nil || !refreshed.SamePeer(previous) || refreshed.Cohort() != previous.Cohort() || previous.ExpiresAt() != deadline {
+		t.Fatalf("lease renewal changed the earlier cohort or deadline: %v", err)
+	}
+	removed := renewal
+	removed.Version++
+	removed.CohortRevision++
+	removed.Members = []Member{{ID: [16]byte{9}, SPKI: [32]byte{8}, Identity: "spiffe://lantern.test/replacement", Origin: "https://localhost:6382"}}
+	signFixture(t, removed, key) // This receiver misses the signed removal.
+	returned := renewal
+	returned.Version = removed.Version + 1
+	returned.CohortRevision = removed.CohortRevision + 1
+	if err := store.Apply(signFixture(t, returned, key)); err != nil {
+		t.Fatalf("explicit successor with identical member tuple: %v", err)
+	}
+	if _, err := previous.CheckWithDiagnostics(t.Context()); !errors.Is(err, ErrMembership) {
+		t.Fatalf("old admission survived a missed withdrawal: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = ResumeStore(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeStoreForTest(t, store)
+	cohort, err := store.LiveCohort()
+	if err != nil || cohort != returned.Cohort() || cohort == initial.Cohort() {
+		t.Fatalf("cold restart lost the signed cohort revision: %+v/%v", cohort, err)
+	}
+	for _, candidate := range []Manifest{renewal, removed} {
+		candidate.Version = returned.Version + 1
+		if err := store.Apply(signFixture(t, candidate, key)); !errors.Is(err, ErrMembership) {
+			t.Fatalf("higher lease version rolled back the restarted cohort: %v", err)
+		}
+	}
+	equivocated := returned
+	equivocated.Version++
+	equivocated.Members = removed.Members
+	if err := store.Apply(signFixture(t, equivocated, key)); !errors.Is(err, ErrMembership) {
+		t.Fatalf("changed members reused a signed cohort revision: %v", err)
+	}
+	current, err := store.admitOrigin(origin, time.Now())
+	if err != nil || current.Cohort() != cohort || current.SamePeer(previous) {
+		t.Fatalf("refusals changed the selected live cohort or reactivated old evidence: %v", err)
 	}
 }

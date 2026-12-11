@@ -33,7 +33,7 @@ func makeCoverageFixture(t *testing.T) coverageFixture {
 	fixture.trust.Domain = peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: [32]byte{1}}
 	makeRoster := func(version uint64, ids ...byte) ([]byte, []Author) {
 		t.Helper()
-		manifest := peerauth.Manifest{Version: version, Domain: fixture.trust.Domain,
+		manifest := peerauth.Manifest{Version: version, CohortRevision: version - 3, Domain: fixture.trust.Domain,
 			IssuedAt: fixture.now.Add(-2 * time.Minute), ExpiresAt: fixture.now.Add(2 * time.Minute)}
 		for _, id := range ids {
 			key := fixturePrivateKey(id)
@@ -53,7 +53,7 @@ func makeCoverageFixture(t *testing.T) coverageFixture {
 		var authors []Author
 		for _, member := range manifest.Members {
 			key := fixture.keys[member.ID].Public().(ed25519.PublicKey)
-			binding, err := BindAuthor(RosterDigest(raw), member, hlc.NodeID{0x90, member.ID[0]}, key)
+			binding, err := BindAuthor(manifest.Cohort(), member, hlc.NodeID{0x90, member.ID[0]}, key)
 			if err != nil {
 				t.Fatal(err)
 			}

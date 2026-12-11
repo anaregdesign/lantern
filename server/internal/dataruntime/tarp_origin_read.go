@@ -379,7 +379,7 @@ func (cut tarpPublishedOriginCut) manifest(ctx context.Context) (tarpRelayCut, e
 	if manifest.last != cut.relayTip {
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin frontier differs from relay"))
 	}
-	if cut.acknowledged == nil || manifest.originWitness() != cut.acknowledged.tarpOriginWitness {
+	if !cut.acknowledged.matches(manifest) {
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
 	}
 	return manifest, nil

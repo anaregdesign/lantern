@@ -429,12 +429,11 @@ context after waiting. Completion belongs to one admitted attempt; rejected or
 unverified finish never clears its fault.
 
 The certified GraphOnly receiver gives the data runtime a one-use cursor over
-its sealed spool, not a writable graph. Replication owns the wire checks,
-scratch and tail; the Executor owns hidden selection or checked live replay.
-An ineligible image or a decline before hidden replay can pass the same spool
-to the live attempt. That attempt owns Graph effects, Search recovery, Origin
-watermarks and verified finish together. Explicit embedded installers retain
-the writable-applier compatibility path.
+its sealed spool. Replication owns the wire checks, scratch and tail. The
+Executor owns hidden replay, Graph effects, Search recovery, Origin watermarks
+and verified finish together. An ineligible image or a failed receiver proof
+refuses publication before any replay against the selected graph. Explicit
+embedded installers use their own writable applier.
 
 GraphOnly Snapshot stages its origin union by merging the incoming cutoffs
 with ordered origin rows from the reserved active Tarp cut. Two fixed-size
@@ -535,13 +534,11 @@ D3 on disk when its selected Graph and floor witness agree. This includes
 ordered snapshots that supersede an exact accepted Add with elapsed Sources.
 Unqualified detached images use the materialized compatibility projection.
 An equivalent repair check streams the ordered Sources for settled buckets.
-A sealed live replay containing only Edge D3 and D4 can use an entirely
-durable-only base. Its checked admission owns that base; replay does not
-open a separate Vertex pin. It keeps the attempt-owned base pin through
-refusal, streams untouched headers into the replacement and checks changed
-Source bytes against their accepted owner before selecting it. Checked
-mutable replay that includes Vertex effects still uses its typed Vertex pin
-when the backend supplies one.
+An Edge D3/D4-only managed Snapshot uses the verified durable base in a hidden
+candidate. The attempt owns the base pin through selection or refusal, streams
+untouched headers into the replacement and checks changed Source bytes against
+their accepted owner. The sealed body can also carry Vertex effects under the
+same hidden selection.
 
 An exact pending Vertex absence is applied before a bounded Edge prefix scan
 selects its candidates. The original prefix Delete owns its accepted Edge keys

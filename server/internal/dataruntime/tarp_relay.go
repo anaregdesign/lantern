@@ -31,9 +31,10 @@ const (
 	tarpRelayEntry    byte = 2
 	tarpRelayOrigin   byte = 3
 
-	tarpRelayReceiptOffset = 105 + tarpOriginProofRefLen
-	tarpRelayManifestBytes = tarpRelayReceiptOffset + 1
-	tarpOriginValueBytes   = 8 + 12 + len(hlc.NodeID{})
+	tarpRelayReceiptOffset  = 105 + tarpOriginProofRefLen
+	tarpRelayOriginalOffset = tarpRelayReceiptOffset + 1
+	tarpRelayManifestBytes  = tarpRelayOriginalOffset + 8 + sha256.Size
+	tarpOriginValueBytes    = 8 + 12 + len(hlc.NodeID{})
 )
 
 var errInvalidTarpRelayManifestWidth = errors.New("invalid Tarp relay manifest width")
@@ -73,6 +74,7 @@ type tarpRelayCut struct {
 	floor                hlc.Timestamp
 	digest               [sha256.Size]byte
 	originProof          tarpOriginProofRef
+	localOriginal        tarpLocalOriginal
 }
 
 // Only startup certification and post-ring publication own this evidence.
@@ -86,7 +88,12 @@ type tarpOriginWitness struct {
 // released with it. Local authors need no per-origin state to stamp a frame.
 type tarpAcknowledgedOrigins struct {
 	tarpOriginWitness
-	localSeq uint64
+	localSeq      uint64
+	localOriginal tarpLocalOriginal
+}
+
+func (w *tarpAcknowledgedOrigins) matches(cut tarpRelayCut) bool {
+	return w != nil && w.tarpOriginWitness == cut.originWitness() && w.localOriginal == cut.localOriginal
 }
 
 func (cut tarpRelayCut) originWitness() tarpOriginWitness {
@@ -99,8 +106,7 @@ func (cut tarpRelayCut) originWitness() tarpOriginWitness {
 func (r *tarpRelay) requiresOriginRecovery() bool { return r.namespace != "" }
 
 func (r *tarpRelay) acknowledgesOrigins(cut tarpRelayCut) bool {
-	witness := r.acknowledgedOrigins.Load()
-	return witness != nil && witness.tarpOriginWitness == cut.originWitness()
+	return r.acknowledgedOrigins.Load().matches(cut)
 }
 
 func tarpServiceKey(gen uint64, family byte) []byte {
@@ -133,17 +139,22 @@ func decodeTarpClock(raw []byte, id hlc.NodeID) (hlc.Timestamp, error) {
 
 func (cut tarpRelayCut) encode(ns string) []byte {
 	binding := sha256.Sum256([]byte(ns))
-	raw := append([]byte("LNRR3"), binding[:]...)
+	raw := make([]byte, 0, tarpRelayManifestBytes)
+	raw = append(raw, "LNRR4"...)
+	raw = append(raw, binding[:]...)
 	raw = binary.BigEndian.AppendUint64(raw, cut.first)
 	raw = binary.BigEndian.AppendUint64(raw, cut.last)
 	raw = binary.BigEndian.AppendUint64(raw, cut.origins)
 	raw = encodeTarpClock(raw, cut.floor)
 	raw = append(raw, cut.digest[:]...)
 	raw = cut.originProof.appendTo(raw)
+	var receiptProfile byte
 	if cut.receipts {
-		return append(raw, 1)
+		receiptProfile = 1
 	}
-	return append(raw, 0)
+	raw = append(raw, receiptProfile)
+	raw = binary.BigEndian.AppendUint64(raw, cut.localOriginal.seq)
+	return append(raw, cut.localOriginal.digest[:]...)
 }
 
 func (r *tarpRelay) readCut(snap *tarp.Snapshot, gen uint64) (tarpRelayCut, error) {
@@ -180,7 +191,7 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 		return cut, err
 	}
 	binding := sha256.Sum256([]byte(namespace))
-	if raw[tarpRelayReceiptOffset] > 1 || string(raw[:5]) != "LNRR3" || !bytes.Equal(raw[5:37], binding[:]) {
+	if raw[tarpRelayReceiptOffset] > 1 || string(raw[:5]) != "LNRR4" || !bytes.Equal(raw[5:37], binding[:]) {
 		return cut, errors.New("invalid Tarp relay manifest or namespace binding")
 	}
 	cut.first = binary.BigEndian.Uint64(raw[37:])
@@ -195,6 +206,11 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 	cut.originProof, err = decodeTarpOriginProofRef(raw[105:tarpRelayReceiptOffset])
 	if err != nil || (cut.origins == 0) != cut.originProof.empty() {
 		return tarpRelayCut{}, errInvalidTarpOriginProof
+	}
+	cut.localOriginal.seq = binary.BigEndian.Uint64(raw[tarpRelayOriginalOffset:])
+	copy(cut.localOriginal.digest[:], raw[tarpRelayOriginalOffset+8:])
+	if (cut.localOriginal.seq == 0) != (cut.localOriginal.digest == ([sha256.Size]byte{})) {
+		return tarpRelayCut{}, errInvalidTarpLocalOriginal
 	}
 	return cut, nil
 }
@@ -374,6 +390,13 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 	}
 	id := hlc.NodeID(m.GetOrigin())
+	var localOriginal tarpLocalOriginal
+	if id == r.db.NodeID() {
+		localOriginal, err = tarpLocalOriginalForRecord(entry.Op, raw, m)
+		if err != nil {
+			return nil, abort(err)
+		}
+	}
 	// Graph-only live relay applies the skew clamp. Receipt-certified
 	// publication instead restores the exact accepted HLC floor. Keep the
 	// same contract across process restart for each profile.
@@ -426,7 +449,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			return err
 		}
 		acknowledged := r.acknowledgedOrigins.Load()
-		if acknowledged == nil || acknowledged.tarpOriginWitness != cut.originWitness() {
+		if !acknowledged.matches(cut) {
 			return errInvalidTarpOriginProof
 		}
 		previous, originPath, err := traceTarpOriginProof(context.Background(), snap, gen, cut.originProof, id)
@@ -439,6 +462,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return errInvalidTarpOriginProof
 			}
 			localSeq = m.GetSeq()
+			cut.localOriginal = localOriginal
 		}
 		if previous.LastSeq == 0 {
 			if m.GetSeq() != 1 {
@@ -523,7 +547,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 		cut.first = nextFirst
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
-		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}
+		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq, localOriginal: cut.localOriginal}
 		return nil
 	}
 	ctx := context.Background()

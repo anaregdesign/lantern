@@ -270,7 +270,7 @@ type graphOnlySnapshotInstaller struct {
 	marks         snapshotWatermarkApplier
 	originMarks   graphSnapshotOriginWatermarkApplier
 	initialTarget InitialGraphSnapshotTarget
-	liveTarget    GraphSnapshotTarget
+	hiddenOnly    bool
 
 	stageMu            sync.Mutex
 	spool              GraphSnapshotSpoolConfig
@@ -278,8 +278,8 @@ type graphOnlySnapshotInstaller struct {
 	newScratch         func(context.Context, GraphSnapshotSpoolConfig) (*snapshotScratch, error)
 }
 
-// NewGraphOnlySnapshotInstaller returns one disk-staged receiver strategy shared
-// by a runtime's Pump and anti-entropy workers. The explicit configuration owns
+// NewGraphOnlySnapshotInstaller supplies direct replay for embedded runtimes.
+// The explicit configuration owns
 // a dedicated private directory and finite total disk/frame budgets. Missing or
 // invalid configuration rejects recovery before consuming any source frame;
 // there is no implicit memory, temporary-directory or receipt-WAL fallback.
@@ -302,14 +302,14 @@ func NewStoredGraphOnlySnapshotInstallerWithVolumeBudget(apply MutationApplier, 
 	return newGraphOnlySnapshotInstaller(apply, snap, target, config).withVolumeBudget(budget)
 }
 
-// NewCertifiedGraphOnlySnapshotInstaller receives and seals the peer image.
-// The certified runtime, not replication, owns both publication paths.
-func NewCertifiedGraphOnlySnapshotInstaller(target GraphSnapshotTarget, config GraphSnapshotSpoolConfig, budget *scratch.VolumeBudget) SnapshotInstaller {
+// NewCertifiedGraphOnlySnapshotInstaller receives and seals the peer image
+// for publication by the runtime from a checked hidden generation.
+func NewCertifiedGraphOnlySnapshotInstaller(target InitialGraphSnapshotTarget, config GraphSnapshotSpoolConfig, budget *scratch.VolumeBudget) SnapshotInstaller {
 	installer := newGraphOnlySnapshotInstaller(nil, nil, target, config).withVolumeBudget(budget)
 	if target == nil {
 		installer.configurationError = errors.New("certified GraphOnly Snapshot requires a publication owner")
 	}
-	installer.liveTarget = target
+	installer.hiddenOnly = true
 	return installer
 }
 
@@ -335,7 +335,7 @@ func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, 
 
 func (i *graphOnlySnapshotInstaller) supportsCountedGraphOrigins() bool {
 	_, guarded := i.apply.(snapshotInstallGuard)
-	return i.liveTarget != nil || i.initialTarget != nil && i.originMarks != nil && guarded
+	return i.hiddenOnly || i.initialTarget != nil && i.originMarks != nil && guarded
 }
 
 func (*graphOnlySnapshotInstaller) RequiredFormat() pb.SnapshotFormat {
@@ -1012,7 +1012,7 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 					return SnapshotInstallResult{}, err
 				}
 			}
-			if se.GetNoEndpointCreation() && i.liveTarget == nil {
+			if se.GetNoEndpointCreation() && !i.hiddenOnly {
 				if _, ok := i.snap.(snapshotEdgeEffectApplier); !ok {
 					return SnapshotInstallResult{}, snapshotProtocolError("snapshot installer does not support Edge-only effects")
 				}

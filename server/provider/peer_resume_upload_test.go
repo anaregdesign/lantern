@@ -766,6 +766,9 @@ func TestNativeResumeTLSHTTP2RetiresAfterSignedRejoin(t *testing.T) {
 	advance := func(members []peerauth.Member) {
 		t.Helper()
 		manifest.Version++
+		if !slices.Equal(manifest.Members, members) {
+			manifest.CohortRevision++
+		}
 		write(members)
 		if err := wire.peer.ReloadMembership(); err != nil {
 			t.Fatal(err)

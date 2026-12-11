@@ -116,7 +116,7 @@ func attachFixtureSecurity(f *fixture, directory string) error {
 		if len(f.dataOperator) != ed25519.PrivateKeySize {
 			return errors.New("fixture data operator required")
 		}
-		f.dataMembership = peerauth.Manifest{Version: 1, Domain: peerauth.Domain{Deployment: [16]byte{99}, NamespaceFormat: "namespaced-v1", AuthMode: "oidc"}}
+		f.dataMembership = peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: peerauth.Domain{Deployment: [16]byte{99}, NamespaceFormat: "namespaced-v1", AuthMode: "oidc"}}
 		var envelope struct {
 			Payload peerauth.ControlManifest `json:"payload"`
 		}

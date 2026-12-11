@@ -72,12 +72,37 @@ type Member struct {
 	Origin   string   `json:"origin"`
 }
 
+// Cohort identifies one authorized data topology across short lease renewals.
+// A revision change creates a different binding even when all members match.
+type Cohort struct {
+	Revision uint64
+	Digest   [32]byte
+}
+
+// Manifest carries the independently ordered lease and cohort revisions. A
+// fresh data topology starts at cohort one. Only a topology transition
+// advances CohortRevision, including a return to an earlier member set.
 type Manifest struct {
-	Version   uint64    `json:"version"`
-	Domain    Domain    `json:"domain"`
-	IssuedAt  time.Time `json:"issued_at"`
-	ExpiresAt time.Time `json:"expires_at"`
-	Members   []Member  `json:"members"`
+	Version        uint64    `json:"version"`
+	CohortRevision uint64    `json:"cohort_revision"`
+	Domain         Domain    `json:"domain"`
+	IssuedAt       time.Time `json:"issued_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	Members        []Member  `json:"members"`
+}
+
+// Cohort binds the full canonical data roster and domain without its short
+// lease fields. Treat this identity as authority only on a verified manifest.
+func (m Manifest) Cohort() Cohort {
+	if m.CohortRevision == 0 {
+		return Cohort{}
+	}
+	raw, _ := json.Marshal(struct {
+		Domain   Domain   `json:"domain"`
+		Revision uint64   `json:"revision"`
+		Members  []Member `json:"members"`
+	}{m.Domain, m.CohortRevision, m.Members})
+	return Cohort{Revision: m.CohortRevision, Digest: sha256.Sum256(append([]byte("lantern.peer.data.cohort.v1\x00"), raw...))}
 }
 
 type signedManifest struct {
@@ -102,7 +127,7 @@ func SignManifest(m Manifest, key ed25519.PrivateKey) ([]byte, error) {
 }
 
 func signedPayload(payload []byte) []byte {
-	return append([]byte("lantern.peer.membership.v1\x00"), payload...)
+	return append([]byte("lantern.peer.membership.v2\x00"), payload...)
 }
 
 func decodeManifest(raw []byte, key ed25519.PublicKey, domain Domain) (Manifest, error) {
@@ -145,7 +170,8 @@ func strictJSON(raw []byte, target any) error {
 }
 
 func validManifest(m Manifest) bool {
-	if m.Version == 0 || m.Version == ^uint64(0) || !m.Domain.valid() || m.IssuedAt.IsZero() ||
+	if m.Version == 0 || m.Version == ^uint64(0) || m.CohortRevision == 0 || m.CohortRevision == ^uint64(0) ||
+		!m.Domain.valid() || m.IssuedAt.IsZero() ||
 		!m.ExpiresAt.After(m.IssuedAt) || m.ExpiresAt.Sub(m.IssuedAt) > MaxMembershipLifetime ||
 		len(m.Members) == 0 || len(m.Members) > MaxMembers {
 		return false
