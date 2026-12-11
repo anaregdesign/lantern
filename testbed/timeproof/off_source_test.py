@@ -8,12 +8,23 @@ import time
 import unittest
 from unittest.mock import patch
 from unittest.mock import Mock
-from receipt import verify
+from receipt import GENESIS_CERTIFICATE, GENESIS_ROSTER, verify
+from receipt_test import author_preparation_fixture
 
 import off_source
 
 
 class SourceSupervisorTest(unittest.TestCase):
+    def prepare_author_fixture(self, command, **kwargs):
+        options = dict(zip(command[1::2], command[2::2], strict=True))
+        self.assertEqual(options["-mode"], "off")
+        self.assertEqual(options["-prepare-data-author-startup"], str(Path(command[0]).with_name("off-child.test")))
+        self.assertEqual(options["-ready-timeout"], "8s")
+        self.assertLessEqual(kwargs["deadline"].remaining(), 10)
+        material = Path(options["-directory"])
+        raw = author_preparation_fixture(material.parent, options["-public-ports"].split(","), options["-peer-ports"].split(","))
+        kwargs["stdout"].write(raw)
+
     def test_private_probe_error_is_preserved_with_slot(self):
         child = Mock(slot=2)
         child.receive.return_value = {"ok": False, "error": "approved remote origins: synthetic refusal"}
@@ -35,19 +46,25 @@ class SourceSupervisorTest(unittest.TestCase):
     def test_failed_private_probe_retains_queued_final_counts_after_join(self):
         for emit_final in (True, False):
             with self.subTest(emit_final=emit_final), tempfile.TemporaryDirectory() as temp:
-                parent = Path(temp)
+                parent = Path(temp).resolve()
                 root, directory, output = parent/"root", parent/"prepared", parent/"evidence"
                 root.mkdir(); directory.mkdir()
                 binary = directory/"off-child.test"
                 binary.write_text("#!"+sys.executable+"\n"+'''
-import json,os,sys,time
+import hashlib,json,os,sys,time
 nonce=os.environ["OFF_SOURCE_CHILD_NONCE"];start=time.monotonic_ns()
 def emit(event,**fields):
  print("off_source "+json.dumps(dict(event=event,nonce=nonce,pid=os.getpid(),elapsed_ns=time.monotonic_ns()-start,**fields)),flush=True)
 for line in sys.stdin:
  phase=json.loads(line)["phase"]
- if phase=="reserve":emit("reserved",public="[::]:1001",peer="127.0.0.1:2001")
- elif phase=="configure":emit("adopted",mode="off",revision="synthetic",initializers=1)
+ if phase=="reserve":emit("reserved",public=f"[::]:{10000+os.getpid()%12000}",peer=f"127.0.0.1:{40000+os.getpid()%12000}")
+ elif phase=="configure":
+  env=dict(row.split("=",1) for row in json.loads(line)["environment"])
+  with open(env["LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE"],"rb") as certificate:
+   certificate_sha=hashlib.sha256(certificate.read()).hexdigest()
+  with open(env["LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE"],"rb") as roster:
+   roster_sha=hashlib.sha256(roster.read()).hexdigest()
+  emit("adopted",mode="off",revision="synthetic",initializers=1,author_genesis_certificate_sha256=certificate_sha,author_genesis_roster_sha256=roster_sha)
  elif phase=="probe":emit("probe",ok=False,error="approved remote origins: synthetic refusal")
  elif phase=="stop":
   emit("stop_requested");emit("app_returned",ok=True);emit("cleanup_returned")
@@ -56,17 +73,14 @@ for line in sys.stdin:
   break
 '''.replace("EMIT_FINAL", repr(emit_final)))
                 binary.chmod(0o700)
-                manifest = {"source": {"head": "synthetic"}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic"}
-
-                def provision(*args, **kwargs):
-                    kwargs["stdout"].write(json.dumps({"nodes": [{"environment": {}} for _ in range(3)]}).encode())
+                manifest = {"source": {"head": "synthetic"}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic", "fixture_sha256": "fixture"}
 
                 def wire(fixture, children, deadline):
                     for child in children:child.send("probe", deadline)
                     probe=children[0].receive("probe", deadline)
                     raise ValueError("private source smoke failed: "+probe["error"])
 
-                with patch.object(off_source, "environment", return_value={"synthetic_unit_fixture": True}), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source.subprocess, "run", side_effect=provision), patch.object(off_source, "wire_smoke", side_effect=wire), patch.object(off_source.time, "CLOCK_BOOTTIME", 0, create=True), patch.object(off_source.time, "clock_gettime_ns", side_effect=lambda _: time.monotonic_ns()):
+                with patch.object(off_source, "environment", return_value={"synthetic_unit_fixture": True}), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "provision_authors", side_effect=self.prepare_author_fixture), patch.object(off_source, "wire_smoke", side_effect=wire), patch.object(off_source.time, "CLOCK_BOOTTIME", 0, create=True), patch.object(off_source.time, "clock_gettime_ns", side_effect=lambda _: time.monotonic_ns()):
                     result = off_source.run(root, directory, output, manifest)
                 self.assertEqual(result["status"], "FAIL")
                 self.assertIn("approved remote origins: synthetic refusal", result["failure_detail"])
@@ -138,6 +152,18 @@ for line in sys.stdin:
                 off_source.run(root, root / "prepared", root.parent / (root.name + "-evidence"), {})
             child.assert_not_called()
 
+    def test_preparation_deadline_stops_fixture_process_group(self):
+        process = Mock(pid=12345)
+        process.wait.side_effect = (subprocess.TimeoutExpired("author-fixture", .1), 0)
+        deadline = Mock()
+        deadline.check.side_effect = (1, .1, TimeoutError("stopped author deadline"))
+        with patch.object(off_source.subprocess, "Popen", return_value=process) as launch, patch.object(off_source.os, "killpg") as kill:
+            with self.assertRaisesRegex(TimeoutError, "stopped author deadline"):
+                off_source.provision_authors(["author-fixture"], {}, None, None, deadline)
+        self.assertIs(launch.call_args.kwargs["start_new_session"], True)
+        kill.assert_called_once_with(process.pid, off_source.signal.SIGKILL)
+        process.wait.assert_called_with(timeout=2)
+
     def test_prepared_digest_and_artifact_change_refuse(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -160,7 +186,7 @@ for line in sys.stdin:
 
     def test_failed_cohort_consumes_three_slots_and_cannot_restart(self):
         with tempfile.TemporaryDirectory() as temp:
-            parent = Path(temp)
+            parent = Path(temp).resolve()
             root, prepared, output = parent / "root", parent / "prepared", parent / "evidence"
             root.mkdir()
             prepared.mkdir()
@@ -182,13 +208,8 @@ for line in sys.stdin:
                 def receive(self, event, deadline):
                     return {"event": event, "public": f"[::]:{1000+self.slot}", "peer": f"127.0.0.1:{2000+self.slot}"}
 
-            def provision(*args, **kwargs):
-                material = output / "material"
-                material.mkdir()
-                kwargs["stdout"].write(json.dumps({"nodes": [{"environment": {}} for _ in range(3)]}).encode())
-
-            manifest = {"source": {"head": "synthetic"}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic"}
-            with patch.object(off_source, "environment", return_value={"synthetic_unit_fixture": True}), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "Child", SyntheticChild), patch.object(off_source.subprocess, "run", side_effect=provision), patch.object(off_source, "wire_smoke", side_effect=ValueError("synthetic wire refusal")), patch.object(off_source.time, "CLOCK_BOOTTIME", 0, create=True), patch.object(off_source.time, "clock_gettime_ns", side_effect=lambda _: time.monotonic_ns()):
+            manifest = {"source": {"head": "synthetic"}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic", "fixture_sha256": "fixture"}
+            with patch.object(off_source, "environment", return_value={"synthetic_unit_fixture": True}), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "Child", SyntheticChild), patch.object(off_source, "provision_authors", side_effect=self.prepare_author_fixture), patch.object(off_source, "wire_smoke", side_effect=ValueError("synthetic wire refusal")), patch.object(off_source.time, "CLOCK_BOOTTIME", 0, create=True), patch.object(off_source.time, "clock_gettime_ns", side_effect=lambda _: time.monotonic_ns()):
                 result = off_source.run(root, prepared, output, manifest)
                 self.assertEqual(result["status"], "FAIL")
                 self.assertEqual([c.slot for c in allocated], [1, 2, 3])
@@ -201,11 +222,11 @@ for line in sys.stdin:
 
     def test_complete_synthetic_cohort_reconciles_all_raw_rows(self):
         with tempfile.TemporaryDirectory() as temp:
-            parent = Path(temp)
+            parent = Path(temp).resolve()
             root, directory, output = parent / "root", parent / "prepared", parent / "evidence"
             root.mkdir()
             directory.mkdir()
-            manifest = {"source": {"head": "a"*40}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic"}
+            manifest = {"source": {"head": "a"*40}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic", "fixture_sha256": "fixture"}
             native = {"system": "Linux", "kernel": "synthetic-unit-fixture", "machine": "aarch64", "boot_sha256": "a"*64, "namespace": "time:[1]", "offsets_sha256": "b"*64, "source_path": "/etc/ntp.conf", "source_sha256": off_source.sha(b"server time.asia.apple.com\n"), "source_read_only": True, "capabilities": ["CapEff:\t0"]}
 
             class SyntheticChild:
@@ -219,11 +240,16 @@ for line in sys.stdin:
                 def send(self, phase, deadline, **fields):
                     if phase == "stop":
                         self.stop_ns = time.monotonic_ns()-self.started
+                    if phase == "configure":
+                        self.configured = dict(entry.split("=", 1) for entry in fields["environment"])
 
                 def receive(self, event, deadline):
                     row = {"event": event, "pid": self.process.pid, "nonce": self.nonce, "elapsed_ns": time.monotonic_ns()-self.started, "received_ns": time.monotonic_ns()-self.started}
                     if event == "reserved": row.update(public=f"[::]:{1000+self.slot}", peer=f"127.0.0.1:{2000+self.slot}")
-                    if event == "adopted": row.update(mode="off", initializers=1, revision=manifest["source"]["head"], goos="linux", goarch="arm64")
+                    if event == "adopted":
+                        row.update(mode="off", initializers=1, revision=manifest["source"]["head"], goos="linux", goarch="arm64",
+                                   author_genesis_certificate_sha256=off_source.sha(Path(self.configured[GENESIS_CERTIFICATE]).read_bytes()),
+                                   author_genesis_roster_sha256=off_source.sha(Path(self.configured[GENESIS_ROSTER]).read_bytes()))
                     if event in ("probe", "app_returned"): row["ok"] = True
                     if event == "final":
                         counts = {"attempts": 1, "writes": 1, "installations": 1, "in_flight": False, "failed": False, "denied": False}
@@ -237,17 +263,12 @@ for line in sys.stdin:
                     (self.directory / f"child-{self.slot}.stderr").write_bytes(b"")
                     return {"slot": self.slot, "pid": self.process.pid, "nonce": self.nonce, "exit": 0, "killed": False, "launch_ns": self.launch_ns, "stop_ns": self.stop_ns, "wait_ns": time.monotonic_ns()-self.started, "binary_sha256": binary_sha256, "records": self.records, "stdout_sha256": off_source.sha(raw), "stderr_sha256": off_source.sha(b"")}
 
-            def provision(*args, **kwargs):
-                material = output / "material"
-                material.mkdir()
-                kwargs["stdout"].write(json.dumps({"nodes": [{"environment": {}} for _ in range(3)]}).encode())
-
             def wire(fixture, children, deadline):
                 for child in children:
                     child.receive("probe", deadline)
                 return {"public_off": True, "replication": True, "private": True}
 
-            with patch.object(off_source, "environment", return_value=native), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "snapshot", return_value=manifest["source"]), patch.object(off_source, "Child", SyntheticChild), patch.object(off_source.subprocess, "run", side_effect=provision), patch.object(off_source, "wire_smoke", side_effect=wire), patch.object(off_source.time, "CLOCK_BOOTTIME", 0, create=True), patch.object(off_source.time, "clock_gettime_ns", side_effect=lambda _: time.monotonic_ns()):
+            with patch.object(off_source, "environment", return_value=native), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "snapshot", return_value=manifest["source"]), patch.object(off_source, "Child", SyntheticChild), patch.object(off_source, "provision_authors", side_effect=self.prepare_author_fixture), patch.object(off_source, "wire_smoke", side_effect=wire), patch.object(off_source.time, "CLOCK_BOOTTIME", 0, create=True), patch.object(off_source.time, "clock_gettime_ns", side_effect=lambda _: time.monotonic_ns()):
                 result = off_source.run(root, directory, output, manifest)
             self.assertEqual(result["status"], "PASS", result.get("failure"))
             self.assertEqual(verify(result, manifest, output), {"owners": 3, "attempts": 3, "writes": 3})
@@ -293,7 +314,7 @@ for line in sys.stdin:
                 clock["boot"] = 130_000_000_000
 
             manifest = {"source": {"head": "synthetic"}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic"}
-            with patch.object(off_source, "environment", return_value={"unit_fixture": True}), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "Window", return_value=window), patch.object(off_source, "Child", SyntheticChild), patch.object(off_source.subprocess, "run", side_effect=provision), patch.object(off_source, "wire_smoke") as wire:
+            with patch.object(off_source, "environment", return_value={"unit_fixture": True}), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "Window", return_value=window), patch.object(off_source, "Child", SyntheticChild), patch.object(off_source, "provision_authors", side_effect=provision), patch.object(off_source, "wire_smoke") as wire:
                 result = off_source.run(root, prepared, output, manifest)
             self.assertEqual(result["status"], "FAIL")
             self.assertEqual(result["final_elapsed_ns"], 130_000_000_000)

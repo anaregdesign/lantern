@@ -363,7 +363,7 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 		}
 		result.Nodes[i].initialized = true
 	}
-	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides)
+	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides, false)
 }
 
 func fixtureNodeOverrides(overrides []map[string]string, i int) map[string]string {

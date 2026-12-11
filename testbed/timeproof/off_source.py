@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import signal
 import ssl
 import subprocess
 import tempfile
@@ -20,7 +21,7 @@ import urllib.request
 
 from process import Child
 from deadline import Window, watch_deadlines
-from receipt import SCHEMA, sha, strict_json, verify
+from receipt import SCHEMA, check_adopted_genesis, read_author_preparation, sha, strict_json, verify
 
 
 def write_json(path, value):
@@ -239,6 +240,30 @@ def wire_smoke(fixture, children, deadline):
     return {"public_off": True, "replication": True, "private": True}
 
 
+def provision_authors(command, env, stdout, stderr, deadline):
+    # The fixture runs stopped commands in the selected child executable.
+    # Own the entire group so a timed-out preparation cannot leave a writer.
+    deadline.check()
+    process = subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+    try:
+        while True:
+            try:
+                code = process.wait(timeout=min(.1, deadline.check()))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=2)
+        raise
+    deadline.check()
+    if code:
+        raise subprocess.CalledProcessError(code, command)
+
+
 def run(root, directory, output, prepared):
     if output == root or root in output.parents:
         raise ValueError("evidence must be outside the checkout")
@@ -279,17 +304,25 @@ def run(root, directory, output, prepared):
         public = ",".join(r["public"].rsplit(":", 1)[1] for r in reservations)
         peers = ",".join(r["peer"].rsplit(":", 1)[1] for r in reservations)
         material = output / "material"
+        command = [str(directory / "authfixture"), "-directory", str(material), "-mode", "off",
+                   "-public-ports", public, "-peer-ports", peers,
+                   "-prepare-data-author-startup", str(directory / "off-child.test"), "-ready-timeout", "8s"]
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("LANTERN_", "CONTROLLED_GOOGLE_", "CONTROLLED_NATIVE_PROVIDER_"))}
         with (output / "provision.log").open("xb") as log, (output / "provision.stderr").open("xb") as errors:
-            subprocess.run([str(directory / "authfixture"), "-directory", str(material), "-mode", "off", "-public-ports", public, "-peer-ports", peers], env={k: v for k, v in os.environ.items() if not k.upper().startswith(("LANTERN_", "CONTROLLED_GOOGLE_", "CONTROLLED_NATIVE_PROVIDER_"))}, stdout=log, stderr=errors, check=True, timeout=min(10, work.check()))
+            provision_authors(command, env=env, stdout=log, stderr=errors, deadline=work.cap(10))
         work.check()
-        fixture = strict_json((output / "provision.log").read_bytes())
-        if len(fixture["nodes"]) != 3:
-            raise ValueError("fixture topology differs")
+        fixture, artifacts = read_author_preparation(output, reservations)
+        work.check()
+        completed, boot_completed = window.elapsed()
+        receipt["author_preparation"] = artifacts | {
+            "fixture_sha256": prepared["fixture_sha256"], "completed_ns": completed, "boottime_completed_ns": boot_completed,
+        }
         for node, child in zip(fixture["nodes"], children):
             env = node["environment"] | {"LANTERN_AUTH_MODE": "off", "LANTERN_DRAIN_DELAY_SECONDS": "0", "LANTERN_BACKUP_ENABLED": "false", "LANTERN_BACKUP_RESTORE_ON_START": "false"}
             child.send("configure", work.cap(5), environment=[k + "=" + v for k, v in sorted(env.items())])
         for child in children:
-            child.receive("adopted", work.cap(45))
+            adopted = child.receive("adopted", work.cap(45))
+            check_adopted_genesis(adopted, receipt["author_preparation"])
         receipt["wire"] = wire_smoke(fixture, children, window.limit(85))
         stop_all()
         for child in children:

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,7 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/lantern/server/provider"
@@ -161,7 +167,7 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	command = exec.CommandContext(t.Context(), binary, "-directory", material, "-mode", "off", "-public-ports", strings.Join(publicPorts, ","),
-		"-peer-ports", strings.Join(peerPorts, ","), "-bootstrap-data-authors", server)
+		"-peer-ports", strings.Join(peerPorts, ","), "-prepare-data-author-startup", server)
 	raw, err := command.Output()
 	if err != nil {
 		var exit *exec.ExitError
@@ -173,6 +179,7 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	var fixture struct {
 		CAFile string `json:"ca_file"`
 		Nodes  []struct {
+			Name        string            `json:"name"`
 			Public      string            `json:"public_origin"`
 			Peer        string            `json:"peer_origin"`
 			Environment map[string]string `json:"environment"`
@@ -181,6 +188,68 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	if json.Unmarshal(raw, &fixture) != nil || len(fixture.Nodes) != 3 {
 		t.Fatal("invalid ephemeral OFF fixture", err)
 	}
+	certificatePath := filepath.Join(material, "data-author-genesis-certificate.bin")
+	rosterPath := filepath.Join(material, "data-author-genesis-roster.json")
+	certificate, err := os.ReadFile(certificatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster, err := os.ReadFile(rosterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range fixture.Nodes {
+		if node.Environment[envconfig.DataAuthorGenesisCertificateFile.Key()] != certificatePath ||
+			node.Environment[envconfig.DataAuthorGenesisRosterFile.Key()] != rosterPath {
+			t.Fatal("the prepared members do not share both exact startup artifacts")
+		}
+		if _, err := os.Stat(filepath.Join(material, node.Name+"-author-select.log")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("the preparation ran an offline genesis activation command", err)
+		}
+		state := readFunctionalAuthorCustody(t, node.Environment)
+		if state.Phase != authorcustody.Unenrolled || state.Epoch != (authorcustody.Epoch{}) || state.Pending != nil {
+			t.Fatalf("preparation published unexpected author authority: phase=%s epoch=%d", state.Phase, state.Epoch.Number)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(material, "data-author-genesis-operator.key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the prepared fixture left the operator key in the startup directory", err)
+	}
+	previousOwners := make(map[uint64]bool)
+	openApp := func(launch *listenerlaunch.Owner) (*App, func(), decisiontrace.AcquisitionCounts) {
+		capture := decisiontrace.Start(2048)
+		if capture == nil {
+			t.Fatal("controlled OFF startup diagnostics already owned")
+		}
+		app, cleanup, err := initializeAppWithListeners(t.Context(), launch)
+		capture.Stop()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cleanup)
+		events, dropped := capture.Drain()
+		owners := make(map[uint64]bool)
+		for _, event := range events {
+			if (event.Kind == "time_probe" || event.Kind == "time_current") && event.Object != 0 && !previousOwners[event.Object] {
+				owners[event.Object] = true
+			}
+		}
+		if dropped != 0 || len(owners) != 1 {
+			t.Fatalf("prepared D4 startup observed %d workload time owners and %d dropped diagnostics", len(owners), dropped)
+		}
+		for owner := range owners {
+			previousOwners[owner] = true
+		}
+		coverage := app.runtime.LiveSnapshotCoverage()
+		selected, err := dataruntime.ReadAuthorCoverageSelection(t.Context(), app.runtime.GraphStore())
+		if err != nil || coverage == nil || coverage.Epoch() != 1 || !bytes.Equal(selected.Certificate, certificate) || !bytes.Equal(selected.Roster, roster) {
+			t.Fatalf("startup did not select the exact prepared D4 artifacts: %v", err)
+		}
+		counts := app.security.(*provider.SecurityRuntime).TimeAcquisitionCounts()
+		if counts.Attempts == 0 || counts.Writes == 0 || counts.Installations != 1 || launch.Adopted() != nil {
+			t.Fatal("production OFF App did not utilize its single existing workload time owner", counts)
+		}
+		return app, cleanup, counts
+	}
 	for key, value := range fixture.Nodes[0].Environment {
 		t.Setenv(key, value)
 	}
@@ -188,26 +257,16 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	t.Setenv("LANTERN_DRAIN_DELAY_SECONDS", "0")
 	t.Setenv("LANTERN_BACKUP_ENABLED", "false")
 	t.Setenv("LANTERN_BACKUP_RESTORE_ON_START", "false")
-	app, cleanup, err := initializeAppWithListeners(t.Context(), launch)
-	if err != nil {
-		t.Fatal(err)
-	}
+	app, cleanup, before := openApp(launch)
 	defer cleanup()
 	security := app.security.(*provider.SecurityRuntime)
 	identity := app.peerIdentity.(*provider.PeerIdentityRuntime)
-	before := security.TimeAcquisitionCounts()
-	if before.Attempts == 0 || before.Writes == 0 || before.Installations == 0 || launch.Adopted() != nil {
-		t.Fatal("production OFF App lacks owned controlled evidence", before)
-	}
 	// The client has a distinct real member identity. Self-directed private
 	// calls are intentionally refused by the production workload transport.
 	for key, value := range fixture.Nodes[1].Environment {
 		t.Setenv(key, value)
 	}
-	probeApp, probeCleanup, err := initializeAppWithListeners(t.Context(), launches[1])
-	if err != nil {
-		t.Fatal("controlled peer client composition", err)
-	}
+	probeApp, probeCleanup, _ := openApp(launches[1])
 	defer probeCleanup()
 	probeIdentity := probeApp.peerIdentity.(*provider.PeerIdentityRuntime)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -282,4 +341,29 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	if identity.CheckWorkload(context.Background()) == nil {
 		t.Fatal("post-close diagnostics revived workload authority")
 	}
+	state := readFunctionalAuthorCustody(t, fixture.Nodes[0].Environment)
+	if state.Phase != authorcustody.Active || state.Epoch.Number != 1 || state.Pending != nil {
+		t.Fatal("production OFF startup did not settle independent D4 genesis custody")
+	}
+}
+
+func readFunctionalAuthorCustody(t *testing.T, environment map[string]string) authorcustody.State {
+	t.Helper()
+	db, err := graphstore.OpenExisting(t.Context(), environment["LANTERN_DATA_DIR"], hlc.NodeID{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := dataruntime.ReadAuthorCustodyEnrollment(t.Context(), db)
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	owned, err := authorcustody.OpenBound(environment[envconfig.DataAuthorCustodyFile.Key()], binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := owned.State()
+	if err := errors.Join(err, owned.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return state
 }

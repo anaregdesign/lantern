@@ -33,6 +33,7 @@ type CacheConfig struct {
 	StorageVolumeBudget *scratch.VolumeBudget
 	namespaceFormat     string
 	authorCustodyFile   string
+	authorGenesis       dataAuthorGenesisStartup
 	authorStartup       *dataAuthorStartup
 }
 
@@ -119,6 +120,10 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	authorGenesis, err := readDataAuthorGenesisStartup(reader, peerPlane, authorCustodyFile)
+	if err != nil {
+		return nil, err
+	}
 	operational := config.Load(reader, securityConfig.Mode == "oidc")
 	cfg := &Config{
 		Security:           securityConfig,
@@ -133,7 +138,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		},
 		RateLimit:     operational.RateLimit,
 		Observability: operational.Observability,
-		Cache:         CacheConfig{CacheSettings: operational.Cache, namespaceFormat: keyspace.Version, authorCustodyFile: authorCustodyFile},
+		Cache:         CacheConfig{CacheSettings: operational.Cache, namespaceFormat: keyspace.Version, authorCustodyFile: authorCustodyFile, authorGenesis: authorGenesis},
 		Shutdown:      operational.Shutdown,
 		Validation:    operational.Validation,
 		Traversal:     operational.Traversal,
@@ -178,6 +183,12 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	}
 	if err := validateReceiptConfig(cfg.Receipts, cfg.Backup, cfg.Replication); err != nil {
 		return nil, err
+	}
+	if cfg.Cache.authorGenesis.certificateFile != "" {
+		cfg.Cache.authorGenesis.origin = cfg.Replication.NodeID
+		if err := cfg.Cache.authorGenesis.setProfile(cfg.Receipts); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateGraphSnapshotSpoolConfig(cfg.GraphSnapshotSpool, cfg.Receipts.Mode, cfg.PeerPlane); err != nil {
 		return nil, err

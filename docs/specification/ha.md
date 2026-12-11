@@ -194,6 +194,17 @@ historical roster before the independent custody checkpoint activates. An
 interrupted activation with a prepared artifact can finish with those same bytes
 only. An already populated history follows predecessor reconciliation.
 
+An OFF peer can explicitly supply the signed genesis certificate and its exact
+signed roster to the first Server start. The prepared native Graph remains
+unenrolled until that start verifies the exact empty cut and the complete live
+workload identity with qualified bounds. Acquire the workload time owner once
+and reuse it for both genesis selection and the serving process. Listener
+adoption follows native selection and independent custody activation. An
+interruption can retry the same verified artifacts. If the checkpoint is already
+active, exact matching artifacts leave the selected cut unchanged and startup
+uses its ordinary workload owner. OIDC uses its separate stopped activation
+before joining the provisioned control and data runtimes.
+
 Retain an exclusive author custody record outside the Graph storage and its
 Backup and restore trees. It binds the deployment, workload, Graph Origin and
 previous history epoch. Drain local Graph and Receipt Originals under the
@@ -466,3 +477,4 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
 - `Lantern.HA.native_peer_start_requires_bound_custody` and `Lantern.HA.native_peer_start_refuses_fresh_receipts_and_unverified_graph` verify startup for every cohort size, configured custody, matching Graph identity and certified existing state.
+- `Lantern.HA.prepared_off_genesis_requires_exact_request_and_workload` and `Lantern.HA.prepared_off_genesis_carries_one_time_owner_into_serving` verify the explicit OFF handoff, including exact retry and time-owner reuse.

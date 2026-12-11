@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -41,12 +42,14 @@ type fixtureAuthorPlan struct {
 	Authors       []fixtureAuthorPlanSlot `json:"authors"`
 }
 
-// initializeFixtureDataAuthors completes explicit stopped bootstrap for the
-// generated cohort before any Server adopts a public or peer listener. The
-// fixture process owns the operator key. Each production command borrows only
-// its own workload material and the reviewed public artifacts.
-func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, directory string, overrides []map[string]string) error {
+// initializeFixtureDataAuthors provisions the exact stopped cohort before any
+// Server adopts a public or peer listener. The fixture process owns the
+// operator key. OFF GraphOnly can defer selection to the first serving owner.
+func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, directory string, overrides []map[string]string, prepareStartup bool) error {
 	if len(f.dataMembership.Members) == 0 {
+		if prepareStartup {
+			return errors.New("prepared first-start authors require an independently generated signed data roster")
+		}
 		return nil
 	}
 	if len(f.dataMembership.Members) != len(f.Nodes) || len(f.dataOperator) != ed25519.PrivateKeySize {
@@ -56,6 +59,17 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		clear(f.dataOperator)
 		f.dataOperator = nil
 	}()
+	if prepareStartup {
+		if f.dataMembership.Domain.AuthMode != "off" || len(overrides) != 0 {
+			return errors.New("prepared first-start authors require the generated OFF data profile")
+		}
+		for _, node := range f.Nodes {
+			mode := node.Environment["LANTERN_RECEIPT_MODE"]
+			if node.StartupFile != "" || mode != "" && mode != "graph-only" {
+				return errors.New("prepared first-start authors require GraphOnly storage")
+			}
+		}
+	}
 	custodyDir := filepath.Join(directory, "author-custody")
 	if err := os.Mkdir(custodyDir, 0o700); err != nil {
 		return err
@@ -63,6 +77,8 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	manifest := f.dataMembership
 	domain := manifest.Domain.Digest()
 	plan := fixtureAuthorPlan{Domain: fmt.Sprintf("%x", domain), Starts: manifest.IssuedAt, Ends: manifest.ExpiresAt}
+	expected := historycoverage.Certificate{Domain: domain, Epoch: 1, Starts: plan.Starts.UnixNano(), Ends: plan.Ends.UnixNano()}
+	var receiptPolicy [32]byte
 	var priorRoster []byte
 	environments := make([][]string, len(f.Nodes))
 	for i := range f.Nodes {
@@ -113,13 +129,27 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		if identity.Domain != domain || fmt.Sprintf("%x", identity.Member) != enrollment.MemberID || fmt.Sprintf("%x", identity.Key) != enrollment.PublicKey {
 			return errors.New("fixture author checkpoint differs from its enrolled workload")
 		}
-		formatName, receiptPolicy := "graph-only", ""
+		member := slices.IndexFunc(manifest.Members, func(member peerauth.Member) bool { return member.ID == identity.Member })
+		if member < 0 {
+			return peerauth.ErrMembership
+		}
+		binding, err := historycoverage.BindAuthor(manifest.Cohort(), manifest.Members[member], identity.Origin, identity.Key[:])
+		if err != nil {
+			return err
+		}
+		expected.Authors = append(expected.Authors, historycoverage.Author{Binding: binding, FirstSeq: 1})
+		formatName, policyHex := "graph-only", ""
 		if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-			formatName, receiptPolicy = "receipt", fmt.Sprintf("%x", policy)
+			formatName, policyHex = "receipt", fmt.Sprintf("%x", policy)
 		}
 		if i == 0 {
-			plan.Format, plan.ReceiptPolicy = formatName, receiptPolicy
-		} else if plan.Format != formatName || plan.ReceiptPolicy != receiptPolicy {
+			plan.Format, plan.ReceiptPolicy = formatName, policyHex
+			expected.Donor, receiptPolicy = identity.Member, policy
+			expected.Cut, err = historycoverage.EmptyGenesisCut(format, identity.Origin, policy)
+			if err != nil {
+				return err
+			}
+		} else if plan.Format != formatName || policy != receiptPolicy {
 			return errors.New("fixture authors must share one native Graph or Receipt profile")
 		}
 		plan.Authors = append(plan.Authors, fixtureAuthorPlanSlot{Member: enrollment.MemberID, Origin: fmt.Sprintf("%x", identity.Origin), Key: enrollment.PublicKey})
@@ -128,6 +158,10 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	if err != nil {
 		return err
 	}
+	expected.ActiveRoster = historycoverage.RosterDigest(priorRoster)
+	slices.SortFunc(expected.Authors, func(a, b historycoverage.Author) int {
+		return bytes.Compare(a.Binding.Member[:], b.Binding.Member[:])
+	})
 	rosterPath, err := writeFile(directory, "data-author-genesis-roster.json", priorRoster)
 	if err != nil {
 		return err
@@ -141,13 +175,23 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	if proposal.Len() == 0 || proposal.Len() > historycoverage.MaxCertificateBytes {
 		return errors.New("fixture donor proposal is missing or oversized")
 	}
-	proposalPath, err := writeFile(directory, "data-author-genesis-proposal.bin", proposal.Bytes())
+	if _, err := writeFile(directory, "data-author-genesis-proposal.bin", proposal.Bytes()); err != nil {
+		return err
+	}
+	certificate, err := historycoverage.SignGenesisProposal(proposal.Bytes(), expected, manifest.Domain, priorRoster, f.dataOperator, receiptPolicy)
 	if err != nil {
 		return err
 	}
-	certificatePath, err := signFixtureAuthorGenesis(directory, planPath, rosterPath, proposalPath, f.dataOperator)
+	certificatePath, err := writeFile(directory, "data-author-genesis-certificate.bin", certificate)
 	if err != nil {
 		return err
+	}
+	if prepareStartup {
+		for _, node := range f.Nodes {
+			node.Environment[envconfig.DataAuthorGenesisCertificateFile.Key()] = certificatePath
+			node.Environment[envconfig.DataAuthorGenesisRosterFile.Key()] = rosterPath
+		}
+		return nil
 	}
 	for i, node := range f.Nodes {
 		if err := fixtureAuthorCommand(ctx, binary, directory, node.Name+"-author-select", environments[i], io.Discard,
@@ -180,19 +224,6 @@ func fixtureInitializedAuthor(ctx context.Context, target, custody string) (_ au
 	}
 	format, policy, err := dataruntime.ReadAuthorGenesisProfile(ctx, db, owner, keyspace.Version)
 	return state.Identity, format, policy, err
-}
-
-func signFixtureAuthorGenesis(directory, plan, roster, proposal string, operator ed25519.PrivateKey) (certificatePath string, result error) {
-	key, err := writeKey(directory, "data-author-genesis-operator.key", operator, true)
-	if err != nil {
-		return "", err
-	}
-	defer func() { result = errors.Join(result, os.Remove(key)) }()
-	certificate, err := provider.SignDataAuthorGenesis(plan, roster, proposal, key)
-	if err != nil {
-		return "", err
-	}
-	return writeFile(directory, "data-author-genesis-certificate.bin", certificate)
 }
 
 func fixtureAuthorCommand(ctx context.Context, binary, directory, step string, environment []string, output io.Writer, args ...string) error {

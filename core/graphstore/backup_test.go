@@ -104,8 +104,8 @@ func TestBackupBindsImageCutWhileGenerationChanges(t *testing.T) {
 		if gen != 1 || rev != 1 {
 			t.Fatalf("backup cut generation/revision %d/%d", gen, rev)
 		}
-		if _, err := os.Stat(image); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("backup became visible before binding: %v", err)
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "db" {
+			t.Fatalf("native image copy began before Lantern bound the cut: %v, %v", entries, err)
 		}
 
 		wrote := make(chan error, 1)

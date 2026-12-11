@@ -518,6 +518,41 @@ theorem enrolled_d4_open_requires_matching_checkpoint (binding foreign epoch : N
     ¬ canOpenD4BoundAuthor binding epoch (some (foreign, .writing epoch)) := by
   simp [canOpenD4BoundAuthor, different]
 
+structure OffGenesisHandoff where
+  explicitRequest : Option (Nat × Nat)
+  certificate : Nat
+  roster : Nat
+  alreadySelected : Option (Nat × Nat)
+  signedEmptyCutVerified : Bool
+  exactWorkloadCurrent : Bool
+  starts : Nat
+  low : Nat
+  high : Nat
+  ends : Nat
+  activationTimeOwner : Nat
+  servingTimeOwner : Nat
+
+def canSelectPreparedOffGenesis (e : OffGenesisHandoff) : Prop :=
+  e.explicitRequest = some (e.certificate, e.roster) ∧
+    (∀ cut, e.alreadySelected = some cut → cut = (e.certificate, e.roster)) ∧
+    e.signedEmptyCutVerified = true ∧ e.exactWorkloadCurrent = true ∧
+    e.starts ≤ e.low ∧ e.low ≤ e.high ∧ e.high < e.ends
+
+def canAdoptPreparedOffGenesis (e : OffGenesisHandoff) (custodyActive : Bool) : Prop :=
+  canSelectPreparedOffGenesis e ∧ custodyActive = true ∧ e.activationTimeOwner = e.servingTimeOwner
+
+theorem prepared_off_genesis_requires_exact_request_and_workload (e : OffGenesisHandoff)
+    (selected : canSelectPreparedOffGenesis e) :
+    e.explicitRequest = some (e.certificate, e.roster) ∧ e.exactWorkloadCurrent = true ∧
+      (∀ cut, e.alreadySelected = some cut → cut = (e.certificate, e.roster)) := by
+  obtain ⟨requested, unchanged, _, workload, _, _, _⟩ := selected
+  exact ⟨requested, workload, unchanged⟩
+
+theorem prepared_off_genesis_carries_one_time_owner_into_serving (e : OffGenesisHandoff)
+    (custodyActive : Bool) (adopted : canAdoptPreparedOffGenesis e custodyActive) :
+    custodyActive = true ∧ e.activationTimeOwner = e.servingTimeOwner :=
+  adopted.2
+
 /-- After the independent intent has been flushed, a second live authority
 check must precede selection. Acknowledgment additionally requires settlement
 of the exact selected Original in independent custody. -/

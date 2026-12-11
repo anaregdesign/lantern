@@ -3,12 +3,15 @@
 import hashlib
 import json
 import re
+import stat
 from pathlib import Path
 
 
-SCHEMA = "lantern-off-source-1"
+SCHEMA = "lantern-off-source-2"
 COUNTERS = {"attempts", "writes", "installations", "in_flight", "failed", "denied"}
 EVENTS = ("reserved", "adopted", "probe", "stop_requested", "app_returned", "cleanup_returned", "final")
+GENESIS_CERTIFICATE = "LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE"
+GENESIS_ROSTER = "LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE"
 
 
 def sha(raw):
@@ -30,6 +33,80 @@ def strict_json(raw, limit=65536):
 
 def integer(value):
     return type(value) is int and 0 <= value < 2**64
+
+
+def artifact_path(path):
+    try:
+        if path.resolve(strict=True) == path and stat.S_ISREG(path.lstat().st_mode):
+            return path
+    except (OSError, RuntimeError) as error:
+        raise ValueError("author preparation requires original regular artifacts") from error
+    raise ValueError("author preparation requires original regular artifacts")
+
+
+def artifact_bytes(path, limit):
+    with artifact_path(path).open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("author preparation artifact exceeded its bound")
+    return raw
+
+
+def read_author_preparation(evidence, reservations):
+    """Match the exact prepared OFF cohort to the three owned listeners."""
+    evidence = Path(evidence).resolve()
+    material = evidence / "material"
+    certificate = material / "data-author-genesis-certificate.bin"
+    roster = material / "data-author-genesis-roster.json"
+    stdout = artifact_bytes(evidence / "provision.log", 64 << 10)
+    stderr = artifact_bytes(evidence / "provision.stderr", 64 << 10)
+    fixture = strict_json(stdout)
+    if not isinstance(fixture, dict) or not isinstance(fixture.get("nodes"), list) or len(fixture["nodes"]) != 3:
+        raise ValueError("author preparation requires the three-node fixture")
+    checkpoints = set()
+    for index, (node, reserved) in enumerate(zip(fixture["nodes"], reservations, strict=True)):
+        name = f"node-{index}"
+        environment = node.get("environment") if isinstance(node, dict) else None
+        if not isinstance(environment, dict) or any(not isinstance(value, str) for value in environment.values()):
+            raise ValueError("invalid author preparation environment")
+        custody = material / "author-custody" / f"{name}.json"
+        expected = {
+            GENESIS_CERTIFICATE: str(certificate),
+            GENESIS_ROSTER: str(roster),
+            "LANTERN_DATA_AUTHOR_CUSTODY_FILE": str(custody),
+            "LANTERN_DATA_DIR": str(material / f"{name}-graph"),
+            "LANTERN_PEER_WORKLOAD_ID": f"spiffe://lantern.fixture/{name}",
+            "LANTERN_PORT": reserved.get("public", "").rsplit(":", 1)[-1],
+            "LANTERN_PEER_LISTEN_ADDR": reserved.get("peer"),
+        }
+        peer_port = (expected["LANTERN_PEER_LISTEN_ADDR"] or "").rsplit(":", 1)[-1]
+        if (node.get("name") != name or any(environment.get(key) != value for key, value in expected.items())
+                or environment.get("LANTERN_AUTH_MODE", "off") != "off"
+                or environment.get("LANTERN_RECEIPT_MODE", "graph-only") != "graph-only"
+                or not peer_port or node.get("peer_origin") != f"https://localhost:{peer_port}"
+                or not expected["LANTERN_PORT"] or node.get("public_origin") != "https://localhost:" + expected["LANTERN_PORT"]):
+            raise ValueError("author preparation differs from the owned OFF cohort")
+        checkpoint = artifact_path(custody).stat()
+        custody_identity = checkpoint.st_dev, checkpoint.st_ino
+        if custody_identity in checkpoints:
+            raise ValueError("author preparation reused a custody checkpoint")
+        checkpoints.add(custody_identity)
+    certificate_raw = artifact_bytes(certificate, 256 << 10)
+    roster_raw = artifact_bytes(roster, 64 << 10)
+    if not certificate_raw or not roster_raw:
+        raise ValueError("missing signed author genesis artifacts")
+    return fixture, {
+        "stdout_sha256": sha(stdout),
+        "stderr_sha256": sha(stderr),
+        "certificate_sha256": sha(certificate_raw),
+        "roster_sha256": sha(roster_raw),
+    }
+
+
+def check_adopted_genesis(adopted, stage):
+    if (adopted.get("author_genesis_certificate_sha256") != stage["certificate_sha256"]
+            or adopted.get("author_genesis_roster_sha256") != stage["roster_sha256"]):
+        raise ValueError("app did not adopt the exact prepared author genesis")
 
 
 def verify(receipt, prepared, evidence):
@@ -63,6 +140,16 @@ def verify(receipt, prepared, evidence):
     ledger = receipt.get("launch_ledger", [])
     if len(ledger) != 3 or any(type(r.get("slot")) is not int for r in ledger) or [r.get("slot") for r in ledger] != [1, 2, 3]:
         raise ValueError("complete three-attempt launch ledger required")
+    stage = receipt.get("author_preparation", {})
+    completed = stage.get("completed_ns")
+    boot_completed = stage.get("boottime_completed_ns")
+    if (not integer(completed) or not integer(boot_completed) or completed > min(receipt["elapsed_ns"], 89_000_000_000)
+            or boot_completed > min(receipt["boottime_elapsed_ns"], 89_000_000_000)):
+        raise ValueError("author preparation missing or outside the work window")
+    reservations = [next((event for event in row.get("records", []) if event.get("event") == "reserved"), {}) for row in rows]
+    _, artifacts = read_author_preparation(evidence, reservations)
+    if stage != artifacts | {"fixture_sha256": prepared["fixture_sha256"], "completed_ns": completed, "boottime_completed_ns": boot_completed}:
+        raise ValueError("author preparation provenance does not match the retained artifacts")
     pids, nonces, attempts, writes = set(), set(), 0, 0
     for row in rows:
         launch = ledger[row["slot"] - 1]
@@ -93,6 +180,9 @@ def verify(receipt, prepared, evidence):
         adopted, probe, app, final = records[1], records[2], records[4], records[-1]
         if adopted.get("mode") != "off" or type(adopted.get("initializers")) is not int or adopted["initializers"] != 1 or adopted.get("revision") != prepared["source"]["head"] or (adopted.get("goos"), adopted.get("goarch")) != tuple(prepared["target"]):
             raise ValueError("not the expected one-owner OFF composition")
+        if not records[0]["received_ns"] <= completed <= adopted["received_ns"]:
+            raise ValueError("author preparation is outside the reservation-to-adoption interval")
+        check_adopted_genesis(adopted, stage)
         if probe.get("ok") is not True or app.get("ok") is not True or final.get("mode") != "off" or final.get("closed_refused") is not True or final.get("app_ok") is not True:
             raise ValueError("probe/closed capability/cleanup failed")
         counts = final.get("counters", {})

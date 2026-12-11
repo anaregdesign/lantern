@@ -82,6 +82,7 @@ func main() {
 	peerPorts := flag.String("peer-ports", "", "comma-separated private loopback ports; empty disables HA")
 	mode := flag.String("mode", "oidc", "off or oidc")
 	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
+	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed OFF GraphOnly author inputs for first startup using this Server binary")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
@@ -120,7 +121,7 @@ func main() {
 		return
 	}
 	if *restartNode != "" {
-		if *allocatedNodes != 0 || !*compose || *directory == "" || *renew || *renewEvery != 0 || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
+		if *allocatedNodes != 0 || !*compose || *directory == "" || *renew || *renewEvery != 0 || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *prepareAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "authfixture: restart requires only -compose -restart-node -directory")
 			os.Exit(1)
 		}
@@ -131,7 +132,7 @@ func main() {
 		return
 	}
 	if *renew {
-		if *allocatedNodes != 0 || !*compose || *directory == "" || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
+		if *allocatedNodes != 0 || !*compose || *directory == "" || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *prepareAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "authfixture: renewal requires only -compose -renew -directory")
 			os.Exit(1)
 		}
@@ -171,6 +172,11 @@ func main() {
 	}
 	if err == nil && *bootstrapAuthors != "" && (*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "") {
 		err = errors.New("bootstrap-data-authors requires a generated unsupervised local fixture")
+	}
+	if err == nil && *prepareAuthors != "" && (!filepath.IsAbs(*prepareAuthors) || *bootstrapAuthors != "" ||
+		*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "" || *mode != "off" ||
+		*receipt || len(peer) == 0 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute || flag.NArg() != 0) {
+		err = errors.New("prepare-data-author-startup requires an absolute Server binary and a generated unsupervised OFF GraphOnly peer fixture")
 	}
 	if err == nil && *compose {
 		if len(public) != 3 || len(peer) != 0 || *serverBinary != "" || *publicMTLS || *overridesFile != "" || flag.NArg() != 0 {
@@ -269,6 +275,11 @@ func main() {
 			err = initializeFixtureNodes(initialization, &result, *bootstrapAuthors, *directory, nil)
 			stop()
 		}
+	}
+	if err == nil && *prepareAuthors != "" {
+		preparation, stop := context.WithTimeout(launchCtx, *readyTimeout)
+		err = initializeFixtureDataAuthors(preparation, &result, *prepareAuthors, *directory, nil, true)
+		stop()
 	}
 	if err == nil && *serverBinary != "" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

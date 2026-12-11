@@ -18,6 +18,12 @@ absolute path to its selected Server binary when generating an unsupervised
 fixture. This runs the same stopped data-author commands before emitting the
 fixture metadata.
 
+For an unsupervised OFF GraphOnly cohort, `-prepare-data-author-startup` serves
+the same metadata handoff without acquiring workload time. It provisions each
+empty Graph, verifies the donor proposal and signs the shared genesis offline.
+Each member receives both genesis file paths and its own custody path. The
+first Server start selects genesis using that Server's workload time owner.
+
 - [commandenv](../commandenv) supplies the inherited process input.
   [listenerlaunch](../../internal/listenerlaunch) supplies the adoption protocol.
 - [provider](../../provider) validates configuration and material through the

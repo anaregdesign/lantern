@@ -146,4 +146,16 @@ theorem physical_image_cannot_certify_application_reopen (check : ReopenCheck)
     ¬ canServeReopened check (some check.revision) := by
   simp [canServeReopened, unverified]
 
+/-- The adapter supplies the independently verified user sequence of the
+physical image and the user sequence bound by its application witness. -/
+def selectBackupImage (pinned : Nat) (image witness : Option Nat) : Option Nat :=
+  if image = some pinned ∧ witness = some pinned then some pinned else none
+
+theorem backup_selection_requires_matching_pinned_cut (pinned selected : Nat)
+    (image witness : Option Nat) :
+    selectBackupImage pinned image witness = some selected ↔
+      image = some pinned ∧ witness = some pinned ∧ pinned = selected := by
+  by_cases matching : image = some pinned ∧ witness = some pinned <;>
+    simp [selectBackupImage, matching, and_left_comm, and_comm]
+
 end Lantern.Storage

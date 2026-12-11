@@ -170,6 +170,7 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 		return calls[name][0]
 	}
 	ordered := []string{
+		"provider.PrepareDataAuthorStartup",
 		"provider.NewServingRuntime",
 		"newLanternService",
 		"newLanternReplicationService",
@@ -225,6 +226,8 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 		start    int
 		sources  []string
 	}{
+		{"provider.PrepareDataAuthorStartup", 1, []string{"provider.NewCacheConfig", "provider.NewPeerPlaneConfig", "provider.NewBackupConfig"}},
+		{"provider.NewWorkloadPeerIdentity", 1, []string{"provider.NewPeerPlaneConfig", "provider.NewSecurityRuntime", "provider.PrepareDataAuthorStartup"}},
 		{"newLanternService", 0, []string{"provider.NewServingRuntime"}},
 		{"newLanternReplicationService", 0, []string{"provider.NewServingRuntime"}},
 		{"provider.NewRuntimeCertified", 0, []string{"provider.NewServingRuntime", "newLanternService", "newLanternReplicationService"}},
@@ -291,7 +294,7 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 		}
 	}
 
-	owners := []string{"provider.NewServingRuntime", "provider.NewSecurityRuntime", "provider.NewWorkloadPeerIdentity", "provider.NewListener", "provider.NewPeerPlaneServer"}
+	owners := []string{"provider.PrepareDataAuthorStartup", "provider.NewServingRuntime", "provider.NewSecurityRuntime", "provider.NewWorkloadPeerIdentity", "provider.NewListener", "provider.NewPeerPlaneServer"}
 	registrations := calls["append"]
 	if len(registrations) != len(owners) {
 		t.Fatalf("composition registers %d resource cleanups, want %d", len(registrations), len(owners))

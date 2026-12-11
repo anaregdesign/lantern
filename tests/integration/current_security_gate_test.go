@@ -300,7 +300,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			config := *securityConfig.ProvisionedPeer
 			config.Identity.StateMode = "resume"
 			var closePeer func()
-			workload, closePeer, err = provider.NewWorkloadPeerIdentity(t.Context(), config, runtime)
+			workload, closePeer, err = provider.NewWorkloadPeerIdentity(t.Context(), config, runtime, nil)
 			if err != nil {
 				t.Fatal("native data workload", err)
 			}

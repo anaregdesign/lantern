@@ -19,7 +19,8 @@ var errBackupAdmissionRequired = errors.New("graphstore: budgeted backup require
 // Backup copies this node's native Tarp image into a new destination. Admit
 // receives the exact encoded size before copy and owns any reservation
 // through publication or cleanup. It may be nil only without a volume budget.
-// Bind borrows the exact validated image cut; writes can proceed throughout.
+// Bind borrows a read pin for the exact image cut before copy. Writes can
+// proceed during admission, binding and copy.
 func (db *DB) Backup(ctx context.Context, destination string, admit func(uint64) error, bind func(generation, revision uint64, s *tarp.Snapshot) error) (info tarp.BackupInfo, err error) {
 	if err := ctx.Err(); err != nil {
 		return tarp.BackupInfo{}, err
@@ -37,38 +38,47 @@ func (db *DB) Backup(ctx context.Context, destination string, admit func(uint64)
 		return tarp.BackupInfo{}, errBackupAdmissionRequired
 	}
 	db.interruptKeyOrder()
-	db.mu.Unlock()
-
+	// Both captures run under the GraphStore writer gate. Tarp maintenance
+	// preserves their user sequence and committed byte view.
 	prepared, err := db.raw.PrepareBackup(ctx)
 	if err != nil {
+		db.mu.Unlock()
 		return tarp.BackupInfo{}, err
 	}
+	snap, pinErr := db.raw.Snapshot()
+	db.mu.Unlock()
 	defer func() {
 		if closeErr := prepared.Close(); closeErr != nil {
 			info = tarp.BackupInfo{}
 			err = errors.Join(err, closeErr)
 		}
 	}()
+	if pinErr != nil {
+		return tarp.BackupInfo{}, pinErr
+	}
+	defer snap.Close()
 	if admit != nil {
 		if err := admit(prepared.EncodedBytes()); err != nil {
 			return tarp.BackupInfo{}, err
 		}
 	}
 
-	var sequence uint64
-	inspect := func(s *tarp.Snapshot) error {
-		head, err := readManifest(ctx, s)
-		if err != nil {
-			return err
-		}
-		if head.node != db.node {
-			db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
-			return ErrInvalidManifest
-		}
-		sequence = s.Sequence()
-		return bind(head.active, head.revision, s)
+	head, err := readManifest(ctx, snap)
+	if err != nil {
+		return tarp.BackupInfo{}, err
 	}
-	if err := prepared.CopyTo(ctx, destination, inspect); err != nil {
+	if head.node != db.node {
+		db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
+		return tarp.BackupInfo{}, ErrInvalidManifest
+	}
+	if err := bind(head.active, head.revision, snap); err != nil {
+		return tarp.BackupInfo{}, err
+	}
+	sequence := snap.Sequence()
+	if err := snap.Close(); err != nil {
+		return tarp.BackupInfo{}, err
+	}
+	if err := prepared.CopyTo(ctx, destination, nil); err != nil {
 		return tarp.BackupInfo{}, err
 	}
 	info, err = tarp.VerifyBackup(ctx, destination)

@@ -40,6 +40,14 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 	mutationLogConfig := provider.NewMutationLogConfig(config)
 	replicationConfig := provider.NewReplicationConfig(config)
 	backupConfig := provider.NewBackupConfig(config)
+	peerPlaneConfig := provider.NewPeerPlaneConfig(config)
+	preparedPeer, closePreparedPeer, err := provider.PrepareDataAuthorStartup(ctx, cacheConfig, peerPlaneConfig, backupConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	if closePreparedPeer != nil {
+		cleanups = append(cleanups, closePreparedPeer)
+	}
 	registry := provider.NewPrometheusRegistry()
 	domainMetrics := provider.NewDomainMetrics(registry, observabilityConfig)
 	servingRuntime, closeServingRuntime, err := provider.NewServingRuntime(
@@ -74,12 +82,13 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 	if err != nil {
 		return nil, nil, err
 	}
-	peerPlaneConfig := provider.NewPeerPlaneConfig(config)
-	peerIdentityRuntime, closePeerIdentity, err := provider.NewWorkloadPeerIdentity(ctx, peerPlaneConfig, securityRuntime)
+	peerIdentityRuntime, closePeerIdentity, err := provider.NewWorkloadPeerIdentity(ctx, peerPlaneConfig, securityRuntime, preparedPeer)
 	if err != nil {
 		return nil, nil, err
 	}
-	cleanups = append(cleanups, closePeerIdentity)
+	if closePeerIdentity != nil {
+		cleanups = append(cleanups, closePeerIdentity)
+	}
 	if err := provider.CertifyDataAuthorStartup(ctx, cacheConfig, peerIdentityRuntime); err != nil {
 		return nil, nil, err
 	}

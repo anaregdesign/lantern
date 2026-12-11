@@ -421,11 +421,7 @@ func ActivateDataAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *au
 	if err != nil {
 		return nil, err
 	}
-	certificate, err := readSecurityOperatorFile(certificatePath, false, int64(historycoverage.MaxCertificateBytes))
-	if err != nil {
-		return nil, err
-	}
-	roster, err := readSecurityOperatorFile(rosterPath, false, peerauth.MaxManifestBytes)
+	selection, err := readDataAuthorGenesisSelection(certificatePath, rosterPath)
 	if err != nil {
 		return nil, err
 	}
@@ -437,7 +433,7 @@ func ActivateDataAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *au
 	if err != nil {
 		return nil, err
 	}
-	authorization, err := peerauth.VerifyManifest(roster, operator, domain)
+	authorization, err := peerauth.VerifyManifest(selection.Roster, operator, domain)
 	if err != nil || authorization.Cohort() != manifest.Cohort() ||
 		len(peer.Identity.FixedMembers) != 0 && !slices.Equal(manifest.Members, peer.Identity.FixedMembers) {
 		return nil, errDataAuthorUnbound
@@ -470,8 +466,19 @@ func ActivateDataAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *au
 		}
 		return lower, upper, nil
 	}
-	return dataruntime.SelectAuthorGenesis(ctx, db, owner, keyspace.Version,
-		dataruntime.AuthorCoverageSelection{Certificate: certificate, Roster: roster}, domain, operator, observe)
+	return dataruntime.SelectAuthorGenesis(ctx, db, owner, keyspace.Version, selection, domain, operator, observe)
+}
+
+func readDataAuthorGenesisSelection(certificatePath, rosterPath string) (dataruntime.AuthorCoverageSelection, error) {
+	certificate, err := readSecurityOperatorFile(certificatePath, false, int64(historycoverage.MaxCertificateBytes))
+	if err != nil {
+		return dataruntime.AuthorCoverageSelection{}, err
+	}
+	roster, err := readSecurityOperatorFile(rosterPath, false, peerauth.MaxManifestBytes)
+	if err != nil {
+		return dataruntime.AuthorCoverageSelection{}, err
+	}
+	return dataruntime.AuthorCoverageSelection{Certificate: certificate, Roster: roster}, nil
 }
 
 func configuredAuthorTrust(cfg PeerIdentityConfig) (peerauth.Domain, ed25519.PublicKey, error) {

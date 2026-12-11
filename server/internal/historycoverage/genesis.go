@@ -55,8 +55,40 @@ func (cut Cut) emptyGenesisShape() bool {
 // native policy observed by the caller while the local Graph is stopped.
 func VerifyGenesis(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte,
 	format pb.SnapshotFormat, receiptPolicy [32]byte, lower, upper time.Time) (*Verified, error) {
-	verified, err := verify(raw, Trust{Domain: domain, OperatorKey: operator, ActiveRoster: roster, Genesis: true}, lower, upper)
+	verified, err := checkGenesisArtifact(raw, domain, operator, roster, format, receiptPolicy)
 	if err != nil {
+		return nil, err
+	}
+	if !verified.ValidAt(lower, upper) {
+		return nil, invalid("trusted time is outside the coverage interval")
+	}
+	verified.emptyGenesis = true
+	return verified, nil
+}
+
+// CheckGenesisArtifact verifies the signed empty-history authority and native
+// profile before the caller acquires a live time owner. Selection still
+// requires VerifyGenesis with the actual qualified observation.
+func CheckGenesisArtifact(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte,
+	format pb.SnapshotFormat, receiptPolicy [32]byte) (Certificate, error) {
+	verified, err := checkGenesisArtifact(raw, domain, operator, roster, format, receiptPolicy)
+	if err != nil {
+		return Certificate{}, err
+	}
+	return verified.certificate, nil
+}
+
+func checkGenesisArtifact(raw []byte, domain peerauth.Domain, operator ed25519.PublicKey, roster []byte,
+	format pb.SnapshotFormat, receiptPolicy [32]byte) (*Verified, error) {
+	verified, active, err := verifyAuthorized(raw, domain, operator, roster)
+	if err != nil {
+		return nil, err
+	}
+	certificate := verified.certificate
+	if certificate.PreviousEpoch != 0 || certificate.PreviousCertificate != ([32]byte{}) {
+		return nil, invalid("selected predecessor differs")
+	}
+	if err := verifyPredecessor(certificate, Trust{Genesis: true}, active, verified.members); err != nil {
 		return nil, err
 	}
 	cut, err := EmptyGenesisCut(format, verified.Cut().HLC.NodeID, receiptPolicy)
@@ -66,7 +98,6 @@ func VerifyGenesis(raw []byte, domain peerauth.Domain, operator ed25519.PublicKe
 	if verified.Epoch() != 1 || verified.Cut() != cut {
 		return nil, invalid("signed genesis differs from this empty native history")
 	}
-	verified.emptyGenesis = true
 	return verified, nil
 }
 

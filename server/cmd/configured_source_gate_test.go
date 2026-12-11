@@ -26,6 +26,24 @@ import (
 // Set by the preparation command, and verified without starting an owner.
 var offSourceRevision = "unprepared"
 
+// The exact normal-build child also runs the two stopped preparation commands
+// used by its fixture. Final activation belongs exclusively to App startup.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "data-author" {
+		if len(os.Args) < 3 || os.Args[2] != "init" && os.Args[2] != "propose-genesis" {
+			_, _ = fmt.Fprintln(os.Stderr, "configured-source binary allows only stopped author preparation")
+			os.Exit(2)
+		}
+		if err := runMain(); err != nil {
+			decisiontrace.WriteStartupFailure(os.Stderr, err)
+			_, _ = fmt.Fprintln(os.Stderr, "configured-source author preparation failed", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 // TestOFFConfiguredSourceChild is a dedicated normal-build App child, never a
 // public server entry or a configurable time factory. Its parent owns the pipes,
 // three-child allocation, readiness, wire checks, cancellation and final wait.
@@ -117,9 +135,17 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 	if !ok || !peerOK || security.Mode() != "off" || launch.Adopted() != nil {
 		t.Fatal("source App ownership/adoption mismatch")
 	}
+	// Normal serving reloads the independently selected certificate. The parent
+	// compares its actual digests with the signed empty genesis it supplied.
+	genesis := app.runtime.LiveSnapshotCoverage()
+	if genesis == nil || genesis.Epoch() != 1 {
+		t.Fatal("source App did not adopt the explicitly prepared D4 genesis")
+	}
+	certificate, roster := sha256.Sum256(genesis.Bytes()), genesis.ActiveRosterDigest()
 	done := make(chan error, 1)
 	go func() { done <- app.Run(ctx) }()
-	emit("adopted", map[string]any{"mode": security.Mode(), "revision": offSourceRevision, "goos": runtime.GOOS, "goarch": runtime.GOARCH, "initializers": 1})
+	emit("adopted", map[string]any{"mode": security.Mode(), "revision": offSourceRevision, "goos": runtime.GOOS, "goarch": runtime.GOARCH, "initializers": 1,
+		"author_genesis_certificate_sha256": hex.EncodeToString(certificate[:]), "author_genesis_roster_sha256": hex.EncodeToString(roster[:])})
 	stopped := false
 	for !stopped {
 		command, readErr := listenerlaunch.Read(input)
