@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -26,6 +28,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/cmd/commandenv"
@@ -37,10 +41,16 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/security"
 	"github.com/anaregdesign/lantern/server/provider"
+	"github.com/anaregdesign/tarp"
 )
 
-// Controlled UTC, real App ownership and transport. Cardinality changes only
-// the donor Graph; application budgets, requests, and concurrency are fixed.
+type enrolledLifecycleShape struct {
+	name              string
+	vertices, sources int
+}
+
+// Controlled UTC, real App ownership and transport. Each pair varies one
+// dimension of the selected image under the same application and wire budgets.
 func TestOFFEnrolledLifecycleOverlap(t *testing.T) {
 	if os.Getenv("LANTERN_TEST_LIFECYCLE_SCALE") != "1" {
 		t.Skip("set LANTERN_TEST_LIFECYCLE_SCALE=1 to run the lifecycle cells")
@@ -48,14 +58,19 @@ func TestOFFEnrolledLifecycleOverlap(t *testing.T) {
 	if !security.NativeWorkloadTimeTarget() {
 		t.Fatal("the controlled lifecycle cohort requires an eligible native target")
 	}
-	for _, vertices := range []int{16, 1024} {
-		t.Run(fmt.Sprintf("graph-%d", vertices), func(t *testing.T) {
-			runOFFEnrolledLifecycleOverlap(t, vertices)
+	for _, shape := range []enrolledLifecycleShape{
+		{name: "graph-16", vertices: 16},
+		{name: "graph-1024", vertices: 1024},
+		{name: "source-16", vertices: 16, sources: 16},
+		{name: "source-1024", vertices: 16, sources: 1024},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			runOFFEnrolledLifecycleOverlap(t, shape)
 		})
 	}
 }
 
-func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
+func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) {
 	t.Helper()
 	authfixture := os.Getenv("LANTERN_TEST_LIFECYCLE_AUTHFIXTURE")
 	restore, err := neutralizeInheritedProfileControls()
@@ -81,6 +96,12 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 		clients[i] = graphv1connect.NewLanternServiceClient(public, node.Public)
 	}
 	const donor, target, spare = 0, 1, 2
+	const relay = 8
+	const seedWidth = 16
+	wideBytes, frameBytes, maxBatch := 64<<10, 1<<20, seedWidth
+	if shape.sources > 0 {
+		wideBytes, frameBytes, maxBatch = 4<<10, 8<<10, 80
+	}
 	metricsListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +110,7 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 	if err := metricsListener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	start := func(i int, launch *listenerlaunch.Owner) (*App, func()) {
+	open := func(i int, launch *listenerlaunch.Owner) (*App, func()) {
 		env := maps.Clone(fixture.Nodes[i].Environment)
 		env["LANTERN_AUTH_MODE"] = "off"
 		env["LANTERN_BACKUP_ENABLED"] = "false"
@@ -99,11 +120,11 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 		env["LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES"] = "41943040"
 		env["LANTERN_SEARCH_TARP_BTREE_MEMORY_BUDGET_BYTES"] = "4194304"
 		env["LANTERN_SEARCH_TARP_VALUE_CACHE_BUDGET_BYTES"] = "8388608"
-		env["LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES"] = "1048576"
+		env["LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES"] = strconv.Itoa(frameBytes)
 		env["LANTERN_STORAGE_VOLUME_BUDGET_BYTES"] = "134217728"
-		env["LANTERN_MAX_BATCH_SIZE"] = "16"
+		env["LANTERN_MAX_BATCH_SIZE"] = strconv.Itoa(maxBatch)
 		env["LANTERN_MAX_CONCURRENT_STREAMS"] = "16"
-		env["LANTERN_MUTATION_LOG_CAPACITY"] = "8"
+		env["LANTERN_MUTATION_LOG_CAPACITY"] = strconv.Itoa(relay)
 		env["LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER"] = "16"
 		env["LANTERN_PUMP_BACKOFF_MIN_MS"] = "25"
 		env["LANTERN_PUMP_BACKOFF_MAX_MS"] = "100"
@@ -127,6 +148,14 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 			cleanup()
 			t.Fatal("App did not certify an enrolled GraphOnly runtime")
 		}
+		if app.cfg.GraphSnapshotSpool.MaxFrameBytes != frameBytes || app.cfg.GraphSnapshotSpool.MaxDiskBytes != 128<<20 ||
+			app.cfg.MutationLog.Capacity != relay || app.cfg.Net.MaxConcurrentStreams != 16 {
+			cleanup()
+			t.Fatal("App did not install the fixed Snapshot, Relay and transport budgets")
+		}
+		return app, cleanup
+	}
+	serve := func(i int, app *App, cleanup func()) func() {
 		run, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		go func() { done <- app.Run(run) }()
@@ -143,7 +172,11 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 			}
 		})
 		t.Cleanup(closeApp)
-		return app, closeApp
+		return closeApp
+	}
+	start := func(i int, launch *listenerlaunch.Owner) (*App, func()) {
+		app, cleanup := open(i, launch)
+		return app, serve(i, app, cleanup)
 	}
 	sender, stopDonor := start(donor, launches[donor])
 	_, stopTarget := start(target, launches[target])
@@ -152,20 +185,28 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 		waitLifecycleHealth(t, ctx, public, node.Public)
 	}
 
-	const marker = "hold/2-marker"
-	wide := make([]byte, 64<<10)
+	const marker = lifecycleSourceHead
+	wide := make([]byte, wideBytes)
 	random := rand.New(rand.NewPCG(1, 2))
 	for i := range wide {
 		wide[i] = byte(random.Uint32())
 	}
 	putLifecycleVertices(t, ctx, clients[donor],
-		lifecycleVertex("hold/0-start", "start"),
+		lifecycleVertex(lifecycleSourceTail, "start"),
 		&pb.Vertex{Key: "hold/1-wide", Value: &pb.Vertex_Bytes{Bytes: wide}},
 		lifecycleVertex(marker, "predecessor"))
 	for _, client := range clients {
 		waitLifecycle(t, ctx, "common predecessor", func() (bool, error) {
 			return lifecycleHasVertex(ctx, client, marker, "predecessor")
 		})
+	}
+	if shape.sources > 0 {
+		addLifecycleSources(t, ctx, clients[donor], 0, 1)
+		for _, client := range clients {
+			waitLifecycle(t, ctx, "common predecessor Edge", func() (bool, error) {
+				return lifecycleHasEdge(ctx, client, lifecycleSourceWeight(0))
+			})
+		}
 	}
 	warm, _ := lifecycleGraphWitness(t, sender)
 	if warm.Author.LastSeq == 0 {
@@ -176,21 +217,53 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 	before := readFunctionalAuthorCustody(t, fixture.Nodes[target].Environment)
 
 	const prefix = "scale/"
-	// The same marker is written enough times to overrun Relay in both cells.
-	// Cardinality varies independently, in the same fixed seed batch width.
-	for sequence := range 8 {
-		putLifecycleVertices(t, ctx, clients[donor], lifecycleVertex(marker, strconv.Itoa(sequence)))
+	const sourceBatches = 15
+	if shape.sources > 0 {
+		// Every batch advances one signed Original in each Source cell. Only
+		// the distinct contribution IDs within each AddEdges request grow.
+		for batch := range sourceBatches {
+			first := 1 + batch*(shape.sources-1)/sourceBatches
+			end := 1 + (batch+1)*(shape.sources-1)/sourceBatches
+			addLifecycleSources(t, ctx, clients[donor], first, end)
+		}
 	}
-	const width = 16
-	var batch [width]*pb.Vertex
-	for offset := 0; offset < vertices; offset += width {
+	batchesInImage := shape.vertices / seedWidth
+	seedPublications := batchesInImage
+	if shape.sources == 0 {
+		// Both Graph cells send 64 full batches. The smaller image repeatedly
+		// overwrites the same keys and the larger image writes distinct keys.
+		seedPublications = 1024 / seedWidth
+	}
+	var batch [seedWidth]*pb.Vertex
+	for publication := range seedPublications {
+		offset := publication % batchesInImage * seedWidth
 		for i := range batch {
 			key := offset + i
-			batch[i] = lifecycleVertex(fmt.Sprintf("%s%04d", prefix, key), strconv.Itoa(key))
+			value := strconv.Itoa(key)
+			if publication < seedPublications-batchesInImage {
+				value = fmt.Sprintf("superseded-%02d", publication)
+			}
+			batch[i] = lifecycleVertex(fmt.Sprintf("%s%04d", prefix, key), value)
 		}
 		putLifecycleVertices(t, ctx, clients[donor], batch[:]...)
 	}
+	// Leave only this narrow overwrite workload in the donor's retained
+	// Relay. The large Add envelopes and Graph seeding precede the suffix.
+	for sequence := range relay {
+		putLifecycleVertices(t, ctx, clients[donor], lifecycleVertex(marker, strconv.Itoa(sequence)))
+	}
 	putLifecycleVertices(t, ctx, clients[donor], lifecycleVertex(marker, "selected"))
+	donorCut, _ := lifecycleGraphWitness(t, sender)
+	wantAdvance := uint64(seedPublications + relay + 1)
+	if shape.sources > 0 {
+		wantAdvance += sourceBatches
+		verifyLifecycleSources(t, ctx, sender, shape.sources)
+	}
+	if donorCut.Author.LastSeq != warm.Author.LastSeq+wantAdvance || donorCut.LocalSeq != warm.LocalSeq+wantAdvance ||
+		donorCut.OriginCount != warm.OriginCount {
+		t.Fatalf("donor seed did not advance the expected Relay/Origin positions: origin %d→%d (count %d→%d), Relay %d→%d, want advance %d",
+			warm.Author.LastSeq, donorCut.Author.LastSeq, warm.OriginCount, donorCut.OriginCount, warm.LocalSeq, donorCut.LocalSeq, wantAdvance)
+	}
 	stopDonor()
 
 	_, stopSpare = start(spare, nil)
@@ -208,7 +281,7 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 			t.Fatal(err)
 		}
 		defer stream.Close()
-		if !stream.Receive() || stream.Msg().GetVertex().GetKey() != "hold/0-start" {
+		if !stream.Receive() || stream.Msg().GetVertex().GetKey() != lifecycleSourceTail {
 			t.Fatal("flow-controlled export did not start with the pinned prefix", stream.Err())
 		}
 		streams = append(streams, stream)
@@ -263,11 +336,11 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 	if closeErr := gap.Close(); !missing || statusErr != nil || closeErr != nil {
 		t.Fatalf("expected typed retained history loss: %v, %v, %v", gapErr, statusErr, closeErr)
 	}
-	latest := fmt.Sprintf("%s%04d", prefix, vertices-1)
+	latest := fmt.Sprintf("%s%04d", prefix, shape.vertices-1)
 	var installed uint64
 	waitLifecycle(t, ctx, "signed native install while exports retain predecessor", func() (bool, error) {
 		// Exercise the actual public read path while the peer's install is active.
-		if ok, err := lifecycleHasVertex(ctx, clients[target], latest, strconv.Itoa(vertices-1)); !ok || err != nil {
+		if ok, err := lifecycleHasVertex(ctx, clients[target], latest, strconv.Itoa(shape.vertices-1)); !ok || err != nil {
 			return false, err
 		}
 		view, err := receiver.runtime.GraphStore().Read()
@@ -291,9 +364,16 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 	})
 	finishOld := streams[0]
 	if !finishOld.Receive() || !bytes.Equal(finishOld.Msg().GetVertex().GetBytes(), wide) ||
-		!finishOld.Receive() || finishOld.Msg().GetVertex().GetKey() != marker || finishOld.Msg().GetVertex().GetString_() != "predecessor" ||
-		finishOld.Receive() || finishOld.Err() != nil {
+		!finishOld.Receive() || finishOld.Msg().GetVertex().GetKey() != marker || finishOld.Msg().GetVertex().GetString_() != "predecessor" {
 		t.Fatal("held public export changed its graph view across installation", finishOld.Err())
+	}
+	if shape.sources > 0 {
+		if !finishOld.Receive() || !lifecycleEdgeMatches(finishOld.Msg().GetEdge(), lifecycleSourceWeight(0)) {
+			t.Fatal("held public export changed its predecessor Edge fold", finishOld.Err())
+		}
+	}
+	if finishOld.Receive() || finishOld.Err() != nil {
+		t.Fatal("held public export changed its terminal predecessor records", finishOld.Err())
 	}
 	cancels[1]()
 	_ = streams[1].Close()
@@ -312,7 +392,11 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 		t.Fatal("selected Graph did not preserve the exact local Origin and Original")
 	}
 	sample := finishMeasure()
-	verifyLifecycleSeed(t, ctx, clients[target], prefix, vertices)
+	verifyLifecycleSeed(t, ctx, clients[target], prefix, shape.vertices)
+	if shape.sources > 0 {
+		verifyLifecycleSourceFold(t, ctx, clients[target], shape.sources)
+		verifyLifecycleSources(t, ctx, receiver, shape.sources)
+	}
 	g, search := receiver.runtime.TarpStorageObservations()
 	if g.BTreeMemoryBudgetBytes != 4<<20 || g.Engine.ValueCache.LimitBytes != 40<<20 ||
 		search.BTreeMemoryBudgetBytes != 4<<20 || search.Engine.ValueCache.LimitBytes != 8<<20 ||
@@ -321,6 +405,21 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 		t.Fatalf("effective lifecycle budgets or samples differ: graph=%+v search=%+v peak=%+v", g, search, sample)
 	}
 	stopTarget()
+	if shape.sources > 0 {
+		cold, cleanup := open(target, nil)
+		cleanup = sync.OnceFunc(cleanup)
+		t.Cleanup(cleanup)
+		// Verify the reopened disk before the App starts any reconciliation.
+		verifyLifecycleSources(t, ctx, cold, shape.sources)
+		coldCut, _ := lifecycleGraphWitness(t, cold)
+		if coldCut != selected {
+			t.Fatal("ordinary restart opened a different selected Source/Original cut")
+		}
+		closeCold := serve(target, cold, cleanup)
+		waitLifecycleHealth(t, ctx, public, fixture.Nodes[target].Public)
+		verifyLifecycleSourceFold(t, ctx, clients[target], shape.sources)
+		closeCold()
+	}
 	stopSpare()
 	stopDonor()
 	after := readFunctionalAuthorCustody(t, fixture.Nodes[target].Environment)
@@ -333,8 +432,101 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, vertices int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("LIFECYCLE_OVERLAP_PASS graph-%d predecessor=%d installed=%d exportReserved=%d relay=8 spool=134217728 frame=1048576 peak=%s",
-		vertices, lineage, installed, reserved, report)
+	t.Logf("LIFECYCLE_OVERLAP_PASS %s predecessor=%d installed=%d exportReserved=%d relay=%d donorRelayAdvance=%d donorOriginAdvance=%d spool=134217728 frame=%d vertices=%d sources=%d peak=%s",
+		shape.name, lineage, installed, reserved, relay, donorCut.LocalSeq-warm.LocalSeq, donorCut.Author.LastSeq-warm.Author.LastSeq,
+		frameBytes, shape.vertices, shape.sources, report)
+}
+
+const (
+	lifecycleSourceTail = "hold/0-start"
+	lifecycleSourceHead = "hold/2-marker"
+)
+
+func lifecycleSourceID(index int) graphstore.SourceID {
+	var id graphstore.SourceID
+	id.ContribID[0] = 0x52
+	binary.BigEndian.PutUint64(id.ContribID[16:], uint64(index+1))
+	return id
+}
+
+func lifecycleSourceWeight(index int) float32 {
+	return [...]float32{1 << 24, 1, -(1 << 24), 2}[index%4]
+}
+
+func addLifecycleSources(t *testing.T, ctx context.Context, client graphv1connect.LanternServiceClient, first, end int) {
+	t.Helper()
+	request := &pb.AddEdgesRequest{
+		Edges: make([]*pb.Edge, end-first), ContribIds: make([][]byte, end-first),
+	}
+	for i := range request.Edges {
+		index := first + i
+		id := lifecycleSourceID(index)
+		request.ContribIds[i] = id.ContribID[:]
+		request.Edges[i] = &pb.Edge{Tail: lifecycleSourceTail, Head: lifecycleSourceHead, Weight: lifecycleSourceWeight(index)}
+	}
+	response, err := client.AddEdges(ctx, connect.NewRequest(request))
+	if err != nil || response.Msg.GetWritten() != int32(len(request.Edges)) {
+		t.Fatal("AddEdges did not acknowledge every explicit Source", response, err)
+	}
+}
+
+func lifecycleEdgeMatches(edge *pb.Edge, want float32) bool {
+	return edge.GetTail() == lifecycleSourceTail && edge.GetHead() == lifecycleSourceHead &&
+		math.Float32bits(edge.GetWeight()) == math.Float32bits(want) && edge.GetExpiration() == nil
+}
+
+func lifecycleHasEdge(ctx context.Context, client graphv1connect.LanternServiceClient, want float32) (bool, error) {
+	response, err := client.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: lifecycleSourceTail, Head: lifecycleSourceHead}))
+	if connect.CodeOf(err) == connect.CodeNotFound {
+		return false, nil
+	}
+	return err == nil && lifecycleEdgeMatches(response.Msg.GetEdge(), want), err
+}
+
+func verifyLifecycleSourceFold(t *testing.T, ctx context.Context, client graphv1connect.LanternServiceClient, count int) {
+	t.Helper()
+	var want float32
+	for i := range count {
+		want += lifecycleSourceWeight(i)
+	}
+	if ok, err := lifecycleHasEdge(ctx, client, want); !ok || err != nil {
+		t.Fatalf("selected public Edge did not expose the exact float32 fold %08x: %v", math.Float32bits(want), err)
+	}
+}
+
+func verifyLifecycleSources(t *testing.T, ctx context.Context, app *App, want int) {
+	t.Helper()
+	rows, err := graphstore.NewRows[string, []byte](tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail, err := keyspace.LogicalKey(lifecycleSourceTail).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := keyspace.LogicalKey(lifecycleSourceHead).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := graphstore.EdgeKey[string]{Tail: string(tail), Head: string(head)}
+	var count int
+	err = app.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		edge, found, err := rows.GetEdge(view.Snapshot, view.Generation, key)
+		if !found || err != nil {
+			return fmt.Errorf("selected Edge present=%t: %v", found, err)
+		}
+		return rows.VisitOrderedEdgeSources(ctx, view, key, edge, func(id graphstore.SourceID, source graphstore.Source) error {
+			if count >= want || id != lifecycleSourceID(count) || math.Float32bits(source.Weight) != math.Float32bits(lifecycleSourceWeight(count)) ||
+				source.HLC == (hlc.Timestamp{}) || !source.Expiration.IsZero() || source.DerivedAggregate {
+				return fmt.Errorf("unexpected selected Source %d: %v %v", count, id, source)
+			}
+			count++
+			return nil
+		})
+	})
+	if err != nil || count != want {
+		t.Fatalf("selected ordered Sources = %d/%d: %v", count, want, err)
+	}
 }
 
 func verifyLifecycleSeed(t *testing.T, ctx context.Context, client graphv1connect.LanternServiceClient, prefix string, want int) {

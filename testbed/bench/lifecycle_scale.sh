@@ -88,7 +88,7 @@ fi
 if [[ "$suite" == enrolled-overlap || "$suite" == all ]]; then
   CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -o "$output/authfixture" ./server/cmd/authfixture
   CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -tags=lantern_test_time -c -o "$output/enrolled-overlap.test" ./server/cmd
-  for cell in graph-16 graph-1024; do
+  for cell in graph-16 graph-1024 source-16 source-1024; do
     log="enrolled-overlap-$cell"
     run_cell enrolled-overlap.test TestOFFEnrolledLifecycleOverlap "$cell" "$log"
     records="$(awk -v cell="$cell" '$2 == "LIFECYCLE_OVERLAP_PASS" && $3 == cell {n++} END {print n+0}' "$output/$log.log")"
