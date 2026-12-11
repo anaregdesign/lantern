@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -209,6 +210,7 @@ type installerTestPeer struct {
 	selfOrigin            hlc.NodeID
 	originSeq             uint64
 	extraOrigins          []*pb.OriginState
+	ignoreStatusScope     bool
 	gapFirstSubscribe     bool
 	firstSubscribeErr     error
 	resumeFloor           map[string]uint64
@@ -246,6 +248,21 @@ func (p *installerTestPeer) PeerStatus(
 	}
 	for _, origin := range p.extraOrigins {
 		response.Origins = append(response.Origins, proto.Clone(origin).(*pb.OriginState))
+	}
+	if !p.ignoreStatusScope {
+		origin := req.Msg.GetOrigin()
+		if req.Msg.GetResponderOriginOnly() {
+			origin = response.SelfOrigin
+		}
+		if len(origin) != 0 {
+			var point []*pb.OriginState
+			for _, row := range response.Origins {
+				if bytes.Equal(row.GetOrigin(), origin) {
+					point = append(point, row)
+				}
+			}
+			response.Origins = point
+		}
 	}
 	return connect.NewResponse(response), nil
 }
@@ -297,6 +314,7 @@ func (p *installerTestPeer) Subscribe(
 			}
 		}
 	}
+	stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 	if p.subscribeMutation != nil {
 		if err := stream.Send(&pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{
 			Mutation: proto.Clone(p.subscribeMutation).(*pb.Mutation),
@@ -421,7 +439,7 @@ func (s *contextualCursorTestState) SubscribeResumeCursorContext(ctx context.Con
 // This fixture exercises outbound tail metadata with test-owned signed OFF
 // membership and verified workload TLS. Its synthetic handler does not perform
 // inbound membership admission or qualify a native environment or time provider.
-func startTailMetadataPeer(t *testing.T, peer *installerTestPeer) (*httptest.Server, *PeerTransport) {
+func startTailMetadataPeer(t *testing.T, peer graphv1connect.LanternReplicationServiceHandler) (*httptest.Server, *PeerTransport) {
 	t.Helper()
 	now := time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC)
 	sample := snapshotAdmissionObservation{owner: new(byte), now: now}

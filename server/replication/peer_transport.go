@@ -106,7 +106,7 @@ func projectPeerStatus(msg *pb.PeerStatusResponse, scope peerStatusScope) peerSt
 		}
 	}
 	self := msg.GetSelfOrigin()
-	if len(self) != len(status.selfOrigin) {
+	if len(self) != len(status.selfOrigin) || hlc.NodeID(self) == (hlc.NodeID{}) {
 		return status
 	}
 	status.selfOrigin, status.hasSelfOrigin = hlc.NodeID(self), true
@@ -126,11 +126,6 @@ func projectPeerStatus(msg *pb.PeerStatusResponse, scope peerStatusScope) peerSt
 			break
 		}
 		status.scopedSeq, status.scopedFound = row.GetLastSeq(), true
-		// Anti-entropy historically uses the first responder row. Pump
-		// checks for a duplicate but decides when that is a refusal.
-		if scope.responderOnly {
-			break
-		}
 	}
 	return status
 }
@@ -165,11 +160,8 @@ func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone 
 	var client connect.HTTPClient = standalone
 	var options []connect.ClientOption
 	if t != nil {
-		// Older responders can ignore the point scope and send their full
-		// vector. Allow it within the certified message envelope.
-		limit := max(peerStatusInlineResponseLimit, t.maxMutationResponseBytes)
-		client = peerStatusClient{client: t.client, limit: limit}
-		options = append(options, connect.WithReadMaxBytes(limit))
+		client = peerStatusClient{client: t.client, limit: peerStatusInlineResponseLimit}
+		options = append(options, connect.WithReadMaxBytes(peerStatusInlineResponseLimit))
 	}
 	request := &pb.PeerStatusRequest{NamespaceFormat: namespace}
 	switch {
@@ -182,7 +174,14 @@ func (t *PeerTransport) peerStatus(ctx context.Context, addr string, standalone 
 	if err != nil {
 		return "", peerStatusObservation{}, err
 	}
-	return baseURL, projectPeerStatus(response.Msg, scope), nil
+	status := projectPeerStatus(response.Msg, scope)
+	if t != nil && request.GetOriginScope() != nil {
+		rows := len(response.Msg.GetOrigins())
+		if !status.hasSelfOrigin || rows > 1 || (rows == 1 && (!status.scopedFound || status.scopedSeq == 0)) {
+			return "", peerStatusObservation{}, connect.NewError(connect.CodeFailedPrecondition, errors.New("peer did not return the requested Origin point"))
+		}
+	}
+	return baseURL, status, nil
 }
 
 type peerSubscribeRequest struct {
@@ -261,6 +260,8 @@ func (s ordinaryMutationStream) receiveMutation(consume func(*pb.Mutation) error
 }
 
 func (s ordinaryMutationStream) close() error { return s.stream.Close() }
+
+func (s ordinaryMutationStream) ResponseHeader() http.Header { return s.stream.ResponseHeader() }
 
 func (s ordinaryMutationStream) snapshotTailThrough() (uint64, bool) {
 	return snapshotTailSequence(s.stream.ResponseHeader().Values(rpcwire.SnapshotTailThroughHeader))

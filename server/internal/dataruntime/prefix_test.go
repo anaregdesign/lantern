@@ -30,6 +30,45 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestNativePrefixDeleteWorkRefusalPreservesSelectedGraph(t *testing.T) {
+	runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	executor := runtime.Executor()
+	public := executor.Public()
+	ctx := t.Context()
+	if _, err := public.PutVertices(ctx, &pb.PutVerticesRequest{
+		Vertices: []*pb.Vertex{{Key: "prefix:a"}, {Key: "prefix:b"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.PutEdges(ctx, &pb.PutEdgesRequest{
+		Edges: []*pb.Edge{
+			{Tail: "prefix:a", Head: "prefix:a", Weight: 1},
+			{Tail: "prefix:a", Head: "prefix:b", Weight: 1},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	executor.WithGraphReadWorkLimit(2)
+	revision, retained := runtime.GraphStore().CommittedRevision(), runtime.log.Len()
+	if got, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "prefix:", Limit: 2}); got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("Vertex prefix Delete at the work boundary = %v / %v", got, err)
+	}
+	if got, err := public.DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "prefix:", Limit: 2}); got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("Edge prefix Delete at the work boundary = %v / %v", got, err)
+	}
+	if runtime.GraphStore().CommittedRevision() != revision || runtime.log.Len() != retained ||
+		executor.storageFault() != nil || executor.publicationFaultCount != 0 {
+		t.Fatal("prefix work refusal changed or fenced the previously selected cut")
+	}
+	executor.WithGraphReadWorkLimit(defaultGraphReadWorkLimit)
+	if got, err := public.DeleteEdgesByPrefix(ctx, &pb.DeleteEdgesByPrefixRequest{TailPrefix: "prefix:", Limit: 2}); err != nil || got.GetDeleted() != 2 {
+		t.Fatalf("Edge prefix Delete retry = %v / %v", got, err)
+	}
+	if got, err := public.DeleteVerticesByPrefix(ctx, &pb.DeleteVerticesByPrefixRequest{Prefix: "prefix:", Limit: 2}); err != nil || got.GetDeleted() != 2 {
+		t.Fatalf("Vertex prefix Delete retry = %v / %v", got, err)
+	}
+}
+
 func openStoredPrefixRuntime(t *testing.T, dir string) (*ServingRuntime, *Executor) {
 	t.Helper()
 	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
@@ -552,7 +591,7 @@ func TestStagedGraphOnlyPrefixDeleteRollsBackWithoutExactRepairCut(t *testing.T)
 			t.Fatal(err)
 		}
 		var op *pb.MutationOp
-		keys, stage, err := runtime.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "data:p:", 1, stamp, expiration, nil, func(keys []string) error {
+		keys, stage, err := runtime.graph.BeginGraphOnlyVertexPrefixDelete(ctx, "data:p:", 1, stamp, expiration, nil, nil, func(keys []string) error {
 			op = vertexPrefixDeleteOp(keys)
 			return executor.preflightLocalGraphDeleteLocked(op, stamp, expiration)
 		})
@@ -4114,4 +4153,76 @@ func TestGraphOnlyFinitePrefixDeleteKeepsDisjointDetachedReset(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStoredPrefixReadWorkBoundsExpiredRowsAndRetries(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openStoredPrefixRuntime(t, t.TempDir())
+	rows, err := graphstorage.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.GraphStore().UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+		expired := time.Now().Add(-time.Minute)
+		for _, row := range []graphstore.VertexEntry[string, *pb.Vertex]{
+			{Key: "limit:expired", Vertex: graphstore.Vertex[*pb.Vertex]{
+				Expiration: expired, Value: &pb.Vertex{Key: "limit:expired", Expiration: timestamppb.New(expired)},
+			}},
+			{Key: "limit:live", Vertex: graphstore.Vertex[*pb.Vertex]{Value: &pb.Vertex{Key: "limit:live"}}},
+		} {
+			if err := rows.PutVertex(w, gen, row.Key, row.Vertex); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("ElapsedRowsStillSpendWork", func(t *testing.T) {
+		// Consume the range seek. The expired row has no visible result,
+		// but its first physical visit must still refuse under this limit.
+		executor.WithGraphReadWorkLimit(1)
+		const prefix = "limit:expired"
+		if got, err := executor.CountVerticesByPrefix(ctx, &pb.CountVerticesByPrefixRequest{Prefix: prefix}); got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("elapsed Count returned %v, %v", got, err)
+		}
+		if got, err := executor.ScanVertexKeys(ctx, &pb.ScanVertexKeysRequest{Prefix: prefix}); got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("elapsed keys-only Scan returned %v, %v", got, err)
+		}
+		if got, err := executor.ScanVertices(ctx, &pb.ScanVerticesRequest{Prefix: prefix}); got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+			t.Fatalf("elapsed full Scan returned %v, %v", got, err)
+		}
+		if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+			t.Fatalf("refused read left %d pins", pins)
+		}
+		executor.WithGraphReadWorkLimit(16)
+		got, err := executor.CountVerticesByPrefix(ctx, &pb.CountVerticesByPrefixRequest{Prefix: "limit:"})
+		if err != nil || got.GetCount() != 1 {
+			t.Fatalf("Count with sufficient work = %v, %v", got, err)
+		}
+	})
+
+	t.Run("PublicationRetryDoesNotRefundVisitedWork", func(t *testing.T) {
+		// The control establishes that the configured amount is enough for
+		// the whole selected read when it needs only one attempt.
+		executor.WithGraphReadWorkLimit(2)
+		request := &pb.CountVerticesByPrefixRequest{Prefix: "limit:live"}
+		control, err := executor.CountVerticesByPrefix(ctx, request)
+		if err != nil || control.GetCount() != 1 {
+			t.Fatalf("single-attempt Count = %v, %v", control, err)
+		}
+		calls := 0
+		underPublication := requestbudget.WithResponseMaterialization(ctx, func(uint64) error {
+			calls++
+			if calls == 1 {
+				completeTestPublicationInterval(t, executor)
+			}
+			return nil
+		})
+		got, err := executor.CountVerticesByPrefix(underPublication, request)
+		if got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || calls != 1 {
+			t.Fatalf("retried Count = %v, %v, %d visits", got, err, calls)
+		}
+	})
 }

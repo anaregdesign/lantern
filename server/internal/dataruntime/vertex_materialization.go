@@ -130,14 +130,14 @@ func (b *vertexMaterialization) reserveAttachment(key string, header graphstore.
 func (s *Executor) readVertexPage(ctx context.Context, page graphread.KeyPage) ([]*pb.Vertex, string, error) {
 	reserve := requestbudget.ResponseMaterializationFrom(ctx)
 	if reserve == nil || s.runtime.GraphStore() == nil {
-		return graphread.ScanVertices(ctx, borrowVertexRead(s.withGraphRows), page, vertexReadResult)
+		return graphread.ScanVertices(ctx, borrowVertexRead(s.withBoundedRangeRead), page, vertexReadResult)
 	}
 	materialization := newVertexMaterialization(ctx, reserve, vertexPositionBytes)
 	defer func() { _ = materialization.settle(0) }()
 	if err := materialization.reserve(materialization.base); err != nil {
 		return nil, "", err
 	}
-	vertices, after, err := graphread.ScanVertices(ctx, materialization.borrow(s.withGraphRows), page, vertexReadResult)
+	vertices, after, err := graphread.ScanVertices(ctx, materialization.borrow(s.withBoundedRangeRead), page, vertexReadResult)
 	if err != nil {
 		return nil, "", err
 	}

@@ -1337,9 +1337,13 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 	backoff := p.cfg.BackoffMin
 
 	for ctx.Err() == nil {
-		p.tracker.setState(addr, PeerStateConnecting)
-		_, lastEvent := p.tracker.activity(addr)
-		err := p.session(ctx, addr)
+		peer := p.beginPeerAttempt(addr)
+		var lastEvent time.Time
+		peer.observe.record(func() {
+			p.tracker.setState(addr, PeerStateConnecting)
+			_, lastEvent = p.tracker.activity(addr)
+		})
+		err := p.sessionAttempt(ctx, peer)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1347,13 +1351,17 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 			backoff = p.cfg.BackoffMin
 			continue
 		}
-		if _, latest := p.tracker.activity(addr); latest.After(lastEvent) {
-			backoff = p.cfg.BackoffMin
-		}
-		if err == nil {
-			p.tracker.setState(addr, PeerStateBackoff)
-		} else {
-			p.tracker.recordError(addr, err)
+		peer.observe.record(func() {
+			if _, latest := p.tracker.activity(addr); latest.After(lastEvent) {
+				backoff = p.cfg.BackoffMin
+			}
+			if err == nil {
+				p.tracker.setState(addr, PeerStateBackoff)
+			} else {
+				p.tracker.recordError(addr, err)
+			}
+		})
+		if err != nil {
 			log.Warn("replication pump: peer session error",
 				slog.Any("err", err), slog.Duration("backoff", backoff))
 		}
@@ -1385,7 +1393,11 @@ func (p *Pump) beginPeerAttempt(addr string) pumpPeerAttempt {
 // a missing-history gap. Transient peer gaps return to the bounded reconnect
 // loop so it can retry from the newly captured committed origin cursor.
 func (p *Pump) session(ctx context.Context, addr string) error {
-	peer := p.beginPeerAttempt(addr)
+	return p.sessionAttempt(ctx, p.beginPeerAttempt(addr))
+}
+
+func (p *Pump) sessionAttempt(ctx context.Context, peer pumpPeerAttempt) error {
+	addr := peer.addr
 	observe := peer.observe
 	log := p.cfg.Logger.With(slog.String("peer", addr))
 	baseURL, status, err := p.cfg.PeerTransport.peerStatus(ctx, addr, p.cfg.HTTPClient, p.cfg.NamespaceFormat,
@@ -1419,10 +1431,14 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		}
 	}
 
+	var currentPeer bool
 	observe.record(func() {
+		currentPeer = true
 		p.cfg.Metrics.OnPumpConnect(addr)
-		p.cfg.Lifecycle.MarkBootstrapped()
 	})
+	if !currentPeer {
+		return errUnapprovedWorkloadPeerOrigin
+	}
 	disconnectPeer := func(reason string) {
 		observe.record(func() { p.cfg.Metrics.OnPumpDisconnect(addr, reason) })
 	}
@@ -1476,7 +1492,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			slog.String("transition", "snapshot_start"),
 			slog.String("reason", "gapped"),
 			slog.Any("err", err))
-		header, tailToken, sErr := p.snapshotCapture(ctx, peer, p.cfg.PeerTransport != nil)
+		snapshot, snapshotCtx, sErr := p.snapshotCapture(ctx, peer, p.cfg.PeerTransport != nil)
 		if sErr != nil {
 			disconnectPeer("snapshot_failed")
 			log.Warn("replication pump: peer transition", append([]any{
@@ -1491,7 +1507,8 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		if err := ctx.Err(); err != nil {
 			return disconnect(err)
 		}
-		if tailToken != "" {
+		header := snapshot.Header
+		if snapshot.tail != "" {
 			from := header.GetCutoffLocalSeq() + 1
 			if from == 0 {
 				return disconnect(connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted")))
@@ -1499,7 +1516,11 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			if err := p.checkOwnOriginAfterSnapshot(ctx, status); err != nil {
 				return disconnect(err)
 			}
-			err = p.subscribeWithTail(ctx, baseURL, peer, nil, from, false, tailToken)
+			claimCtx, claimErr := snapshotTailClaimContext(snapshotCtx)
+			if claimErr != nil {
+				return disconnect(claimErr)
+			}
+			err = p.subscribeWithTail(claimCtx, snapshot.baseURL, peer, nil, from, false, snapshot.tail)
 		} else {
 			resume := resumeAfterSnapshot(header)
 			skipSelf := false
@@ -1708,6 +1729,28 @@ func (p *Pump) subscribeWithTail(ctx context.Context, baseURL string, peer pumpP
 
 func (p *Pump) applySubscribedMutations(ctx context.Context, peer pumpPeerAttempt, stream mutationReceiveStream, skipSelf, reserved bool) error {
 	defer func() { _ = stream.close() }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Both callers have prepared their committed resume preimage and checked
+	// local-Origin coverage. A Snapshot caller has also installed its image.
+	// The private responder must confirm registration even for an idle stream.
+	if p.cfg.PeerTransport != nil {
+		if err := verifyManagedSubscription(stream); err != nil {
+			return &peerSubscribeError{err}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var currentPeer bool
+	peer.observe.record(func() {
+		currentPeer = true
+		p.cfg.Lifecycle.MarkBootstrapped()
+	})
+	if !currentPeer {
+		return errUnapprovedWorkloadPeerOrigin
+	}
 	for {
 		recvErr, applyErr := stream.receiveMutation(func(m *pb.Mutation) error {
 			return p.applySubscribedMutation(ctx, peer, m, skipSelf, reserved)
@@ -1722,6 +1765,22 @@ func (p *Pump) applySubscribedMutations(ctx context.Context, peer pumpPeerAttemp
 			return applyErr
 		}
 	}
+}
+
+func verifyManagedSubscription(stream mutationReceiveStream) error {
+	values := stream.ResponseHeader().Values(rpcwire.ReplicationStreamAdmissionHeader)
+	if len(values) == 1 && values[0] == rpcwire.ReplicationStreamAccepted {
+		return nil
+	}
+	if len(values) == 0 {
+		// A preflight refusal carries its typed status in the Connect stream
+		// body. Read at most one result, without applying an unadmitted frame.
+		recvErr, _ := stream.receiveMutation(func(*pb.Mutation) error { return nil })
+		if recvErr != nil && !errors.Is(recvErr, io.EOF) {
+			return recvErr
+		}
+	}
+	return connect.NewError(connect.CodeDataLoss, errors.New("peer did not confirm mutation stream admission"))
 }
 
 func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt, mu *pb.Mutation, skipSelf, reserved bool) error {
@@ -1752,8 +1811,10 @@ func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt
 	if err := p.apply.ApplyMutation(ctx, mu); err != nil {
 		return err
 	}
-	peer.observe.record(func() { p.cfg.Metrics.OnPumpApply(peer.addr) })
-	p.tracker.recordEvent(peer.addr, mu.GetSeq(), time.Now())
+	peer.observe.record(func() {
+		p.cfg.Metrics.OnPumpApply(peer.addr)
+		p.tracker.recordEvent(peer.addr, mu.GetSeq(), time.Now())
+	})
 	return nil
 }
 
@@ -1764,31 +1825,31 @@ func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt
 // watermark cut for the live tail. Replaying those cutoffs before Subscribe
 // prevents both duplicate application and an infinite gapped-snapshot loop.
 func (p *Pump) snapshot(ctx context.Context, addr string) (*pb.SnapshotHeader, error) {
-	header, _, err := p.snapshotCapture(ctx, p.beginPeerAttempt(addr), false)
-	return header, err
+	snapshot, _, err := p.snapshotCapture(ctx, p.beginPeerAttempt(addr), false)
+	return snapshot.Header, err
 }
 
-func (p *Pump) snapshotCapture(ctx context.Context, peer pumpPeerAttempt, reserveTail bool) (*pb.SnapshotHeader, string, error) {
+func (p *Pump) snapshotCapture(ctx context.Context, peer pumpPeerAttempt, reserveTail bool) (installedPeerSnapshot, context.Context, error) {
 	addr := peer.addr
-	var header *pb.SnapshotHeader
-	var token, reservation string
+	var result installedPeerSnapshot
+	var snapshotCtx context.Context
+	var reservation string
 	if reserveTail {
 		reservation = rpcwire.SnapshotTailReserveLive
 	}
 	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reservation,
-		func(_ context.Context, snapshot installedPeerSnapshot) error {
+		func(admittedCtx context.Context, snapshot installedPeerSnapshot) error {
 			if snapshot.searchIndexErr != nil {
 				p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",
 					slog.String("peer", addr), slog.Any("err", snapshot.searchIndexErr))
 			}
 			peer.observe.record(func() {
 				p.cfg.Metrics.OnPumpSnapshotReplayed(addr, snapshot.Graph.Vertices, snapshot.Graph.Edges, time.Since(snapshot.started))
-				p.cfg.Lifecycle.MarkBootstrapped()
 			})
-			header, token = snapshot.Header, snapshot.tail
+			result, snapshotCtx = snapshot, admittedCtx
 			return nil
 		})
-	return header, token, err
+	return result, snapshotCtx, err
 }
 
 type snapshotResumeCursor struct {

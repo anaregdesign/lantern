@@ -26,14 +26,14 @@ type projectedPageMaterialization struct {
 func (s *Executor) projectedPageRead(ctx context.Context) (func(context.Context, func(graphRead) error) error, *projectedPageMaterialization) {
 	reserve := requestbudget.ResponseMaterializationFrom(ctx)
 	if reserve == nil || s.runtime.GraphStore() == nil {
-		return s.withGraphRows, nil
+		return s.withBoundedRangeRead, nil
 	}
 	page := &projectedPageMaterialization{reserve: reserve}
 	if workspace := requestbudget.ResponseWorkspaceFrom(ctx); workspace.Reserve != nil && workspace.Finish != nil {
 		page.reserve, page.finish = workspace.Reserve, workspace.Finish
 	}
 	return func(ctx context.Context, visit func(graphRead) error) error {
-		return s.withGraphRows(ctx, func(read graphRead) error {
+		return s.withBoundedRangeRead(ctx, func(read graphRead) error {
 			if read.cut == nil {
 				return graphReadError(graphstore.ErrGenerationChanged)
 			}

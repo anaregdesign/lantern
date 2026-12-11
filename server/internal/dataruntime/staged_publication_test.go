@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1716,6 +1717,11 @@ func TestNativeTarpPhysicalENOSPC(t *testing.T) {
 		block > 1<<20 || fs.Blocks == 0 || uint64(fs.Blocks) > maxVolume/block {
 		t.Fatal("test requires a separate mount and device with a filesystem of at most 256 MiB")
 	}
+	volume := physicalENOSPCVolume{root: root, fs: fs, bytes: int64(uint64(fs.Blocks) * block)}
+	if oracle, child := os.LookupEnv(physicalReceiptOriginChildOracle); child {
+		testPhysicalENOSPCReceiptOriginChild(t, volume, oracle)
+		return
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatal(err)
@@ -1728,7 +1734,6 @@ func TestNativeTarpPhysicalENOSPC(t *testing.T) {
 			t.Fatal("disposable mount root contains existing files")
 		}
 	}
-	volume := physicalENOSPCVolume{root: root, fs: fs, bytes: int64(uint64(fs.Blocks) * block)}
 	t.Logf("disposable filesystem: %d bytes, %d-byte blocks", volume.bytes, block)
 	for _, tc := range []struct {
 		name string
@@ -1825,11 +1830,10 @@ func (v physicalENOSPCVolume) exhaust(t *testing.T, workspace string) func() {
 func requirePhysicalCapacityFailure(t *testing.T, err error) *tarp.OpError {
 	t.Helper()
 	var failure *tarp.OpError
-	if !errors.Is(err, tarp.ErrNoSpace) || !errors.As(err, &failure) {
-		t.Fatalf("expected a native typed Tarp space failure after kernel ENOSPC: %v", err)
+	if !errors.Is(err, tarp.ErrNoSpace) || !errors.As(err, &failure) || !errors.Is(failure, syscall.ENOSPC) {
+		t.Fatalf("expected a native typed Tarp space failure caused by syscall.ENOSPC: %v", err)
 	}
-	t.Logf("Lantern Tarp phase=%s outcome=%s syscall_ENOSPC=%t", failure.Phase, failure.Outcome,
-		errors.Is(failure, syscall.ENOSPC))
+	t.Logf("Lantern Tarp phase=%s outcome=%s syscall_ENOSPC=true", failure.Phase, failure.Outcome)
 	return failure
 }
 
@@ -2181,67 +2185,83 @@ func testPhysicalENOSPCRetainedPeerOriginal(t *testing.T, volume physicalENOSPCV
 	}
 }
 
-func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, volume physicalENOSPCVolume, workspace string) {
+const physicalReceiptOriginChildOracle = "LANTERN_TEST_PHYSICAL_RECEIPT_ORIGIN_CHILD"
+const physicalReceiptOriginCount = tarpOriginChunkRows + 1
+
+type physicalReceiptOriginCut struct {
+	Generation, Revision uint64
+	HighWater            int64
+	Digest               [32]byte
+}
+
+type physicalReceiptOriginExpected struct {
+	Workspace string
+	Phase     string
+	Cut       physicalReceiptOriginCut
+	Retained  int
+	Request   []byte
+	Original  []byte
+}
+
+func openPhysicalReceiptOriginGraph(t *testing.T, cfg ReceiptDatabaseConfig, fresh bool) (*graphstore.DB, *graphcache.GraphCache[string, *pb.Vertex], TarpGraphStager) {
+	t.Helper()
+	ctx := t.Context()
+	openDB := graphstore.OpenExisting
+	if fresh {
+		openDB = graphstore.Open
+	}
+	db, err := openDB(ctx, cfg.Path, cfg.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
+	if err := cfg.ConfigureGraph(graph); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db, graph, stage
+}
+
+func activatePhysicalReceiptOriginRuntime(t *testing.T, rt *ServingRuntime) *PublicAPI {
+	t.Helper()
+	executor, replica := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+	if err := rt.CertifyInstallation(executor, replica); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.CertifyReceiptBackup(executor, replica); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.ActivatePublicReceipts(executor, replica); err != nil {
+		t.Fatal(err)
+	}
+	return executor.Public()
+}
+
+func observePhysicalReceiptOriginCut(t *testing.T, db *graphstore.DB) physicalReceiptOriginCut {
+	t.Helper()
+	var observed physicalReceiptOriginCut
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		receipt, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+		if err != nil {
+			return err
+		}
+		digest, err := graphstore.StateDigest(t.Context(), view.Generation, view.Snapshot)
+		observed = physicalReceiptOriginCut{view.Generation, view.Revision, receipt.highWater, digest}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return observed
+}
+
+func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, _ physicalENOSPCVolume, workspace string) {
 	ctx := t.Context()
 	cfg := certifiedReceiptOrdinaryAddConfig(filepath.Join(workspace, "receipt-origins"))
-	openGraph := func(fresh bool) (*graphstore.DB, *graphcache.GraphCache[string, *pb.Vertex], TarpGraphStager) {
-		t.Helper()
-		openDB := graphstore.OpenExisting
-		if fresh {
-			openDB = graphstore.Open
-		}
-		db, err := openDB(ctx, cfg.Path, cfg.NodeID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = db.Close() })
-		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](cfg.DefaultTTL)
-		if err := cfg.ConfigureGraph(graph); err != nil {
-			t.Fatal(err)
-		}
-		stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return db, graph, stage
-	}
-	activate := func(rt *ServingRuntime) *PublicAPI {
-		t.Helper()
-		executor, replica := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
-		if err := rt.CertifyInstallation(executor, replica); err != nil {
-			t.Fatal(err)
-		}
-		if err := rt.CertifyReceiptBackup(executor, replica); err != nil {
-			t.Fatal(err)
-		}
-		if err := rt.ActivatePublicReceipts(executor, replica); err != nil {
-			t.Fatal(err)
-		}
-		return executor.Public()
-	}
-	type recoveredCut struct {
-		generation, revision uint64
-		highWater            int64
-		digest               [32]byte
-	}
-	observeCut := func(db *graphstore.DB) recoveredCut {
-		t.Helper()
-		var observed recoveredCut
-		if err := db.WithReadView(func(view *graphstore.ReadView) error {
-			receipt, err := readTarpReceiptCut(view.Snapshot, view.Generation)
-			if err != nil {
-				return err
-			}
-			digest, err := graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
-			observed = recoveredCut{view.Generation, view.Revision, receipt.highWater, digest}
-			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return observed
-	}
-
-	db, graph, stage := openGraph(true)
+	db, graph, stage := openPhysicalReceiptOriginGraph(t, cfg, true)
 	seed, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, true)
 	if err != nil {
 		t.Fatal(err)
@@ -2252,7 +2272,7 @@ func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, volume physicalENOSPCV
 		IfAbsent:       true,
 		ReceiptContext: publicReceiptContext(t, seed, 0x63, 1),
 	}
-	public := activate(seed)
+	public := activatePhysicalReceiptOriginRuntime(t, seed)
 	original, err := public.PutVertices(ctx, request)
 	want := pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE
 	if err != nil || !reflect.DeepEqual(original.GetOutcomes(), []pb.PutOutcome{want}) ||
@@ -2260,60 +2280,115 @@ func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, volume physicalENOSPCV
 		t.Fatalf("seed Receipt Original = %v/%v", original, err)
 	}
 	// A cold Full cut only requires an Origin file beyond the resident delta.
-	const originCount = tarpOriginChunkRows + 1
 	wall := seed.clock.Now().WallNs
-	for i := 1; i < originCount; i++ {
+	for i := 1; i < physicalReceiptOriginCount; i++ {
 		if err := seed.Executor().ApplyMutation(ctx, testStartupPeerOrigin(i, wall, "other-origin")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	retained := seed.log.Len()
-	before := observeCut(seed.GraphStore())
+	expected := physicalReceiptOriginExpected{
+		Workspace: filepath.Base(workspace), Cut: observePhysicalReceiptOriginCut(t, seed.GraphStore()), Retained: seed.log.Len(),
+	}
+	if expected.Request, err = proto.Marshal(request); err != nil {
+		t.Fatal(err)
+	}
+	if expected.Original, err = proto.Marshal(original); err != nil {
+		t.Fatal(err)
+	}
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Reopen the graph before filling so Tarp's disk-index recovery has
-	// finished. No runtime or Origin recovery image exists at this point.
-	// The Receipt clock also stays unchanged to isolate the Origin failure.
-	cfg.Now = time.UnixMilli(before.highWater)
-	db, graph, stage = openGraph(false)
-	release := volume.exhaust(t, workspace)
-	refused, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
-	if refused != nil {
-		t.Cleanup(func() { _ = refused.Close() })
-	}
-	if refused != nil || !errors.Is(err, syscall.ENOSPC) || !strings.Contains(err.Error(), "build acknowledged Origin recovery image") {
-		t.Fatalf("cold startup did not stop at Origin image capacity: ready=%t err=%v", refused != nil, err)
-	}
-	t.Logf("cold startup refused with kernel ENOSPC: %v", err)
-	if stopped := observeCut(db); stopped != before {
-		t.Fatalf("stopped startup changed the selected Graph, Origin, relay or Receipt bytes: got %+v, want %+v", stopped, before)
-	}
-	if err := db.Close(); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	release()
+	for _, phase := range []string{"refuse", "reopen"} {
+		t.Run(phase, func(t *testing.T) {
+			expected.Phase = phase
+			oracle, err := json.Marshal(expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestNativeTarpPhysicalENOSPC$", "-test.v")
+			cmd.Env = append(os.Environ(), physicalReceiptOriginChildOracle+"="+string(oracle))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s child: %v\n%s", phase, err, out)
+			}
+			t.Logf("%s child PID %d:\n%s", phase, cmd.ProcessState.Pid(), out)
+		})
+		if t.Failed() {
+			return
+		}
+	}
+}
 
-	db, graph, stage = openGraph(false)
+func testPhysicalENOSPCReceiptOriginChild(t *testing.T, volume physicalENOSPCVolume, oracle string) {
+	var expected physicalReceiptOriginExpected
+	if len(oracle) > 8<<10 || json.Unmarshal([]byte(oracle), &expected) != nil ||
+		!strings.HasPrefix(expected.Workspace, "lantern-enospc-") || filepath.Base(expected.Workspace) != expected.Workspace ||
+		(expected.Phase != "refuse" && expected.Phase != "reopen") {
+		t.Fatal("invalid physical Receipt Origin child oracle")
+	}
+	ctx, workspace := t.Context(), filepath.Join(volume.root, expected.Workspace)
+	path := filepath.Join(workspace, "receipt-origins")
+	canonical, err := filepath.EvalSymlinks(path)
+	var fs unix.Statfs_t
+	if err != nil || canonical != path || unix.Statfs(path, &fs) != nil || fs.Fsid != volume.fs.Fsid {
+		t.Fatal("physical Receipt Origin child requires its workspace on the verified filesystem")
+	}
+	cfg := certifiedReceiptOrdinaryAddConfig(path)
+	cfg.Now = time.UnixMilli(expected.Cut.HighWater)
+	cfg.Receipt.ClockHighWater = cfg.Now
+	db, graph, stage := openPhysicalReceiptOriginGraph(t, cfg, false)
+	if expected.Phase == "refuse" {
+		// Isolate the Origin recovery write after Tarp's native index has opened.
+		release := volume.exhaust(t, workspace)
+		refused, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
+		if refused != nil {
+			t.Cleanup(func() { _ = refused.Close() })
+		}
+		if refused != nil || !errors.Is(err, syscall.ENOSPC) || !strings.Contains(err.Error(), "build acknowledged Origin recovery image") {
+			t.Fatalf("cold startup did not stop at Origin image capacity: ready=%t err=%v", refused != nil, err)
+		}
+		t.Logf("cold startup refused with kernel ENOSPC: %v", err)
+		if stopped := observePhysicalReceiptOriginCut(t, db); stopped != expected.Cut {
+			t.Fatalf("stopped startup changed the selected Graph, Origin, relay or Receipt bytes: got %+v, want %+v", stopped, expected.Cut)
+		}
+		// Closing Tarp checkpoints the index and needs headroom of its own.
+		release()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
 	ready, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, cfg, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ready.Close() })
-	if recovered := observeCut(ready.GraphStore()); recovered != before ||
-		ready.OriginRecoveryScratchBytes() != originCount*originRecoveryRecordBytes || ready.log.Len() != retained ||
+	if recovered := observePhysicalReceiptOriginCut(t, ready.GraphStore()); recovered != expected.Cut ||
+		ready.OriginRecoveryScratchBytes() != physicalReceiptOriginCount*originRecoveryRecordBytes || ready.log.Len() != expected.Retained ||
 		requireCommittedOriginSequence(t, ready.Executor(), cfg.NodeID) != 1 {
-		t.Fatalf("reopen changed the selected cut or Original: got %+v, want %+v", recovered, before)
+		t.Fatalf("reopen changed the selected cut or Original: got %+v, want %+v", recovered, expected.Cut)
 	}
-	public = activate(ready)
-	replay, err := public.PutVertices(ctx, request)
-	if err != nil || !proto.Equal(replay, original) || ready.log.Len() != retained {
+	var request pb.PutVerticesRequest
+	var original pb.PutVerticesResponse
+	if err := errors.Join(proto.Unmarshal(expected.Request, &request), proto.Unmarshal(expected.Original, &original)); err != nil {
+		t.Fatal(err)
+	}
+	public := activatePhysicalReceiptOriginRuntime(t, ready)
+	replay, err := public.PutVertices(ctx, &request)
+	if err != nil || !proto.Equal(replay, &original) || ready.log.Len() != expected.Retained {
 		t.Fatalf("exact if-absent original retry = %v/%v", replay, err)
 	}
 	operationID := request.GetReceiptContext().GetOperationIds()[0]
 	status, err := public.GetReceiptStatus(ctx, &pb.GetReceiptStatusRequest{OperationId: operationID})
 	if err != nil || status.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
-		status.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != want {
+		status.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
 		t.Fatalf("exact original Receipt status = %v/%v", status, err)
 	}
 }

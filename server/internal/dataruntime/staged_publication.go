@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
 )
@@ -429,6 +430,41 @@ type stagedGraph interface {
 	graphcache.StorageRowWriter[string, *pb.Vertex]
 	Commit()
 	Abort()
+}
+
+func (s *Executor) requiresNativeGraphStage() bool {
+	return s.runtime != nil && s.runtime.tarp != nil && s.runtime.namespaceFormat == keyspace.Version &&
+		s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
+}
+
+type emptyGraphRows struct{}
+
+func (emptyGraphRows) StoreRows(ctx context.Context, _ *graphstore.Rows[string, *pb.Vertex], _ *tarp.Snapshot,
+	_ graphstore.Writer, _ uint64, keys graphcache.StorageKeys[string],
+) error {
+	if len(keys.Vertices) != 0 || len(keys.Edges) != 0 || len(keys.Contributions) != 0 || keys.EdgeRemovals.HasWriteScope() {
+		return graphstore.ErrInvalidRow
+	}
+	return ctx.Err()
+}
+
+// A sequenced Put with no Graph effects still owns an exact Relay record.
+// The caller holds the serving cut and has decoded all request slots.
+func (s *Executor) publishEmptyPeerPut(ctx context.Context, m *pb.Mutation, name string) (string, error) {
+	if name == "" {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("empty replication Put arm"))
+	}
+	effect, err := newOwnedGraphPutEffectEnvelope(m, nil)
+	if err != nil {
+		return "", connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	s.receiptOriginCutMu.Lock()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	if err := publication.publishStagedGraph(ctx, effect, hlcFromProto(m.GetHlc()), emptyGraphRows{}, nil, nil); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 // Ordinary native WAL admission checks the certified durable preimage. The

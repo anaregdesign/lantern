@@ -1606,6 +1606,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			return err
 		}
 		if storedOperation == "" {
+			if s.requiresNativeGraphStage() {
+				return publicationGapError()
+			}
 			if err := s.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
 				return err
 			}

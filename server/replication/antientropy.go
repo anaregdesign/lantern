@@ -358,10 +358,14 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	}
 
 	originHex := hex.EncodeToString(peerNID[:])
+	if status.scopedDuplicate {
+		reportError("peerstatus_duplicate_origin")
+		return
+	}
 	if !status.scopedFound {
 		if observe != nil && status.originsEmpty {
 			// A successful native self-point response proves absence.
-			a.observeCaughtUp(observe, addr, originHex)
+			a.setObservedLag(observe, addr, originHex, 0)
 		}
 		return
 	}
@@ -387,7 +391,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	if localSeq >= target {
 		// The live Pump may have caught up since the last probe. Clear
 		// its old observed lag even if anti-entropy did not replay.
-		a.observeCaughtUp(observe, addr, originHex)
+		a.setObservedLag(observe, addr, originHex, 0)
 		return
 	}
 	gap := target - localSeq
@@ -417,6 +421,17 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		reportError("catchup_failed")
 		return
 	}
+	verified, _, err := localOriginSequence(ctx, a.local, peerNID)
+	if err != nil {
+		log.Warn("anti-entropy: post-replay local origin cut unavailable", slog.Any("err", err))
+		reportError("local_origin_unavailable")
+		return
+	}
+	if verified < target {
+		// A clean EOF or a completed replay window can leave history for the next tick.
+		a.setObservedLag(observe, addr, originHex, target-verified)
+		return
+	}
 	a.observeLag(observe, addr, originHex, 0, func() {
 		a.cfg.Metrics.OnAntiEntropyCaughtUp(addr, originHex, applied)
 	})
@@ -425,11 +440,10 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		slog.Uint64("target_seq", target))
 }
 
-func (a *AntiEntropy) observeCaughtUp(observe PeerObservation, addr, origin string) {
-	a.observeLag(observe, addr, origin, 0, func() {
-		// A zero from a probe is not an anti-entropy replay outcome.
+func (a *AntiEntropy) setObservedLag(observe PeerObservation, addr, origin string, gap uint64) {
+	a.observeLag(observe, addr, origin, gap, func() {
 		if metrics, ok := a.cfg.Metrics.(interface{ SetReplicationLag(string, string, uint64) }); ok {
-			metrics.SetReplicationLag(addr, origin, 0)
+			metrics.SetReplicationLag(addr, origin, gap)
 		}
 	})
 }
@@ -617,7 +631,11 @@ func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
 				return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted"))
 			}
 			if reservation != "" {
-				return a.catchUpSnapshotTail(ctx, snapshot.baseURL, from, snapshot.tail)
+				claimCtx, err := snapshotTailClaimContext(ctx)
+				if err != nil {
+					return err
+				}
+				return a.catchUpSnapshotTail(claimCtx, snapshot.baseURL, from, snapshot.tail)
 			}
 			// Standalone peers can resume without reserving a native tail.
 			a.resumeMu.Lock()

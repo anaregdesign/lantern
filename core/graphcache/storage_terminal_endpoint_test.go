@@ -84,9 +84,9 @@ func TestReceiptTerminalExpiryReleasesFiniteEndpointFromCertifiedTopology(t *tes
 
 	// Receipt Create leaves its promoted cold descriptors on the serving cut.
 	source := graphstore.Source{HLC: stamp, Weight: 1, Expiration: at}
-	tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{
+	tx, err := graph.BeginEdgeCreate(t.Context(), []EdgeItem[string]{
 		{Tail: retiring.Tail, Head: retiring.Head, Weight: source.Weight, Expiration: source.Expiration},
-	}, stamp)
+	}, stamp, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

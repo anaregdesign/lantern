@@ -16,7 +16,6 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
-	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -75,6 +74,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 			s.onAppend()
 		}
 		return results, nil
+	}
+	if s.requiresNativeGraphStage() {
+		return nil, connect.NewError(connect.CodeUnavailable, errReceiptEdgeAddPreimage)
 	}
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, err
@@ -270,21 +272,10 @@ func (s *Executor) tryPublishEmptyStoredEdgeAdd(ctx context.Context, m *pb.Mutat
 	s.receiptOriginCutMu.Lock()
 	publication := stagedPublication{service: s, originHeld: true}
 	defer publication.leave()
-	if err := publication.publishStagedGraph(ctx, effect, ts, emptyGraphAddRows{}, nil, nil); err != nil {
+	if err := publication.publishStagedGraph(ctx, effect, ts, emptyGraphRows{}, nil, nil); err != nil {
 		return nil, err
 	}
 	return graphcache.EdgeAddOutcomes{}, nil
-}
-
-type emptyGraphAddRows struct{}
-
-func (emptyGraphAddRows) StoreRows(ctx context.Context, _ *graphstore.Rows[string, *pb.Vertex], _ *tarp.Snapshot,
-	_ graphstore.Writer, _ uint64, keys graphcache.StorageKeys[string],
-) error {
-	if len(keys.Vertices) != 0 || len(keys.Edges) != 0 || len(keys.Contributions) != 0 || keys.EdgeRemovals.HasWriteScope() {
-		return graphstore.ErrInvalidRow
-	}
-	return ctx.Err()
 }
 
 // The serving cut stabilizes the pending owner's scope. A nil endpoint set
@@ -599,8 +590,14 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	retainAfterRefusal := s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()
 	m := pending.mutation
 	name, items, err := replicatedEdgePutItems(m.GetOp())
-	if err != nil || len(items) == 0 {
+	if err != nil {
 		return "", err
+	}
+	if len(items) == 0 {
+		if s.requiresNativeGraphStage() {
+			return s.publishEmptyPeerPut(ctx, m, name)
+		}
+		return "", nil
 	}
 	publication := stagedPublication{service: s}
 	defer publication.leave()

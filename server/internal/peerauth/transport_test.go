@@ -343,6 +343,21 @@ func TestWorkloadTransportInjectedDialPreservesTLSAndAdmission(t *testing.T) {
 	if err != nil || string(body) != "admitted" || dials.Load() != 1 {
 		t.Fatal("injected request body or single dial", string(body), dials.Load(), err)
 	}
+	followUp, _ := http.NewRequestWithContext(WithExpectedResponsePeer(t.Context(), admission), http.MethodGet, origin+"/follow-up", nil)
+	response, err = injected.Do(followUp)
+	if err != nil {
+		t.Fatal("verified responder refused its follow-up", err)
+	}
+	_ = response.Body.Close()
+	foreign, _, _, foreignOrigin := transportDeadlineFixture(t, time.Minute, false, http.NotFoundHandler())
+	foreignAdmission, err := foreign.admitOrigin(foreignOrigin, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	followUp, _ = http.NewRequestWithContext(WithExpectedResponsePeer(t.Context(), foreignAdmission), http.MethodGet, origin+"/foreign", nil)
+	if resp, err := injected.Do(followUp); !errors.Is(err, ErrMembership) || resp != nil || dials.Load() != 2 {
+		t.Fatalf("foreign follow-up reached dispatch: response=%v dials=%d err=%v", resp, dials.Load(), err)
+	}
 	var untrustedHTTP atomic.Int32
 	untrusted := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { untrustedHTTP.Add(1) }))
 	defer untrusted.Close()

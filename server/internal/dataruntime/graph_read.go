@@ -40,6 +40,7 @@ type graphRead struct {
 	scope                 *graphcache.QueryView
 	vertexMaterialization *vertexMaterialization
 	projectedPage         *projectedPageMaterialization
+	graphReadWork         *graphReadWork
 }
 
 // Ordinary graph queries annotate the borrow at their common application
@@ -96,6 +97,73 @@ func (r graphRead) traversal(budget graphcache.PPRWorkBudget) *graphcache.Stored
 // Snapshot-install checks. All liveness decisions share its operation time.
 func (s *Executor) withGraphRows(ctx context.Context, capture func(graphRead) error) error {
 	return s.withPublicGraphReadRetry(ctx, func() error { return s.captureGraphRows(ctx, capture) })
+}
+
+const defaultGraphReadWorkLimit = 1_000_000
+
+// WithGraphReadWorkLimit sets the local ceiling for inspected ordered Graph read work.
+// It is independent of managed page sizes. Zero selects the finite default.
+func (s *Executor) WithGraphReadWorkLimit(limit uint64) *Executor {
+	s.graphReadWorkLimit = limit
+	return s
+}
+
+func (s *Executor) withBoundedRangeRead(ctx context.Context, capture func(graphRead) error) error {
+	return s.withGraphReadWork(ctx, s.withGraphRows, capture)
+}
+
+func (s *Executor) withBoundedEdgeRead(ctx context.Context, capture func(graphRead) error) error {
+	return s.withGraphReadWork(ctx, s.withPriorGraphRows, capture)
+}
+
+// Reusing workspace for the next row does not refund the request's work.
+func (s *Executor) withGraphReadWork(ctx context.Context, borrow func(context.Context, func(graphRead) error) error, capture func(graphRead) error) error {
+	if s.runtime.GraphStore() == nil {
+		return borrow(ctx, capture)
+	}
+	budget := s.newGraphReadWork()
+	return borrow(ctx, func(read graphRead) error {
+		read.graphReadWork = budget
+		return capture(read)
+	})
+}
+
+func (s *Executor) newGraphReadWork() *graphReadWork {
+	limit := s.graphReadWorkLimit
+	if limit == 0 {
+		limit = defaultGraphReadWorkLimit
+	}
+	return &graphReadWork{remaining: limit}
+}
+
+type graphReadWork struct {
+	remaining uint64
+}
+
+func (b *graphReadWork) visit() error {
+	if b == nil {
+		return nil
+	}
+	if b.remaining == 0 {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("graph read work limit exceeded"))
+	}
+	b.remaining--
+	return nil
+}
+
+func (b *graphReadWork) charge(reserve func(int) error) func(int) error {
+	if b == nil {
+		return reserve
+	}
+	return func(width int) error {
+		if err := b.visit(); err != nil {
+			return err
+		}
+		if reserve != nil {
+			return reserve(width)
+		}
+		return nil
+	}
 }
 
 // Point reads and durable Illuminate can use a previously certified Tarp cut
@@ -244,8 +312,12 @@ func (r graphRead) CountVertices(ctx context.Context, prefix string, limit uint6
 	if work := r.projectedPage; work != nil {
 		admitKey = work.reserveVertexKeyWork
 	}
+	admitKey = r.graphReadWork.charge(admitKey)
 	var count uint64
 	for interval := range r.scope.Ranges(prefix, false, false) {
+		if err := r.graphReadWork.visit(); err != nil {
+			return 0, err
+		}
 		for _, err := range r.rows.LiveVertexKeyRangeWithReadAdmission(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, false, r.now, admitKey) {
 			if err != nil {
 				return 0, projectedReadError(err)
@@ -284,15 +356,16 @@ func (r graphRead) visitEdgePositions(ctx context.Context, keys []graphcache.Edg
 		return len(details), nil
 	}
 	seen := make(map[graphcache.EdgeKey[string]]graphcache.EdgeDetail, len(keys))
+	charge := r.graphReadWork.charge(nil)
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return 0, rpcwire.ContextError(err)
 		}
 		detail, exists := seen[key]
 		if !exists {
-			value, err := r.rows.OrderedEdgeAt(ctx, r.cut.Rows(), key, r.now)
+			value, err := r.rows.OrderedEdgeAtWithReadCharge(ctx, r.cut.Rows(), key, r.now, charge)
 			if err != nil {
-				return 0, graphReadError(err)
+				return 0, projectedReadError(err)
 			}
 			detail = value
 			seen[key] = detail
@@ -329,35 +402,58 @@ func (r graphRead) vertexPage(ctx context.Context, prefix, after string, limit i
 		return result == graphcache.PrefixScanMore, rpcwire.ContextError(ctx.Err())
 	}
 	n := 0
+	var refused error
+	var admitKey func(int) error
+	var admitAttachment func(string, graphstore.VertexHeader, int) error
+	if keysOnly && r.projectedPage != nil {
+		admitKey = func(encodedBytes int) error {
+			refused = r.projectedPage.reserveVertexKeyWork(encodedBytes)
+			return refused
+		}
+	} else if !keysOnly && r.vertexMaterialization != nil {
+		admitKey = func(encodedBytes int) error {
+			refused = r.vertexMaterialization.reserveRangeKeyWork(encodedBytes)
+			return refused
+		}
+		admitAttachment = func(key string, header graphstore.VertexHeader, encodedBytes int) error {
+			keep := n < limit && cache.IsLiveAt(header.Metadata.Expiration, r.now)
+			// An implicit Vertex uses the ordered key directly in the response.
+			shell := vertexPositionBytes + uint64(len(key))
+			refused = r.vertexMaterialization.reserveAttachment(key, header, keep, shell, vertexRangeKeyWork(encodedBytes))
+			return refused
+		}
+	}
+	admitKey = r.graphReadWork.charge(admitKey)
+	if !keysOnly && r.graphReadWork != nil {
+		reserve := admitAttachment
+		admitAttachment = func(key string, header graphstore.VertexHeader, encodedBytes int) error {
+			if err := r.graphReadWork.visit(); err != nil {
+				return err
+			}
+			if reserve != nil {
+				return reserve(key, header, encodedBytes)
+			}
+			return nil
+		}
+	}
 	for interval := range r.scope.RangesFrom(prefix, graphcache.RangeCursor{Key: after}, false, reverse) {
-		rows := r.rows.LiveVertexRange(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, keysOnly, r.now)
-		var refused error
-		if keysOnly && r.projectedPage != nil {
-			rows = r.rows.LiveVertexKeyRangeWithReadAdmission(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, r.now,
-				func(encodedBytes int) error {
-					refused = r.projectedPage.reserveVertexKeyWork(encodedBytes)
-					return refused
-				})
-		} else if !keysOnly && r.vertexMaterialization != nil {
-			rows = r.rows.LiveVertexRangeWithReadCharge(ctx, r.cut.Rows(), interval.Lower, interval.Upper, nil, reverse, r.now,
-				func(encodedBytes int) error {
-					refused = r.vertexMaterialization.reserveRangeKeyWork(encodedBytes)
-					return refused
-				}, func(key string, header graphstore.VertexHeader, encodedBytes int) error {
-					keep := n < limit && cache.IsLiveAt(header.Metadata.Expiration, r.now)
-					// An implicit Vertex uses this ordered key directly in
-					// the response because its attachment has no identity.
-					shell := vertexPositionBytes + uint64(len(key))
-					refused = r.vertexMaterialization.reserveAttachment(key, header, keep, shell, vertexRangeKeyWork(encodedBytes))
-					return refused
-				})
+		if err := r.graphReadWork.visit(); err != nil {
+			return false, err
+		}
+		var rows iter.Seq2[graphstore.VertexEntry[string, *pb.Vertex], error]
+		if keysOnly {
+			rows = r.rows.LiveVertexKeyRangeWithReadAdmission(ctx, r.cut.Rows(),
+				interval.Lower, interval.Upper, nil, reverse, r.now, admitKey)
+		} else {
+			rows = r.rows.LiveVertexRangeWithReadCharge(ctx, r.cut.Rows(),
+				interval.Lower, interval.Upper, nil, reverse, r.now, admitKey, admitAttachment)
 		}
 		for row, err := range rows {
 			if err != nil {
 				if refused != nil {
 					return false, refused
 				}
-				return false, graphReadError(err)
+				return false, projectedReadError(err)
 			}
 			if n == limit {
 				return true, nil
@@ -439,7 +535,14 @@ func (r graphRead) scopedEdgesWithEndpointMask(ctx context.Context, tailPrefix, 
 				return
 			}
 		}
+		admitTail = r.graphReadWork.charge(admitTail)
+		admitHead = r.graphReadWork.charge(admitHead)
+		chargeFold = r.graphReadWork.charge(chargeFold)
 		for tails := range r.scope.RangesFrom(tailPrefix, graphcache.RangeCursor{Key: afterTail, Inclusive: true}, true, false) {
+			if err := r.graphReadWork.visit(); err != nil {
+				yield(graphstore.FoldedEdge[string]{}, err)
+				return
+			}
 			for tail, err := range r.rows.EdgeTailsRangeWithReadAdmission(ctx, r.cut.Rows(), tails.Lower, tails.Upper, admitTail) {
 				if err != nil {
 					yield(graphstore.FoldedEdge[string]{}, err)
@@ -463,6 +566,10 @@ func (r graphRead) scopedEdgesWithEndpointMask(ctx context.Context, tailPrefix, 
 					cursor.Key = afterHead
 				}
 				for heads := range r.scope.RangesFrom(headPrefix, cursor, true, false) {
+					if err := r.graphReadWork.visit(); err != nil {
+						yield(graphstore.FoldedEdge[string]{}, err)
+						return
+					}
 					for head, err := range r.rows.EdgeHeadsRangeWithReadAdmission(ctx, r.cut.Rows(), tail, heads.Lower, heads.Upper, nil, admitHead) {
 						if err != nil {
 							yield(graphstore.FoldedEdge[string]{}, err)

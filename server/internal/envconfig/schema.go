@@ -118,6 +118,7 @@ var (
 	Reflection                      = setting[bool]("LANTERN_REFLECTION", true, (*Reader).Bool)
 	ScanDefaultLimit                = setting[uint32]("LANTERN_SCAN_DEFAULT_LIMIT", 1000, (*Reader).Uint32)
 	ScanMaxLimit                    = setting[uint32]("LANTERN_SCAN_MAX_LIMIT", 10000, (*Reader).Uint32)
+	GraphReadWorkLimit              = setting[uint64]("LANTERN_GRAPH_READ_WORK_LIMIT", 1_000_000, (*Reader).Uint64)
 	SearchCompactionMinRetired      = setting[int]("LANTERN_SEARCH_COMPACTION_MIN_RETIRED", 10_000, (*Reader).Int)
 	SearchCompactionRatio           = setting[float64]("LANTERN_SEARCH_COMPACTION_RATIO", 2, (*Reader).Float)
 	SearchCursorTTLSeconds          = setting[int]("LANTERN_SEARCH_CURSOR_TTL_SECONDS", 60, (*Reader).Int)
@@ -259,6 +260,7 @@ var descriptions = map[string]string{
 
 	ScanDefaultLimit.Key():           "Page size used when a Scan* request leaves limit unset.",
 	ScanMaxLimit.Key():               "Ceiling a Scan* request's limit is clamped to.",
+	GraphReadWorkLimit.Key():         "Positive per-request bound on range seeks, physical key visits, and attachment or Source probes for durable GetEdges, Scan, Count, prefix Delete discovery (including dry-run), and Edge Create collision or replacement proof. Skipped rows and publication retries consume the same budget.",
 	DeleteByPrefixDefaultLimit.Key(): "Deletion cap used when DeleteVerticesByPrefix leaves limit unset.",
 	DeleteByPrefixMaxLimit.Key():     "Ceiling DeleteVerticesByPrefix's limit is clamped to.",
 

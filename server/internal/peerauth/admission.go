@@ -183,6 +183,14 @@ func AdmissionFromContext(ctx context.Context) (*Admission, bool) {
 	return a, ok && a != nil
 }
 
+type expectedResponsePeerKey struct{}
+
+// WithExpectedResponsePeer binds a follow-up request to a previously verified
+// responder. The follow-up keeps its own RPC lifetime.
+func WithExpectedResponsePeer(ctx context.Context, prior *Admission) context.Context {
+	return context.WithValue(ctx, expectedResponsePeerKey{}, prior)
+}
+
 func (s *Store) appliedMemberLocked(member Member) *appliedMember {
 	// Control keeps its original fixed-profile binding and renewal contract.
 	if s.controlBinding != nil {

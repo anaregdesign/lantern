@@ -64,7 +64,7 @@ func TestCertifiedCreateOwnsLogicalConnectedEndpointsWithoutColdSlots(t *testing
 	if !graph.vertices.Detach(key.Tail) || !graph.vertices.Detach(key.Head) {
 		t.Fatal("expected both connected cold slots before exercising logical endpoint ownership")
 	}
-	if tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 1}}, hlc.Timestamp{WallNs: 2}); !errors.Is(err, ErrStoredVertexPutPreimage) || tx != nil {
+	if tx, err := graph.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 1}}, hlc.Timestamp{WallNs: 2}, 0); !errors.Is(err, ErrStoredVertexPutPreimage) || tx != nil {
 		tx.Abort()
 		t.Fatalf("Create accepted omitted endpoints before Vertex certification: %v/%v", tx, err)
 	}
@@ -97,7 +97,7 @@ func TestCertifiedCreateOwnsLogicalConnectedEndpointsWithoutColdSlots(t *testing
 	}
 	begin := func(want CreateOutcome) *EdgeCreateTransaction[string, string] {
 		t.Helper()
-		tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 3}}, hlc.Timestamp{WallNs: 2})
+		tx, err := graph.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 3}}, hlc.Timestamp{WallNs: 2}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,7 +175,7 @@ func TestCertifiedCreateOwnsLogicalConnectedEndpointsWithoutColdSlots(t *testing
 	// certified logical endpoint even if its persisted Vertex is still live.
 	graph.vertices.UpsertWithExpiration(key.Head, "pending", head.Expiration)
 	items := []EdgeItem[string]{{Tail: key.Tail, Head: key.Head, Weight: 4}}
-	if tx, err := graph.BeginEdgeCreate(items, hlc.Timestamp{WallNs: 3}); !errors.Is(err, ErrStoredVertexPutPreimage) || tx != nil {
+	if tx, err := graph.BeginEdgeCreate(t.Context(), items, hlc.Timestamp{WallNs: 3}, 0); !errors.Is(err, ErrStoredVertexPutPreimage) || tx != nil {
 		tx.Abort()
 		t.Fatalf("Create crossed a warm endpoint: %v/%v", tx, err)
 	}
@@ -186,7 +186,7 @@ func TestCertifiedCreateOwnsLogicalConnectedEndpointsWithoutColdSlots(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if tx, err := graph.BeginEdgeCreate(items, hlc.Timestamp{WallNs: 3}); !errors.Is(err, graphstore.ErrInvalidRow) || tx != nil {
+	if tx, err := graph.BeginEdgeCreate(t.Context(), items, hlc.Timestamp{WallNs: 3}, 0); !errors.Is(err, graphstore.ErrInvalidRow) || tx != nil {
 		tx.Abort()
 		t.Fatalf("Create admitted inconsistent endpoint incidence: %v/%v", tx, err)
 	}

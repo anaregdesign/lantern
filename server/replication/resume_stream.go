@@ -99,6 +99,7 @@ type mutationReceiveStream interface {
 	// The frame stays owned by the stream through consume. Keep transport
 	// and consumer errors distinct for publication and Snapshot recovery.
 	receiveMutation(consume func(*pb.Mutation) error) (receiveErr, consumeErr error)
+	ResponseHeader() http.Header
 	close() error
 }
 

@@ -120,7 +120,10 @@ func (s *Executor) CreateEdges(ctx context.Context, req *pb.CreateEdgesRequest) 
 	if s.clock != nil && s.log != nil {
 		ts = s.clock.Now()
 	}
-	graphTx, err := cache.BeginEdgeCreate(items, ts)
+	graphTx, err := cache.BeginEdgeCreate(ctx, items, ts, s.graphReadWorkLimit)
+	if errors.Is(err, graphcache.ErrEdgeCreateSourceWork) {
+		return nil, connect.NewError(connect.CodeResourceExhausted, err)
+	}
 	if err != nil {
 		return nil, searchIndexWriteError(err)
 	}

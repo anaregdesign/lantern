@@ -240,7 +240,7 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 				s.metrics.OnScan("DeleteVerticesByPrefix", deleted, time.Since(start))
 				return &pb.DeleteVerticesByPrefixResponse{Deleted: uint64(deleted)}, nil
 			}
-			if !s.runtime.ReceiptsEnabled() && graph.StorageBoundTo(s.runtime.GraphStore()) &&
+			if !s.requiresNativeGraphStage() && !s.runtime.ReceiptsEnabled() && graph.StorageBoundTo(s.runtime.GraphStore()) &&
 				exactVertices {
 				deletePrefix := graph.TryOwnedPrefixDelete
 				if exactIncidence {
@@ -248,7 +248,7 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 				}
 				keys, owner, handled, err = deletePrefix(ctx, in.GetPrefix(), limit, ts, tombExp, preflight)
 			}
-			if !handled && err == nil {
+			if !s.requiresNativeGraphStage() && !handled && err == nil {
 				if graph.OmitsPermanentIsolatedVertices() {
 					return nil, prefixDeleteError(graphcache.ErrStoredVertexAbsencePending)
 				}
@@ -257,6 +257,9 @@ func (s *Executor) DeleteVerticesByPrefix(ctx context.Context, in *pb.DeleteVert
 					handled = true
 				}
 			}
+		}
+		if limit != 0 && s.requiresNativeGraphStage() {
+			return nil, prefixDeleteError(graphcache.ErrStoredVertexAbsencePending)
 		}
 		if !handled && err == nil {
 			if s.tombstoneTTL > 0 {
@@ -304,6 +307,7 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 			(!overPending || s.hasCertifiedGraphOnlyVertexOwner(graph)),
 	}
 	defer publication.leave()
+	visit := s.newGraphReadWork().charge(nil)
 	admit := s.storedVertexPrefixDeleteAdmission(ts, expiration)
 	var op *pb.MutationOp
 	preflight := func(keys []string) error {
@@ -318,11 +322,11 @@ func (s *Executor) commitStoredVertexPrefixDelete(ctx context.Context, graph *gr
 		if err := publication.enterOrigin(ctx); err != nil {
 			return 0, err
 		}
-		keys, stage, err = graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, admit, preflight)
+		keys, stage, err = graph.BeginStoredVertexPrefixDelete(ctx, prefix, limit, ts, expiration, visit, admit, preflight)
 	case overPending:
-		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, prefix, limit, ts, expiration, admit, preflight, exactIncidence)
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDeleteOverPending(ctx, prefix, limit, ts, expiration, visit, admit, preflight, exactIncidence)
 	default:
-		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDelete(ctx, prefix, limit, ts, expiration, admit, preflight)
+		keys, stage, err = graph.BeginGraphOnlyVertexPrefixDelete(ctx, prefix, limit, ts, expiration, visit, admit, preflight)
 	}
 	if err != nil {
 		return 0, prefixDeleteError(err)
@@ -509,7 +513,7 @@ func (s *Executor) DeleteEdgesByPrefix(ctx context.Context, in *pb.DeleteEdgesBy
 		}
 		// A native applied fault can reorder the next victim. Only the
 		// qualified stored path above can proceed on that cut.
-		if s.runtime != nil && s.runtime.tarp != nil && s.publicationFaultCount != 0 {
+		if (limit != 0 && s.requiresNativeGraphStage()) || (s.runtime != nil && s.runtime.tarp != nil && s.publicationFaultCount != 0) {
 			return nil, prefixDeleteError(graphcache.ErrStoredEdgePrefixOrder)
 		}
 		var mutationOp *pb.MutationOp
@@ -634,7 +638,9 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 		return s.commitAdmittedStoredEdgePrefixDelete(ctx, graph, in, limit, ts, expiration)
 	}
 	var candidates []graphcache.EdgeKey[string]
+	work := s.newGraphReadWork()
 	err := s.captureGraphRows(ctx, func(read graphRead) error {
+		read.graphReadWork = work
 		var mask func(string) (bool, error)
 		if pending.maskAbsences {
 			mask = func(key string) (bool, error) {
@@ -646,7 +652,7 @@ func (s *Executor) commitStoredEdgePrefixDelete(ctx context.Context, graph *grap
 				if errors.Is(err, graphcache.ErrStoredVertexAbsencePending) {
 					return prefixDeleteError(err)
 				}
-				return graphReadError(err)
+				return projectedReadError(err)
 			}
 			candidates = append(candidates, graphcache.EdgeKey[string](edge.Key))
 			if uint32(len(candidates)) == limit {
@@ -697,11 +703,12 @@ func (s *Executor) commitAdmittedStoredEdgePrefixDelete(ctx context.Context, gra
 		return 0, graphReadError(err)
 	}
 	scope := graphcache.AdmittedQueryView(ctx)
+	work := s.newGraphReadWork()
 	scan := func(view *graphstore.ReadView, now time.Time) iter.Seq2[graphstore.FoldedEdge[string], error] {
-		read := graphRead{cut: view, rows: rows, now: now, scope: scope}
+		read := graphRead{cut: view, rows: rows, now: now, scope: scope, graphReadWork: work}
 		return func(yield func(graphstore.FoldedEdge[string], error) bool) {
 			for edge, err := range read.scopedEdges(ctx, in.GetTailPrefix(), in.GetHeadPrefix(), "", "") {
-				if !yield(edge, graphReadError(err)) {
+				if !yield(edge, projectedReadError(err)) {
 					return
 				}
 			}
@@ -763,7 +770,7 @@ func (s *Executor) commitStoredEdgePrefixReset(ctx context.Context, graph *graph
 	if err != nil {
 		return 0, err
 	}
-	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, true)
+	retained, err := publication.commitEdgeReset(ctx, stage, effect, ts, !s.requiresNativeGraphStage())
 	if err != nil {
 		if len(retained) != 0 {
 			effect.ownedReset = retained

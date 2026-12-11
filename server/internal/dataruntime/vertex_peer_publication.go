@@ -46,8 +46,14 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 	} else {
 		var err error
 		putName, items, err = replicatedVertexPutItems(m.GetOp())
-		if err != nil || len(items) == 0 {
+		if err != nil {
 			return "", err
+		}
+		if len(items) == 0 {
+			if certified {
+				return s.publishEmptyPeerPut(ctx, m, putName)
+			}
+			return "", nil
 		}
 		if overPending {
 			keys = peerVertexItemKeys(items)

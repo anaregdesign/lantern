@@ -62,6 +62,7 @@ type Executor struct {
 	mutations              graphMutationBackend
 	runtime                *ServingRuntime
 	scan                   ScanLimits
+	graphReadWorkLimit     uint64
 	requestPolicies        RequestPolicySource
 	search                 *searchEngine
 	searchPolicies         *SearchPolicyOwner
@@ -1309,7 +1310,7 @@ func (s *Executor) GetEdges(ctx context.Context, request *pb.GetEdgesRequest) (r
 	for i, key := range in {
 		keys[i] = coregraph.EdgeKey[string]{Tail: key.GetTail(), Head: key.GetHead()}
 	}
-	edges, missing, err := graphread.GetEdges(ctx, borrowEdgeRead(s.withPriorGraphRows), keys, edgeReadResult, func(key coregraph.EdgeKey[string]) *pb.EdgeKey {
+	edges, missing, err := graphread.GetEdges(ctx, borrowEdgeRead(s.withBoundedEdgeRead), keys, edgeReadResult, func(key coregraph.EdgeKey[string]) *pb.EdgeKey {
 		return &pb.EdgeKey{Tail: key.Tail, Head: key.Head}
 	})
 	if err != nil {
@@ -1578,8 +1579,14 @@ func (s *Executor) PutEdges(ctx context.Context, request *pb.PutEdgesRequest) (*
 		if err := s.preflightLocalGraphPutEdgesLocked(in, ts); err != nil {
 			return nil, err
 		}
+		if len(items) == 0 {
+			return &pb.PutEdgesResponse{}, nil
+		}
 		if response, err := s.commitLocalStoredEdgePutsLocked(ctx, in, items, ts, admission); response != nil || err != nil {
 			return response, err
+		}
+		if s.requiresNativeGraphStage() {
+			return nil, publicationGapError()
 		}
 		outcomes, effects, err := s.applyGraphFirstEdgePuts(ctx, items, ts, admission, true)
 		if err != nil {
@@ -1679,7 +1686,7 @@ func (s *Executor) DeleteEdges(ctx context.Context, in *pb.DeleteEdgesRequest) (
 			}
 			return &pb.DeleteEdgesResponse{Deleted: deleted, Existed: existed}, nil
 		}
-		if s.needsSettledEdgeDeletePreimage() {
+		if s.requiresNativeGraphStage() || s.needsSettledEdgeDeletePreimage() {
 			return nil, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
 		}
 		rows, removals, err := s.applyGraphFirstEdgeDeletes(ctx, keys, ts, tombExp, true)
@@ -1819,7 +1826,7 @@ func (s *Executor) DeleteEdgeContributions(ctx context.Context, in *pb.DeleteEdg
 	if result, err := s.tryLocalContributionDeleteOverPending(ctx, keys, mutationOp, ts, tombExp); result != nil || err != nil {
 		return result, err
 	}
-	if s.receiptUsesDurableEdgeTopology() {
+	if s.requiresNativeGraphStage() || s.receiptUsesDurableEdgeTopology() {
 		return nil, connect.NewError(connect.CodeUnavailable, errPendingGraphFirstEdgeRepair)
 	}
 	rows, storage, err := s.applyGraphFirstContributionDelete(keys, ts, tombExp, true)

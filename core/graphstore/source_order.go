@@ -409,7 +409,7 @@ func (r *Rows[K, V]) EdgeSourcesReclaimable(ctx context.Context, snap *tarp.Snap
 	if err := r.scanVerifiedEdgeSources(ctx, snap, gen, entry.Key, entry.Edge, &fold); err != nil || !fold.live.Reclaimable() {
 		return false, err
 	}
-	if err := r.checkEdgeSourceRetirementCoverage(ctx, snap, gen, entry.Key, scan.seen); err != nil {
+	if err := r.checkEdgeSourceRetirementCoverage(ctx, snap, gen, entry.Key, scan.seen, nil); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -468,7 +468,7 @@ func (r *Rows[K, V]) checkBoundedEdgeSourceRetirement(ctx context.Context, snap 
 		return false, retirement.deferred, nil
 	}
 	if writer != nil {
-		if err := r.checkEdgeSourceRetirementCoverage(ctx, snap, gen, entry.Key, retirement.seen); err != nil {
+		if err := r.checkEdgeSourceRetirementCoverage(ctx, snap, gen, entry.Key, retirement.seen, nil); err != nil {
 			return false, false, err
 		}
 	}
@@ -492,7 +492,7 @@ type edgeSourceRetirementScan struct {
 
 // Every visited order row already matched its unique primary. An additional
 // canonical key would be missing from the completed retirement fold.
-func (r *Rows[K, V]) checkEdgeSourceRetirementCoverage(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], ordered int) error {
+func (r *Rows[K, V]) checkEdgeSourceRetirementCoverage(ctx context.Context, snap *tarp.Snapshot, gen uint64, key EdgeKey[K], ordered int, admit func(int) error) error {
 	selected, err := r.edgeSourceScopeOnCut(ctx, snap, gen, key)
 	if err != nil {
 		return err
@@ -510,6 +510,9 @@ func (r *Rows[K, V]) checkEdgeSourceRetirementCoverage(ctx context.Context, snap
 			}
 			if width != len(prefix)+rowcodec.SourceIdentitySize {
 				return fmt.Errorf("%w: invalid retirement Source key size", ErrInvalidRow)
+			}
+			if admit != nil {
+				return admit(width)
 			}
 			return nil
 		}) {

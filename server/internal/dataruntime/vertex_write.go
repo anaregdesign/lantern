@@ -566,6 +566,9 @@ func (s *Executor) beginLocalVertexPublication(ctx context.Context, graph *graph
 		// The serving gate keeps the certificate and incident Edge scope
 		// stable while the selected preimages are staged and published.
 		publication.rollbackFreshVertex = s.canStageLocalGraphOnlyVertexLocked(graph, keys)
+		if s.requiresNativeGraphStage() && !publication.rollbackFreshVertex {
+			return nil, publicationGapError()
+		}
 		return publication, nil
 	}
 	if graph != sparse {
@@ -674,7 +677,7 @@ func (s *Executor) deleteLocalVerticesHLCLocked(
 		return nil, err
 	}
 	defer publication.leave()
-	if graph != nil && (cut == nil || graph.OmitsPermanentIsolatedVertices()) {
+	if graph != nil && (cut == nil || publication.rollbackFreshVertex || graph.OmitsPermanentIsolatedVertices()) {
 		var dirty bool
 		if !publication.rollbackFreshVertex && !publication.originHeld {
 			ctx = context.WithoutCancel(ctx)

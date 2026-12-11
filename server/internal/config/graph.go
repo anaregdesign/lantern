@@ -74,11 +74,13 @@ type TraversalConfig struct {
 //
 //   - LANTERN_SCAN_DEFAULT_LIMIT                    (default 1000)
 //   - LANTERN_SCAN_MAX_LIMIT                        (default 10000)
+//   - LANTERN_GRAPH_READ_WORK_LIMIT                  (default 1000000)
 //   - LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT        (default 10000)
 //   - LANTERN_DELETE_BY_PREFIX_MAX_LIMIT            (default 100000)
 type ScanConfig struct {
 	ScanDefaultLimit           uint32
 	ScanMaxLimit               uint32
+	GraphReadWorkLimit         uint64
 	DeleteByPrefixDefaultLimit uint32
 	DeleteByPrefixMaxLimit     uint32
 }
@@ -128,9 +130,15 @@ func loadValidation(reader *envconfig.Reader) ValidationLimits {
 }
 
 func loadScan(reader *envconfig.Reader) ScanConfig {
+	readWork := envconfig.GraphReadWorkLimit.Read(reader)
+	if readWork == 0 {
+		reader.Malformed(envconfig.GraphReadWorkLimit.Key(), "0", "must be positive")
+		readWork = envconfig.GraphReadWorkLimit.Default()
+	}
 	return ScanConfig{
 		ScanDefaultLimit:           envconfig.ScanDefaultLimit.Read(reader),
 		ScanMaxLimit:               envconfig.ScanMaxLimit.Read(reader),
+		GraphReadWorkLimit:         readWork,
 		DeleteByPrefixDefaultLimit: envconfig.DeleteByPrefixDefaultLimit.Read(reader),
 		DeleteByPrefixMaxLimit:     envconfig.DeleteByPrefixMaxLimit.Read(reader),
 	}

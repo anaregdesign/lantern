@@ -372,7 +372,13 @@ func newAuthorityWireFixtureSeeded(t *testing.T, configure func(*oidcFixtureBoot
 		t.Fatal("verified log-policy recovery", err)
 	}
 	dataService := data.Executor().WithLogger(servingLogger).WithSearchLimits(service.SearchLimits{Enabled: true, PositionsEnabled: true}).
-		WithScanLimits(service.ScanLimits(startup.Scan)).
+		WithScanLimits(service.ScanLimits{
+			ScanDefaultLimit:           startup.Scan.ScanDefaultLimit,
+			ScanMaxLimit:               startup.Scan.ScanMaxLimit,
+			DeleteByPrefixDefaultLimit: startup.Scan.DeleteByPrefixDefaultLimit,
+			DeleteByPrefixMaxLimit:     startup.Scan.DeleteByPrefixMaxLimit,
+		}).
+		WithGraphReadWorkLimit(startup.Scan.GraphReadWorkLimit).
 		WithTraversalTimeout(startup.Traversal.Timeout).
 		WithTraversalLimits(service.TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxPushes: startup.Traversal.MaxPushes, MaxTouchedEdges: startup.Traversal.MaxTouchedEdges}, MaxResults: startup.Traversal.MaxResults})
 	f.seedExecutor = dataService

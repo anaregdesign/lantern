@@ -22,6 +22,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/streamcancel"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -195,7 +196,10 @@ type replicationHeaderSender struct {
 	ctx context.Context
 }
 
-func (s replicationHeaderSender) FlushHeaders() error { return s.Send(nil) }
+func (s replicationHeaderSender) FlushHeaders() error {
+	s.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
+	return s.Send(nil)
+}
 
 func (s replicationHeaderSender) Interrupt() { streamcancel.Interrupt(s.ctx) }
 

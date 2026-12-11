@@ -30,6 +30,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
 type receiptIncompatiblePeer struct {
@@ -120,6 +121,71 @@ type bootstrapCount struct {
 }
 
 func (b *bootstrapCount) MarkBootstrapped() { b.count++ }
+
+type idleBootstrapPeer struct {
+	*installerTestPeer
+	subscribed chan struct{}
+}
+
+func (p idleBootstrapPeer) Subscribe(ctx context.Context, _ *connect.Request[pb.SubscribeRequest], stream *connect.ServerStream[pb.SubscribeResponse]) error {
+	stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
+	if err := stream.Send(nil); err != nil {
+		return err
+	}
+	close(p.subscribed)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type bootstrapSignal struct {
+	nopLifecycle
+	ready chan struct{}
+}
+
+func (b bootstrapSignal) MarkBootstrapped() { close(b.ready) }
+
+func TestPumpBootstrapsAnIdleSubscription(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		managed bool
+	}{{"embedded", false}, {"signed", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+			own := hlc.NodeID{0x74}
+			peer := idleBootstrapPeer{
+				installerTestPeer: &installerTestPeer{requiredFormat: format, selfOrigin: hlc.NodeID{0x75}},
+				subscribed:        make(chan struct{}),
+			}
+			bootstrap := bootstrapSignal{ready: make(chan struct{})}
+			config := Config{NodeID: own, HTTPClient: defaultH2CClient(), Lifecycle: bootstrap}
+			var srv *httptest.Server
+			if tc.managed {
+				peer.namespaceFormat, config.NamespaceFormat = keyspace.Version, keyspace.Version
+				srv, config.PeerTransport = startTailMetadataPeer(t, peer)
+			} else {
+				srv = startInstallerTestPeer(t, peer)
+			}
+			state := &cursorTestState{cursor: map[string]uint64{hex.EncodeToString(own[:]): 1}}
+			pump := NewPump(config, state, &scriptedSnapshotInstaller{required: format})
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			done := make(chan error, 1)
+			go func() { done <- pump.session(ctx, srv.URL) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			for _, signal := range []<-chan struct{}{peer.subscribed, bootstrap.ready} {
+				select {
+				case <-signal:
+				case <-ctx.Done():
+					t.Fatal("idle subscription needs no mutation to prove bootstrap")
+				}
+			}
+		})
+	}
+}
 
 func TestPumpUsesInjectedSnapshotInstaller(t *testing.T) {
 	header := &pb.SnapshotHeader{
@@ -378,8 +444,9 @@ func TestPumpFiltersProvenGraphOnlySelfEchoAtSource(t *testing.T) {
 				safe:            tc.safe,
 			}
 			installer := &scriptedSnapshotInstaller{required: format}
+			bootstrap := &bootstrapCount{}
 			pump := NewPump(Config{
-				NodeID: own, HTTPClient: defaultH2CClient(),
+				NodeID: own, HTTPClient: defaultH2CClient(), Lifecycle: bootstrap,
 			}, state, installer)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -390,14 +457,14 @@ func TestPumpFiltersProvenGraphOnlySelfEchoAtSource(t *testing.T) {
 			subscribes, snapshots := peer.requests()
 			if tc.want == 0 {
 				if connect.CodeOf(err) != connect.CodeFailedPrecondition ||
-					len(subscribes) != 0 || len(snapshots) != 1 || installer.installCount() != 1 {
-					t.Fatalf("missing own history = %v, subscribes=%d snapshots=%d installs=%d; want verified repair before Subscribe",
-						err, len(subscribes), len(snapshots), installer.installCount())
+					len(subscribes) != 0 || len(snapshots) != 1 || installer.installCount() != 1 || bootstrap.count != 0 {
+					t.Fatalf("missing own history = %v, subscribes=%d snapshots=%d installs=%d bootstrap=%d; want verified repair before Subscribe and readiness",
+						err, len(subscribes), len(snapshots), installer.installCount(), bootstrap.count)
 				}
 			} else if err != nil || len(subscribes) != 1 || len(snapshots) != 0 ||
-				subscribes[0].GetFromSeqPerOrigin()[key] != tc.want {
-				t.Fatalf("self-origin Subscribe = %v, requests=%v, snapshots=%d; want origin cursor %d",
-					err, subscribes, len(snapshots), tc.want)
+				bootstrap.count != 1 || subscribes[0].GetFromSeqPerOrigin()[key] != tc.want {
+				t.Fatalf("self-origin Subscribe = %v, requests=%v, snapshots=%d bootstrap=%d; want origin cursor %d",
+					err, subscribes, len(snapshots), bootstrap.count, tc.want)
 			}
 			if state.cursor[key] != tc.localNext {
 				t.Fatalf("committed local cursor was mutated: %v", state.cursor)
@@ -2592,7 +2659,22 @@ func TestPumpSnapshotTailMetadata(t *testing.T) {
 			}
 			server, transport := startTailMetadataPeer(t, peer)
 			installer := &scriptedSnapshotInstaller{required: format}
-			pump := NewPump(Config{PeerTransport: transport}, nil, installer)
+			receiver := NewPeerSnapshotReceiver(installer)
+			next := transport.client.Transport
+			var snapshotAdmission *snapshotResponseAdmission
+			transport.client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				admission, _ := req.Context().Value(snapshotAdmissionContextKey{}).(*snapshotResponseAdmission)
+				switch req.URL.Path {
+				case graphv1connect.LanternReplicationServiceSnapshotProcedure:
+					snapshotAdmission = admission
+				case graphv1connect.LanternReplicationServiceSubscribeProcedure:
+					if req.Header.Get(snapshotTailHeader) == token && (admission == nil || admission != snapshotAdmission || receiver.active.Load()) {
+						t.Error("live claim must carry the original Snapshot admission after releasing the receive slot")
+					}
+				}
+				return next.RoundTrip(req)
+			})
+			pump := NewPump(Config{PeerTransport: transport}, nil, receiver)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			if err := pump.session(ctx, server.URL); err != nil {
@@ -2614,7 +2696,40 @@ func TestPumpSnapshotTailMetadata(t *testing.T) {
 	}
 }
 
-func TestPumpSnapshotTailKeepsScopedLegacyStatus(t *testing.T) {
+func TestPumpRetiredPeerCannotFollowStatusOrRestoreTracker(t *testing.T) {
+	remote, local := hlc.NodeID{0x72}, hlc.NodeID{0x71}
+	peer := &installerTestPeer{selfOrigin: remote, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
+	server, transport := startTailMetadataPeer(t, peer)
+	var retired atomic.Bool
+	source := retireDuringProbeSource{StaticSource{Peers: []string{server.URL}}, &retired}
+	state := &tailVectorState{seqs: map[hlc.NodeID]uint64{remote: 1}}
+	pump := NewPump(Config{Source: source, PeerTransport: transport, NodeID: local}, state, NewGraphOnlySnapshotInstaller(nil, nil))
+	pump.tracker.setState(server.URL, PeerStateStreaming)
+	attempt := pump.beginPeerAttempt(server.URL)
+	next := transport.client.Transport
+	transport.client.Transport = snapshotRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(req)
+		if req.URL.Path == graphv1connect.LanternReplicationServicePeerStatusProcedure {
+			retired.Store(true)
+			pump.ForgetPeerObservation(server.URL)
+		}
+		return resp, err
+	})
+	if err := pump.sessionAttempt(t.Context(), attempt); !errors.Is(err, errUnapprovedWorkloadPeerOrigin) {
+		t.Fatalf("status from a retired interaction = %v", err)
+	}
+	if subs, snaps := peer.requests(); len(subs) != 0 || len(snaps) != 0 {
+		t.Fatalf("retired status opened Subscribe/Snapshot: %d/%d", len(subs), len(snaps))
+	}
+	if err := pump.applySubscribedMutation(t.Context(), attempt, &pb.Mutation{Origin: remote[:], Seq: 2}, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if seq, tracked := state.LocalSeq(remote), pump.Snapshot(); seq != 2 || len(tracked) != 0 {
+		t.Fatalf("late settlement: committed Origin=%d, tracked peers=%v", seq, tracked)
+	}
+}
+
+func TestPumpSnapshotTailKeepsCertifiedScopedStatus(t *testing.T) {
 	own, responder := hlc.NodeID{0x64}, hlc.NodeID{0x65}
 	key := hex.EncodeToString(own[:])
 	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
@@ -2633,9 +2748,9 @@ func TestPumpSnapshotTailKeepsScopedLegacyStatus(t *testing.T) {
 				requiredFormat:    format,
 				selfOrigin:        responder,
 				gapFirstSubscribe: true,
-				extraOrigins: append(legacyPeerStatusRows(126), &pb.OriginState{
+				extraOrigins: []*pb.OriginState{{
 					Origin: own[:], LastSeq: remoteSeq, LastHlc: &pb.HLCTimestamp{NodeId: own[:], WallNs: 1_800_000_000_000_000_000},
-				}),
+				}},
 				header: &pb.SnapshotHeader{Format: format, NamespaceFormat: keyspace.Version,
 					CutoffSeqPerOrigin: map[string]uint64{key: tc.localSeq}, CutoffLocalSeq: 20},
 				snapshotTailValues: []string{token},
@@ -2646,11 +2761,12 @@ func TestPumpSnapshotTailKeepsScopedLegacyStatus(t *testing.T) {
 			baseURL, status, err := transport.peerStatus(ctx, server.URL, nil, keyspace.Version, peerStatusScope{origin: own})
 			if err != nil || baseURL != server.URL || !status.hasSelfOrigin || status.selfOrigin != responder ||
 				!status.scopedFound || status.scopedSeq != remoteSeq || status.scopedDuplicate || status.originsEmpty {
-				t.Fatalf("signed legacy status = %q %+v, %v", baseURL, status, err)
+				t.Fatalf("signed scoped status = %q %+v, %v", baseURL, status, err)
 			}
 			state := &cursorTestState{fixedLocalState: fixedLocalState{seq: tc.localSeq}, cursor: map[string]uint64{key: tc.localSeq + 1}}
 			installer := &scriptedSnapshotInstaller{required: format}
-			pump := NewPump(Config{NodeID: own, PeerTransport: transport, NamespaceFormat: keyspace.Version}, state, installer)
+			bootstrap := &bootstrapCount{}
+			pump := NewPump(Config{NodeID: own, PeerTransport: transport, NamespaceFormat: keyspace.Version, Lifecycle: bootstrap}, state, installer)
 			err = pump.session(ctx, server.URL)
 			probes := peer.statusRequests()
 			if len(probes) != 2 || !bytes.Equal(probes[1].GetOrigin(), own[:]) {
@@ -2665,14 +2781,14 @@ func TestPumpSnapshotTailKeepsScopedLegacyStatus(t *testing.T) {
 			if tc.localSeq < remoteSeq {
 				if connect.CodeOf(err) != connect.CodeFailedPrecondition ||
 					!strings.Contains(err.Error(), "Snapshot did not cover peer's committed local-origin history") ||
-					len(peer.subscribeRequests) != 0 {
-					t.Fatalf("uncovered legacy status = %v; Subscribe=%d", err, len(peer.subscribeRequests))
+					len(peer.subscribeRequests) != 0 || bootstrap.count != 0 {
+					t.Fatalf("uncovered scoped status = %v; Subscribe=%d bootstrap=%d", err, len(peer.subscribeRequests), bootstrap.count)
 				}
 				return
 			}
 			if err != nil || len(peer.subscribeRequests) != 2 || len(peer.subscribeTailMetadata[0]) != 0 ||
-				!slices.Equal(peer.subscribeTailMetadata[1], []string{token}) {
-				t.Fatalf("covered legacy status = %v; Subscribe metadata=%v", err, peer.subscribeTailMetadata)
+				!slices.Equal(peer.subscribeTailMetadata[1], []string{token}) || bootstrap.count != 1 {
+				t.Fatalf("covered scoped status = %v; Subscribe metadata=%v bootstrap=%d", err, peer.subscribeTailMetadata, bootstrap.count)
 			}
 			first, tail := peer.subscribeRequests[0], peer.subscribeRequests[1]
 			if first.GetFromSeqPerOrigin()[key] != remoteSeq+1 || tail.GetFromLocalSeq() != 21 || len(tail.GetFromSeqPerOrigin()) != 0 {
@@ -2696,7 +2812,8 @@ func TestPumpSnapshotTailMissingBeforeInstall(t *testing.T) {
 	stamp := hlc.Timestamp{WallNs: 10, NodeID: hlc.NodeID{0x73}}
 	apply := &snapshotLifecycleMutationApplier{events: &events, cutoffs: maps.Clone(before), watermarkHLC: stamp}
 	graph := &snapshotLifecycleGraph{events: &events}
-	pump := NewPump(Config{PeerTransport: transport}, apply, testGraphOnlySnapshotInstaller(t, apply, graph))
+	bootstrap := &bootstrapCount{}
+	pump := NewPump(Config{PeerTransport: transport, Lifecycle: bootstrap}, apply, testGraphOnlySnapshotInstaller(t, apply, graph))
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := pump.session(ctx, server.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
@@ -2704,6 +2821,9 @@ func TestPumpSnapshotTailMissingBeforeInstall(t *testing.T) {
 	}
 	if len(events) != 0 || len(apply.finishes) != 0 || !maps.Equal(apply.cutoffs, before) || apply.watermarkHLC != stamp {
 		t.Fatalf("unsupported peer caused install or cursor effects: events=%v finishes=%v cutoffs=%v hlc=%v", events, apply.finishes, apply.cutoffs, apply.watermarkHLC)
+	}
+	if bootstrap.count != 0 {
+		t.Fatalf("refused managed Subscribe and Snapshot marked bootstrap %d times", bootstrap.count)
 	}
 	peer.mu.Lock()
 	defer peer.mu.Unlock()

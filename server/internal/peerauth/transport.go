@@ -72,6 +72,11 @@ func (t *workloadTransport) RoundTrip(request *http.Request) (*http.Response, er
 	if err != nil {
 		return nil, err
 	}
+	if prior, bound := request.Context().Value(expectedResponsePeerKey{}).(*Admission); bound {
+		if !original.SamePeer(prior) || prior.Check(request.Context()) != nil {
+			return nil, ErrMembership
+		}
+	}
 	member := original.member
 	deadline, err := original.deadline(request.Context())
 	if err != nil {

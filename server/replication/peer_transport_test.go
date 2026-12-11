@@ -140,11 +140,12 @@ func (m *peerStatusErrors) OnAntiEntropyError(_, reason string) { m.reason = rea
 
 func TestVerifiedPeerStatusRejectsOversizeBeforeFollowup(t *testing.T) {
 	peer := &installerTestPeer{
-		namespaceFormat: keyspace.Version,
-		requiredFormat:  pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-		selfOrigin:      hlc.NodeID{0x46},
-		originSeq:       1,
-		extraOrigins:    legacyPeerStatusRows(400),
+		namespaceFormat:   keyspace.Version,
+		requiredFormat:    pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+		selfOrigin:        hlc.NodeID{0x46},
+		originSeq:         1,
+		extraOrigins:      legacyPeerStatusRows(400),
+		ignoreStatusScope: true,
 	}
 	server, transport := startTailMetadataPeer(t, peer)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -179,9 +180,10 @@ func (s *peerStatusLag) ObservePeer(string) PeerObservation {
 	}
 }
 
-func TestVerifiedPeerStatusPreservesScopedAndLegacyReplies(t *testing.T) {
+func TestVerifiedPeerStatusRequiresExactPoint(t *testing.T) {
 	localID, peerID := hlc.NodeID{0x45}, hlc.NodeID{0x46}
-	duplicate := &pb.OriginState{Origin: localID[:], LastSeq: 1}
+	point := &pb.OriginState{Origin: localID[:], LastSeq: 1}
+	invalid := "peer did not return the requested Origin point"
 	for _, tc := range []struct {
 		name          string
 		rows          []*pb.OriginState
@@ -190,16 +192,17 @@ func TestVerifiedPeerStatusPreservesScopedAndLegacyReplies(t *testing.T) {
 		pumpError     string
 		absent        bool
 	}{
-		{name: "legacy nonmatching vector", rows: legacyPeerStatusRows(400)},
+		{name: "unscoped vector", rows: legacyPeerStatusRows(128), pumpError: invalid},
 		{name: "point absence", absent: true},
-		{name: "duplicate local origin", rows: []*pb.OriginState{duplicate, duplicate}, pumpError: "duplicate local-origin watermarks"},
-		{name: "unknown cursor ignores duplicate local origin", rows: []*pb.OriginState{duplicate, duplicate}, unknownCursor: true},
+		{name: "unrelated origin", rows: legacyPeerStatusRows(1), pumpError: invalid},
+		{name: "duplicate local origin", rows: []*pb.OriginState{point, point}, pumpError: invalid},
+		{name: "duplicate local origin with unknown cursor", rows: []*pb.OriginState{point, point}, unknownCursor: true, pumpError: invalid},
 		{name: "same NodeID refuses even with unknown cursor", unknownCursor: true, sameID: true, pumpError: "peer and local replica share a NodeID"},
-		{name: "first responder row has zero sequence", rows: []*pb.OriginState{{Origin: peerID[:]}, {Origin: peerID[:], LastSeq: 1}}},
+		{name: "zero sequence", rows: []*pb.OriginState{{Origin: localID[:]}}, pumpError: invalid},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer := &installerTestPeer{namespaceFormat: keyspace.Version, requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-				selfOrigin: peerID, extraOrigins: tc.rows}
+				selfOrigin: peerID, extraOrigins: tc.rows, ignoreStatusScope: true}
 			if tc.sameID {
 				peer.selfOrigin = localID
 			}
@@ -277,7 +280,7 @@ func TestPeerStatusProjectionOwnsSelectedValues(t *testing.T) {
 }
 
 func TestVerifiedPeerStatusBoundsUnaryBody(t *testing.T) {
-	const limit = 32 << 10
+	const limit = peerStatusInlineResponseLimit
 	for _, tc := range []struct {
 		name     string
 		size     int
@@ -337,7 +340,7 @@ func TestVerifiedPeerStatusBoundsUnaryBody(t *testing.T) {
 					return resp, nil
 				})
 			}
-			transport, err := NewVerifiedPeerTransportWithMutationLimit(client, func(addr string) bool { return addr == server.URL }, limit)
+			transport, err := NewVerifiedPeerTransportWithMutationLimit(client, func(addr string) bool { return addr == server.URL }, 2*limit)
 			if err != nil {
 				t.Fatal(err)
 			}

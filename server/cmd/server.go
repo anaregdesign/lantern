@@ -192,6 +192,7 @@ func newLanternService(
 			DeleteByPrefixDefaultLimit: sc.DeleteByPrefixDefaultLimit,
 			DeleteByPrefixMaxLimit:     sc.DeleteByPrefixMaxLimit,
 		}).
+		WithGraphReadWorkLimit(sc.GraphReadWorkLimit).
 		WithSearchLimits(dataruntime.SearchLimits{
 			Enabled:          src.Enabled,
 			PositionsEnabled: src.Positions,

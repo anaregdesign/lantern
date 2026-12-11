@@ -808,3 +808,43 @@ func TestDiskGraphReadRPCs(t *testing.T) {
 		t.Fatalf("closed DB became a miss: %v", err)
 	}
 }
+
+func TestStoredGraphReadWorkBoundsOrderedSources(t *testing.T) {
+	ctx := t.Context()
+	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+	public := executor.Public()
+	short := &pb.Edge{Tail: "work:tail", Head: "work:short", Weight: 1}
+	long := &pb.Edge{Tail: "work:tail", Head: "work:long", Weight: 1}
+	if _, err := public.PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{short, long}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 12 {
+		if _, err := public.AddEdge(ctx, &pb.AddEdgeRequest{Edge: long}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shortKey := &pb.EdgeKey{Tail: short.GetTail(), Head: short.GetHead()}
+	longKey := &pb.EdgeKey{Tail: long.GetTail(), Head: long.GetHead()}
+
+	executor.WithGraphReadWorkLimit(8)
+	control, err := public.GetEdges(ctx, &pb.GetEdgesRequest{Edges: []*pb.EdgeKey{shortKey}})
+	if err != nil || len(control.GetEdges()) != 1 || control.GetEdges()[0].GetWeight() != 1 {
+		t.Fatalf("one-Source control = %v, %v", control, err)
+	}
+	got, err := public.GetEdges(ctx, &pb.GetEdgesRequest{Edges: []*pb.EdgeKey{shortKey, longKey}})
+	if got != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("over-limit point batch returned %v, %v", got, err)
+	}
+	scan, err := public.ScanEdges(ctx, &pb.ScanEdgesRequest{TailPrefix: long.GetTail(), HeadPrefix: long.GetHead(), Limit: 1})
+	if scan != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+		t.Fatalf("over-limit Edge scan returned %v, %v", scan, err)
+	}
+	if pins := runtime.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+		t.Fatalf("refused Edge read left %d pins", pins)
+	}
+	executor.WithGraphReadWorkLimit(128)
+	scan, err = public.ScanEdges(ctx, &pb.ScanEdgesRequest{TailPrefix: long.GetTail(), HeadPrefix: long.GetHead(), Limit: 1})
+	if err != nil || len(scan.GetEdges()) != 1 || scan.GetEdges()[0].GetWeight() != 13 || len(scan.GetNextCursor()) != 0 {
+		t.Fatalf("Edge scan with sufficient work = %v, %v", scan, err)
+	}
+}
