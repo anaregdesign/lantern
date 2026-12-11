@@ -165,6 +165,10 @@ func TestVertexGraphSnapshotMatchesCausalReplayOnSeededCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	stageExpectedSnapshotExpiryWatermark(t, want, now)
+	stageExpectedSnapshotRetirements(t, rows, want,
+		snapshotRetirement{key: graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "expired-d4"}, stamp: stamp(40)},
+		snapshotRetirement{key: graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "higher"}, stamp: stamp(100)},
+	)
 	assertVertexSnapshotRowsMatch(t, target, want)
 	if matches, err := live.MatchesStorageGeneration(ctx, rows, old); !matches || err != nil {
 		t.Fatalf("staging changed the serving graph: matches=%t, err=%v", matches, err)
@@ -175,6 +179,29 @@ func TestVertexGraphSnapshotMatchesCausalReplayOnSeededCut(t *testing.T) {
 	v, found, err := rows.GetVertex(old.Snapshot, old.Generation, "decayed")
 	if err != nil || !found || v.Value != "elapsed" || v.HLC != stamp(15) {
 		t.Fatalf("old pinned Vertex after selection = %+v/%t/%v", v, found, err)
+	}
+}
+
+type snapshotRetirement struct {
+	key   graphstore.FloorKey[string]
+	stamp hlc.Timestamp
+}
+
+// The detached Graph replay leaves retirement service records to the caller.
+func stageExpectedSnapshotRetirements(t *testing.T, rows *graphstore.Rows[string, string], target *graphstore.Generation, retirements ...snapshotRetirement) {
+	t.Helper()
+	batch := target.NewBatch(t.Context(), len(retirements), 4096)
+	for _, retirement := range retirements {
+		cell, err := rows.D4RetirementCell(retirement.key, retirement.stamp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := batch.MergeRetiredD4(cell); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := batch.Flush(); err != nil {
+		t.Fatal(err)
 	}
 }
 

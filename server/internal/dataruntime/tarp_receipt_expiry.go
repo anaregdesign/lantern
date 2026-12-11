@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
+	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -19,6 +20,7 @@ const (
 )
 
 var errTarpReceiptPrunePageFull = errors.New("tarp receipt prune page full")
+var errTarpRetiredReceiptCut = errors.New("invalid retired Tarp receipt cut")
 
 // advanceReceiptClock linearizes time observation independently of reclaim.
 // It also serves read-only status and capability requests.
@@ -197,6 +199,141 @@ func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receip
 	return more, err
 }
 
+type tarpRetiredReceiptPruneCursor struct {
+	lineage uint64
+	after   mutationreceipt.Epoch
+}
+
+// pruneRetiredReceiptTurn visits one epoch in round-robin order. Ordinary row
+// commits preserve lineage, and a replacement restarts the walk. The cursor is
+// only a scheduling hint: every deletion is decided from the selected cut.
+func (r *tarpRelay) pruneRetiredReceiptTurn(ctx context.Context, runtime *receiptServingRuntime, highWater int64) error {
+	next := runtime.retiredPrune
+	err := r.db.UpdateServiceRowsWithLineage(ctx, func(gen, lineage uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
+		cut, err := readTarpReceiptCutContext(ctx, snap, gen)
+		if err != nil {
+			return err
+		}
+		if !cut.matchesPublished(runtime) || cut.highWater != highWater {
+			return errTarpRetiredReceiptCut
+		}
+		if next.lineage != lineage || cut.retiredCount == 0 {
+			next = tarpRetiredReceiptPruneCursor{lineage: lineage}
+		}
+		if cut.retiredCount == 0 {
+			return nil
+		}
+		prefix, upper := tarp.PrefixRange(tarpServiceKey(gen, tarpRetiredPolicy))
+		lower := prefix
+		if next.after != (mutationreceipt.Epoch{}) {
+			// The trailing zero seeks strictly beyond this fixed-width key.
+			lower = append(prefix, next.after[:]...)
+			lower = append(lower, 0)
+		}
+		for key, err := range snap.KeysRange(ctx, lower, upper) {
+			if err != nil {
+				return err
+			}
+			if len(key) != len(prefix)+len(next.after) {
+				return errTarpRetiredReceiptCut
+			}
+			epoch := mutationreceipt.Epoch(key[len(prefix):])
+			next.after = epoch
+			return stageExpiredRetiredReceipts(ctx, gen, snap, b, cut, key, epoch, r.namespace != "")
+		}
+		if next.after == (mutationreceipt.Epoch{}) {
+			return errTarpRetiredReceiptCut
+		}
+		next.after = mutationreceipt.Epoch{}
+		return nil
+	})
+	if err == nil {
+		runtime.retiredPrune = next
+	}
+	return err
+}
+
+// Within an epoch, the ID's big-endian issue time and the immutable retention
+// policy order deadlines. One lookahead key proves when the prefix is done.
+// An exhausted epoch loses its policy in the same commit as its last receipt.
+func stageExpiredRetiredReceipts(ctx context.Context, gen uint64, snap *tarp.Snapshot, b graphstore.Writer, cut tarpReceiptCut, policyKey []byte, epoch mutationreceipt.Epoch, requireResource bool) error {
+	policyRaw, err := readTarpReceiptValue(ctx, snap, policyKey, tarpReceiptPolicyBytes)
+	if err != nil {
+		return err
+	}
+	policy, err := decodeTarpReceiptPolicy(policyRaw, cut.highWater)
+	if err != nil || policy.Epoch != epoch || epoch == cut.epoch {
+		return errors.Join(errTarpRetiredReceiptCut, err)
+	}
+	retention := policy.Retention.Milliseconds()
+	family := tarpServiceKey(gen, tarpRetiredRow)
+	prefix := append(family, epoch[:]...)
+	rows, bytesRead := 0, 0
+	remaining := false
+	for key, err := range snap.KeysPrefix(ctx, prefix) {
+		if err != nil {
+			return err
+		}
+		id, err := mutationreceipt.DecodeID(key[len(prefix):])
+		if err != nil {
+			return errors.Join(errTarpRetiredReceiptCut, err)
+		}
+		rowEpoch, issued, err := id.EpochAndIssuedMillis()
+		if err != nil || rowEpoch != epoch || issued > math.MaxInt64-retention {
+			return errors.Join(errTarpRetiredReceiptCut, err)
+		}
+		if issued+retention > cut.highWater || rows == tarpReceiptPruneRows {
+			remaining = true
+			break
+		}
+		raw, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
+			if rows > 0 && width > int64(tarpReceiptPruneBytes-bytesRead) {
+				return errTarpReceiptPrunePageFull
+			}
+			return nil
+		})
+		if err == errTarpReceiptPrunePageFull {
+			remaining = true
+			break
+		}
+		if err != nil {
+			return err
+		}
+		row, err := decodeTarpReceipt(raw, id[:])
+		if err != nil {
+			return err
+		}
+		if requireResource && row.Resource.Key == "" {
+			return errUnprovenReceiptResource
+		}
+		if err := mutationreceipt.ValidateStoredActiveReceiptRow(policy.Config, cut.highWater, row); err != nil {
+			return errors.Join(errTarpRetiredReceiptCut, err)
+		}
+		cut.toggleRetired(tarpRetiredRow, key[len(family):], raw)
+		b.Delete(key)
+		rows++
+		bytesRead += len(raw)
+	}
+	removed := uint64(rows)
+	if !remaining {
+		cut.toggleRetired(tarpRetiredPolicy, epoch[:], policyRaw)
+		b.Delete(policyKey)
+		removed++
+	}
+	if removed == 0 {
+		return nil
+	}
+	if removed > cut.retiredCount || (remaining && removed == cut.retiredCount) {
+		return errTarpRetiredReceiptCut
+	}
+	cut.retiredCount -= removed
+	if cut.retiredCount == 0 && cut.retiredDigest != ([sha256.Size]byte{}) {
+		return errTarpRetiredReceiptCut
+	}
+	b.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
+	return nil
+}
+
 // StartStorageMaintenance enables the same joined GraphStore maintenance
 // worker in the provider and embedded runtime.
 func (r *ServingRuntime) StartStorageMaintenance() {
@@ -244,7 +381,9 @@ func (s *Executor) pruneReceiptMaintenanceTurn(ctx context.Context) error {
 		if r.closed.Load() {
 			return tarp.ErrClosed
 		}
-		_, err := r.tarp.pruneExpiredReceiptTurn(ctx, r.receipt, highWater, nil)
-		return err
+		if _, err := r.tarp.pruneExpiredReceiptTurn(ctx, r.receipt, highWater, nil); err != nil {
+			return err
+		}
+		return r.tarp.pruneRetiredReceiptTurn(ctx, r.receipt, highWater)
 	})
 }

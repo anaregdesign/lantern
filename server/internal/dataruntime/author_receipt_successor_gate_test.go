@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -24,6 +26,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/replication"
 	"google.golang.org/protobuf/proto"
 )
@@ -51,6 +54,7 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		owner         *authorcustody.Owner
 		coverage      *historycoverage.Verified
 		runtime       *dataruntime.ServingRuntime
+		backupper     *backup.Backupper
 		frozen        authorcustody.Cut
 	}
 	var peers [2]node
@@ -69,6 +73,7 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		item.path, item.journal = filepath.Join(root, fmt.Sprintf("node-%d", i)), filepath.Join(root, fmt.Sprintf("custody-%d", i))
 	}
 	donor, receiver := &peers[0], &peers[1]
+	backupConfig := backup.Config{Dir: filepath.Join(root, "points"), InstanceID: "receipt-donor", NamespaceFormat: keyspace.Version, Interval: time.Hour}
 	roster, err := peerauth.SignManifest(manifest, operator)
 	if err != nil {
 		t.Fatal(err)
@@ -143,10 +148,17 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		t.Cleanup(func() { _ = item.runtime.Close() })
 		item.runtime.RequireManagedGraphProjection()
 		executor, rep := item.runtime.Executor().WithTombstoneTTL(time.Hour), item.runtime.Replication()
-		if err := item.runtime.CertifyStartupInstallation(executor, rep, 1<<20); err != nil {
+		certified, err := provider.NewRuntimeCertified(item.runtime, executor, rep, provider.NetConfig{MaxSendMsgBytes: 1 << 20})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := item.runtime.CertifyReceiptBackup(executor, rep); err != nil {
+		if item == donor {
+			item.backupper, err = provider.NewBackupper(backupConfig, provider.ReceiptConfig{Mode: provider.ReceiptModeRestart},
+				item.runtime, executor, certified, provider.NewPrometheusRegistry(), nil)
+		} else {
+			err = item.runtime.CertifyReceiptBackup(executor, rep)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		if err := item.runtime.ActivatePublicReceipts(executor, rep); err != nil {
@@ -180,6 +192,23 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		}
 		start(item, item.coverage, now)
 	}
+	backupPoint := func() (string, [32]byte) {
+		t.Helper()
+		stats, err := donor.backupper.BackupNow(ctx)
+		if err != nil || stats.PointID == 0 || stats.Members != 2 || stats.Bytes == 0 || stats.RetentionError != nil {
+			t.Fatalf("physical Receipt Backup was not published: %+v, %v", stats, err)
+		}
+		points, err := filepath.Glob(filepath.Join(backupConfig.Dir, fmt.Sprintf("lantern-tarp-*-%020d", stats.PointID)))
+		if err != nil || len(points) != 1 {
+			t.Fatalf("physical catalog point %d = %v, %v", stats.PointID, points, err)
+		}
+		operatorCut, err := os.ReadFile(filepath.Join(points[0], "cut.json"))
+		if err != nil || len(operatorCut) == 0 {
+			t.Fatalf("could not retain the witnessed point %d: %v", stats.PointID, err)
+		}
+		return points[0], sha256.Sum256(operatorCut)
+	}
+	olderPoint, olderDigest := backupPoint()
 	public := donor.runtime.Executor().Public()
 	capability, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
 	if err != nil || !capability.GetEnabled() {
@@ -204,11 +233,47 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		t.Fatalf("donor lost the original outcome: %v, %v", status, err)
 	}
 	accepted := proto.CloneOf(status.GetStatus().GetReceipt())
+	finalPoint, finalDigest := backupPoint()
+	if finalPoint == olderPoint || finalDigest == olderDigest {
+		t.Fatal("the empty and retained-Receipt cuts must be independently witnessed")
+	}
+	for i := range peers {
+		if err := peers[i].runtime.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openStopped := func(item *node) {
+		t.Helper()
+		item.db, err = graphstore.OpenExisting(ctx, item.path, item.identity.Origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item.owner, err = authorcustody.OpenBound(item.journal, item.identity.Digest())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored := filepath.Join(root, "restored-donor")
+	restore := func(point string, cut [32]byte, journal string) error {
+		return backup.RestoreGraphStoreWithAuthorCustody(ctx, point, restored, backupConfig.InstanceID,
+			donor.identity.Origin, cut, tarpstorage.Budgets{}, journal)
+	}
+	refused := func(reason string, err error, cause error) {
+		t.Helper()
+		if err == nil || cause != nil && !errors.Is(err, cause) {
+			t.Fatalf("physical Receipt restore with %s = %v, want refusal %v", reason, err, cause)
+		}
+		if _, statErr := os.Lstat(restored); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("restore with %s exposed a target: %v", reason, statErr)
+		}
+	}
+	refused("active journal", restore(finalPoint, finalDigest, donor.journal), authorcustody.ErrConflict)
 	successor := historycoverage.Certificate{Domain: domain.Digest(), PreviousEpoch: 1, Epoch: 2,
 		PreviousCertificate: donor.coverage.Digest(), PredecessorRoster: rosterDigest, ActiveRoster: rosterDigest,
 		Donor: donor.identity.Member, Starts: successorAt.UnixNano(), Ends: successorAt.Add(time.Minute).UnixNano()}
 	for i := range peers {
 		item := &peers[i]
+		openStopped(item)
 		item.frozen, err = dataruntime.VerifyStoppedAuthorCut(ctx, item.db, keyspace.Version, item.coverage, &policy, item == donor)
 		if err != nil {
 			t.Fatal(err)
@@ -223,25 +288,33 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		}
 		successor.Fences = append(successor.Fences, fence.Fence)
 		successor.Authors = append(successor.Authors, historycoverage.Author{Binding: genesis.Authors[i].Binding, FirstSeq: fence.Fence.LastSeq + 1})
-		if err := item.runtime.Close(); err != nil {
+		if err := errors.Join(item.owner.Close(), item.db.Close()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if donor.frozen.Origin.LastSeq != 1 || donor.frozen.Original == ([32]byte{}) || donor.frozen.Receipt.Count != 1 || receiver.frozen.Receipt.Count != 0 {
 		t.Fatal("fixture did not freeze a signed Receipt Original and an empty receiver")
 	}
-	openStopped := func(item *node) {
-		t.Helper()
-		item.db, err = graphstore.OpenExisting(ctx, item.path, item.identity.Origin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		item.owner, err = authorcustody.OpenBound(item.journal, item.identity.Digest())
-		if err != nil {
-			t.Fatal(err)
-		}
+	refused("missing journal", restore(finalPoint, finalDigest, ""), nil)
+	refused("older valid point with the same Origin", restore(olderPoint, olderDigest, donor.journal), authorcustody.ErrConflict)
+	if err := restore(finalPoint, finalDigest, donor.journal); err != nil {
+		t.Fatalf("restore the exact frozen Receipt point: %v", err)
 	}
+	// The restored image is the sole donor for the signed successor artifact.
+	// It reopens frozen and cannot regain ordinary write authority by restore.
+	donor.path = restored
 	openStopped(donor)
+	state, err := donor.owner.State()
+	if err != nil || state.Phase != authorcustody.Frozen || state.Acknowledged != donor.frozen {
+		t.Fatalf("physical Receipt restore changed the frozen custody checkpoint: %+v, %v", state, err)
+	}
+	restoredCut, err := dataruntime.VerifyStoppedAuthorCut(ctx, donor.db, keyspace.Version, donor.coverage, &policy, true)
+	if err != nil || restoredCut != donor.frozen {
+		t.Fatalf("physical Receipt restore lost the exact Graph, signed Relay, or Receipt cut: %+v, %v", restoredCut, err)
+	}
+	if err := donor.owner.CheckActive(state.Epoch, restoredCut); !errors.Is(err, authorcustody.ErrFrozen) {
+		t.Fatalf("restored frozen Receipt point obtained ordinary write authority: %v", err)
+	}
 	limits := dataruntime.AuthorSnapshotArtifactLimits{MaxFrameBytes: 1 << 20, MaxBytes: 2 << 20, MaxFrames: 128}
 	var artifact bytes.Buffer
 	successor.Cut, err = dataruntime.WriteAuthorSnapshotArtifact(ctx, donor.db, donor.owner, keyspace.Version, &policy, successorAt, limits, &artifact)
@@ -288,7 +361,7 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		t.Fatal(err)
 	}
 	openStopped(receiver)
-	state, err := receiver.owner.State()
+	state, err = receiver.owner.State()
 	if err != nil || state.Phase != authorcustody.Active || state.Epoch.Number != 2 || state.Pending != nil ||
 		state.Acknowledged.Generation <= receiver.frozen.Generation || state.Acknowledged.Origin != receiver.frozen.Origin ||
 		state.Acknowledged.Receipt.Count != 1 {

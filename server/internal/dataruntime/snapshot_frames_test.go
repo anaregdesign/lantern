@@ -1326,6 +1326,25 @@ func TestPrepareReceiptSnapshotFramesRejectsMalformedRetiredCapture(t *testing.T
 	}
 }
 
+func TestNamespacedReceiptSnapshotRequiresOriginalResource(t *testing.T) {
+	capture, policy := receiptSnapshotTestCapture(t, true, false)
+	capture.Graph[0].GetHeader().NamespaceFormat = keyspace.Version
+	capture.Receipts.Receipts[0].Resource = mutationreceipt.ResourceIdentity{Key: "left", Head: "right"}
+	frames, err := PrepareReceiptSnapshotFrames(capture, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, frame := range frames {
+		if row := frame.GetReceipt(); row != nil {
+			row.Resource = nil
+		}
+	}
+	decoded, err := DecodeOwnedReceiptSnapshotFrames(t.Context(), frames, policy, receiptSnapshotTestCatalogConfig(capture))
+	if !errors.Is(err, errUnprovenReceiptResource) || len(decoded.Graph) != 0 {
+		t.Fatalf("namespaced decode accepted missing resource provenance: %v", err)
+	}
+}
+
 func TestReceiptSnapshotBodyUsesHeaderEndpointMode(t *testing.T) {
 	capture, policy := receiptSnapshotTestCapture(t, false, true)
 	graph := capture.Graph

@@ -88,6 +88,13 @@ theorem unseenExpiredReceiptCannotExecute (request : ReceiptIdentity) (epoch clo
     classifyReceipt request none epoch clock deadline continuity true = .noLongerProvable := by
   simp [classifyReceipt, expired]
 
+theorem reclaim_expired_retired_receipt_preserves_decision (original : Original)
+    (activeEpoch clock deadline : Nat) (retired : original.identity.epoch ≠ activeEpoch)
+    (expired : deadline ≤ clock) (continuity authorized : Bool) :
+    classifyReceipt original.identity (some (original, deadline)) activeEpoch clock deadline continuity authorized =
+      classifyReceipt original.identity none activeEpoch clock deadline continuity authorized := by
+  cases authorized <;> simp [classifyReceipt, retired, expired]
+
 theorem mutationAuthorityPrecedesReplay (request : ReceiptIdentity)
     (stored : Option (Original × Nat)) (epoch clock deadline : Nat) (continuity : Bool) :
     classifyReceipt request stored epoch clock deadline continuity false = .forbidden := by
@@ -125,6 +132,15 @@ def receiptStatus (readAuthority wholeDomain detail : Bool) (record : Option Byt
 
 theorem missingReceiptDoesNotDiscloseAbsenceToScopedReader (detail : Bool) :
     receiptStatus true false detail none = .forbidden := by
+  rfl
+
+def protectedReceiptStatus (readAuthority wholeDomain detail provenanceVerified : Bool)
+    (record : Option Bytes) : StatusView :=
+  if record.isSome && !provenanceVerified then .forbidden
+  else receiptStatus readAuthority wholeDomain detail record
+
+theorem unprovenReceiptCannotUseWholeDomainGrant (result : Bytes) (detail : Bool) :
+    protectedReceiptStatus true true detail false (some result) = .forbidden := by
   rfl
 
 inductive Pool where

@@ -140,9 +140,13 @@ func (c *tarpReceiptCut) xorRowHash(hash [sha256.Size]byte) {
 	}
 }
 
-// Retired rows and policies are immutable for a generation. Their family
-// and identity bind each checksum to its physical catalog membership.
+// The family and identity bind each checksum to its physical catalog member.
 func (c *tarpReceiptCut) addRetired(family byte, key, data []byte) {
+	c.toggleRetired(family, key, data)
+	c.retiredCount++
+}
+
+func (c *tarpReceiptCut) toggleRetired(family byte, key, data []byte) {
 	h := sha256.New()
 	h.Write([]byte{family})
 	h.Write(key)
@@ -152,7 +156,6 @@ func (c *tarpReceiptCut) addRetired(family byte, key, data []byte) {
 	for i := range sum {
 		c.retiredDigest[i] ^= sum[i]
 	}
-	c.retiredCount++
 }
 
 func encodeTarpReceipt(receipt mutationreceipt.Receipt) ([]byte, error) {
@@ -232,6 +235,9 @@ func (r *tarpRelay) visitReceiptStatuses(
 		receipt, err = decodeTarpReceipt(raw, id[:])
 		if err != nil {
 			return receipt, false, err
+		}
+		if r.namespace != "" && receipt.Resource.Key == "" {
+			return receipt, false, errUnprovenReceiptResource
 		}
 		if hashProvenance && receipt.DeadlineMillis > effective.UnixMilli() {
 			provenance = sha256.Sum256(raw)
@@ -400,7 +406,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy, retiredSpoolPath)
+	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy, retiredSpoolPath, config.NamespaceFormat != "")
 	_ = view.Close()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
@@ -467,8 +473,8 @@ func tarpReceiptStartupClock(config ReceiptDatabaseConfig, recoveredMillis int64
 // readTarpReceiptStartupState certifies both ledger families before attaching
 // the Store's clock sink. Active groups are joined in index order; retired
 // relationships use fixed-width scratch runs. Result bytes stay in the scan.
-func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, scratchDir string) (_ tarpReceiptCut, err error) {
-	t, err := openTarpReceiptTable(ctx, gen, snap, policy)
+func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, scratchDir string, requireResource bool) (_ tarpReceiptCut, err error) {
+	t, err := openTarpReceiptTable(ctx, gen, snap, policy, requireResource)
 	if err != nil {
 		return tarpReceiptCut{}, err
 	}

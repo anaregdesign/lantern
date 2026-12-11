@@ -415,7 +415,7 @@ func TestTarpReceiptSnapshotRestoresBoundMarkerAndRetiredCatalog(t *testing.T) {
 	if len(decoded.Receipts.Receipts) != 1 || len(decoded.Retired.Epochs) != 2 {
 		t.Fatalf("streamed %d active receipts and %d retired epochs", len(decoded.Receipts.Receipts), len(decoded.Retired.Epochs))
 	}
-	old, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, rt.receipt.policy)
+	old, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, rt.receipt.policy, false)
 	if err != nil || old.retiredPolicyCount != 2 {
 		t.Fatalf("older pinned policy census = %v, %v", old, err)
 	}
@@ -576,7 +576,7 @@ func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				cut, err := readTarpReceiptStartupState(ctx, snap, gen, runtime.receipt.policy, unavailable)
+				cut, err := readTarpReceiptStartupState(ctx, snap, gen, runtime.receipt.policy, unavailable, false)
 				if tc.spill {
 					if !errors.Is(err, os.ErrNotExist) {
 						t.Errorf("spilled proof without workspace = %v, want missing directory", err)
@@ -615,7 +615,7 @@ func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
 				if after != before || after.ReceiptCount != 1 || after.ReceiptRetiredCount != uint64(count+1) {
 					t.Fatal("Full reopen changed the accepted witness")
 				}
-				table, err := openTarpReceiptTable(ctx, gen, snap, reopened.receipt.policy)
+				table, err := openTarpReceiptTable(ctx, gen, snap, reopened.receipt.policy, false)
 				if err != nil {
 					return err
 				}

@@ -14,10 +14,10 @@ import (
 // transaction is open; protected publication separately fences the admission.
 func allowsReceiptMutationResource(access *security.Access, receipt mutationreceipt.Receipt) bool {
 	resource := receipt.Resource
+	if resource.Key == "" {
+		return false
+	}
 	allow := func(action security.Action) bool {
-		if resource == (mutationreceipt.ResourceIdentity{}) {
-			return access.AllowsAll(action)
-		}
 		if resource.Head != "" && action != security.VertexRead && action != security.VertexWrite && action != security.VertexDelete {
 			return access.AllowsEdgeAction(action, resource.Key, resource.Head)
 		}
@@ -25,7 +25,7 @@ func allowsReceiptMutationResource(access *security.Access, receipt mutationrece
 	}
 	switch receipt.Kind {
 	case mutationreceipt.PutVertex:
-		return resource.Head == "" && allow(security.VertexWrite) && ((!receipt.LifecycleReduction && resource != (mutationreceipt.ResourceIdentity{})) || allow(security.VertexDelete))
+		return resource.Head == "" && allow(security.VertexWrite) && (!receipt.LifecycleReduction || allow(security.VertexDelete))
 	case mutationreceipt.DeleteVertex:
 		return resource.Head == "" && allow(security.VertexDelete)
 	case mutationreceipt.CreateEdge:
@@ -35,9 +35,9 @@ func allowsReceiptMutationResource(access *security.Access, receipt mutationrece
 		if receipt.Kind == mutationreceipt.PutEdge {
 			mutation = security.EdgeWrite
 		}
-		return (resource.Head != "" || resource == (mutationreceipt.ResourceIdentity{})) && allow(mutation)
+		return resource.Head != "" && allow(mutation)
 	case mutationreceipt.DeleteEdge, mutationreceipt.DeleteEdgeContribution:
-		return (resource.Head != "" || resource == (mutationreceipt.ResourceIdentity{})) && allow(security.EdgeDelete)
+		return resource.Head != "" && allow(security.EdgeDelete)
 	default:
 		return false
 	}
@@ -50,9 +50,6 @@ func allowsReceiptResource(access *security.Access, receipt mutationreceipt.Rece
 		return false
 	}
 	resource := receipt.Resource
-	if resource == (mutationreceipt.ResourceIdentity{}) {
-		return access.AllowsAll(security.VertexRead)
-	}
 	return access.Allows(security.VertexRead, resource.Key) && (resource.Head == "" || access.Allows(security.VertexRead, resource.Head))
 }
 

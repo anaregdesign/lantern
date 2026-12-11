@@ -525,7 +525,14 @@ func TestSelectedStorageRebuildCertifiesPartitionedTopology(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = old.Close() })
-			if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old); err != nil {
+			if test.receipt && !test.missingContribution {
+				err = graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old)
+			} else {
+				// Exercise a detached predecessor that is still allowed to
+				// elect finite connected omission during selected rebuild.
+				err = graph.restoreConnectedStorage(ctx, rows, old, restoreStorageOmitFiniteConnected)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if err := graph.CompleteStorageRecovery(ctx); err != nil {

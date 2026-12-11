@@ -54,6 +54,30 @@ theorem opening_cannot_admit_fresh_public_read (physical : Durability.Cut)
     release (.opening physical held) capture charged budget page = .error .unavailable := by
   rfl
 
+inductive ManagedGraphStartup where
+  | bootstrap
+  | reopen
+  deriving DecidableEq
+
+/-- Managed startup admits the empty native bootstrap cut or the certified
+topology of an existing cut. The admitted plans use durable rows. -/
+def managedGraphStartup (revision : Nat) (emptyGraph verifiedTopology : Bool) :
+    Option ManagedGraphStartup :=
+  if revision = 0 then
+    if emptyGraph then some .bootstrap else none
+  else if verifiedTopology then some .reopen else none
+
+theorem existing_managed_graph_requires_certified_topology (revision : Nat)
+    (existing : revision ≠ 0) (emptyGraph : Bool) :
+    managedGraphStartup revision emptyGraph false = none ∧
+    managedGraphStartup revision emptyGraph true = some .reopen := by
+  simp [managedGraphStartup, existing]
+
+theorem managed_bootstrap_requires_empty_graph (verifiedTopology : Bool) :
+    managedGraphStartup 0 false verifiedTopology = none ∧
+    managedGraphStartup 0 true verifiedTopology = some .bootstrap := by
+  simp [managedGraphStartup]
+
 /-- A certified decode supplies the same Vertex at both observation times. Only
 Lantern's evaluation of the deadline changes while the engine preserves bytes. -/
 theorem expiry_changes_logical_visibility_without_removing_storage_row {S : Type}

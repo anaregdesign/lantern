@@ -117,9 +117,12 @@ admission. Callers with full disclosure authority receive the exact prior
 result. Other authorized callers receive typed blind acceptance where the
 operation permits it. Blind replies do not distinguish confirmed results
 from private identity conflicts or missing evidence. An intent conflict
-refuses without mutation. Status requires independent Data read admission,
-and missing original-resource evidence requires whole-domain read before
-disclosing absence. An absent ID is
+refuses without mutation. Status requires independent Data read admission.
+A known row must bind the original logical Vertex or both Edge endpoints,
+including when the caller has whole-domain grants. Native startup and
+Snapshot transfer require this provenance before accepting an active or
+retired row. Whole-domain read permits disclosure of verified absence.
+An absent ID is
 eligible for new execution only in the active epoch, during its retention
 window, with the original endpoint continuity and current authorization.
 An expired, retired or unprovable identity cannot execute as new work. Known
@@ -143,7 +146,10 @@ receipt operation identity, so deleting a Source cannot rewrite the Add
 Original. Active and retired catalogs, including deadlines, are durable and
 queried by bounded lookup or ordered verification. Release expired physical
 rows in bounded turns without changing the high-water or expanding old-ID
-eligibility.
+eligibility. Ordinary reclaim visits one retired policy at a time and removes
+a bounded prefix of rows ordered by deadline within that epoch. Remove the
+policy in the same commit as its last row and update the retired witness
+atomically. A pinned predecessor keeps its own policy, rows and clock.
 
 ## Replication and Snapshot
 
@@ -207,6 +213,14 @@ closed. An explicit fresh initialization of an empty directory has distinct
 admission and authority from restart. Do not fall back to a fresh state after
 failed recovery.
 
+Managed Graph startup verifies the selected Source order, Edge topology and
+causal witnesses before materializing Graph data. An existing cut with missing
+durable projection evidence is refused before loading Vertex or Edge
+descriptors. The provider may rebuild bounded derived indexes from the selected
+rows before this verification. Revision zero permits only the empty Graph
+bootstrap path. Expiry normalization of a verified cut uses bounded ordered
+passes against that cut.
+
 Native physical Backup is a Tarp image plus a Lantern witness binding the exact
 pinned cut, scope, node, generation and ordered application evidence. Bind the
 Origin count and proof root, the exact local author point, the latest local
@@ -268,9 +282,11 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.authorizedDuplicateReturnsOriginal` proves that a live, authorized, matching Receipt returns the prior result bytes, even across a changed continuity marker.
 - `Lantern.Durability.unseenRetiredReceiptCannotExecute` rules out new execution of a missing retired-epoch operation.
 - `Lantern.Durability.unseenExpiredReceiptCannotExecute` rules out new execution after an absent operation's deadline.
+- `Lantern.Durability.reclaim_expired_retired_receipt_preserves_decision` proves that removing an expired retired row preserves the modeled replay decision.
 - `Lantern.Durability.mutationAuthorityPrecedesReplay` rejects new execution and confirmed replay before lookup when write authority fails.
 - `Lantern.Durability.blindReplayDoesNotDiscloseResultOrConflict` gives the same typed acceptance for undisclosed result, conflict and missing evidence.
 - `Lantern.Durability.missingReceiptDoesNotDiscloseAbsenceToScopedReader` denies a scoped reader absence information when there is no resource evidence.
+- `Lantern.Durability.unprovenReceiptCannotUseWholeDomainGrant` requires original resource provenance even when the caller has whole-domain authority.
 - `Lantern.Durability.accountStepPreservesLimit` proves that acquisition, release and refusal preserve every configured resource limit.
 - `Lantern.Durability.replacementChargesBothWhileBorrowed` bounds both versions during overlap.
 - `Lantern.Durability.retainedHistoryDoesNotEnlargeAdmittedPage` bounds peak admitted page workspace for arbitrary-length durable histories.
@@ -281,6 +297,7 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.fencedReopenRetainsOwnerAndSelectedCut` preserves the candidate owner and physical settlement through reopen while readers stay fenced.
 - `Lantern.Durability.postCommitRecoveryPreservesOriginal` retains the selected result and exact Original through post-commit interruption.
 - `Lantern.Durability.openingCannotOfferUnverifiedCut` requires matching cut, replay, Search and authority evidence before renewed visibility.
+- `Lantern.Composition.existing_managed_graph_requires_certified_topology` and `Lantern.Composition.managed_bootstrap_requires_empty_graph` verify the two managed Graph startup admission paths.
 - `Lantern.Durability.reclaimCapacityFailureFencesAndKeepsOwnership` preserves the selector, held pins and pending retirement while an unhealthy storage owner fences reads.
 - `Lantern.Durability.originCannotSkipGap` forbids exposing a queued future Origin sequence as committed.
 - `Lantern.Durability.onlyCommittedContiguousOriginAdvances` constrains every Origin advance to the exact authenticated next sequence after a commit.

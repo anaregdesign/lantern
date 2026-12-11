@@ -59,17 +59,10 @@ func (c *GraphCache[S, T]) RestoreGraphOnlyStorageForServing(ctx context.Context
 
 // RestoreGraphOnlyStorageWithConnectedOmission serves live Vertex primaries,
 // including finite connected Vertices, and settled Edge topology from a
-// certified durable cut. Startup owns any required expiry normalization.
+// certified durable cut. An existing cut must already own its supporting
+// projections. Startup owns any required expiry normalization.
 func (c *GraphCache[S, T]) RestoreGraphOnlyStorageWithConnectedOmission(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView) error {
-	return c.restoreGraphOnlyConnectedStorage(ctx, rows, view, true)
-}
-
-func (c *GraphCache[S, T]) restoreGraphOnlyConnectedStorage(ctx context.Context, rows *graphstore.Rows[S, T], view *graphstore.ReadView, durableTopology bool) error {
-	var mode storageRestoreMode
-	if durableTopology {
-		mode |= restoreStorageOmitStartupEdgeHeaders | restoreStorageOmitFiniteConnected
-	}
-	return c.restoreConnectedStorage(ctx, rows, view, mode)
+	return c.restoreConnectedStorage(ctx, rows, view, restoreStorageOmitStartupEdgeHeaders|restoreStorageOmitFiniteConnected)
 }
 
 // RestoreReceiptStorageWithConnectedOmission qualifies durable Edge topology
@@ -125,8 +118,7 @@ func (c *GraphCache[S, T]) restoreConnectedStorage(ctx context.Context, rows *gr
 			return err
 		}
 		omitDeadlines := ordered
-		// An explicit topology trial may still use ordinary restore
-		// when this cut needs its first deadline certification.
+		// The durable topology handoff requires a certified Edge deadline cut.
 		if omitDeadlines && mode&restoreStorageOmitStartupEdgeHeaders != 0 {
 			witness, err := view.EdgeTombstoneWitness(ctx)
 			if err != nil {
@@ -175,7 +167,7 @@ const (
 	restoreStorageOmitEdgeBarriersStartup
 	// A clean selected cut owns the complete Edge topology.
 	restoreStorageOmitSelectedEdgeHeaders
-	// Startup qualification remains private until the serving owner elects it.
+	// Managed restore requires certified Edge topology for an existing cut.
 	restoreStorageOmitStartupEdgeHeaders
 	// Serving policy for finite Vertices on a certified topology.
 	restoreStorageOmitFiniteConnected
@@ -245,6 +237,15 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 	if (connectedStartup || omitEdgeBarriers) && view.Revision != view.Database().CommittedRevision() {
 		return graphstore.ErrGenerationChanged
 	}
+	if mode&restoreStorageOmitStartupEdgeHeaders != 0 && view.Revision == 0 {
+		empty, err := view.Rows().EmptyGraph(ctx)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return fmt.Errorf("%w: revision zero requires an empty Graph", graphstore.ErrInvalidRow)
+		}
+	}
 	if err := c.bindStorage(rows, view.Database()); err != nil {
 		return err
 	}
@@ -282,10 +283,8 @@ func (c *GraphCache[S, T]) restoreActiveStorage(ctx context.Context, rows *graph
 		if topology != nil {
 			c.storage.startupEdgeFloors.topology = topology
 			mode |= restoreStorageOmitSelectedEdgeHeaders
-		} else if stopped {
-			return fmt.Errorf("%w: stopped Snapshot seed requires certified durable projections", graphstore.ErrGenerationChanged)
-		} else if receiptTopology && view.Revision != 0 {
-			return fmt.Errorf("%w: Receipt topology requires certified durable projections", graphstore.ErrGenerationChanged)
+		} else if view.Revision != 0 {
+			return fmt.Errorf("%w: startup topology requires certified durable projections", graphstore.ErrGenerationChanged)
 		}
 	}
 	var err error

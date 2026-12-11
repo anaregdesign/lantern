@@ -522,7 +522,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if runtime.receipt.retired != nil || runtime.receipt.committedBaseline == oldDigest || runtime.receipt.generation == oldEndpoint {
 			t.Fatal("install did not publish a new durable receipt identity")
 		}
-		oldTable, err := openTarpReceiptTable(t.Context(), old.Generation, old.Snapshot, config.Receipt)
+		oldTable, err := openTarpReceiptTable(t.Context(), old.Generation, old.Snapshot, config.Receipt, false)
 		if err != nil {
 			t.Fatal(err)
 		}

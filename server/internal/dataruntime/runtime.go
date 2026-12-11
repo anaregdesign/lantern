@@ -69,6 +69,7 @@ type receiptServingRuntime struct {
 	backupSource            *ReceiptWholeStateSource
 	publicExecutor          atomic.Pointer[Executor]
 	noLongerProvableLookups atomic.Uint64
+	retiredPrune            tarpRetiredReceiptPruneCursor // guarded by store.WithClock
 
 	requiresSelectedSnapshotGraph bool
 }

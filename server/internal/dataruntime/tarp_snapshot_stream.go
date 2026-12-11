@@ -225,7 +225,7 @@ func emitTarpSnapshot(ctx context.Context, rows *graphstore.Rows[string, *pb.Ver
 		if err != nil {
 			return err
 		}
-		ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, receiptPolicy)
+		ledger, err = openTarpReceiptTable(ctx, view.Generation, view.Snapshot, receiptPolicy, header.GetNamespaceFormat() != "")
 		if err != nil {
 			return err
 		}

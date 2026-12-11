@@ -40,7 +40,10 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pin.Close() })
-	table, err := openTarpReceiptTable(t.Context(), pin.Generation, pin.Snapshot, policy)
+	if _, err := readTarpReceiptStartupState(t.Context(), pin.Snapshot, pin.Generation, policy, runtime.receipt.retiredSpoolPath, true); !errors.Is(err, errUnprovenReceiptResource) {
+		t.Fatalf("namespaced startup accepted previously retained rows without provenance: %v", err)
+	}
+	table, err := openTarpReceiptTable(t.Context(), pin.Generation, pin.Snapshot, policy, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +111,7 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = db.WithReadView(func(view *graphstore.ReadView) error {
-			current, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy)
+			current, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy, false)
 			if err != nil {
 				return err
 			}
@@ -148,7 +151,7 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 			t.Fatal(err)
 		}
 		err = db.WithReadView(func(view *graphstore.ReadView) error {
-			current, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy)
+			current, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy, false)
 			if err != nil {
 				return err
 			}
@@ -232,7 +235,7 @@ func TestTarpReceiptHeaderStaging(t *testing.T) {
 		footer := &pb.SnapshotFooter{}
 		var visited, width int
 		if err := db.WithReadView(func(view *graphstore.ReadView) error {
-			table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, cfg.Receipt)
+			table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, cfg.Receipt, false)
 			if err != nil {
 				return err
 			}

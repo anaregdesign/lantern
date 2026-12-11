@@ -71,7 +71,7 @@ func VerifyStoppedAuthorCut(ctx context.Context, db *graphstore.DB, namespace st
 		return authorcustody.Cut{}, authorcustody.ErrConflict
 	}
 	if relay.receiptPolicy != nil {
-		_, err = readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, *relay.receiptPolicy, db.Directory()+retiredBaselineSpoolSuffix)
+		_, err = readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, *relay.receiptPolicy, db.Directory()+retiredBaselineSpoolSuffix, namespace != "")
 		if err != nil {
 			return authorcustody.Cut{}, err
 		}

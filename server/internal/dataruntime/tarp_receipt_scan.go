@@ -25,6 +25,7 @@ import (
 type tarpReceiptTable struct {
 	gen                uint64
 	snap               *tarp.Snapshot
+	requireResource    bool
 	cut                tarpReceiptCut
 	active             tarpReceiptPolicy
 	retiredPolicyCount uint64
@@ -66,7 +67,7 @@ func (t *tarpReceiptTable) retiredPolicy(ctx context.Context, epoch mutationrece
 	return policy, nil
 }
 
-func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, active mutationreceipt.Config) (*tarpReceiptTable, error) {
+func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, active mutationreceipt.Config, requireResource bool) (*tarpReceiptTable, error) {
 	cut, err := readTarpReceiptCut(snap, gen)
 	if err != nil {
 		return nil, err
@@ -78,7 +79,10 @@ func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, 
 	if cut.epoch != active.Epoch || cut.policy != validator.PolicyFingerprint() {
 		return nil, errors.New("incompatible active Tarp receipt policy")
 	}
-	t := &tarpReceiptTable{gen: gen, snap: snap, cut: cut, active: tarpReceiptPolicy{Config: active, fingerprint: cut.policy}}
+	t := &tarpReceiptTable{
+		gen: gen, snap: snap, cut: cut, requireResource: requireResource,
+		active: tarpReceiptPolicy{Config: active, fingerprint: cut.policy},
+	}
 	lower, upper := tarp.PrefixRange(tarpServiceKey(gen, tarpRetiredPolicy))
 	for row, err := range snap.ScanRange(ctx, lower, upper) {
 		if err != nil {
@@ -163,6 +167,9 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 		rec, err := decodeTarpReceipt(record.raw, record.keyID)
 		if err != nil {
 			return tarpActiveReceiptWitness{}, err
+		}
+		if t.requireResource && rec.Resource.Key == "" {
+			return tarpActiveReceiptWitness{}, errUnprovenReceiptResource
 		}
 		epoch := receiptSnapshotReceiptEpoch(rec.ID)
 		if record.retired == (epoch == t.cut.epoch) {
@@ -342,7 +349,7 @@ func (r *tarpRelay) pinReceiptTable(ctx context.Context, runtime *receiptServing
 	if err != nil {
 		return nil, nil, tarpReceiptIdentity{}, err
 	}
-	table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy)
+	table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy, r.namespace != "")
 	if err == nil {
 		var identity tarpReceiptIdentity
 		identity, err = certifiedTarpReceiptIdentity(view, table.cut, runtime, highWater)

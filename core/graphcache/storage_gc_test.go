@@ -113,7 +113,7 @@ func TestOnlineExpiryReachesSourcesAndFloorsBeforeVertexScanCompletes(t *testing
 		t.Fatal(err)
 	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+		return graph.restoreConnectedStorage(ctx, rows, view, 0)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2409,7 +2409,9 @@ func TestStorageEdgeExpiryUsesExactRetirementEffect(t *testing.T) {
 					}
 					restore := graph.RestoreGraphOnlyStorageForServing
 					if durableFloors {
-						restore = graph.RestoreGraphOnlyStorageWithConnectedOmission
+						restore = func(ctx context.Context, rows *graphstore.Rows[string, string], view *graphstore.ReadView) error {
+							return graph.restoreConnectedStorage(ctx, rows, view, 0)
+						}
 					}
 					if err := restore(ctx, rows, old); err != nil {
 						t.Fatal(err)
