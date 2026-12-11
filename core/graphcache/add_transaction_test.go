@@ -236,6 +236,63 @@ func TestStoredEdgeAppendOnNewBucketsQualifiesTheWholeSelectedCut(t *testing.T) 
 	}
 }
 
+func TestStoredReceiptAppendWhileResetDetachedBoundsSourceProbe(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	key := graphstore.EdgeKey[string]{Tail: "a", Head: "b"}
+	sourceID := func(index int) graphstore.SourceID {
+		return graphstore.SourceID{ContribID: ContribID{byte(index), byte(index >> 8)}}
+	}
+	_, db, rows := newStoredEdgeReadTestGraph(t, now.Add(time.Hour), func(rows *graphstore.Rows[string, string], gen uint64, w graphstore.Writer, key graphstore.EdgeKey[string]) error {
+		for index := 1; index <= detachedResetAddSourceProbeLimit; index++ {
+			source := graphstore.Source{HLC: hlc.Timestamp{WallNs: int64(index + 1)}, Weight: 1}
+			if err := rows.ReplaceSource(w, gen, key, sourceID(index), nil, &source); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	graph := recoverTestReceiptTopology(t, db, rows, func() time.Time { return now })
+	resetKey := graphstore.EdgeKey[string]{Tail: "reset-tail", Head: "reset-head"}
+	owner := newWeight()
+	graph.storage.retainDetachedReset(resetKey, owner)
+	t.Cleanup(func() { graph.storage.releaseDetachedReset(resetKey, owner) })
+	check := func(want error) {
+		t.Helper()
+		revision := db.CommittedRevision()
+		tx, err := graph.TryStoredEdgeAppendOnNewBuckets(ctx,
+			[]EdgeItem[string]{{Tail: key.Tail, Head: key.Head, ContribID: ContribID{0xee, 0xee}, Weight: 7}},
+			hlc.Timestamp{WallNs: detachedResetAddSourceProbeLimit + 2})
+		if tx != nil {
+			tx.Abort()
+		}
+		if tx != nil || !errors.Is(err, want) || db.CommittedRevision() != revision || graph.EdgeCount() != 1 ||
+			graph.edges.count() != 0 || graph.storage.detachedReset(resetKey) != owner {
+			t.Fatalf("append probe changed its cut or returned the wrong refusal: %v/%v, want %v", tx, err, want)
+		}
+	}
+	corruptPrimary := func(index int) {
+		t.Helper()
+		if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
+			return rows.DeleteSource(w, gen, key, sourceID(index))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(ErrStoredEdgeAddAwaitingReset)
+	// The reset Source at the head also occupies one slot in the probe.
+	corruptPrimary(detachedResetAddSourceProbeLimit)
+	check(ErrStoredEdgeAddAwaitingReset)
+	if err := graph.StorageError(); err != nil {
+		t.Fatal(err)
+	}
+	corruptPrimary(1)
+	check(graphstore.ErrInvalidRow)
+	if err := graph.StorageError(); !errors.Is(err, graphstore.ErrInvalidRow) {
+		t.Fatalf("checked Source mismatch did not fence Graph storage: %v", err)
+	}
+}
+
 func TestStagedEdgeAddRejectedHistoryAllocationIsPerEdge(t *testing.T) {
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
 	expiration := time.Now().Add(time.Hour)

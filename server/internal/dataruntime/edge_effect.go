@@ -173,9 +173,14 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
 	}
 	if err != nil {
-		if overPending && receiptTopology && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) ||
-			errors.Is(err, graphcache.ErrStoredVertexAbsencePending) || errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints)) {
-			return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(errReceiptEdgeAddPreimage, err))
+		if receiptTopology {
+			if fault := graph.StorageError(); fault != nil && errors.Is(err, fault) {
+				s.markReceiptCommitFaultLocked()
+			} else if overPending && (err == graphcache.ErrStoredEdgeAddAwaitingReset ||
+				errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending) ||
+				errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints)) {
+				return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(errReceiptEdgeAddPreimage, err))
+			}
 		}
 		return nil, nil, writeError(err)
 	}
@@ -358,6 +363,9 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 	}
 	if err == nil {
 		err = rpcwire.ContextError(ctx.Err())
+	}
+	if err == nil && s.requiresNativeGraphStage() && s.runtime.ReceiptsEnabled() {
+		return "", connect.NewError(connect.CodeUnavailable, errReceiptEdgeAddPreimage)
 	}
 	return "", err
 }

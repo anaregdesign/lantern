@@ -1,19 +1,28 @@
 package backup
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/tarp"
 )
 
 func TestRestoreGraphPointStageCleanup(t *testing.T) {
@@ -153,5 +162,244 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+const physicalBackupChildEnv = "LANTERN_TEST_PHYSICAL_BACKUP_REOPEN"
+
+type physicalBackupReopen struct {
+	Workspace string
+	Cut       graphStoreCut
+}
+
+// TestGraphStorePhysicalBackupRestoreENOSPC runs only on an explicitly
+// supplied disposable Linux ext4 mount. It does not mount or format a device.
+func TestGraphStorePhysicalBackupRestoreENOSPC(t *testing.T) {
+	root := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_DIR")
+	confirmation := os.Getenv("LANTERN_TEST_PHYSICAL_ENOSPC_CONFIRM")
+	if root == "" && confirmation == "" {
+		t.Skip("requires an explicitly supplied disposable ext4 filesystem")
+	}
+	if runtime.GOOS != "linux" || confirmation != "disposable-fs-only" || !filepath.IsAbs(root) || filepath.Clean(root) != root || filepath.Dir(root) == root {
+		t.Fatal("supply a canonical Linux ext4 mount root and disposable-fs-only confirmation")
+	}
+	if canonical, err := filepath.EvalSymlinks(root); err != nil || canonical != root {
+		t.Fatalf("disposable mount root must resolve to itself: %v", err)
+	}
+	device, size, _ := physicalBackupVolume(t, "--mountpoint", root, true)
+	parent, _, _ := physicalBackupVolume(t, "--target", filepath.Dir(root), false)
+	if device == parent || size == 0 || size > 256<<20 {
+		t.Fatal("backup capacity test requires a separate ext4 device of at most 256 MiB")
+	}
+	if raw, child := os.LookupEnv(physicalBackupChildEnv); child {
+		verifyPhysicalBackupReopen(t, root, device, raw)
+		return
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "lost+found" || !entries[0].IsDir() {
+		t.Fatalf("backup capacity test requires a fresh ext4 mount: %v", err)
+	}
+	workspace, err := os.MkdirTemp(root, "lantern-backup-enospc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(workspace); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Logf("disposable ext4 device=%s size=%d", device, size)
+
+	ctx := t.Context()
+	cfg := testConfig(filepath.Join(workspace, "archive"))
+	cfg.NamespaceFormat, cfg.Retain = keyspace.Version, 1
+	b := testBackupper(t, cfg)
+	node := b.graphStore.NodeID()
+	put := func(value byte) {
+		t.Helper()
+		vertex := &pb.Vertex{Key: "data:backup-capacity", Value: &pb.Vertex_Bytes{Bytes: bytes.Repeat([]byte{value}, 256<<10)}}
+		if _, err := b.svc.PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point := func(id uint64) (string, graphStoreCut, [32]byte) {
+		t.Helper()
+		path := filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(id))
+		cut, raw, _, err := loadGraphPoint(ctx, path, cfg.InstanceID, id, cfg.NamespaceFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path, cut, sha256.Sum256(raw)
+	}
+	put(0x3a)
+	first, err := b.BackupNow(ctx)
+	if err != nil || first.PointID == 0 || first.Bytes < 256<<10 {
+		t.Fatalf("initial recovery point = %+v, %v", first, err)
+	}
+	priorPath, priorCut, priorDigest := point(first.PointID)
+	put(0xb4)
+	currentRevision := b.graphStore.CommittedRevision()
+	target := filepath.Join(workspace, "restored")
+
+	release := exhaustPhysicalBackupVolume(t, workspace, root, size)
+	refused, err := b.BackupNow(ctx)
+	requirePhysicalBackupENOSPC(t, err, "backup", "copy", filepath.Join(cfg.Dir, ".graph-backup-"))
+	if refused.PointID != 0 || b.stage != nil || b.graphStore.CommittedRevision() != currentRevision {
+		t.Fatalf("refused Backup published or retained work: %+v", refused)
+	}
+	if names, err := os.ReadDir(cfg.Dir); err != nil || len(names) != 1 || names[0].Name() != filepath.Base(priorPath) {
+		t.Fatalf("refused Backup altered the recovery catalog: %v %v", names, err)
+	}
+	err = RestoreGraphStore(ctx, priorPath, target, cfg.InstanceID, node, priorDigest)
+	requirePhysicalBackupENOSPC(t, err, "restore", "validation/copy", filepath.Join(workspace, ".graph-restore-"))
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused Restore created a target: %v", err)
+	}
+	if names, err := os.ReadDir(workspace); err != nil || len(names) != 2 || names[0].Name() != "archive" || names[1].Name() != "filler" {
+		t.Fatalf("refused Restore retained staging files: %v %v", names, err)
+	}
+	if _, cut, digest := point(first.PointID); cut != priorCut || digest != priorDigest {
+		t.Fatal("capacity refusal changed the prior recovery point")
+	}
+	release()
+
+	if err := RestoreGraphStore(ctx, priorPath, target, cfg.InstanceID, node, priorDigest); err != nil {
+		t.Fatal(err)
+	}
+	assertPhysicalBackupReopen(t, physicalBackupReopen{Workspace: filepath.Base(workspace), Cut: priorCut})
+	next, err := b.BackupNow(ctx)
+	if err != nil || next.PointID <= first.PointID || next.RetentionError != nil {
+		t.Fatalf("Backup retry = %+v %v", next, err)
+	}
+	_, updated, _ := point(next.PointID)
+	if updated.Revision != currentRevision || updated.Rows == priorCut.Rows || updated.Application.LocalSeq != priorCut.Application.LocalSeq+1 {
+		t.Fatalf("Backup retry did not bind the updated source cut: %+v", updated)
+	}
+	if _, err := os.Lstat(priorPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completed Backup did not apply retention: %v", err)
+	}
+}
+
+func physicalBackupVolume(t *testing.T, selector, path string, ext4 bool) (device string, size, available int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "findmnt", "--noheadings", "--raw", "--bytes", selector, path, "--output", "FSTYPE,FSROOT,MAJ:MIN,SIZE,AVAIL")
+	output, err := cmd.CombinedOutput()
+	fields := strings.Fields(string(output))
+	if err != nil || len(fields) != 5 || ext4 && (fields[0] != "ext4" || fields[1] != "/") {
+		t.Fatalf("inspect test filesystem: %v %s", err, output)
+	}
+	size, sizeErr := strconv.ParseInt(fields[3], 10, 64)
+	available, availableErr := strconv.ParseInt(fields[4], 10, 64)
+	if err := errors.Join(sizeErr, availableErr); err != nil || size < 0 || available < 0 {
+		t.Fatalf("invalid test filesystem capacity: %v %s", err, output)
+	}
+	return fields[2], size, available
+}
+
+func exhaustPhysicalBackupVolume(t *testing.T, workspace, root string, maxBytes int64) func() {
+	t.Helper()
+	path := filepath.Join(workspace, "filler")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	buffer := bytes.Repeat([]byte{0x96}, 1<<20)
+	chunk := int64(len(buffer))
+	var written int64
+	for attempt := 0; attempt < 1024 && written < maxBytes; attempt++ {
+		n, err := file.Write(buffer[:min(chunk, maxBytes-written)])
+		written += int64(n)
+		if err == nil {
+			err = file.Sync()
+		}
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("filler failed before kernel ENOSPC: %v", err)
+		}
+		if chunk > 1024 {
+			chunk = 1024
+			continue
+		}
+		const copyHeadroom = 32 << 10
+		if _, _, available := physicalBackupVolume(t, "--mountpoint", root, true); available != 0 || written <= copyHeadroom {
+			t.Fatalf("kernel filler ENOSPC at bytes=%d with available=%d", written, available)
+		}
+		// Keep room for private directories and headers while refusing the DATA copy.
+		if err := errors.Join(file.Truncate(written-copyHeadroom), file.Sync(), file.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, available := physicalBackupVolume(t, "--mountpoint", root, true); available <= 0 || available > copyHeadroom {
+			t.Fatalf("staging headroom = %d bytes", available)
+		} else {
+			t.Logf("kernel filler ENOSPC after %d bytes, then %d bytes available for private staging", written, available)
+		}
+		return func() {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Fatal("bounded filler did not observe kernel ENOSPC")
+	return nil
+}
+
+func requirePhysicalBackupENOSPC(t *testing.T, err error, operation, phase, stagePrefix string) {
+	t.Helper()
+	var tarpErr *tarp.OpError
+	var pathErr *os.PathError
+	if !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrPublicationUncertain) || errors.Is(err, ErrStagingCleanup) ||
+		!errors.As(err, &tarpErr) || tarpErr.Operation != operation || tarpErr.Phase != phase || tarpErr.Outcome != tarp.NotApplied ||
+		!errors.As(err, &pathErr) || pathErr.Op != "write" || !strings.HasPrefix(pathErr.Path, stagePrefix) {
+		t.Fatalf("expected a kernel ENOSPC during %s DATA staging: %v", operation, err)
+	}
+	t.Logf("kernel ENOSPC during %s phase=%s outcome=%s", operation, phase, tarpErr.Outcome)
+}
+
+func assertPhysicalBackupReopen(t *testing.T, expected physicalBackupReopen) {
+	t.Helper()
+	oracle, err := json.Marshal(expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestGraphStorePhysicalBackupRestoreENOSPC$", "-test.v")
+	cmd.Env = append(os.Environ(), physicalBackupChildEnv+"="+string(oracle))
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("restored cut failed to reopen in a new process: %v\n%s", err, output)
+	}
+	t.Logf("restored cut reopened in PID %d:\n%s", cmd.ProcessState.Pid(), output)
+}
+
+func verifyPhysicalBackupReopen(t *testing.T, root, device, oracle string) {
+	t.Helper()
+	var expected physicalBackupReopen
+	if len(oracle) > maxGraphCutBytes || json.Unmarshal([]byte(oracle), &expected) != nil ||
+		!strings.HasPrefix(expected.Workspace, "lantern-backup-enospc-") || filepath.Base(expected.Workspace) != expected.Workspace {
+		t.Fatal("invalid Backup test reopening witness")
+	}
+	target := filepath.Join(root, expected.Workspace, "restored")
+	if canonical, err := filepath.EvalSymlinks(target); err != nil || canonical != target {
+		t.Fatalf("restored test target must resolve to itself: %v", err)
+	}
+	if actual, _, _ := physicalBackupVolume(t, "--target", target, true); actual != device {
+		t.Fatal("restored test target is outside the disposable device")
+	}
+	db, err := graphstore.OpenExisting(t.Context(), target, expected.Cut.Application.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(checkRestoredGraph(t.Context(), db, expected.Cut), db.Close()); err != nil {
+		t.Fatal(err)
 	}
 }
