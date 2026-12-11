@@ -147,5 +147,5 @@ func (f custodyFixture) nextOriginal(before Cut) (Intent, Cut) {
 	after.Original = [32]byte{9, byte(after.Origin.LastSeq)}
 	after.Relay = [32]byte{8, byte(after.LocalSeq)}
 	after.Graph = [32]byte{7, byte(after.Revision)}
-	return Intent{Digest: after.Original, Origin: after.Origin}, after
+	return Intent{Digest: after.Original, Origin: after.Origin, After: after}, after
 }

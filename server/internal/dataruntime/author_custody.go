@@ -27,13 +27,13 @@ var (
 // Both are immutable for this serving runtime. On successful construction the
 // runtime releases Owner only after its native storage and relay close.
 type AuthorCustodyRuntime struct {
-	Owner        *authorcustody.Owner
-	Coverage     *historycoverage.Verified
-	Authorize    func(context.Context, authorcustody.Epoch) error
-	SignOriginal func(context.Context, authorcustody.Epoch, historycoverage.Original) ([]byte, error)
+	Owner              *authorcustody.Owner
+	Coverage           *historycoverage.Verified
+	Authorize          func(context.Context, authorcustody.Epoch) error
+	SignOriginal       func(context.Context, authorcustody.Epoch, historycoverage.Original) ([]byte, error)
 	SampleSnapshotTime func(context.Context, authorcustody.Epoch) (time.Time, error)
-	SignLiveSnapshot func(context.Context, authorcustody.Epoch, historycoverage.LiveSnapshotCut) (string, error)
-	stopped      *stoppedAuthorSelection
+	SignLiveSnapshot   func(context.Context, authorcustody.Epoch, historycoverage.LiveSnapshotCut) (string, error)
+	stopped            *stoppedAuthorSelection
 }
 
 // EnrollAuthorCustody seals the binding before a freshly allocated Origin is
@@ -202,7 +202,7 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 		// Only the exact next Original certified by the selected native cut
 		// can settle a previous crash. Refusing an old image leaves custody pending.
 		if verified == nil {
-			if cut.Original != state.Pending.Digest || cut.Origin != state.Pending.Origin || cut.LocalSeq <= state.Acknowledged.LocalSeq {
+			if cut != state.Pending.After {
 				return authorcustody.ErrConflict
 			}
 			return nil
@@ -218,20 +218,43 @@ func verifyAuthorCustodyStartup(ctx context.Context, db *graphstore.DB, namespac
 }
 
 type nativeAuthorWrite struct {
-	relay    *tarpRelay
-	intent   authorcustody.Intent
-	original historycoverage.Original
-	before   authorcustody.Cut
-	epoch    authorcustody.Epoch
-	begun    bool
+	relay          *tarpRelay
+	intent         authorcustody.Intent
+	original       historycoverage.Original
+	plannedRelay   tarpRelayCut
+	plannedReceipt *tarpReceiptCut
+	before         authorcustody.Cut
+	epoch          authorcustody.Epoch
+	begun          bool
 }
 
-func (w *nativeAuthorWrite) check(generation, revision uint64, snap *tarp.Snapshot) error {
+func (w *nativeAuthorWrite) check(selected, target graphstore.RowWriteCut, snap *tarp.Snapshot) error {
 	ctx := context.Background()
 	a := w.relay.author
+	witness, err := ReadTarpBackupWitness(ctx, w.relay.db.NodeID(), selected.Generation, snap, w.relay.namespace)
+	if err != nil {
+		return err
+	}
+	before, err := authorCustodyCut(witness, selected.Revision)
+	if err != nil {
+		return err
+	}
+	relay := w.plannedRelay
+	witness.Generation, witness.LocalSeq, witness.Digest = target.Generation, relay.last, relay.digest
+	witness.OriginRoot, witness.LocalOriginalDigest, witness.Clock = relay.originProof.digest, relay.localOriginal.digest, relay.floor
+	witness.Author = OriginState{Origin: witness.NodeID, LastSeq: w.original.Sequence, LastHLC: w.original.HLC}
+	if w.plannedReceipt != nil {
+		witness.setReceipt(*w.plannedReceipt)
+	}
+	after, err := authorCustodyCut(witness, target.Revision)
+	if err != nil {
+		return err
+	}
 	if w.begun {
-		// A first Apply may have refused the batch shape. Recheck authority
-		// at the next actual staging/selection boundary for the same intent.
+		// A definite batch refusal may restage the same logical write.
+		if before != w.before || after != w.intent.After {
+			return authorcustody.ErrConflict
+		}
 		return a.Authorize(ctx, w.epoch)
 	}
 	epoch, err := a.epoch(ctx)
@@ -241,14 +264,7 @@ func (w *nativeAuthorWrite) check(generation, revision uint64, snap *tarp.Snapsh
 	if w.original.Kind == historycoverage.OriginalDelete && w.original.Deadline.UnixNano() < epoch.Ends {
 		return errors.New("author Delete deadline precedes the selected history coverage end")
 	}
-	witness, err := ReadTarpBackupWitness(ctx, w.relay.db.NodeID(), generation, snap, w.relay.namespace)
-	if err != nil {
-		return err
-	}
-	before, err := authorCustodyCut(witness, revision)
-	if err != nil {
-		return err
-	}
+	w.intent.After = after
 	if err := a.Owner.Begin(epoch, before, w.intent); err != nil {
 		return err
 	}
@@ -258,39 +274,43 @@ func (w *nativeAuthorWrite) check(generation, revision uint64, snap *tarp.Snapsh
 	return a.Authorize(ctx, epoch)
 }
 
-func (w *nativeAuthorWrite) finish(writeErr error) (result error) {
-	if !w.begun {
+func (w *nativeAuthorWrite) acknowledge(selected graphstore.RowWriteCut, snap *tarp.Snapshot) error {
+	witness, err := ReadTarpBackupWitness(context.Background(), w.relay.db.NodeID(), selected.Generation, snap, w.relay.namespace)
+	if err != nil {
+		return err
+	}
+	cut, err := authorCustodyCut(witness, selected.Revision)
+	if err != nil {
+		return err
+	}
+	return w.relay.author.Owner.Commit(w.intent.Digest, cut)
+}
+
+func (w *nativeAuthorWrite) finish(writeErr error) error {
+	if writeErr == nil || !w.begun {
 		return writeErr
 	}
-	a := w.relay.author.Owner
-	if writeErr != nil {
-		switch exact := writeErr.(type) {
-		case *tarp.OpError:
-			if exact.Outcome != tarp.NotApplied || errors.Is(exact, tarp.ErrUnhealthy) || errors.Is(exact, tarp.ErrCommitUncertain) {
-				return writeErr
-			}
-		case *tarp.BatchLimitError:
-		default:
-			return writeErr
-		}
-		// The checked adapter certifies this specific mutation did not become
-		// selected. The preimage is the one already sealed in its intent.
-		if err := a.Abort(w.intent.Digest, w.before); err != nil {
-			return &mutationlog.DefiniteWALAbort{Cause: errors.Join(writeErr, err)}
-		}
+	var native *tarp.OpError
+	if !errors.As(writeErr, &native) {
 		return writeErr
 	}
-	view, err := w.relay.db.Read()
-	if err != nil {
-		return &mutationlog.CommittedWALInterruption{Cause: err}
+	if native.Outcome == tarp.Committed {
+		return &mutationlog.CommittedWALInterruption{Cause: writeErr}
 	}
-	cut, err := ReadAuthorCustodyCut(context.Background(), view, w.relay.namespace, false)
-	if err = errors.Join(err, view.Close()); err == nil {
-		err = a.Commit(w.intent.Digest, cut)
+	if native.Outcome != tarp.NotApplied || errors.Is(writeErr, tarp.ErrUnhealthy) || errors.Is(writeErr, tarp.ErrCommitUncertain) {
+		return writeErr
 	}
-	if err != nil {
-		return &mutationlog.CommittedWALInterruption{Cause: err}
+	if err := w.abortDefinite(); err != nil {
+		return &mutationlog.DefiniteWALAbort{Cause: errors.Join(writeErr, err)}
 	}
+	return writeErr
+}
+
+func (w *nativeAuthorWrite) abortDefinite() error {
+	if err := w.relay.author.Owner.Abort(w.intent.Digest, w.before); err != nil {
+		return err
+	}
+	w.begun = false
 	return nil
 }
 

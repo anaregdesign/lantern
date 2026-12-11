@@ -260,14 +260,7 @@ func ReadTarpBackupWitness(ctx context.Context, node hlc.NodeID, gen uint64, sna
 		if e != nil {
 			return TarpBackupWitness{}, e
 		}
-		w.ReceiptEpoch = ledger.epoch
-		w.ReceiptGeneration = ledger.endpoint
-		w.ReceiptHighWaterMillis = ledger.highWater
-		w.ReceiptCount = ledger.count
-		w.ReceiptDigest = ledger.digest
-		w.ReceiptRetiredCount = ledger.retiredCount
-		w.ReceiptRetiredDigest = ledger.retiredDigest
-		w.ReceiptBaselineDigest = ledger.baselineDigest
+		w.setReceipt(ledger)
 	} else if !errors.Is(e, tarp.ErrNotFound) {
 		if e != nil {
 			return TarpBackupWitness{}, e
@@ -275,6 +268,14 @@ func ReadTarpBackupWitness(ctx context.Context, node hlc.NodeID, gen uint64, sna
 		return TarpBackupWitness{}, errors.New("unexpected receipt metadata in graph-only backup")
 	}
 	return w, nil
+}
+
+func (w *TarpBackupWitness) setReceipt(ledger tarpReceiptCut) {
+	w.ReceiptEpoch, w.ReceiptGeneration = ledger.epoch, ledger.endpoint
+	w.ReceiptHighWaterMillis = ledger.highWater
+	w.ReceiptCount, w.ReceiptDigest = ledger.count, ledger.digest
+	w.ReceiptRetiredCount, w.ReceiptRetiredDigest = ledger.retiredCount, ledger.retiredDigest
+	w.ReceiptBaselineDigest = ledger.baselineDigest
 }
 
 type tarpRelayStartup struct {

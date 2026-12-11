@@ -5,6 +5,8 @@ import (
 	"crypto"
 	"errors"
 	"io"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -78,6 +80,16 @@ func TestFrozenFenceAndSuccessorAcrossReopen(t *testing.T) {
 	if err := reopened.BeginSelection(verified, verified.Cut(), knownOrigin(state.Acknowledged.Origin), final, candidate); err == nil {
 		t.Fatal("donor cut did not contain the exact fenced author point")
 	}
+	disk := reopened.disk
+	reopened.disk.syncDir = func(string) error { return syscall.ENOSPC }
+	if err := reopened.BeginSelection(verified, verified.Cut(), knownOrigin(final.Origin), final, candidate); !errors.Is(err, syscall.ENOSPC) ||
+		errors.Is(err, ErrUncertain) {
+		t.Fatalf("insufficient capacity during preparation was not definitely refused: %v", err)
+	}
+	if stillFrozen, err := reopened.CheckFrozen(state.Epoch, final); err != nil || stillFrozen != frozen {
+		t.Fatalf("preparation changed the sealed predecessor: %v", err)
+	}
+	reopened.disk = disk
 	if err := reopened.BeginSelection(verified, verified.Cut(), knownOrigin(final.Origin), final, candidate); err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +101,27 @@ func TestFrozenFenceAndSuccessorAcrossReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer selecting.Close()
+	pending, err := selecting.State()
+	if err != nil || pending.Phase != Selecting || pending.Selection == nil {
+		t.Fatalf("prepared selector did not survive reopen: %v", err)
+	}
+	companion := recoveryCheckpoint(selecting.lease.Path(), recoveryAfterImage)
+	saved := companion + ".saved"
+	if err := os.Rename(companion, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := selecting.CheckPreparedSelection(*pending.Selection); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing activation checkpoint permitted a cold native retry: %v", err)
+	}
+	if err := selecting.BeginSelection(verified, verified.Cut(), knownOrigin(final.Origin), final, candidate); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a retry recreated the activation checkpoint: %v", err)
+	}
+	if err := os.Rename(saved, companion); err != nil {
+		t.Fatal(err)
+	}
+	if err := selecting.CheckPreparedSelection(*pending.Selection); err != nil {
+		t.Fatalf("the exact retained activation checkpoint did not permit a cold native retry: %v", err)
+	}
 	if err := selecting.CheckActive(state.Epoch, final); !errors.Is(err, ErrPending) {
 		t.Fatalf("old image opened inside successor selection: %v", err)
 	}

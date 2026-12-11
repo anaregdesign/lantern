@@ -68,6 +68,15 @@ func TestOwnerReconcilesExactUncertainPublication(t *testing.T) {
 	if err := reopened.Commit(intent.Digest, forged); !errors.Is(err, ErrConflict) {
 		t.Fatalf("different original resolved pending custody: %v", err)
 	}
+	laterRevision, laterClock, differentGraph := after, after, after
+	laterRevision.Revision++
+	laterClock.Receipt.HighWaterMillis++
+	differentGraph.Graph[0] ^= 1
+	for _, changed := range []Cut{laterRevision, laterClock, differentGraph} {
+		if err := reopened.Commit(intent.Digest, changed); !errors.Is(err, ErrConflict) {
+			t.Fatalf("same Original at a different cut resolved pending custody: %v", err)
+		}
+	}
 	if err := reopened.Commit(intent.Digest, after); err != nil {
 		t.Fatal(err)
 	}

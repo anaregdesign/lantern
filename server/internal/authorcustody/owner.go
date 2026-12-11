@@ -160,13 +160,17 @@ func (o *Owner) Begin(epoch Epoch, before Cut, intent Intent) error {
 	if err := o.checkActiveLocked(epoch, before); err != nil {
 		return err
 	}
-	if !intent.valid(o.state.Identity, before) {
+	if o.state.Revision > math.MaxUint64-2 || !intent.valid(o.state.Identity, before) {
 		return ErrInvalid
 	}
 	state := o.state
 	state.Acknowledged = before.publication()
 	state.Pending = &intent
-	if err := o.persistLocked(state); err != nil {
+	state.Revision++
+	if err := o.prepareCustodyLocked(state,
+		namedCheckpoint{slot: recoveryBefore, state: settledOriginal(state, state.Acknowledged)},
+		namedCheckpoint{slot: recoveryAfterImage, state: settledOriginal(state, intent.After)},
+	); err != nil {
 		return err
 	}
 	o.liveIntent = true
@@ -183,15 +187,11 @@ func (o *Owner) Commit(digest [32]byte, observed Cut) error {
 		return err
 	}
 	state := o.state
-	before := state.Acknowledged
 	if state.Phase != Active || state.Pending == nil || state.Pending.Digest != digest ||
-		!observed.follows(before, state.Identity) || observed.Origin != state.Pending.Origin ||
-		observed.Original != digest || observed.LocalSeq <= before.LocalSeq {
+		observed.publication() != state.Pending.After {
 		return ErrConflict
 	}
-	state.Pending = nil
-	state.Acknowledged = observed.publication()
-	if err := o.persistLocked(state); err != nil {
+	if err := o.selectPreparedCustodyLocked(recoveryAfterImage, settledOriginal(state, state.Pending.After)); err != nil {
 		return err
 	}
 	o.liveIntent = false
@@ -212,10 +212,16 @@ func (o *Owner) Abort(digest [32]byte, unchanged Cut) error {
 		state.Pending.Digest != digest || unchanged.publication() != state.Acknowledged {
 		return ErrConflict
 	}
-	state.Pending = nil
-	if err := o.persistLocked(state); err != nil {
+	if err := o.selectPreparedCustodyLocked(recoveryBefore, settledOriginal(state, state.Acknowledged)); err != nil {
 		return err
 	}
 	o.liveIntent = false
 	return nil
+}
+
+func settledOriginal(state State, cut Cut) State {
+	state.Pending = nil
+	state.Acknowledged = cut
+	state.Revision++
+	return state
 }

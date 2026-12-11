@@ -515,6 +515,9 @@ func SelectStoppedAuthorPrepared(ctx context.Context, db *graphstore.DB, owner *
 			if cut != plan.After {
 				return authorcustody.ErrConflict
 			}
+			if err := owner.CheckPreparedSelection(*plan); err != nil {
+				return err
+			}
 			lower, upper, err := observe(ctx, state.Identity, plan.Epoch)
 			if err == nil && !coverage.ValidAt(lower, upper) {
 				err = authorcustody.ErrConflict

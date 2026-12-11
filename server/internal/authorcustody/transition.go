@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"math"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -114,10 +115,7 @@ func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual histor
 	selection := Selection{Epoch: epoch, Before: before, After: after, Donor: actual}
 	switch state.Phase {
 	case Selecting:
-		if state.Selection != nil && *state.Selection == selection {
-			return nil
-		}
-		return ErrConflict
+		return o.checkPreparedSelectionLocked(selection)
 	case Frozen:
 		signed, err := o.checkFrozenLocked(state.Epoch, before)
 		if err != nil {
@@ -159,8 +157,36 @@ func (o *Owner) BeginSelection(verified *historycoverage.Verified, actual histor
 	if !seenLocal || local != after.Origin || local != before.Origin || after.Original != before.Original {
 		return ErrConflict
 	}
+	if state.Revision > math.MaxUint64-2 {
+		return ErrInvalid
+	}
 	state.Phase, state.Selection = Selecting, &selection
-	return o.persistLocked(state)
+	state.Revision++
+	return o.prepareCustodyLocked(state, namedCheckpoint{recoveryAfterImage, settledSelection(state)})
+}
+
+// CheckPreparedSelection verifies that the exact stopped selector still has
+// its durable activation checkpoint before retrying the native write.
+func (o *Owner) CheckPreparedSelection(selection Selection) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := o.readyLocked(); err != nil {
+		return err
+	}
+	return o.checkPreparedSelectionLocked(selection)
+}
+
+func (o *Owner) checkPreparedSelectionLocked(selection Selection) error {
+	state := o.state
+	if state.Phase != Selecting || state.Selection == nil || *state.Selection != selection {
+		return ErrConflict
+	}
+	if state.Revision == math.MaxUint64 {
+		return ErrInvalid
+	}
+	return o.lease.WithPath(func(path string) error {
+		return matchPreparedCheckpoint(recoveryCheckpoint(path, recoveryAfterImage), settledSelection(state))
+	})
 }
 
 // FinishSelection opens the successor authority only after the exact staged
@@ -184,11 +210,19 @@ func (o *Owner) FinishSelection(verified *historycoverage.Verified, observed Cut
 		state.Selection.After != observed {
 		return ErrConflict
 	}
+	if state.Revision == math.MaxUint64 {
+		return ErrInvalid
+	}
+	return o.selectPreparedCustodyLocked(recoveryAfterImage, settledSelection(state))
+}
+
+func settledSelection(state State) State {
+	state.Revision++
 	state.Phase = Active
 	state.Epoch = state.Selection.Epoch
-	state.Acknowledged = observed
+	state.Acknowledged = state.Selection.After
 	state.Selection = nil
 	state.Fence = nil
 	state.Transition = historycoverage.Transition{}
-	return o.persistLocked(state)
+	return state
 }

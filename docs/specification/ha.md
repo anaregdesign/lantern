@@ -228,11 +228,17 @@ Same-Origin restart or archive restore also checks independent evidence of
 the last acknowledged local cut. Bind an enrolled Graph image to its independent
 checkpoint with an immutable identifier in Lantern's GraphStore manifest. Treat
 a missing or mismatched checkpoint as refusal, including when an old image
-reopens successfully at the storage layer. For each new Original, flush its
-exact intent to custody and verify live authority again before submitting
-the selecting native write. Confirm the exact selected Original and settle custody
-before acknowledgment. After interruption, resolve only from the validated
-selected native ledger. A stopped operator verifies that ledger's Relay chain,
+reopens successfully at the storage layer. For each new Original, bind the
+intent to the exact prepared native cut, including the Origin and Relay
+evidence and the applicable Receipt ledger. Write and synchronize both
+terminal custody checkpoints and the intent before rechecking live authority
+and submitting the native write. Ordinary writes keep the selected generation
+and advance its revision once. The bounded staged path can retry the same cut
+after definite refusal of the batch shape. Within the GraphStore writer gate,
+verify the actual selected cut and settle custody from the prepared committed
+checkpoint before acknowledgment. A definite refusal from the live attempt can
+consume the prepared predecessor checkpoint. After interruption, resolve only
+from the validated exact postimage. A stopped operator verifies that ledger's Relay chain,
 signed Originals and Origin evidence before settling an intent or signing a
 fence. A committed Tarp effect with unsettled author custody keeps publication
 fenced until resolution.
@@ -273,7 +279,12 @@ retained and retired floors on that pin under the donor identity. The custody
 checkpoint continues to bind the donor's persisted local clock. The donor and
 operator bind separate signatures to that same artifact. The receiver validates the certificate and exact donor artifact before
 staging, and verifies the complete local predecessor and hidden candidate on the
-same physical read pin just before selection. The staged image carries the new
+same physical read pin just before selection. Before switching the Graph, write
+and synchronize the exact successor checkpoint in the independent custody
+directory. A restarted selector verifies the retained checkpoint before it
+can publish the successor. Once the exact new cut and current authority are
+verified, select the prepared checkpoint by same-directory replacement and
+synchronization. The staged image carries the new
 certificate and roster with Graph, Origin, Relay, applicable Receipt state and
 Search rebuild evidence. Normalize expiring Graph rows against one qualified
 lower-bound sample. Preserve the previous local Original witness and retire
@@ -504,8 +515,10 @@ configured time source.
 - `Lantern.HA.restoring_graph_image_preserves_d4_author_fence` and `Lantern.HA.reopening_d4_author_requires_selected_successor` check the independent custody and successor cut requirements.
 - `Lantern.HA.absent_d4_checkpoint_refuses_enrolled_open`, `Lantern.HA.frozen_d4_checkpoint_refuses_enrolled_open` and `Lantern.HA.enrolled_d4_open_requires_matching_checkpoint` verify the bound startup checks.
 - `Lantern.HA.lost_authority_refuses_d4_selection_after_intent` and `Lantern.HA.unsettled_d4_author_intent_cannot_acknowledge` verify the final selection and acknowledgment checks.
+- `Lantern.HA.d4_original_selection_binds_exact_prepared_checkpoints` and `Lantern.HA.d4_original_acknowledgment_cannot_substitute_another_cut` verify the exact ordinary write and its custody settlement.
 - `Lantern.HA.create_original_requires_local_d4_admission` verifies that standalone Create uses ordinary D4 Original admission without a Delete deadline and refuses replicated and peer Create routes.
 - `Lantern.HA.d4_prepared_selector_cannot_substitute_rebuilt_rows`, `Lantern.HA.d4_prepared_predecessor_stays_fenced` and `Lantern.HA.d4_exact_native_selector_still_requires_current_proof` check both sides of interrupted native selection.
+- `Lantern.HA.d4_successor_requires_prepared_checkpoint` checks that even an exact successor needs an independently prepared custody checkpoint to resume selection or activate.
 - `Lantern.HA.d4_live_refusal_settles_exact_predecessor` and `Lantern.HA.d4_reopened_predecessor_cannot_settle_refusal` distinguish the live owner's definite outcome from an unresolved reservation on reopen.
 - `Lantern.HA.d4_first_authority_rejects_substituted_predecessor_or_reused_identity` and `Lantern.HA.d4_first_authority_requires_sequence_one_and_absent_donor_origin` check independently pinned predecessor authority and fresh Origin admission.
 - `Lantern.HA.d4_genesis_refuses_existing_history` and `Lantern.HA.d4_genesis_retry_requires_same_selected_certificate` check the empty-history activation and interrupted-retry boundary.

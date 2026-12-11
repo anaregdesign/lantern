@@ -33,10 +33,23 @@ func (db *DB) UpdateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 // lock and must not acquire that lock. An oversized fallback has no window.
 type RowApplyWindow func(generation, revision uint64, active bool)
 
+// RowWriteCut identifies a GraphStore generation and its logical revision.
+type RowWriteCut struct {
+	Generation, Revision uint64
+}
+
 // RowCommitCheck rechecks publication authority against the selected preimage
-// under the writer gate. It can be called again after a definite batch refusal.
+// and exact target under the writer gate. It can be called again after a definite batch refusal.
 // The checker must never enter the GraphStore writer gate.
-type RowCommitCheck func(generation, revision uint64, snapshot *tarp.Snapshot) error
+type RowCommitCheck func(before, target RowWriteCut, snapshot *tarp.Snapshot) error
+
+// RowWriteHooks bracket the selecting operation under the same writer gate.
+// Acknowledge may inspect the actual selected cut after the native commit. Its
+// failure fences GraphStore as a committed interruption.
+type RowWriteHooks struct {
+	Check       RowCommitCheck
+	Acknowledge func(selected RowWriteCut, snapshot *tarp.Snapshot) error
+}
 
 // UpdateRowsWithApplyWindow has UpdateRows' publication semantics and exposes
 // its ordinary synchronous Apply window without acquiring another read pin.
@@ -74,20 +87,21 @@ func (db *DB) UpdateRowsWithTombstoneWitnesses(ctx context.Context,
 func (db *DB) UpdateRowsWithScratchBudget(ctx context.Context,
 	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses, scratchBytes uint64,
 ) (TombstoneWitnesses, error) {
-	return db.UpdateRowsChecked(ctx, prepare, window, expected, scratchBytes, nil)
+	return db.UpdateRowsChecked(ctx, prepare, window, expected, scratchBytes, RowWriteHooks{})
 }
 
 // UpdateRowsChecked calls check before the selecting storage operation for
-// ordinary, coalesced, and staged writes and whole-generation replacements.
+// ordinary, coalesced and staged writes. A checked write preserves the active
+// generation. Its admission limit cannot trigger a whole-generation copy.
 func (db *DB) UpdateRowsChecked(ctx context.Context,
-	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses, scratchBytes uint64, check RowCommitCheck,
+	prepare func(uint64, *tarp.Snapshot, Writer) error, window RowApplyWindow, expected TombstoneWitnesses, scratchBytes uint64, hooks RowWriteHooks,
 ) (TombstoneWitnesses, error) {
 	var published TombstoneWitnesses
 	var witness *TombstoneWitnesses
 	if expected.Certified() {
 		witness = &published
 	}
-	err := db.updateRows(ctx, prepare, window, expected, witness, rowUpdateLimits{scratchBytes: scratchBytes, check: check})
+	err := db.updateRows(ctx, prepare, window, expected, witness, rowUpdateLimits{scratchBytes: scratchBytes, hooks: hooks})
 	if err != nil {
 		return TombstoneWitnesses{}, err
 	}
@@ -96,7 +110,7 @@ func (db *DB) UpdateRowsChecked(ctx context.Context,
 
 type rowUpdateLimits struct {
 	scratchBytes uint64
-	check        RowCommitCheck
+	hooks        RowWriteHooks
 	// A finite page derives its lease from the checked edits and refuses a
 	// whole-generation copy if the staged writer reaches a limit.
 	finitePage bool
@@ -109,6 +123,11 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	defer db.mu.Unlock()
 	if err := db.available(); err != nil {
 		return err
+	}
+	checked := limits.hooks.Check != nil || limits.hooks.Acknowledge != nil
+	if checked {
+		before := db.head.revision
+		defer func() { result = db.finishCheckedRows(before, limits.hooks, result) }()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -224,7 +243,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	if !batch.oversized {
-		if err := db.checkRowCommit(snap, limits.check); err != nil {
+		if err := db.checkRowCommit(snap, next, limits.hooks.Check); err != nil {
 			return err
 		}
 		if err := db.commitRowsWithApplyWindow(next, &batch.batch, batch.graphBytes, window); !exceedsBatchCapacity(err) {
@@ -236,7 +255,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	batch.deadlines = [len(tombstoneDeadlineIndexes)]boundedDeadlineUpdate{}
 	plan := newRowUpdate(ctx, db.head.active, db.planDir, &db.rowRunFiles)
 	plan.db, plan.snapshot = db, snap
-	plan.check = limits.check
+	plan.check = limits.hooks.Check
 	plan.sourceRetirementPreparation = sourceRetirementPreparation{ctx: ctx, snapshot: snap, head: db.head}
 	stagedAttempted := false
 	if chargeScratch {
@@ -316,7 +335,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	}
 	stagedAttempted = true
 	err = db.commitStagedRows(ctx, snap, next, &plan)
-	if !limits.finitePage && retirement.ledger.generation == 0 && canReplaceStagedLimit(err) {
+	if !checked && !limits.finitePage && retirement.ledger.generation == 0 && canReplaceStagedLimit(err) {
 		if plan.byteLease != nil && plan.byteLease.Volume != nil {
 			// Full-generation copy has a different publication footprint.
 			return errors.Join(ErrRowRunScratchBudget, err)
@@ -367,7 +386,7 @@ func (db *DB) applyCoalescedRows(ctx context.Context, snap *tarp.Snapshot, next 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if err := db.checkRowCommit(snap, plan.check); err != nil {
+	if err := db.checkRowCommit(snap, next, plan.check); err != nil {
 		return false, err
 	}
 	err = db.commitRows(next, &batch, graphBytes)
@@ -399,11 +418,37 @@ func (db *DB) commitRowsWithApplyWindow(next manifest, batch *tarp.WriteBatch, g
 	return db.commitRows(next, batch, graphBytes)
 }
 
-func (db *DB) checkRowCommit(snap *tarp.Snapshot, check RowCommitCheck) error {
+func (db *DB) checkRowCommit(snap *tarp.Snapshot, next manifest, check RowCommitCheck) error {
 	if check != nil {
-		if err := check(db.head.active, db.head.revision, snap); err != nil {
+		before := RowWriteCut{Generation: db.head.active, Revision: db.head.revision}
+		target := RowWriteCut{Generation: next.active, Revision: next.revision}
+		if err := check(before, target, snap); err != nil {
 			return &tarp.OpError{Operation: "update graph rows", Phase: "admission", Outcome: tarp.NotApplied, Err: err}
 		}
+	}
+	return nil
+}
+
+func (db *DB) finishCheckedRows(before uint64, hooks RowWriteHooks, result error) error {
+	if result != nil {
+		var native *tarp.OpError
+		if db.head.revision == before && db.available() == nil && !errors.As(result, &native) {
+			// No checked write can switch generation. A healthy unchanged
+			// head proves an error while preparing or restaging applied nothing.
+			return &tarp.OpError{Operation: "update graph rows", Phase: "prepare", Outcome: tarp.NotApplied, Err: result}
+		}
+		return result
+	}
+	if hooks.Acknowledge == nil || db.head.revision == before {
+		return nil
+	}
+	snapshot, err := db.raw.Snapshot()
+	if err == nil {
+		selected := RowWriteCut{Generation: db.head.active, Revision: db.head.revision}
+		err = errors.Join(hooks.Acknowledge(selected, snapshot), snapshot.Close())
+	}
+	if err != nil {
+		return db.observeWrite(&tarp.OpError{Operation: "update graph rows", Phase: "acknowledge", Outcome: tarp.Committed, Err: err})
 	}
 	return nil
 }
@@ -426,7 +471,7 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 	prepared := prepareStagedRows(ctx, snap, rows, manifestEdit, db.segmentTarget)
 	var check func() error
 	if plan.check != nil {
-		check = func() error { return db.checkRowCommit(snap, plan.check) }
+		check = func() error { return db.checkRowCommit(snap, next, plan.check) }
 	}
 	if err := db.applyStagedChecked(ctx, prepared.mutations(rows, manifestEdit), check); err != nil {
 		return err
@@ -1100,8 +1145,5 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 		return err
 	}
 	next.active, next.allocated = id, id
-	if err := db.checkRowCommit(snap, p.check); err != nil {
-		return err
-	}
 	return db.commit(next, &tarp.WriteBatch{})
 }

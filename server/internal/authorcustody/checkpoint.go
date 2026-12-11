@@ -39,7 +39,11 @@ func recoveryCheckpoint(path, step string) string {
 	return filepath.Join(filepath.Dir(path), recoveryPrefix+hex.EncodeToString(name[:])+"-"+step)
 }
 
-func writeRecoveryCheckpoint(path string, state State, disk checkpointIO) error {
+func writeRecoveryCheckpoint(path string, state State) error {
+	raw, err := encodeCheckpoint(state)
+	if err != nil {
+		return err
+	}
 	info, err := os.Lstat(path)
 	if err == nil {
 		if !info.Mode().IsRegular() {
@@ -51,7 +55,11 @@ func writeRecoveryCheckpoint(path string, state State, disk checkpointIO) error 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return writeCheckpoint(path, state, true, disk)
+	f, err := privatefile.Create(path, os.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	return syncCheckpointContents(f, raw)
 }
 
 func selectRecoveryCheckpoint(from, path string, disk checkpointIO) error {
@@ -62,6 +70,22 @@ func selectRecoveryCheckpoint(from, path string, disk checkpointIO) error {
 }
 
 func readCheckpoint(path string) (State, error) {
+	return readCheckpointContents(path, nil)
+}
+
+func matchPreparedCheckpoint(path string, want State) error {
+	expected, err := encodeCheckpoint(want)
+	if err != nil {
+		return err
+	}
+	_, err = readCheckpointContents(path, expected)
+	return err
+}
+
+// An exact prepared file was already synced before the canonical reservation
+// was published. A canonical checkpoint read must settle any prior uncertain
+// replacement before exposing the decoded state.
+func readCheckpointContents(path string, expected []byte) (State, error) {
 	var state State
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -83,6 +107,12 @@ func readCheckpoint(path string) (State, error) {
 	raw, err := io.ReadAll(io.LimitReader(f, checkpointLimit+1))
 	if err != nil {
 		return state, err
+	}
+	if expected != nil {
+		if !bytes.Equal(raw, expected) {
+			return State{}, ErrConflict
+		}
+		return State{}, nil
 	}
 	if len(raw) <= header || len(raw) > checkpointLimit || !bytes.HasPrefix(raw, []byte(checkpointMagic)) ||
 		sha256.Sum256(raw[header:]) != [32]byte(raw[len(checkpointMagic):header]) {
@@ -114,6 +144,57 @@ type checkpointIO struct {
 	syncDir func(string) error
 }
 
+type namedCheckpoint struct {
+	slot  string
+	state State
+}
+
+// prepareCustodyLocked syncs all fixed companion files before selecting the
+// durable reservation. Failures before the canonical replacement leave the
+// old owner authoritative and the same slots reusable on a fresh attempt.
+func (o *Owner) prepareCustodyLocked(reservation State, terminals ...namedCheckpoint) error {
+	if err := o.lease.WithPath(func(path string) error {
+		for _, terminal := range terminals {
+			if err := writeRecoveryCheckpoint(recoveryCheckpoint(path, terminal.slot), terminal.state); err != nil {
+				return err
+			}
+		}
+		staged := recoveryCheckpoint(path, recoveryReservation)
+		if err := writeRecoveryCheckpoint(staged, reservation); err != nil {
+			return err
+		}
+		if err := o.disk.syncDir(filepath.Dir(path)); err != nil {
+			return err
+		}
+		if err := selectRecoveryCheckpoint(staged, path, o.disk); err != nil {
+			o.faulted = true
+			return errors.Join(ErrUncertain, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	o.state = reservation
+	return nil
+}
+
+// selectPreparedCustodyLocked must only run after its caller proves the
+// native outcome. Settlement performs no new checkpoint allocation.
+func (o *Owner) selectPreparedCustodyLocked(slot string, expected State) error {
+	if err := o.lease.WithPath(func(path string) error {
+		prepared := recoveryCheckpoint(path, slot)
+		if err := matchPreparedCheckpoint(prepared, expected); err != nil {
+			return err
+		}
+		return selectRecoveryCheckpoint(prepared, path, o.disk)
+	}); err != nil {
+		o.faulted = true
+		return errors.Join(ErrUncertain, err)
+	}
+	o.state = expected
+	return nil
+}
+
 func writeCheckpoint(path string, state State, create bool, disk checkpointIO) error {
 	raw, err := encodeCheckpoint(state)
 	if err != nil {
@@ -133,13 +214,7 @@ func writeCheckpoint(path string, state State, create bool, disk checkpointIO) e
 	if !create {
 		defer func() { _ = os.Remove(source) }()
 	}
-	if n, err := f.Write(raw); err != nil || n != len(raw) {
-		if err == nil {
-			err = io.ErrShortWrite
-		}
-		return errors.Join(err, f.Close())
-	}
-	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+	if err := syncCheckpointContents(f, raw); err != nil {
 		return err
 	}
 	if !create {
@@ -148,4 +223,14 @@ func writeCheckpoint(path string, state State, create bool, disk checkpointIO) e
 		}
 	}
 	return disk.syncDir(dir)
+}
+
+func syncCheckpointContents(f *os.File, raw []byte) error {
+	if n, err := f.Write(raw); err != nil || n != len(raw) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return errors.Join(err, f.Close())
+	}
+	return errors.Join(f.Sync(), f.Close())
 }

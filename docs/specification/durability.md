@@ -267,6 +267,13 @@ This accepted work bypasses fresh admission and reduces the capacity available
 to fresh work until its files release. Memory-only Origin frontiers and
 verification without spill carry no file reservation.
 
+An enrolled D4 ordinary write uses the native batch or bounded staged input
+on the active generation. Refuse a write that cannot fit those paths before
+application selection. Never convert a checked ordinary write limit into a
+whole-generation copy. Lantern prepares physical custody settlement for the
+exact native cut independently of Tarp. See the
+[D4 custody contract](ha.md#node-recovery-and-destructive-loss).
+
 Sweep expired and superseded rows against a fresh checked preimage using
 bounded row, byte and time turns with fair resume. Keep exact deadlines and
 causal barriers, and don't treat housekeeping lag as logical liveness.

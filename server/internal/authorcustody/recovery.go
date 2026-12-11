@@ -1,8 +1,6 @@
 package authorcustody
 
 import (
-	"bytes"
-	"errors"
 	"math"
 
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -55,28 +53,12 @@ func (o *Owner) BeginRecovery(epoch Epoch, proof [32]byte, before, after Cut) er
 	}
 	state.Phase, state.Acknowledged, state.Recovery = Recovering, before, &recovery
 	state.Revision++
-	if err := o.lease.WithPath(func(path string) error {
-		for _, candidate := range []struct {
-			slot string
-			data State
-		}{
-			{recoveryBefore, settledRecovery(state, before)},
-			{recoveryAfterImage, settledRecovery(state, after)},
-			{recoveryReservation, state},
-		} {
-			if err := writeRecoveryCheckpoint(recoveryCheckpoint(path, candidate.slot), candidate.data, o.disk); err != nil {
-				return err
-			}
-		}
-		if err := selectRecoveryCheckpoint(recoveryCheckpoint(path, recoveryReservation), path, o.disk); err != nil {
-			o.faulted = true
-			return errors.Join(ErrUncertain, err)
-		}
-		return nil
-	}); err != nil {
+	if err := o.prepareCustodyLocked(state,
+		namedCheckpoint{recoveryBefore, settledRecovery(state, before)},
+		namedCheckpoint{recoveryAfterImage, settledRecovery(state, after)},
+	); err != nil {
 		return err
 	}
-	o.state = state
 	o.liveRecovery = true
 	return nil
 }
@@ -123,27 +105,9 @@ func (o *Owner) completeRecoveryLocked(state State, observed Cut, slot string) e
 	if state.Revision == math.MaxUint64 {
 		return ErrInvalid
 	}
-	next := settledRecovery(state, observed)
-	if err := o.lease.WithPath(func(path string) error {
-		prepared := recoveryCheckpoint(path, slot)
-		stored, err := readCheckpoint(prepared)
-		if err != nil {
-			return err
-		}
-		want, err := encodeCheckpoint(next)
-		if err != nil {
-			return err
-		}
-		have, err := encodeCheckpoint(stored)
-		if err != nil || !bytes.Equal(have, want) {
-			return ErrConflict
-		}
-		return selectRecoveryCheckpoint(prepared, path, o.disk)
-	}); err != nil {
-		o.faulted = true
-		return errors.Join(ErrUncertain, err)
+	if err := o.selectPreparedCustodyLocked(slot, settledRecovery(state, observed)); err != nil {
+		return err
 	}
-	o.state = next
 	o.liveRecovery = false
 	return nil
 }

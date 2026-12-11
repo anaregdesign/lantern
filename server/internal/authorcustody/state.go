@@ -177,16 +177,24 @@ func validOriginPoint(id Identity, point historycoverage.OriginPoint) bool {
 	return point.LastHLC.NodeID == id.Origin && point.LastHLC.WallNs > 0
 }
 
-// Intent pins a durable, exact publication identity and expected local Origin
-// point before the data-store attempt. Digest must be recoverable from actual
-// native commit evidence for the next local Original.
+// Intent pins the local Original and its exact native publication target
+// before the data-store attempt.
 type Intent struct {
 	Digest [32]byte
 	Origin historycoverage.OriginPoint
+	After  Cut
 }
 
 func (intent Intent) valid(id Identity, previous Cut) bool {
 	if intent.Digest == ([32]byte{}) || !validOriginPoint(id, intent.Origin) {
+		return false
+	}
+	after := intent.After
+	if !after.follows(previous, id) || after.Rows != ([32]byte{}) ||
+		after.Origin != intent.Origin || after.Original != intent.Digest ||
+		after.Generation != previous.Generation || after.Receipt.Generation != previous.Receipt.Generation ||
+		previous.Revision == math.MaxUint64 || after.Revision != previous.Revision+1 ||
+		previous.LocalSeq == math.MaxUint64 || after.LocalSeq != previous.LocalSeq+1 {
 		return false
 	}
 	return previous.Origin.LastSeq < math.MaxUint64 && intent.Origin.LastSeq == previous.Origin.LastSeq+1 &&

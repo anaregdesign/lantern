@@ -591,23 +591,6 @@ theorem oidc_receipt_preparation_persists_the_same_qualified_upper_bound (e : OI
   obtain ⟨_, target, receipt, owner, low, interval, high⟩ := completed
   exact ⟨target, receipt, owner, high.symm ▸ (Nat.lt_of_lt_of_le low interval), high⟩
 
-/-- After the independent intent has been flushed, a second live authority
-check must precede selection. Acknowledgment additionally requires settlement
-of the exact selected Original in independent custody. -/
-def canSelectD4AuthorIntent (intentFlushed liveAtSelection : Bool) : Prop :=
-  intentFlushed = true ∧ liveAtSelection = true
-
-def canAcknowledgeD4AuthorIntent (original : Nat) (selected settled : Option Nat) : Prop :=
-  selected = some original ∧ settled = some original
-
-theorem lost_authority_refuses_d4_selection_after_intent :
-    ¬ canSelectD4AuthorIntent true false := by
-  simp [canSelectD4AuthorIntent]
-
-theorem unsettled_d4_author_intent_cannot_acknowledge (original : Nat) :
-    ¬ canAcknowledgeD4AuthorIntent original (some original) none := by
-  simp [canAcknowledgeD4AuthorIntent]
-
 def canSignD4AuthorFence (exactCut verifiedRelay settled : Bool) : Prop :=
   exactCut = true ∧ verifiedRelay = true ∧ settled = true
 
@@ -621,33 +604,76 @@ structure D4NativeSelectionPoint where
   rows : Nat
   deriving DecidableEq
 
+/-- The native transaction retains its generation. Its reservation and both
+terminal custody checkpoints bind the exact preimage and prepared target. -/
+def canSelectD4AuthorIntent (before target : D4NativeSelectionPoint)
+    (refusal commit : Option D4NativeSelectionPoint) (intentFlushed liveAtSelection : Bool) : Prop :=
+  intentFlushed = true ∧ liveAtSelection = true ∧
+  before.generation = target.generation ∧ target.revision = before.revision + 1 ∧
+  refusal = some before ∧ commit = some target
+
+def canAcknowledgeD4AuthorIntent (target : D4NativeSelectionPoint)
+    (selected settled : Option D4NativeSelectionPoint) : Prop :=
+  selected = some target ∧ settled = some target
+
+theorem lost_authority_refuses_d4_selection_after_intent (before target : D4NativeSelectionPoint)
+    (refusal commit : Option D4NativeSelectionPoint) :
+    ¬ canSelectD4AuthorIntent before target refusal commit true false := by
+  simp [canSelectD4AuthorIntent]
+
+theorem d4_original_selection_binds_exact_prepared_checkpoints (before target : D4NativeSelectionPoint)
+    (refusal commit : Option D4NativeSelectionPoint) (intentFlushed liveAtSelection : Bool)
+    (selected : canSelectD4AuthorIntent before target refusal commit intentFlushed liveAtSelection) :
+    before.generation = target.generation ∧ target.revision = before.revision + 1 ∧
+    refusal = some before ∧ commit = some target :=
+  selected.2.2
+
+theorem unsettled_d4_author_intent_cannot_acknowledge (target : D4NativeSelectionPoint) :
+    ¬ canAcknowledgeD4AuthorIntent target (some target) none := by
+  simp [canAcknowledgeD4AuthorIntent]
+
+theorem d4_original_acknowledgment_cannot_substitute_another_cut
+    (target observed : D4NativeSelectionPoint) (settled : Option D4NativeSelectionPoint)
+    (different : observed ≠ target) : ¬ canAcknowledgeD4AuthorIntent target (some observed) settled :=
+  fun ack => different (Option.some.inj ack.1)
+
 structure D4PreparedSelection where
   predecessor : D4NativeSelectionPoint
   successor : D4NativeSelectionPoint
   certificate : Nat
 
 def mayResumeD4Selection (plan : D4PreparedSelection)
-    (selected staged : D4NativeSelectionPoint) (certificate : Nat) : Prop :=
-  selected = plan.predecessor ∧ staged = plan.successor ∧ certificate = plan.certificate
+    (selected staged : D4NativeSelectionPoint) (certificate : Nat) (checkpoint : Option D4NativeSelectionPoint) : Prop :=
+  selected = plan.predecessor ∧ staged = plan.successor ∧ certificate = plan.certificate ∧
+  checkpoint = some plan.successor
 
 def mayActivateD4Selection (plan : D4PreparedSelection)
-    (selected : D4NativeSelectionPoint) (certificate : Nat) (currentProof : Bool) : Prop :=
-  selected = plan.successor ∧ certificate = plan.certificate ∧ currentProof = true
+    (selected : D4NativeSelectionPoint) (certificate : Nat) (currentProof : Bool)
+    (checkpoint : Option D4NativeSelectionPoint) : Prop :=
+  selected = plan.successor ∧ certificate = plan.certificate ∧ currentProof = true ∧
+  checkpoint = some plan.successor
 
 theorem d4_prepared_selector_cannot_substitute_rebuilt_rows (plan : D4PreparedSelection)
-    (selected staged : D4NativeSelectionPoint) (certificate : Nat)
+    (selected staged : D4NativeSelectionPoint) (certificate : Nat) (checkpoint : Option D4NativeSelectionPoint)
     (different : staged.rows ≠ plan.successor.rows) :
-    ¬ mayResumeD4Selection plan selected staged certificate :=
+    ¬ mayResumeD4Selection plan selected staged certificate checkpoint :=
   fun allowed => different (congrArg D4NativeSelectionPoint.rows allowed.2.1)
 
 theorem d4_prepared_predecessor_stays_fenced (plan : D4PreparedSelection)
-    (certificate : Nat) (proof : Bool) (changed : plan.predecessor ≠ plan.successor) :
-    ¬ mayActivateD4Selection plan plan.predecessor certificate proof :=
+    (certificate : Nat) (proof : Bool) (checkpoint : Option D4NativeSelectionPoint)
+    (changed : plan.predecessor ≠ plan.successor) :
+    ¬ mayActivateD4Selection plan plan.predecessor certificate proof checkpoint :=
   fun allowed => changed allowed.1
 
-theorem d4_exact_native_selector_still_requires_current_proof (plan : D4PreparedSelection) :
-    ¬ mayActivateD4Selection plan plan.successor plan.certificate false := by
+theorem d4_exact_native_selector_still_requires_current_proof (plan : D4PreparedSelection)
+    (checkpoint : Option D4NativeSelectionPoint) :
+    ¬ mayActivateD4Selection plan plan.successor plan.certificate false checkpoint := by
   simp [mayActivateD4Selection]
+
+theorem d4_successor_requires_prepared_checkpoint (plan : D4PreparedSelection) :
+    ¬ mayResumeD4Selection plan plan.predecessor plan.successor plan.certificate none ∧
+      ¬ mayActivateD4Selection plan plan.successor plan.certificate true none := by
+  simp [mayResumeD4Selection, mayActivateD4Selection]
 
 inductive D4NativeOutcome where
   | unapplied

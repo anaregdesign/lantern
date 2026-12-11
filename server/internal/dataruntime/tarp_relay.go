@@ -498,9 +498,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 		} else if previous.LastSeq == math.MaxUint64 || m.GetSeq() != previous.LastSeq+1 {
 			return errors.New("noncontiguous Tarp origin position")
 		}
+		var plannedReceipt *tarpReceiptCut
 		if meta, ok := receiptWALEnvelopeInfo(entry.Op); ok {
-			if err := r.stageReceipts(gen, snap, batch, meta); err != nil {
+			ledger, err := r.stageReceipts(gen, snap, batch, meta)
+			if err != nil {
 				return err
+			}
+			if authorWrite != nil {
+				plannedReceipt = &ledger
 			}
 		}
 		// UpdateRows may stage the postimage twice on this same pinned cut.
@@ -574,6 +579,9 @@ func (r *tarpRelay) writeWithApplyWindow(
 		cut.first = nextFirst
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
 		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq, localOriginal: cut.localOriginal}
+		if authorWrite != nil {
+			authorWrite.plannedRelay, authorWrite.plannedReceipt = cut, plannedReceipt
+		}
 		return nil
 	}
 	ctx := context.Background()
@@ -583,12 +591,13 @@ func (r *tarpRelay) writeWithApplyWindow(
 		var err error
 		switch {
 		case authorWrite != nil:
-			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, authorWrite.check)
+			hooks := graphstore.RowWriteHooks{Check: authorWrite.check, Acknowledge: authorWrite.acknowledge}
+			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, hooks)
 		case carrier != nil:
-			check := func(uint64, uint64, *tarp.Snapshot) error {
+			check := func(graphstore.RowWriteCut, graphstore.RowWriteCut, *tarp.Snapshot) error {
 				return carrier.remote.check(ctx, r.author.Coverage)
 			}
-			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, check)
+			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, graphstore.RowWriteHooks{Check: check})
 		case scratchBytes != 0:
 			publishedD4, err = r.db.UpdateRowsWithScratchBudget(ctx, prepare, window, expectedD4, scratchBytes)
 		case expectedD4.Certified():
@@ -608,9 +617,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 			// The first attempt definitively refused the physical input.
 			// Keep the staged graph outcome, exact relay entry and Receipt
 			// transaction while moving the survivors out of the batch.
+			if authorWrite != nil && authorWrite.begun {
+				if abortErr := authorWrite.abortDefinite(); abortErr != nil {
+					return nil, abort(errors.Join(err, abortErr))
+				}
+			}
 			promoted, promotionErr := source.PromoteSourceRetirement(ctx)
 			if promotionErr != nil {
-				err = promotionErr
+				err = errors.Join(err, promotionErr)
 			} else if promoted {
 				err = update()
 			}

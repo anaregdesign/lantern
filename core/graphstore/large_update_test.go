@@ -14,6 +14,74 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestCheckedRowsCertifyAndFenceExactCommittedTarget(t *testing.T) {
+	ctx := t.Context()
+	dir, node := t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	key := append(ServicePrefix(1), 1)
+	want := []byte("selected in Tarp")
+	custodyFailure := errors.New("custody settlement interrupted")
+	before, target := RowWriteCut{Generation: 1}, RowWriteCut{Generation: 1, Revision: 1}
+	checked, acknowledged := false, false
+	hooks := RowWriteHooks{
+		Check: func(old, next RowWriteCut, snap *tarp.Snapshot) error {
+			_, err := snap.Get(key)
+			if old != before || next != target || !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("preselection = %v to %v, row lookup %v", old, next, err)
+			}
+			checked = true
+			return nil
+		},
+		Acknowledge: func(selected RowWriteCut, snap *tarp.Snapshot) error {
+			if db.mu.TryLock() {
+				db.mu.Unlock()
+				t.Fatal("custody acknowledgment ran outside the GraphStore gate")
+			}
+			value, err := snap.Get(key)
+			if !checked || selected != target || !bytes.Equal(value, want) || err != nil {
+				t.Fatalf("acknowledgment saw %v and %q: %v", selected, value, err)
+			}
+			acknowledged = true
+			return custodyFailure
+		},
+	}
+	_, err = db.UpdateRowsChecked(ctx, func(_ uint64, _ *tarp.Snapshot, rows Writer) error {
+		rows.Put(key, want)
+		return nil
+	}, nil, TombstoneWitnesses{}, 0, hooks)
+	var outcome *tarp.OpError
+	if !acknowledged || !errors.As(err, &outcome) || outcome.Outcome != tarp.Committed || !errors.Is(err, custodyFailure) {
+		t.Fatalf("selected write was allowed to look unapplied: %v", err)
+	}
+	if view, err := db.Read(); !errors.Is(err, tarp.ErrUnhealthy) {
+		if view != nil {
+			_ = view.Close()
+		}
+		t.Fatalf("unsettled commit opened a new GraphStore cut: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	pin, err := reopened.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	if got, err := pin.Snapshot.Get(key); pin.Generation != target.Generation || pin.Revision != target.Revision ||
+		err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("cold GraphStore lost exact committed target: %v, %q, %v", pin.Revision, got, err)
+	}
+}
+
 func TestStagedLimitFallbackRequiresDefiniteCapacityFailure(t *testing.T) {
 	limit := &tarp.BatchLimitError{Kind: tarp.BatchInputCountLimit, Actual: 2, Limit: 1}
 	rejected := &tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: limit}

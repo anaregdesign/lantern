@@ -295,16 +295,16 @@ func (c *tarpReceiptCut) addActiveReceipt(policy mutationreceipt.Config, row mut
 
 // stageReceipts persists original results independently of the bounded relay
 // window. Expired follower evidence is not resurrected on replay.
-func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.Writer, meta receiptWALEnvelopeMetadata) error {
+func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.Writer, meta receiptWALEnvelopeMetadata) (tarpReceiptCut, error) {
 	if r.receiptPolicy == nil {
-		return errors.New("receipt-bearing envelope in graph-only Tarp profile")
+		return tarpReceiptCut{}, errors.New("receipt-bearing envelope in graph-only Tarp profile")
 	}
 	cut, err := readTarpReceiptCut(snap, gen)
 	if err != nil {
-		return err
+		return tarpReceiptCut{}, err
 	}
 	if cut.epoch != meta.epoch || cut.policy != meta.policy {
-		return errors.New("Tarp receipt epoch or policy mismatch")
+		return tarpReceiptCut{}, errors.New("Tarp receipt epoch or policy mismatch")
 	}
 	indexes := tarpReceiptIndexChanges{
 		tarpReceiptAdmission: tarpReceiptAdmission{gen: gen, snap: snap, policy: *r.receiptPolicy, highWater: cut.highWater},
@@ -318,38 +318,38 @@ func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.
 		}
 		raw, e := encodeTarpReceipt(receipt)
 		if e != nil {
-			return e
+			return tarpReceiptCut{}, e
 		}
 		key := append(tarpServiceKey(gen, tarpReceiptRow), receipt.ID[:]...)
 		existing, e := snap.Get(key)
 		if e == nil {
 			if !bytes.Equal(existing, raw) {
-				return mutationreceipt.ErrIntentConflict
+				return tarpReceiptCut{}, mutationreceipt.ErrIntentConflict
 			}
 			if err := indexes.checkRowBindings(receipt); err != nil {
-				return err
+				return tarpReceiptCut{}, err
 			}
 			continue
 		}
 		if !errors.Is(e, tarp.ErrNotFound) {
-			return e
+			return tarpReceiptCut{}, e
 		}
 		digest := sha256.Sum256(raw)
 		if err := cut.addActiveReceipt(*r.receiptPolicy, receipt, digest); err != nil {
-			return err
+			return tarpReceiptCut{}, err
 		}
 		if err := indexes.add(receipt); err != nil {
-			return err
+			return tarpReceiptCut{}, err
 		}
 		b.Put(key, raw)
 		effects = append(effects, receiptdeadline.Effect{Entry: receiptDeadlineEntry(receipt, digest)})
 	}
 	indexes.flushGroups()
 	if err := stageTarpReceiptDeadlineEffects(context.Background(), gen, snap, b, prior, &cut, effects); err != nil {
-		return err
+		return tarpReceiptCut{}, err
 	}
 	b.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
-	return nil
+	return cut, nil
 }
 
 // NewTarpReceiptServingRuntime binds a fresh or existing Tarp data cut to

@@ -198,7 +198,8 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 	peer.Abort()
 
 	if err := db.UpdateRows(t.Context(), func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
-		return runtime.tarp.stageReceipts(gen, snap, writer, meta)
+		_, err := runtime.tarp.stageReceipts(gen, snap, writer, meta)
+		return err
 	}); err != nil {
 		t.Fatalf("shared Receipt writer refused reuse: %v", err)
 	}

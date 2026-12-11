@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -26,15 +27,22 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/replication"
+	"golang.org/x/sys/unix"
 )
 
 func TestInstallStoppedAuthorSuccessorSelectsExactNonemptyGraph(t *testing.T) {
-	t.Run("uninterrupted", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, false, false) })
-	t.Run("restart prepared selection", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, true, false) })
-	t.Run("new author", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, false, true) })
+	t.Run("uninterrupted", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, false, false, nil) })
+	t.Run("restart prepared selection", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, true, false, nil) })
+	t.Run("new author", func(t *testing.T) { testStoppedAuthorSuccessorGraph(t, false, true, nil) })
 }
 
-func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
+func TestStoppedAuthorSuccessorPhysicalCustodyENOSPC(t *testing.T) {
+	volume := requirePhysicalENOSPCVolume(t)
+	volume.requireEmpty(t)
+	testStoppedAuthorSuccessorGraph(t, true, false, &volume)
+}
+
+func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool, custodyVolume *physicalENOSPCVolume) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -61,6 +69,15 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
 	}
 	donor := &node{origin: hlc.NodeID{1}, dbPath: filepath.Join(root, "donor"), journal: filepath.Join(root, "donor-custody")}
 	target := &node{origin: hlc.NodeID{2}, dbPath: filepath.Join(root, "target"), journal: filepath.Join(root, "target-custody")}
+	var custodyDirectory string
+	if custodyVolume != nil {
+		var graphFS unix.Statfs_t
+		if err := unix.Statfs(root, &graphFS); err != nil || graphFS.Fsid == custodyVolume.fs.Fsid {
+			t.Fatalf("the Graph and custody checkpoints must use different filesystems for this test: %v", err)
+		}
+		custodyDirectory = custodyVolume.workspace(t)
+		target.journal = filepath.Join(custodyDirectory, "custody")
+	}
 	for n, item := range []*node{donor, target} {
 		item.key = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{byte(20 + n)}, ed25519.SeedSize))
 		public := item.key.Public().(ed25519.PublicKey)
@@ -450,6 +467,26 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
 			t.Fatalf("revoked donor admission changed the selected native graph: %+v %v", actual, err)
 		}
 	}
+	if custodyVolume != nil {
+		frozen := state
+		release := custodyVolume.exhaust(t, custodyDirectory)
+		if err := install(target, artifact.Bytes(), observe); !errors.Is(err, syscall.ENOSPC) || !installerReached {
+			t.Fatalf("fresh stopped selection did not refuse a full custody filesystem: installer=%t, %v", installerReached, err)
+		}
+		openStopped(target)
+		reopened, err := target.owner.State()
+		if err != nil || reopened.Phase != authorcustody.Frozen || reopened.Revision != frozen.Revision ||
+			reopened.Acknowledged != frozen.Acknowledged || !bytes.Equal(reopened.Fence, frozen.Fence) {
+			t.Fatalf("custody refusal changed the predecessor's frozen checkpoint: %+v, %v", reopened, err)
+		}
+		actual, err := VerifyStoppedAuthorCut(ctx, target.db, keyspace.Version, target.coverage, nil, false)
+		if err != nil || actual != target.before {
+			t.Fatalf("custody refusal changed the selected native graph: %+v, %v", actual, err)
+		}
+		release()
+	}
+	var releaseCustody func()
+	var preparedCut *authorcustody.Cut
 	if restart {
 		stopBeforeCommit := errors.New("interrupted after durable selection preparation")
 		interrupt := func() (time.Time, time.Time, error) {
@@ -469,6 +506,17 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
 			t.Fatal(err)
 		}
 		openStopped(target)
+		var custodyEntries []string
+		if custodyVolume != nil {
+			prepared, err := target.owner.State()
+			if err != nil || prepared.Phase != authorcustody.Selecting || prepared.Selection == nil ||
+				prepared.Selection.Before != target.before || prepared.Selection.Epoch.Certificate != verified.Digest() {
+				t.Fatalf("prepared custody did not retain the exact signed selector: %+v, %v", prepared, err)
+			}
+			preparedCut = &prepared.Selection.After
+			releaseCustody = custodyVolume.exhaust(t, custodyDirectory)
+			custodyEntries = stoppedCustodyEntries(t, custodyDirectory)
+		}
 		verifySelection := func(selected AuthorCoverageSelection, _ authorcustody.Identity, epoch authorcustody.Epoch) (*historycoverage.Verified, error) {
 			return historycoverage.RestoreSelected(selected.Certificate, domain, operatorPublic, selected.Roster,
 				historycoverage.Selection{Epoch: epoch.Number, Certificate: epoch.Certificate, ActiveRoster: epoch.Roster})
@@ -496,8 +544,21 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
 			t.Fatal(err)
 		}
 		openStopped(target)
+		if custodyVolume != nil {
+			var fs unix.Statfs_t
+			if err := unix.Statfs(custodyDirectory, &fs); err != nil || fs.Bavail != 0 {
+				t.Fatalf("prepared selection must reach custody settlement with zero free blocks: available=%d, %v", fs.Bavail, err)
+			}
+		}
 		if result, err := reconcile(); err != nil || result.Digest() != verified.Digest() {
 			t.Fatalf("restarted selector did not activate the exact authority: %v", err)
+		}
+		if custodyVolume != nil {
+			for _, entry := range stoppedCustodyEntries(t, custodyDirectory) {
+				if !slices.Contains(custodyEntries, entry) {
+					t.Fatalf("custody activation allocated a new directory entry: %s", entry)
+				}
+			}
 		}
 	} else if err := install(target, artifact.Bytes(), observe); err != nil {
 		t.Fatal(err)
@@ -508,7 +569,7 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
 	openStopped(target)
 	state, err = target.owner.State()
 	if err != nil || state.Phase != authorcustody.Active || state.Epoch.Number != 2 || state.Acknowledged.Generation <= target.before.Generation ||
-		state.Acknowledged.Origin != target.before.Origin {
+		state.Acknowledged.Origin != target.before.Origin || (preparedCut != nil && state.Acknowledged != *preparedCut) {
 		t.Fatalf("selected successor's exact local cut did not survive restart: %+v %v", state, err)
 	}
 	rows, err := diskRows()
@@ -566,9 +627,27 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool) {
 	if _, err := target.runtime.Executor().GetVertex(ctx, &pb.GetVertexRequest{Key: "data:retired"}); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("retired Vertex was resurrected: %v", err)
 	}
+	if releaseCustody != nil {
+		t.Logf("reopened exact stopped successor generation=%d revision=%d and read certified Graph under the held custody filler",
+			state.Acknowledged.Generation, state.Acknowledged.Revision)
+		releaseCustody()
+	}
 	put(target, "data:new-author", "epoch-two")
 	coldState, err := target.owner.State()
 	if err != nil || coldState.Acknowledged.Origin.LastSeq != next.Authors[1].FirstSeq || coldState.Acknowledged.Original == ([32]byte{}) {
 		t.Fatalf("successor write did not progress its fenced local Origin: %+v %v", coldState, err)
 	}
+}
+
+func stoppedCustodyEntries(t *testing.T, directory string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }

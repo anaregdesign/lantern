@@ -8,20 +8,26 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"errors"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/tarp"
+	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestAuthorCustodyOwnsNativePublicationAndRejectsOldImage(t *testing.T) {
@@ -211,7 +217,233 @@ func TestAuthorCustodyOwnsNativePublicationAndRejectsOldImage(t *testing.T) {
 	}
 }
 
+func TestAuthorCustodyOriginalPhysicalENOSPC(t *testing.T) {
+	t.Run("GraphOnly", func(t *testing.T) {
+		testAuthorCustodyOriginalPhysicalENOSPC(t, nil)
+	})
+	t.Run("Receipt", func(t *testing.T) {
+		policy := mutationreceipt.Config{Epoch: mutationreceipt.Epoch{0x45}, Retention: time.Hour, MaxEntries: 32, MaxBytes: 1 << 20}
+		testAuthorCustodyOriginalPhysicalENOSPC(t, &policy)
+	})
+}
+
+func testAuthorCustodyOriginalPhysicalENOSPC(t *testing.T, policy *mutationreceipt.Config) {
+	t.Helper()
+	workspace, exhaust := PhysicalENOSPCWorkspace(t)
+	ctx := t.Context()
+	dir := t.TempDir()
+	var held, graphVolume unix.Stat_t
+	if err := errors.Join(unix.Stat(workspace, &held), unix.Stat(dir, &graphVolume)); err != nil || held.Dev == graphVolume.Dev {
+		t.Fatalf("original custody pressure must leave the native Graph filesystem writable: %v", err)
+	}
+	path, journal := filepath.Join(dir, "graph"), filepath.Join(workspace, "custody")
+	node := hlc.NodeID{0x16}
+	db, err := graphstore.Open(ctx, path, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	now := time.Now().UTC()
+	identity, owner, verified, private := selectTestAuthorEpochWithReceipt(t, ctx, db, journal, now, policy)
+	var ready func(authorcustody.State)
+	author := &AuthorCustodyRuntime{Owner: owner, Coverage: verified,
+		Authorize: func(_ context.Context, epoch authorcustody.Epoch) error {
+			state, err := owner.State()
+			if err != nil {
+				return err
+			}
+			if state.Epoch != epoch || now.UnixNano() < epoch.Starts || now.UnixNano() >= epoch.Ends {
+				return authorcustody.ErrConflict
+			}
+			if ready != nil && state.Pending != nil {
+				ready(state)
+			}
+			return nil
+		},
+		SignOriginal: func(_ context.Context, epoch authorcustody.Epoch, original historycoverage.Original) ([]byte, error) {
+			return verified.SignOriginal(private, original, epoch.Cohort, now, now)
+		},
+	}
+	openRuntime := func(db *graphstore.DB) *ServingRuntime {
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
+		configureGraph := func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+			graph.RetainDanglingEdgeHistory()
+			graphcache.EnableStorageKeyPrefixIndex(graph)
+			return nil
+		}
+		if err := configureGraph(graph); err != nil {
+			t.Fatal(err)
+		}
+		log := mutationlog.Options{Capacity: 8}
+		var rt *ServingRuntime
+		if policy == nil {
+			stage, err := RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt, err = NewTarpGraphServingRuntimeWithAuthor(ctx, graph, db, log, stage, keyspace.Version, author)
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt, err = NewTarpReceiptServingRuntime(ctx, graph, db, stage, ReceiptDatabaseConfig{
+				NamespaceFormat: keyspace.Version, Receipt: *policy, Log: log, DefaultTTL: time.Hour,
+				ConfigureGraph: configureGraph, NodeID: node, Now: now, BaselineCodec: &receiptBaselineTestCodec{}, AuthorCustody: author,
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		rt.RequireManagedGraphProjection()
+		executor, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+		if err := rt.CertifyStartupInstallation(executor, replication, 1<<20); err != nil {
+			t.Fatal(err)
+		}
+		if policy != nil {
+			if err := rt.CertifyReceiptBackup(executor, replication); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.ActivatePublicReceipts(executor, replication); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rt
+	}
+	runtime := openRuntime(db)
+	public := runtime.Executor().Public()
+	const key = "custody-original"
+	request := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: key, Value: &pb.Vertex_String_{String_: key}}}}
+	var statusRequest *pb.GetReceiptStatusRequest
+	if policy != nil {
+		capability, err := public.GetReceiptCapability(ctx, &pb.GetReceiptCapabilityRequest{})
+		if err != nil || !capability.GetEnabled() {
+			t.Fatalf("receipt capability unavailable: %v, %v", capability, err)
+		}
+		operation, err := mutationreceipt.NewID(policy.Epoch, now.Add(-time.Second), [24]byte{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		group := [16]byte{1}
+		request.ReceiptContext = &pb.MutationReceiptContext{OperationIds: [][]byte{operation.Bytes()},
+			LogicalCallId: group[:], Endpoint: capability.GetEndpoint()}
+		statusRequest = &pb.GetReceiptStatusRequest{OperationId: operation.Bytes()}
+	}
+	readCut := func(db *graphstore.DB) authorcustody.Cut {
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut, err := ReadAuthorCustodyCut(ctx, view, keyspace.Version, false)
+		if err := errors.Join(err, view.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return cut
+	}
+	before := readCut(db)
+	checkpoint, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := exhaust()
+	out, err := public.PutVertices(ctx, request)
+	var storage *tarp.OpError
+	if out != nil || connect.CodeOf(err) != connect.CodeResourceExhausted || !errors.Is(err, syscall.ENOSPC) ||
+		!errors.As(err, &storage) || storage.Outcome != tarp.NotApplied {
+		t.Fatalf("fresh Original without space was not definitively refused: %v, %v", out, err)
+	}
+	stored, err := os.ReadFile(journal)
+	if err != nil || !bytes.Equal(stored, checkpoint) {
+		t.Fatalf("refused preparation replaced the active checkpoint: %v", err)
+	}
+	refused := readCut(db)
+	if refused.Generation != before.Generation || refused.Graph != before.Graph || refused.LocalSeq != before.LocalSeq ||
+		refused.Relay != before.Relay || refused.Original != before.Original || refused.Origin != before.Origin ||
+		refused.Receipt.Count != before.Receipt.Count || refused.Receipt.Digest != before.Receipt.Digest {
+		t.Fatalf("refused preparation left Graph data or Receipt effects: %+v", refused)
+	}
+	get := &pb.GetVertexRequest{Key: key}
+	if vertex, err := public.GetVertex(ctx, get); vertex != nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("refused Graph value was visible: %v, %v", vertex, err)
+	}
+	if statusRequest != nil {
+		value, err := public.GetReceiptStatus(ctx, statusRequest)
+		if err != nil || value.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NOT_YET_OBSERVED {
+			t.Fatalf("refused preparation exposed an Original Receipt: %v, %v", value, err)
+		}
+	}
+	release()
+
+	var pending authorcustody.State
+	ready = func(state authorcustody.State) {
+		if pending.Pending == nil {
+			pending = state
+			release = exhaust()
+		}
+	}
+	out, err = public.PutVertices(ctx, request)
+	if err != nil || len(out.GetOutcomes()) != 1 || out.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE || pending.Pending == nil {
+		t.Fatalf("prepared Original did not publish under exhausted custody: %v, %v", out, err)
+	}
+	ready = nil
+	selected := readCut(db)
+	active, err := owner.State()
+	if err != nil || active.Phase != authorcustody.Active || active.Pending != nil || active.Epoch != pending.Epoch ||
+		active.Revision != pending.Revision+1 || active.Acknowledged != selected || selected.Original != pending.Pending.Digest ||
+		selected.Origin != pending.Pending.Origin || selected.LocalSeq != before.LocalSeq+1 {
+		t.Fatalf("custody did not settle the exact native Original: %+v, %v", active, err)
+	}
+	status := func(api *PublicAPI) *pb.GetReceiptStatusResponse {
+		if statusRequest == nil {
+			return nil
+		}
+		value, err := api.GetReceiptStatus(ctx, statusRequest)
+		if err != nil || value.GetStatus().GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED ||
+			value.GetStatus().GetReceipt().GetOriginalResult().GetPutVertexOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("settled Original lost its Receipt: %v, %v", value, err)
+		}
+		return value
+	}
+	liveStatus := status(public)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	owner, err = authorcustody.OpenBound(journal, identity.Digest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.Close() })
+	author.Owner = owner
+	db, err = graphstore.OpenExisting(ctx, path, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	cold := openRuntime(db).Executor().Public()
+	recovered, err := owner.State()
+	if err != nil || recovered.Pending != nil || recovered.Revision != active.Revision || recovered.Acknowledged != selected {
+		t.Fatalf("cold custody did not preserve the exact active cut at zero available blocks: %+v, %v", recovered, err)
+	}
+	if value, err := cold.GetVertex(ctx, get); err != nil || value.GetVertex().GetString_() != key {
+		t.Fatalf("cold Graph did not preserve the Original: %v, %v", value, err)
+	}
+	if !proto.Equal(liveStatus, status(cold)) {
+		t.Fatal("cold Receipt does not equal the original response")
+	}
+	release()
+	t.Logf("verified definite preparation refusal and exact live and cold Original sequence %d with custody at zero blocks", selected.Origin.LastSeq)
+}
+
 func selectTestAuthorEpoch(t *testing.T, ctx context.Context, db *graphstore.DB, journal string, now time.Time) (authorcustody.Identity, *authorcustody.Owner, *historycoverage.Verified, ed25519.PrivateKey) {
+	t.Helper()
+	return selectTestAuthorEpochWithReceipt(t, ctx, db, journal, now, nil)
+}
+
+func selectTestAuthorEpochWithReceipt(t *testing.T, ctx context.Context, db *graphstore.DB, journal string, now time.Time, receipt *mutationreceipt.Config) (authorcustody.Identity, *authorcustody.Owner, *historycoverage.Verified, ed25519.PrivateKey) {
 	t.Helper()
 	operator, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -237,7 +469,7 @@ func selectTestAuthorEpoch(t *testing.T, ctx context.Context, db *graphstore.DB,
 	if err := EnrollAuthorCustody(ctx, db, identity); err != nil {
 		t.Fatal(err)
 	}
-	if err := InitializeAuthorCustodyCut(ctx, db, keyspace.Version, nil, now); err != nil {
+	if err := InitializeAuthorCustodyCut(ctx, db, keyspace.Version, receipt, now); err != nil {
 		t.Fatal(err)
 	}
 	owner, err := authorcustody.CreateUnenrolled(journal, identity)
@@ -249,7 +481,17 @@ func selectTestAuthorEpoch(t *testing.T, ctx context.Context, db *graphstore.DB,
 	if err != nil {
 		t.Fatal(err)
 	}
-	cut, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, db.NodeID(), [32]byte{})
+	format := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
+	var policy [32]byte
+	if receipt != nil {
+		format = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT
+		store, err := mutationreceipt.New(*receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy = store.PolicyFingerprint()
+	}
+	cut, err := historycoverage.EmptyGenesisCut(format, db.NodeID(), policy)
 	if err != nil {
 		t.Fatal(err)
 	}

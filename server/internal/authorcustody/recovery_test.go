@@ -192,7 +192,7 @@ func TestRecoveryPreparationFailurePreservesPredecessor(t *testing.T) {
 	calls := 0
 	owner.disk.syncDir = func(dir string) error {
 		calls++
-		if calls == 2 {
+		if calls == 1 {
 			return failure
 		}
 		return normal.syncDir(dir)
