@@ -4,6 +4,22 @@ namespace Lantern.Service
 
 /-! Public request ownership, client retry and measured service evidence. -/
 
+def publicReceiptIdentity {Identity : Type}
+    (oidc ledger certified authorized : Bool) (identity : Identity) : Option Identity :=
+  if oidc && ledger && certified && authorized then some identity else none
+
+theorem off_receipt_ledger_keeps_public_capability_disabled {Identity : Type}
+    (ledger certified authorized : Bool) (identity : Identity) :
+    publicReceiptIdentity false ledger certified authorized identity = none := by
+  simp [publicReceiptIdentity]
+
+theorem receipt_disclosure_requires_certified_authorized_runtime {Identity : Type}
+    (oidc ledger certified authorized : Bool) (identity disclosed : Identity) :
+    publicReceiptIdentity oidc ledger certified authorized identity = some disclosed ↔
+      oidc = true ∧ ledger = true ∧ certified = true ∧ authorized = true ∧ identity = disclosed := by
+  cases oidc <;> cases ledger <;> cases certified <;> cases authorized <;>
+    simp [publicReceiptIdentity]
+
 inductive RequestPhase where
   | active | draining | released
   deriving DecidableEq

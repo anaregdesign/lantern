@@ -26,7 +26,10 @@ or HTTP responses that already sent headers. The exact Graph result and ordered
 plural shape come from Graph, rather than from transport status alone. The
 `GetReceiptCapability` endpoint requires the Data auth profile and returns only
 certified policy, endpoint generation, time information and supported mutation
-families. A disabled capability carries no replay witness. Absent optional
+families. The public Receipt surface requires OIDC and the certified Receipt
+runtime. In OFF, a deployment can own a durable Receipt ledger for private state
+workflows and the public capability remains disabled. GraphOnly also reports a
+disabled capability. A disabled capability carries no replay witness. Absent optional
 Watch, Search or GraphMutation support confers no right to use that surface.
 `GetServerStatus`, `GetReplicationStatus` and the capability calls are scoped
 reads. They grant no control or authority by returning observations.
@@ -237,6 +240,7 @@ and the production cutover tracked by
 
 ## Verification
 
+- `Lantern.Service.off_receipt_ledger_keeps_public_capability_disabled` and `Lantern.Service.receipt_disclosure_requires_certified_authorized_runtime` check public Receipt authority independently of the durable ledger.
 - `Lantern.Service.admission_preserves_limit`, `Lantern.Service.cancel_retains_charge`, and `Lantern.Service.borrowers_block_release` verify the modeled aggregate budget and ownership release.
 - `Lantern.HA.draining_withdraws_routing` verifies readiness withdrawal during drain.
 - `Lantern.Service.changed_receipt_continuity_is_status_only`, `Lantern.Service.pending_status_cannot_replace_receipt_continuity`, and `Lantern.Service.cursor_replay_requires_its_binding` verify the client replay boundaries.
