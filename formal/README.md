@@ -11,6 +11,18 @@ lake env lean VerifySpecification.lean
 
 When changing the normative prose, check its proof references against the revised model and review the corresponding statements together. After review, update that document's entry in `specification.json` with `git hash-object -- <path>` from the repository root. A recorded hash identifies the prose that was reviewed. The Lean proofs apply to the modeled definitions. Runtime conformance, physical recovery and resource measurements remain evidence in the owning Issues.
 
+[Implementation.lean](Lantern/Implementation.lean) verifies the remaining scope for
+[#2415](https://github.com/anaregdesign/lantern/issues/2415) and
+[#2416](https://github.com/anaregdesign/lantern/issues/2416). The proof assigns
+each requirement to one accountable package and checks prerequisite order.
+The documentation gate checks the implementation map against the normative headings.
+A package closes on an assembled candidate only when its applicable production
+evidence and prerequisites pass on that candidate's exact source tree. The
+evidence kind distinguishes a source audit, wire behavior, interruption and
+restart, physical capacity, fixed-budget scaling, and later cache comparison.
+The model consumes reviewed evidence records. It does not certify a Go binary,
+the environment or the result encoded in a linked report.
+
 | Specification | Model |
 | --- | --- |
 | [Profile, compatibility and transfer](../docs/specification.md) | [Contract](Lantern/Contract.lean) and [publication/read composition](Lantern/Composition.lean) |

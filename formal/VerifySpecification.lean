@@ -2,6 +2,12 @@ import Verify
 
 open Lean Elab Command System
 
+private def contractHeadings (content : String) : List String :=
+  ((content.replace "\r\n" "\n").splitOn "\n").filterMap fun line =>
+    if line.startsWith "## " && line != "## Verification" then
+      some (line.drop 3).toString
+    else none
+
 private def git (args : Array String) : IO String := do
   let result ← IO.Process.output { cmd := "git", args }
   unless result.exitCode == 0 do
@@ -55,6 +61,11 @@ run_cmd do
   let root := FilePath.mk (← liftIO (git #["rev-parse", "--show-toplevel"]))
   let paths := "docs/specification.md" :: (← liftIO
     (specificationFiles (root / "docs" / "specification") "docs/specification"))
+  let requirementSections := Lantern.Implementation.requirements.map
+    Lantern.Implementation.Requirement.section
+  for (path, _) in requirementSections do
+    unless paths.contains path do
+      throwError "Implementation requirement refers to missing specification file: {path}"
   let reviewed ← liftIO (reviewedFiles (root / "formal" / "specification.json"))
   for (path, _) in reviewed do
     unless paths.contains path do
@@ -65,6 +76,16 @@ run_cmd do
     let some expected := reviewed.lookup path
       | throwError "Missing review entry for {path} in formal/specification.json"
     let content ← liftIO (IO.FS.readFile (root / path))
+    let headings := contractHeadings content
+    unless headings.eraseDups == headings do
+      throwError "{path}: duplicate contract heading"
+    let planned := (requirementSections.filter (fun entry => entry.1 == path)).map Prod.snd
+    for heading in headings do
+      unless planned.contains heading do
+        throwError "{path}: heading '{heading}' has no implementation requirement"
+    for heading in planned do
+      unless headings.contains heading do
+        throwError "{path}: the implementation plan refers to missing heading '{heading}'"
     let references ← match verificationNames content with
       | .ok names => pure names
       | .error reason => throwError "{path}: {reason}"
@@ -79,4 +100,4 @@ run_cmd do
     let actual ← liftIO (git #["-C", root.toString, "hash-object", "--", path])
     unless actual == expected do
       throwError "{path} changed. Review its proof references and record {actual} in formal/specification.json."
-  logInfo m!"Verified {count} proof references across {paths.length} specification files."
+  logInfo m!"Verified {count} proof references and {requirementSections.length} implementation requirements across {paths.length} specification files."

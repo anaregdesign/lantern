@@ -3,6 +3,7 @@ import Lantern.Composition
 import Lantern.Contract
 import Lantern.Durability
 import Lantern.Graph
+import Lantern.Implementation
 import Lantern.Query
 
 open Lean Elab Command System
