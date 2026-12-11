@@ -1168,9 +1168,10 @@ export const SubscribeResponseSchema: GenMessage<SubscribeResponse> = /*@__PURE_
 
 /**
  * SnapshotRequest opens a server-streaming snapshot at a single cutoff.
- * Zero means graph-only while receipt writes are disabled. A durable receiver
- * MUST request RECEIPT and check the first header's format before applying
- * any body frame. The header check remains mandatory.
+ * The receiver must explicitly request the donor's durable format and
+ * validate the same format in the first header before applying any body frame.
+ * An unspecified format is invalid. A different supported format cannot prove
+ * continuity of the receiver's selected durable profile.
  *
  * @generated from message graph.v1.SnapshotRequest
  */
@@ -1372,8 +1373,8 @@ export type SnapshotHeader = Message<"graph.v1.SnapshotHeader"> & {
   cutoffLocalSeq: bigint;
 
   /**
-   * Zero selects the graph-only default. A receipt-capable receiver must
-   * reject zero or GRAPH_ONLY_V1 before changing any local state.
+   * Required. Reject an unspecified or mismatched format before changing
+   * any local state.
    *
    * @generated from field: graph.v1.SnapshotFormat format = 4;
    */
@@ -2162,9 +2163,9 @@ export type PeerStatusResponse = Message<"graph.v1.PeerStatusResponse"> & {
   searchConfigFingerprint: string;
 
   /**
-   * The minimum Snapshot format needed to preserve the responder's durable
-   * state. Snapshot rejects an unspecified or graph-only request when
-   * RECEIPT is required.
+   * The explicit Snapshot format required to preserve the responder's
+   * durable state. Graph-only responders advertise GRAPH_ONLY_V1, and
+   * Receipt responders advertise RECEIPT.
    *
    * @generated from field: graph.v1.SnapshotFormat required_snapshot_format = 4;
    */
@@ -2438,7 +2439,7 @@ export const IdentityOperationSchema: GenEnum<IdentityOperation> = /*@__PURE__*/
   enumDesc(file_graph_v1_replication, 1);
 
 /**
- * Snapshot format is an explicit compatibility boundary. A graph-only image
+ * Snapshot format selects the exact durable profile. A graph-only image
  * cannot prove mutation-receipt continuity, even when its origin cutoffs are
  * ahead of every retained log entry. RECEIPT carries one atomic graph,
  * active receipt Store, retired receipt catalog, clock, and origin cut. A
@@ -2449,6 +2450,8 @@ export const IdentityOperationSchema: GenEnum<IdentityOperation> = /*@__PURE__*/
  */
 export enum SnapshotFormat {
   /**
+   * Invalid for Snapshot requests, headers, and advertised peer status.
+   *
    * @generated from enum value: SNAPSHOT_FORMAT_UNSPECIFIED = 0;
    */
   UNSPECIFIED = 0,

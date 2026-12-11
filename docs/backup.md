@@ -59,10 +59,8 @@ results. Serving maintenance removes expired active rows in bounded turns at tha
 Receipt writers reserve against live usage and prune only the expired rows
 needed to fit the admitted write within retained count and byte limits.
 The current binary rejects older Receipt manifests. Keep a verified physical
-recovery point and its matching binary for rollback. To
-move state between compatible graph versions, serve the old directory with
-its original binary and transfer a complete private Receipt Snapshot through
-the verified baseline workflow into a fresh `LNRC3` directory.
+recovery point and its matching binary for rollback. A private Receipt Snapshot requires the same current, verified transfer
+contract at both endpoints, including matching scope and history bindings.
 
 The Tarp relay manifest `LNRR2` binds the released Origin frontier to its
 durable proof root. Open `LNRR1` directories and physical backups with their
@@ -86,12 +84,11 @@ produced a directory that was never opened and has no `LOCK`, restore the
 original backup into a fresh directory using the current version of Tarp.
 See the [Tarp backup and restore contract](https://github.com/anaregdesign/tarp/blob/v0.23.0/docs/durability.md#maintenance-capacity-and-backup).
 
-Before upgrading a node from a Lantern binary built with Tarp v0.16.0, take
-and verify a private recovery point. Tarp v0.17.0 can select a new MANIFEST
-format during ordinary maintenance or a large atomic update. To roll back
-after the new format is selected, restore the pre-upgrade recovery point to
-a fresh directory using the previous Lantern binary and follow the
-node and receipt epoch recovery rules below. See the [Tarp upgrade and rollback notes](https://github.com/anaregdesign/tarp/releases/tag/v0.17.0).
+Before replacing a deployment with incompatible storage, verify a recovery point
+using the binary that produced it. For rollback, restore that recovery point
+to a fresh directory with its matching binary and follow the node and Receipt
+epoch rules below. The [GraphStore specification](specification.md#transfer-boundaries-and-version-cutover)
+defines the current transfer authority and unsupported-format behavior.
 
 The backup scheduler, manual backup and final shutdown backup produce a
 private `lantern-tarp-<instance hash>-<id>/` directory. Its `image/` contains

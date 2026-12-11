@@ -121,7 +121,7 @@ func TestSnapshotTailReplayFinishesAndClaimsFromOriginalCut(t *testing.T) {
 	}
 	current, cancelCurrent := auth.context(t, 0, 10*time.Second)
 	duplicate := &replicationSnapshotRecorder{}
-	if err := fixture.replica.Snapshot(WithReplicationTailMetadata(current, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{}, duplicate); connect.CodeOf(err) != connect.CodeResourceExhausted || len(duplicate.frames) != 0 {
+	if err := fixture.replica.Snapshot(WithReplicationTailMetadata(current, []string{"reserve"}, make(http.Header)), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, duplicate); connect.CodeOf(err) != connect.CodeResourceExhausted || len(duplicate.frames) != 0 {
 		t.Fatalf("standby released its original peer slot: err=%v frames=%d", err, len(duplicate.frames))
 	}
 	sender := &snapshotTailClaimSender{ctx: current, ready: make(chan struct{}), frames: make(chan *pb.SubscribeResponse, 1)}
@@ -191,7 +191,7 @@ func TestSnapshotTailReplayRejectsEvictedOriginalCut(t *testing.T) {
 			requireSnapshotTailReplayStandby(t, tail)
 			return nil
 		}}
-		err := fixture.replica.Snapshot(WithReplicationTailMetadata(original, []string{"reserve"}, responseHeader), &pb.SnapshotRequest{}, recorder)
+		err := fixture.replica.Snapshot(WithReplicationTailMetadata(original, []string{"reserve"}, responseHeader), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, recorder)
 		assertSnapshotTailDiagnostic(t, err, "finish", "replay_unavailable", "log_boundary")
 		if first, _ := fixture.log.FirstSeq(); first != 10 {
 			t.Fatalf("original cut was not evicted: retained first=%d, want 10", first)

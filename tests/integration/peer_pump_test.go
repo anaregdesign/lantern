@@ -1493,7 +1493,7 @@ func TestPeerPump_ReverseOriginSeqRelay(t *testing.T) {
 			t.Fatalf("node %x exposed future mutation before gap closed", node.nodeID)
 		}
 	}
-	stream, err := newReplicationRawClient(t, b.url).Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+	stream, err := newReplicationRawClient(t, b.url).Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1698,7 +1698,7 @@ func TestPeerPump_RelayAppendFaultGapsCDC(t *testing.T) {
 		}
 		_ = newFeed.Close()
 	}
-	snapshot, err := rep.Snapshot(faultCtx, connect.NewRequest(&pb.SnapshotRequest{}))
+	snapshot, err := rep.Snapshot(faultCtx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err != nil {
 		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 			t.Fatalf("Snapshot during fault error = %v, want FailedPrecondition", err)
@@ -1732,7 +1732,7 @@ func TestPeerPump_RelayAppendFaultGapsCDC(t *testing.T) {
 		t.Fatalf("repaired Subscribe = (%+v,%v), want origin seq 2", healthyFeed.Msg(), healthyFeed.Err())
 	}
 	_ = healthyFeed.Close()
-	healthySnapshot, err := rep.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+	healthySnapshot, err := rep.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1978,7 +1978,7 @@ func TestLocalWritePublication_WALFaultGapsCDCAndRepairs(t *testing.T) {
 			} else if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("new Subscribe error = %v", err)
 			}
-			snapshot, err := rep.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+			snapshot, err := rep.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 			if err == nil {
 				if snapshot.Receive() || connect.CodeOf(snapshot.Err()) != connect.CodeFailedPrecondition {
 					t.Fatalf("Snapshot during fault = (%v,%v)", snapshot.Msg(), snapshot.Err())
@@ -2017,7 +2017,7 @@ func TestLocalWritePublication_WALFaultGapsCDCAndRepairs(t *testing.T) {
 			if !feed.Receive() || feed.Msg().GetMutation().GetSeq() != beforeOrigin+2 {
 				t.Fatalf("next mutation = (%v,%v), want seq %d", feed.Msg(), feed.Err(), beforeOrigin+2)
 			}
-			healthySnapshot, err := rep.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+			healthySnapshot, err := rep.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3648,7 +3648,7 @@ func TestPeerPump_SnapshotCarriesDeleteTombstones(t *testing.T) {
 	// deadlines and counts. These Deletes precede its cutoff, so the tail
 	// cannot repair an omitted frame.
 	deadlines := primary.cache.CausalMetadataStats()
-	stream, err := newReplicationRawClient(t, primary.url).Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+	stream, err := newReplicationRawClient(t, primary.url).Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3795,6 +3795,7 @@ func TestPeerPump_SnapshotTombstoneFraming_E2E(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			frames := []*pb.SnapshotResponse{
 				{Entry: &pb.SnapshotResponse_Header{Header: &pb.SnapshotHeader{
+					Format:             pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
 					CutoffSeqPerOrigin: map[string]uint64{hex.EncodeToString(cutoffOrigin[:]): 7},
 					CutoffHlc:          stamp,
 				}}},

@@ -343,7 +343,7 @@ func (*graphOnlySnapshotInstaller) RequiredFormat() pb.SnapshotFormat {
 }
 
 func (*graphOnlySnapshotInstaller) CompatibleFormat(format pb.SnapshotFormat) bool {
-	return graphOnlySnapshotFormat(format)
+	return format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 }
 
 type snapshotFramePhase uint8
@@ -397,11 +397,6 @@ func snapshotProtocolError(format string, args ...any) error {
 	return connect.NewError(connect.CodeInternal, fmt.Errorf("snapshot: "+format, args...))
 }
 
-func graphOnlySnapshotFormat(format pb.SnapshotFormat) bool {
-	return format == pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED ||
-		format == pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
-}
-
 func requiredSnapshotFormat(installer SnapshotInstaller) pb.SnapshotFormat {
 	if installer == nil {
 		return pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
@@ -410,19 +405,13 @@ func requiredSnapshotFormat(installer SnapshotInstaller) pb.SnapshotFormat {
 }
 
 func snapshotInstallerCompatible(installer SnapshotInstaller, format pb.SnapshotFormat) bool {
-	switch requiredSnapshotFormat(installer) {
-	case pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1:
-		if !graphOnlySnapshotFormat(format) {
-			return false
-		}
-	case pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT:
-		if format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-			return false
-		}
+	required := requiredSnapshotFormat(installer)
+	switch required {
+	case pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT:
+		return format == required && installer.CompatibleFormat(format)
 	default:
 		return false
 	}
-	return installer.CompatibleFormat(format)
 }
 
 func snapshotAcceptsReceiptEnvelopes(installer SnapshotInstaller) bool {
@@ -515,7 +504,7 @@ func (s *snapshotReplayState) acceptHeader(header *pb.SnapshotHeader) error {
 	}
 	// This receiver installs only graph state. Receipt format is handled by
 	// the staged graph+receipt installer, never by this path.
-	if !graphOnlySnapshotFormat(header.GetFormat()) {
+	if header.GetFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("graph-only receiver cannot install this Snapshot format"))
 	}
 	s.gotHeader = true

@@ -3143,9 +3143,10 @@ class SubscribeResponse extends $pb.GeneratedMessage {
 }
 
 /// SnapshotRequest opens a server-streaming snapshot at a single cutoff.
-/// Zero means graph-only while receipt writes are disabled. A durable receiver
-/// MUST request RECEIPT and check the first header's format before applying
-/// any body frame. The header check remains mandatory.
+/// The receiver must explicitly request the donor's durable format and
+/// validate the same format in the first header before applying any body frame.
+/// An unspecified format is invalid. A different supported format cannot prove
+/// continuity of the receiver's selected durable profile.
 class SnapshotRequest extends $pb.GeneratedMessage {
   factory SnapshotRequest({
     SnapshotFormat? requiredFormat,
@@ -3636,8 +3637,8 @@ class SnapshotHeader extends $pb.GeneratedMessage {
   @$pb.TagNumber(3)
   void clearCutoffLocalSeq() => $_clearField(3);
 
-  /// Zero selects the graph-only default. A receipt-capable receiver must
-  /// reject zero or GRAPH_ONLY_V1 before changing any local state.
+  /// Required. Reject an unspecified or mismatched format before changing
+  /// any local state.
   @$pb.TagNumber(4)
   SnapshotFormat get format => $_getN(3);
   @$pb.TagNumber(4)
@@ -5680,9 +5681,9 @@ class PeerStatusResponse extends $pb.GeneratedMessage {
   @$pb.TagNumber(3)
   void clearSearchConfigFingerprint() => $_clearField(3);
 
-  /// The minimum Snapshot format needed to preserve the responder's durable
-  /// state. Snapshot rejects an unspecified or graph-only request when
-  /// RECEIPT is required.
+  /// The explicit Snapshot format required to preserve the responder's
+  /// durable state. Graph-only responders advertise GRAPH_ONLY_V1, and
+  /// Receipt responders advertise RECEIPT.
   @$pb.TagNumber(4)
   SnapshotFormat get requiredSnapshotFormat => $_getN(3);
   @$pb.TagNumber(4)

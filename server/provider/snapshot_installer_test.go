@@ -176,7 +176,6 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 	if len(source.frames) != 3 || source.frames[1].GetEdgeCausalBarrier() == nil {
 		t.Fatalf("donor did not produce a floor-only image: %v", source.frames)
 	}
-	source.frames[0].GetHeader().Format = pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED
 	floor := source.frames[1].GetEdgeCausalBarrier()
 	key := graphstore.EdgeKey[string]{Tail: floor.GetTail(), Head: floor.GetHead()}
 	stamp := hlc.Timestamp{WallNs: floor.GetHlc().GetWallNs(), Logical: floor.GetHlc().GetLogical(), NodeID: donorID}
@@ -230,7 +229,7 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 	result, err := selection.selected().Install(installCtx, source)
 	if err != nil || result.Graph.EdgeCausalBarriers != 1 || advanced != old.Revision+1 ||
 		db.CommittedRevision() != advanced+1 || target.primary.SnapshotRepairRequired() ||
-		strings.Count(history.String(), "result=verified_clear") != 1 || strings.Contains(history.String(), "graph_descriptors_reused=") {
+		strings.Count(history.String(), "result=verified_clear") != 1 {
 		t.Fatalf("live floor replay did not select once: result=%+v/%v, old=%d drift=%d current=%d; %s",
 			result, err, old.Revision, advanced, db.CommittedRevision(), history.String())
 	}

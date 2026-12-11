@@ -1,7 +1,9 @@
 # Staged mutation lifecycle
 
-The GraphCache owns reversible changes to one graph. The server coordinates
-receipt, graph and origin publication against the same WAL decision.
+This guide describes the GraphCache transaction interfaces and the Server call
+paths that use them. The [GraphStore specification](specification.md) defines the
+target publication contract. GraphCache prepares reversible changes. The Server
+owns the final durable Graph, Receipt and Origin outcome.
 
 ## Ownership and phases
 

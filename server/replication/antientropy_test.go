@@ -247,7 +247,8 @@ func TestAntiEntropyTransientPeerGapWaitsForCommittedRetry(t *testing.T) {
 	} {
 		t.Run(reason, func(t *testing.T) {
 			peer := &installerTestPeer{
-				selfOrigin: origin, originSeq: 5,
+				requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				selfOrigin:     origin, originSeq: 5,
 				firstSubscribeErr: replicationstatus.TransientGap(reason, errors.New("gapped")),
 			}
 			server := startInstallerTestPeer(t, peer)

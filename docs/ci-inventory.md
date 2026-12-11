@@ -9,7 +9,8 @@ and the one-time policy adoption procedure are documented in
 
 On pull requests and main, inspect the change selection in the Actions summary.
 Go modules retain their vet/build/race/coverage requirements when selected.
-The four required contexts are Build & Test, Lint, Proto (buf) and govulncheck.
+During the specification-first transition, `Lean specification` is the
+required merge check. The four former Go contexts still report their results.
 Native, SDK wire, Admin, dependency and security checks follow their consumers.
 The full Root benchmark runs once on the frozen Root release candidate. The Dart
 Offline latency/RSS campaign belongs to its own release; routine CI exercises
@@ -70,7 +71,7 @@ interpreting reader versions.
 | Stage and consumer | Claim and relevant inputs | Fresh execution or bounded reuse |
 | --- | --- | --- |
 | Local iteration; author before push | Frozen-checkout affected tests. Changed source, consumer closure, test fixtures, tools/dependencies and the reviewed path map. | Execute selected checks. Run owning unit tests and their required setup. Mixed changes select their combined consumers; broad local selection uses unit suites. Omitted checks are NOT_SELECTED. The live runner's existing carry contract is separate. |
-| PR and main; merge gate | Exact synthetic merge and actual integrated source respectively: module coverage, security, durability, native checks, controlled functional-validation and classified configured-source-integration. Source, toolchains, dependencies, protocol, fixtures and configuration. | Existing required checks and same-run receipt verification remain. Main proves its distinct commit; no additional manual full-main campaign. A local result or a different run's receipt cannot become this run's PASS. |
+| PR and main source validation | Exact synthetic merge and actual integrated source respectively: Lean proofs and specification references, plus selected module coverage, security, durability, native, functional-validation and configured-source-integration. | Lean gates the merge during the transition. Each other run retains its exact-source result and same-run receipt requirements. |
 | Explicit broad qualification; release owner | Normal-image performance, natural steady memory and goroutines, plus separately identified same-source retained-memory pairs. Source/build inputs, immutable images, scenario/load, GC/timing protocol, topology, CPU/memory budgets, observers/relay, time profile, platform and host conditions. | Keep normal12/retained4 and their thresholds. Material changes or missing/invalid observations require fresh affected cases. A corrected reader may assess sufficient unchanged saved observations offline, with a separately hashed result and original verdicts retained; image equality alone is insufficient. See the [benchmark contract](../testbed/bench/README.md#local-pre-tag-qualification). |
 | Release; artifact consumers | Exact tag and actual distributables: normal configured-source receipt, short Search qualification, image/signature/provenance, archive/checksum closure and ten-target binary verification. | Preserve tag/artifact-specific checks. Source qualification can establish only its declared source claim; it does not prove downloaded bytes or another architecture. No release, tag or asset change is part of #1974. |
 | Selected environment; explicitly named acceptance owner | Actual public artifact, host/platform, provider, native storage/backup/restart/fresh restore and OFF/OIDC/MCP lifecycle as selected. | Qualify that environment when required. Hosted Linux x64 does not prove an ARM64 host. A separately selected host's dependency failure blocks its own claim and is a publication prerequisite only when explicitly required. Do not bypass organizational controls. |
@@ -248,11 +249,13 @@ Windows keep stable codegen, TLS-root tests, lint/unit/docs and real-wire
 coverage; this does not claim exhaustive old-toolchain/native-platform
 combinations. Release tags repeat the same matrix for their exact source.
 
-The readable main ruleset requires `Build & Test`, `Lint`, `Proto (buf)` and
-`govulncheck`, a PR, and zero approving reviews; force-push/deletion protections
-also apply. Preserve all four names and the always-starting Go workflow so
-required checks cannot be stranded by workflow-level path filters. No rules
-or access settings change. All triggered checks are checked before merging.
+During the [specification-first transition](../CONTRIBUTING.md#specification-first-merge-gate),
+`protect-main` requires a PR and `Lean specification` from GitHub Actions.
+Force-push and deletion protections remain in effect. `Build & Test`, `Lint`,
+`Proto (buf)` and `govulncheck` keep reporting as advisory source checks. Preserve
+their names and the always-starting Go workflow for restoration of the source
+requirements. Track restoration in [#2489](https://github.com/anaregdesign/lantern/issues/2489).
+The release lanes retain their current qualification contracts.
 
 Main and PR validate different commits (post-integration source versus the
 synthetic merge), so main qualification remains. Rust/Node/Admin concurrency

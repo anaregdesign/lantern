@@ -3100,8 +3100,8 @@ class SearchHit extends $pb.GeneratedMessage {
   void clearProjectionStatus() => $_clearField(4);
 }
 
-/// CountVerticesByPrefixRequest returns the number of live vertex keys with
-/// the given prefix. Cheap (radix-only) and not subject to `limit`.
+/// CountVerticesByPrefixRequest counts the authorized live vertex keys with
+/// the given prefix at one graph cut. Scan page size does not cap the count.
 class CountVerticesByPrefixRequest extends $pb.GeneratedMessage {
   factory CountVerticesByPrefixRequest({
     $core.String? prefix,
@@ -3574,11 +3574,9 @@ class TopVerticesByDegreeResponse_Entry extends $pb.GeneratedMessage {
 
 /// TopVerticesByDegreeResponse lists the ranked vertices in descending order of
 /// the chosen metric (weighted_degree when the request set `weighted`, else
-/// degree). Counts follow the live-visibility rule (#750): expired vertices and
-/// fully decayed edges do not contribute. Results are point-in-time
-/// best-effort, like GetServerStatus counts; for DIRECTION_IN / DIRECTION_BOTH
-/// the edge scan reads weights outside the write-blocking lock (#920), so an
-/// edge added or deleted mid-scan may be only partially reflected.
+/// degree), using ascending logical keys for ties. All directions use one
+/// certified graph cut and one expiration instant. Only live, readable Edges
+/// with both endpoints live and readable contribute.
 class TopVerticesByDegreeResponse extends $pb.GeneratedMessage {
   factory TopVerticesByDegreeResponse({
     $core.Iterable<TopVerticesByDegreeResponse_Entry>? entries,
@@ -7185,8 +7183,9 @@ class GetServerStatusResponse extends $pb.GeneratedMessage {
   @$pb.TagNumber(4)
   $2.Duration ensureUptime() => $_ensure(3);
 
-  /// The default TTL applied to vertices/edges when the caller does not
-  /// specify Expiration (LANTERN_DEFAULT_TTL_SECONDS).
+  /// Configured default for Core convenience operations
+  /// (LANTERN_DEFAULT_TTL_SECONDS). Public RPC writes with no expiration store
+  /// permanent values or Sources.
   @$pb.TagNumber(5)
   $2.Duration get defaultTtl => $_getN(4);
   @$pb.TagNumber(5)

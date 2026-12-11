@@ -416,6 +416,7 @@ func TestSnapshotFormatNegotiation_RealConnectWire(t *testing.T) {
 		t.Fatalf("graph Snapshot header = (%v, %v)", graphStream.Msg(), graphStream.Err())
 	}
 	for _, required := range []pb.SnapshotFormat{
+		pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED,
 		pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
 		pb.SnapshotFormat(2),
 		pb.SnapshotFormat(99),
@@ -488,7 +489,7 @@ func TestSnapshotFormatNegotiation_RealConnectWire(t *testing.T) {
 			snapshotErr = stream.Err()
 		}
 		want := connect.CodeFailedPrecondition
-		if required == pb.SnapshotFormat(2) || required == pb.SnapshotFormat(99) {
+		if required != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 {
 			want = connect.CodeInvalidArgument
 		}
 		if connect.CodeOf(snapshotErr) != want {
@@ -1000,7 +1001,7 @@ func TestSnapshot_E2E_PrimaryToFollower(t *testing.T) {
 
 	wantSeq, _ := primary.log.LastSeq()
 
-	stream, err := primary.repl.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+	stream, err := primary.repl.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
@@ -1181,7 +1182,7 @@ func TestSnapshot_E2E_AcceptedExpiredCausalBarriers(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream, err := primary.repl.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+	stream, err := primary.repl.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
@@ -1281,7 +1282,7 @@ func TestSnapshot_E2E_MixedEdgeResetAndAdd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for pass := 0; pass < 2; pass++ {
-		stream, err := primary.repl.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+		stream, err := primary.repl.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 		if err != nil {
 			t.Fatalf("Snapshot pass %d: %v", pass, err)
 		}

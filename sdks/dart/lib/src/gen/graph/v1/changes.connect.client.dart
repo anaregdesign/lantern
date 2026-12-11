@@ -8,9 +8,9 @@ import "changes.pb.dart" as graphv1changes;
 import "changes.connect.spec.dart" as specs;
 
 /// Public CDC never exposes the private replication protocol. Every event is an
-/// invalidation of an exact committed identity. Value mode requires explicit
-/// identity/value CDC and data-read grants and additionally samples
-/// the current local live value; it is not a causally ordered event-sourcing log.
+/// invalidation of an exact committed identity. Both projections require Data
+/// read authority on the identity. Value projection can also sample its
+/// current local live value.
 extension type LanternChangeServiceClient (connect.Transport _transport) {
   Stream<graphv1changes.WatchChangesResponse> watchChanges(
     graphv1changes.WatchChangesRequest input, {

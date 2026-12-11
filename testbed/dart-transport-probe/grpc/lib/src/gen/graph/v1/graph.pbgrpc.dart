@@ -331,13 +331,11 @@ class LanternServiceClient extends $grpc.Client {
     return $createUnaryCall(_$getReceiptStatuses, request, options: options);
   }
 
-  /// BackupSnapshot streams a whole-graph, point-in-time backup: every
-  /// live vertex and folded edge as a BackupRecord, materialised under a
-  /// single GraphCache lock (SnapshotGraph). Unlike the replication
-  /// Snapshot RPC it has NO replication gate — it works on a single node.
-  /// vertex_prefix optionally scopes the backup to an induced subgraph.
-  /// The restore side replays records through PutVertices / PutEdges, so
-  /// there is no dedicated restore RPC.
+  /// BackupSnapshot streams the readable live vertices and folded edges from
+  /// one certified graph cut and expiration instant. An optional prefix
+  /// restricts both endpoints. The durable Server pins the selected cut and
+  /// streams bounded work. Single-node operation is supported. Logical
+  /// restoration uses PutVertices and PutEdges for admissible values.
   $grpc.ResponseStream<$0.BackupSnapshotResponse> backupSnapshot(
     $0.BackupSnapshotRequest request, {
     $grpc.CallOptions? options,

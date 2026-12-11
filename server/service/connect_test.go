@@ -217,7 +217,7 @@ func TestConnectAdapter_ReplicationDisabledH2C(t *testing.T) {
 	if _, err := client.PeerStatus(ctx, connect.NewRequest(&pb.PeerStatusRequest{})); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("PeerStatus with replication disabled = %v, want Unavailable", err)
 	}
-	stream, err := client.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+	stream, err := client.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err == nil {
 		for stream.Receive() {
 			t.Fatal("disabled replication emitted Snapshot frame")

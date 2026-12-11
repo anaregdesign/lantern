@@ -59,7 +59,7 @@ func (p *receiptIncompatiblePeer) Snapshot(context.Context, *connect.Request[pb.
 }
 
 func TestPumpReceiptIncompatibilityDoesNotSnapshot(t *testing.T) {
-	peer := &receiptIncompatiblePeer{}
+	peer := &receiptIncompatiblePeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
 	srv := httptest.NewUnstartedServer(mux)
@@ -82,27 +82,35 @@ func TestPumpReceiptIncompatibilityDoesNotSnapshot(t *testing.T) {
 	}
 }
 
-func TestPumpRejectsReceiptSnapshotRequirementBeforeSubscribe(t *testing.T) {
-	peer := &receiptIncompatiblePeer{requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}
-	mux := http.NewServeMux()
-	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
-	srv := httptest.NewUnstartedServer(mux)
-	protocols := new(http.Protocols)
-	protocols.SetUnencryptedHTTP2(true)
-	srv.Config.Protocols = protocols
-	srv.Start()
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	pump := NewPump(Config{HTTPClient: defaultH2CClient()}, nil, NewGraphOnlySnapshotInstaller(nil, nil))
-	if err := pump.session(ctx, srv.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatalf("receipt Snapshot requirement = %v, want FailedPrecondition", err)
-	}
-	if got := peer.subscribes.Load(); got != 0 {
-		t.Fatalf("Subscribe calls = %d, want 0", got)
-	}
-	if got := peer.snapshots.Load(); got != 0 {
-		t.Fatalf("graph-only Snapshot calls = %d, want 0", got)
+func TestPumpRejectsIncompatibleSnapshotRequirementBeforeSubscribe(t *testing.T) {
+	for _, format := range []pb.SnapshotFormat{
+		pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED,
+		pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT,
+		pb.SnapshotFormat(99),
+	} {
+		t.Run(format.String(), func(t *testing.T) {
+			peer := &receiptIncompatiblePeer{requiredFormat: format}
+			mux := http.NewServeMux()
+			mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
+			srv := httptest.NewUnstartedServer(mux)
+			protocols := new(http.Protocols)
+			protocols.SetUnencryptedHTTP2(true)
+			srv.Config.Protocols = protocols
+			srv.Start()
+			t.Cleanup(srv.Close)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			pump := NewPump(Config{HTTPClient: defaultH2CClient()}, nil, NewGraphOnlySnapshotInstaller(nil, nil))
+			if err := pump.session(ctx, srv.URL); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("Snapshot requirement %v: %v, want FailedPrecondition", format, err)
+			}
+			if got := peer.subscribes.Load(); got != 0 {
+				t.Fatalf("Subscribe calls = %d, want 0", got)
+			}
+			if got := peer.snapshots.Load(); got != 0 {
+				t.Fatalf("Snapshot calls = %d, want 0", got)
+			}
+		})
 	}
 }
 
@@ -629,6 +637,7 @@ func TestPumpTransientPeerGapReconnectsWithoutSnapshot(t *testing.T) {
 	} {
 		t.Run(reason, func(t *testing.T) {
 			peer := &installerTestPeer{
+				requiredFormat:    pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
 				firstSubscribeErr: replicationstatus.TransientGap(reason, errors.New("gapped")),
 				subscribeMutation: &pb.Mutation{Origin: origin[:], Seq: 6},
 			}
@@ -2358,7 +2367,7 @@ func TestResumeAfterSnapshot(t *testing.T) {
 }
 
 func TestSnapshotReplayStateFailClosed(t *testing.T) {
-	header := &pb.SnapshotHeader{}
+	header := &pb.SnapshotHeader{Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}
 	footer := func(v, e, vb, eb uint64, tombstones ...uint64) *pb.SnapshotFooter {
 		f := &pb.SnapshotFooter{
 			VertexCount: v, EdgeCount: e,
@@ -2481,7 +2490,7 @@ func TestSnapshotReplayStateFormatBeforeBody(t *testing.T) {
 		header pb.SnapshotFormat
 		want   connect.Code
 	}{
-		{"legacy graph header", pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED, connect.Code(0)},
+		{"missing format", pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED, connect.CodeFailedPrecondition},
 		{"versioned graph header", pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, connect.Code(0)},
 		{"graph receiver rejects receipt header", pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, connect.CodeFailedPrecondition},
 		{"unknown header", pb.SnapshotFormat(99), connect.CodeFailedPrecondition},

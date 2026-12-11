@@ -497,6 +497,11 @@ and the [HA runbook](docs/ha-runbook.md) for operational signals.
 
 ## Architecture and repository
 
+The [GraphStore specification](docs/specification.md) defines the target logical
+API, durable state ownership, recovery guarantees, and working-memory limits.
+Its [Lean verification guide](formal/README.md) links the models and explains
+how to run the required proof check.
+
 ```mermaid
 flowchart LR
     C["SDKs · CLI · Admin · MCP"] --> S["Connect / gRPC / gRPC-Web"]
@@ -519,7 +524,8 @@ Dart/Rust SDKs, and Bun-managed TypeScript packages. The server depends on
 | [`sdks/`](sdks/) | Independently consumable client packages |
 | [`cli/`](cli/) / [`admin/`](admin/) / [`mcp/`](mcp/) | CLI, browser console, and agent-facing MCP server |
 | [`deploy/`](deploy/) | Compose stack and Helm chart |
-| [`docs/`](docs/) | Operational guides and architecture decisions |
+| [`docs/`](docs/) | GraphStore specification, operational guides and architecture decisions |
+| [`formal/`](formal/) | Lean specification models and proofs |
 
 ## Contributing
 

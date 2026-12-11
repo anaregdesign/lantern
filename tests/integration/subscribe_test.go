@@ -745,7 +745,7 @@ func TestSubscribe_RealWireRetainedVectorAndSnapshotTail(t *testing.T) {
 	requireGap(&pb.SubscribeRequest{FromSeqPerOrigin: map[string]uint64{localKey: 2, remoteKey: 3}})
 	requireGap(&pb.SubscribeRequest{FromSeqPerOrigin: map[string]uint64{localKey: 3}}) // An absent origin must begin at sequence 1.
 
-	snapshot, err := cli.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{}))
+	snapshot, err := cli.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}))
 	if err != nil {
 		t.Fatal(err)
 	}

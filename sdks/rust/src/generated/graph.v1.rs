@@ -586,8 +586,8 @@ pub struct SearchHit {
     #[prost(enumeration = "SearchHitProjectionStatus", tag = "4")]
     pub projection_status: i32,
 }
-/// CountVerticesByPrefixRequest returns the number of live vertex keys with
-/// the given prefix. Cheap (radix-only) and not subject to `limit`.
+/// CountVerticesByPrefixRequest counts the authorized live vertex keys with
+/// the given prefix at one graph cut. Scan page size does not cap the count.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CountVerticesByPrefixRequest {
     #[prost(string, tag = "1")]
@@ -698,11 +698,9 @@ pub mod top_vertices_by_degree_request {
 }
 /// TopVerticesByDegreeResponse lists the ranked vertices in descending order of
 /// the chosen metric (weighted_degree when the request set `weighted`, else
-/// degree). Counts follow the live-visibility rule (#750): expired vertices and
-/// fully decayed edges do not contribute. Results are point-in-time
-/// best-effort, like GetServerStatus counts; for DIRECTION_IN / DIRECTION_BOTH
-/// the edge scan reads weights outside the write-blocking lock (#920), so an
-/// edge added or deleted mid-scan may be only partially reflected.
+/// degree), using ascending logical keys for ties. All directions use one
+/// certified graph cut and one expiration instant. Only live, readable Edges
+/// with both endpoints live and readable contribute.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TopVerticesByDegreeResponse {
     #[prost(message, repeated, tag = "1")]
@@ -1284,8 +1282,9 @@ pub struct GetServerStatusResponse {
     /// do not have to know the server's clock to display uptime.
     #[prost(message, optional, tag = "4")]
     pub uptime: ::core::option::Option<::prost_types::Duration>,
-    /// The default TTL applied to vertices/edges when the caller does not
-    /// specify Expiration (LANTERN_DEFAULT_TTL_SECONDS).
+    /// Configured default for Core convenience operations
+    /// (LANTERN_DEFAULT_TTL_SECONDS). Public RPC writes with no expiration store
+    /// permanent values or Sources.
     #[prost(message, optional, tag = "5")]
     pub default_ttl: ::core::option::Option<::prost_types::Duration>,
     /// Validation ceiling for batch RPCs (LANTERN_MAX_BATCH_SIZE).
@@ -3147,13 +3146,11 @@ pub mod lantern_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// BackupSnapshot streams a whole-graph, point-in-time backup: every
-        /// live vertex and folded edge as a BackupRecord, materialised under a
-        /// single GraphCache lock (SnapshotGraph). Unlike the replication
-        /// Snapshot RPC it has NO replication gate — it works on a single node.
-        /// vertex_prefix optionally scopes the backup to an induced subgraph.
-        /// The restore side replays records through PutVertices / PutEdges, so
-        /// there is no dedicated restore RPC.
+        /// BackupSnapshot streams the readable live vertices and folded edges from
+        /// one certified graph cut and expiration instant. An optional prefix
+        /// restricts both endpoints. The durable Server pins the selected cut and
+        /// streams bounded work. Single-node operation is supported. Logical
+        /// restoration uses PutVertices and PutEdges for admissible values.
         pub async fn backup_snapshot(
             &mut self,
             request: impl tonic::IntoRequest<super::BackupSnapshotRequest>,
@@ -3277,9 +3274,9 @@ pub mod lantern_change_service_client {
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
     /// Public CDC never exposes the private replication protocol. Every event is an
-    /// invalidation of an exact committed identity. Value mode requires explicit
-    /// identity/value CDC and data-read grants and additionally samples
-    /// the current local live value; it is not a causally ordered event-sourcing log.
+    /// invalidation of an exact committed identity. Both projections require Data
+    /// read authority on the identity. Value projection can also sample its
+    /// current local live value.
     #[derive(Debug, Clone)]
     pub struct LanternChangeServiceClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -7813,9 +7810,10 @@ pub mod subscribe_response {
     }
 }
 /// SnapshotRequest opens a server-streaming snapshot at a single cutoff.
-/// Zero means graph-only while receipt writes are disabled. A durable receiver
-/// MUST request RECEIPT and check the first header's format before applying
-/// any body frame. The header check remains mandatory.
+/// The receiver must explicitly request the donor's durable format and
+/// validate the same format in the first header before applying any body frame.
+/// An unspecified format is invalid. A different supported format cannot prove
+/// continuity of the receiver's selected durable profile.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SnapshotRequest {
     #[prost(enumeration = "SnapshotFormat", tag = "1")]
@@ -7917,8 +7915,8 @@ pub struct SnapshotHeader {
     /// against the same responder.
     #[prost(uint64, tag = "3")]
     pub cutoff_local_seq: u64,
-    /// Zero selects the graph-only default. A receipt-capable receiver must
-    /// reject zero or GRAPH_ONLY_V1 before changing any local state.
+    /// Required. Reject an unspecified or mismatched format before changing
+    /// any local state.
     #[prost(enumeration = "SnapshotFormat", tag = "4")]
     pub format: i32,
     /// Required and complete for RECEIPT; absent for graph-only formats.
@@ -8265,9 +8263,9 @@ pub struct PeerStatusResponse {
     /// empty means the responder cannot prove search-config compatibility.
     #[prost(string, tag = "3")]
     pub search_config_fingerprint: ::prost::alloc::string::String,
-    /// The minimum Snapshot format needed to preserve the responder's durable
-    /// state. Snapshot rejects an unspecified or graph-only request when
-    /// RECEIPT is required.
+    /// The explicit Snapshot format required to preserve the responder's
+    /// durable state. Graph-only responders advertise GRAPH_ONLY_V1, and
+    /// Receipt responders advertise RECEIPT.
     #[prost(enumeration = "SnapshotFormat", tag = "4")]
     pub required_snapshot_format: i32,
     /// Present on authenticated peer status when the responder accepts counted
@@ -8419,7 +8417,7 @@ impl IdentityOperation {
         }
     }
 }
-/// Snapshot format is an explicit compatibility boundary. A graph-only image
+/// Snapshot format selects the exact durable profile. A graph-only image
 /// cannot prove mutation-receipt continuity, even when its origin cutoffs are
 /// ahead of every retained log entry. RECEIPT carries one atomic graph,
 /// active receipt Store, retired receipt catalog, clock, and origin cut. A
@@ -8428,6 +8426,7 @@ impl IdentityOperation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum SnapshotFormat {
+    /// Invalid for Snapshot requests, headers, and advertised peer status.
     Unspecified = 0,
     GraphOnlyV1 = 1,
     Receipt = 3,

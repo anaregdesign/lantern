@@ -464,7 +464,7 @@ func TestCreateEdgesPublicationLifecycle(t *testing.T) {
 						if _, err := f.service.CreateEdges(t.Context(), req); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 							t.Fatalf("Create after uncertain publication = %v", err)
 						}
-						if err := f.replication.Snapshot(t.Context(), &pb.SnapshotRequest{}, &replicationSnapshotRecorder{}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+						if err := f.replication.Snapshot(t.Context(), &pb.SnapshotRequest{RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1}, &replicationSnapshotRecorder{}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 							t.Fatalf("Snapshot after uncertain Create = %v", err)
 						}
 					} else if scenario == "definite abort and retry" {

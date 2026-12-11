@@ -91,13 +91,14 @@ class IdentityOperation extends $pb.ProtobufEnum {
   const IdentityOperation._(super.value, super.name);
 }
 
-/// Snapshot format is an explicit compatibility boundary. A graph-only image
+/// Snapshot format selects the exact durable profile. A graph-only image
 /// cannot prove mutation-receipt continuity, even when its origin cutoffs are
 /// ahead of every retained log entry. RECEIPT carries one atomic graph,
 /// active receipt Store, retired receipt catalog, clock, and origin cut. A
 /// receiver that cannot install that complete format must reject its header
 /// before applying any body frame.
 class SnapshotFormat extends $pb.ProtobufEnum {
+  /// Invalid for Snapshot requests, headers, and advertised peer status.
   static const SnapshotFormat SNAPSHOT_FORMAT_UNSPECIFIED =
       SnapshotFormat._(0, _omitEnumNames ? '' : 'SNAPSHOT_FORMAT_UNSPECIFIED');
   static const SnapshotFormat SNAPSHOT_FORMAT_GRAPH_ONLY_V1 = SnapshotFormat._(
