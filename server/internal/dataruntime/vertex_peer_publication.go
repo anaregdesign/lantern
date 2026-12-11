@@ -66,11 +66,14 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 		// An empty Delete publishes only Origin and Relay.
 		if len(keys) != 0 && !s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
 			if len(items) != 1 || !items[0].CausalBarrier {
-				return "", nil
+				return "", localVertexStageWriteError(graphcache.ErrStoredVertexPutPreimage)
 			}
 			cut, err := s.pendingVertexPutCut(ctx, m, true)
-			if err != nil || cut == nil || !cut.oneLivePut {
+			if err != nil {
 				return "", err
+			}
+			if cut == nil || !cut.oneLivePut {
+				return "", localVertexStageWriteError(graphcache.ErrStoredVertexPutPreimage)
 			}
 			if _, err := s.exactVertexMutationCut(m, cut, false); err != nil {
 				return "", err
