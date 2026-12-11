@@ -24,12 +24,32 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// PauseReceiptBaselineBeforeFinalCut lets the external native-wire test apply
+// physical pressure after the fully certified hidden generation is written.
+func PauseReceiptBaselineBeforeFinalCut(runtime *ServingRuntime, pause func() error) func() {
+	previous := runtime.receipt.installFault
+	runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+		if point == receiptBaselineAfterStageBeforeFinalCut {
+			return pause()
+		}
+		return nil
+	}
+	return func() { runtime.receipt.installFault = previous }
+}
+
+// ReceiptRowAtTestCut reads the exact active receipt bytes without advancing the
+// ledger clock. Public status and capability calls advance that clock.
+func ReceiptRowAtTestCut(ctx context.Context, view *graphstore.ReadView, id []byte) ([]byte, error) {
+	return readTarpReceiptValue(ctx, view.Snapshot, append(tarpServiceKey(view.Generation, tarpReceiptRow), id...), tarpstorage.GraphMaxRecordBytes)
+}
 
 type receiptBaselineTestCodec struct {
 	raw       []byte

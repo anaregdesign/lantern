@@ -51,16 +51,17 @@ import (
 const enrolledGraphSendLimit = 1 << 20
 
 type enrolledGraphPeer struct {
-	listener *httptest.Server
-	member   peerauth.Member
-	identity authorcustody.Identity
-	key      ed25519.PrivateKey
-	workload tls.Certificate
-	store    *peerauth.Store
-	db       *graphstore.DB
-	custody  *authorcustody.Owner
-	runtime  *dataruntime.ServingRuntime
-	client   *http.Client
+	listener               *httptest.Server
+	member                 peerauth.Member
+	identity               authorcustody.Identity
+	key                    ed25519.PrivateKey
+	workload               tls.Certificate
+	store                  *peerauth.Store
+	db                     *graphstore.DB
+	custody                *authorcustody.Owner
+	runtime                *dataruntime.ServingRuntime
+	client                 *http.Client
+	graphPath, custodyPath string
 }
 
 func TestEnrolledGraphOriginalSurvivesSignedLiveApplyAndReconnect(t *testing.T) {
@@ -629,12 +630,12 @@ type physicalSpoolInstaller struct {
 
 func (i *physicalSpoolInstaller) Install(ctx context.Context, stream replication.SnapshotStream) (replication.SnapshotInstallResult, error) {
 	result, err := i.boundedEnrolledSnapshotInstaller.Install(ctx, stream)
-	attempt := physicalSpoolAttempt{result: result, err: err}
+	coverage, cut, proofErr := replication.LiveSnapshotVerification(ctx)
 	if err == nil {
-		attempt.coverage, attempt.cut, attempt.err = replication.LiveSnapshotVerification(ctx)
+		err = proofErr
 	}
-	i.attempts <- attempt
-	return result, attempt.err
+	i.attempts <- physicalSpoolAttempt{result: result, err: err, coverage: coverage, cut: cut}
+	return result, err
 }
 
 type enrolledTailObserver struct {
@@ -687,6 +688,11 @@ func (enrolledGraphNoSnapshot) Install(context.Context, replication.SnapshotStre
 
 func startEnrolledGraphCohort(t *testing.T, ctx context.Context, receipt *mutationreceipt.Config) (author, receiver *enrolledGraphPeer, coverage *historycoverage.Verified) {
 	t.Helper()
+	return startEnrolledGraphCohortWithReceiverPath(t, ctx, receipt, "")
+}
+
+func startEnrolledGraphCohortWithReceiverPath(t *testing.T, ctx context.Context, receipt *mutationreceipt.Config, receiverGraphPath string) (author, receiver *enrolledGraphPeer, coverage *historycoverage.Verified) {
+	t.Helper()
 	now := time.Now().UTC()
 	caPublic, caPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -734,7 +740,12 @@ func startEnrolledGraphCohort(t *testing.T, ctx context.Context, receipt *mutati
 				}
 			}
 		})
-		peer.db, err = graphstore.Open(ctx, filepath.Join(dir, fmt.Sprintf("graph-%d", i)), hlc.NodeID{})
+		peer.graphPath = filepath.Join(dir, fmt.Sprintf("graph-%d", i))
+		peer.custodyPath = filepath.Join(dir, fmt.Sprintf("author-%d", i))
+		if i == 1 && receiverGraphPath != "" {
+			peer.graphPath = receiverGraphPath
+		}
+		peer.db, err = graphstore.Open(ctx, peer.graphPath, hlc.NodeID{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -750,7 +761,7 @@ func startEnrolledGraphCohort(t *testing.T, ctx context.Context, receipt *mutati
 		if err := dataruntime.InitializeAuthorCustodyCut(ctx, peer.db, keyspace.Version, receipt, now); err != nil {
 			t.Fatal(err)
 		}
-		peer.custody, err = authorcustody.CreateUnenrolled(filepath.Join(dir, fmt.Sprintf("author-%d", i)), peer.identity)
+		peer.custody, err = authorcustody.CreateUnenrolled(peer.custodyPath, peer.identity)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -852,6 +863,24 @@ func enrolledGraphCertificate(t *testing.T, ca *x509.Certificate, signer ed25519
 
 func (p *enrolledGraphPeer) start(t *testing.T, ctx context.Context, verified *historycoverage.Verified, roots *x509.CertPool, receipt *mutationreceipt.Config) {
 	t.Helper()
+	p.openRuntime(t, ctx, verified, receipt)
+	mux := http.NewServeMux()
+	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(p.runtime.Replication())))
+	p.listener.Config.Handler = p.store.ProtectHandler(mux)
+	p.listener.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.workload},
+		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, SessionTicketsDisabled: true}
+	p.listener.EnableHTTP2 = true
+	p.listener.StartTLS()
+	p.client = peerauth.NewHTTPClient(p.store, p.workload, roots)
+}
+
+func (p *enrolledGraphPeer) openRuntime(t *testing.T, ctx context.Context, verified *historycoverage.Verified, receipt *mutationreceipt.Config) {
+	t.Helper()
+	p.openRuntimeAt(t, ctx, verified, receipt, time.Now())
+}
+
+func (p *enrolledGraphPeer) openRuntimeAt(t *testing.T, ctx context.Context, verified *historycoverage.Verified, receipt *mutationreceipt.Config, receiptStartupTime time.Time) {
+	t.Helper()
 	check := func(ctx context.Context, epoch authorcustody.Epoch) (peerauth.Cohort, time.Time, time.Time, error) {
 		self, cohort, low, high, err := p.store.CheckLocalTimeBounds(ctx)
 		if err != nil {
@@ -910,7 +939,7 @@ func (p *enrolledGraphPeer) start(t *testing.T, ctx context.Context, verified *h
 	} else {
 		p.runtime, err = dataruntime.NewTarpReceiptServingRuntime(ctx, graph, p.db, stage, dataruntime.ReceiptDatabaseConfig{
 			NamespaceFormat: keyspace.Version, Receipt: *receipt, Log: opts, DefaultTTL: time.Hour, ConfigureGraph: configureGraph,
-			NodeID: p.identity.Origin, Now: time.Now(), BaselineCodec: backup.ReceiptBaselineCodec{}, AuthorCustody: author,
+			NodeID: p.identity.Origin, Now: receiptStartupTime, BaselineCodec: backup.ReceiptBaselineCodec{}, AuthorCustody: author,
 		}, false)
 	}
 	if err != nil {
@@ -929,15 +958,6 @@ func (p *enrolledGraphPeer) start(t *testing.T, ctx context.Context, verified *h
 			t.Fatal(err)
 		}
 	}
-
-	mux := http.NewServeMux()
-	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(p.runtime.Replication())))
-	p.listener.Config.Handler = p.store.ProtectHandler(mux)
-	p.listener.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.workload},
-		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, SessionTicketsDisabled: true}
-	p.listener.EnableHTTP2 = true
-	p.listener.StartTLS()
-	p.client = peerauth.NewHTTPClient(p.store, p.workload, roots)
 }
 
 func startEnrolledGraphPump(t *testing.T, ctx context.Context, author, receiver *enrolledGraphPeer, applier replication.MutationApplier, format pb.SnapshotFormat) context.CancelFunc {
