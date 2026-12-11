@@ -3479,9 +3479,10 @@ class SnapshotOriginSection extends $pb.GeneratedMessage {
 }
 
 /// Origin rows are strictly ordered by their raw identity across all chunks.
-/// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
-/// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
-/// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+/// Each row contains the 16-byte Origin, uint64 sequence, int64 HLC wall
+/// nanoseconds, uint32 HLC logical counter and 16-byte HLC NodeID. The HLC
+/// NodeID equals the Origin. A GRAPH_ONLY_V1 row with a sequence-only
+/// recovery point uses all zero bytes for the HLC. RECEIPT requires an HLC.
 /// Integers are big-endian.
 class SnapshotOriginChunk extends $pb.GeneratedMessage {
   factory SnapshotOriginChunk({

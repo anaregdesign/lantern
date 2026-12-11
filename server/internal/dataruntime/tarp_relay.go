@@ -204,7 +204,7 @@ func readTarpOrigin(raw []byte, id hlc.NodeID) (OriginState, error) {
 		return OriginState{}, errors.New("invalid persisted origin position")
 	}
 	ts, err := decodeTarpClock(raw[8:20], hlc.NodeID(raw[20:]))
-	if err != nil || ts.WallNs == 0 || ts.NodeID == (hlc.NodeID{}) {
+	if err != nil || ts != (hlc.Timestamp{}) && (ts.WallNs == 0 || ts.NodeID == (hlc.NodeID{})) {
 		return OriginState{}, errors.New("invalid persisted origin HLC")
 	}
 	return OriginState{Origin: id, LastSeq: binary.BigEndian.Uint64(raw), LastHLC: ts}, nil

@@ -85,16 +85,19 @@ func TestSpoolSealsOrderedRowsAndRefusesCorruptRead(t *testing.T) {
 	}
 }
 
-func TestGraphSpoolBorrowsScratchAndSealsSequenceRows(t *testing.T) {
+func TestGraphSnapshotSpoolBorrowsScratchAndPreservesOriginHLC(t *testing.T) {
 	first, last := hlc.NodeID{1}, hlc.NodeID{3}
-	raw := AppendGraphRow(AppendGraphRow(nil, first, 7), last, 12)
+	cutoff := hlc.Timestamp{NodeID: hlc.NodeID{7}, WallNs: 15}
+	firstRow := Row{Origin: first, LastSeq: 7}
+	lastRow := Row{Origin: last, LastSeq: 12, LastHLC: hlc.Timestamp{NodeID: last, WallNs: 12, Logical: 4}}
+	raw := AppendRow(AppendRow(nil, firstRow), lastRow)
 	digest := sha256.Sum256(raw)
 	file, err := os.CreateTemp(t.TempDir(), "owner-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = file.Close() }()
-	spool, err := NewGraphSpoolOn(file, 2, digest[:])
+	spool, err := NewGraphSpoolOn(file, 2, digest[:], cutoff)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,17 +108,37 @@ func TestGraphSpoolBorrowsScratchAndSealsSequenceRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := file.Stat()
-	if expected, ok := GraphStorageBytes(2); err != nil || !ok || uint64(info.Size()) != expected {
+	if expected, ok := StorageBytes(2); err != nil || !ok || uint64(info.Size()) != expected {
 		t.Fatalf("unexpected borrowed storage size: %v, %v", info, err)
 	}
-	if row, found, err := spool.Point(t.Context(), last); err != nil || !found || row != (Row{Origin: last, LastSeq: 12}) {
-		t.Fatalf("last GraphOnly Origin: %v, %t, %v", row, found, err)
+	for _, want := range []Row{firstRow, lastRow} {
+		if row, found, err := spool.Point(t.Context(), want.Origin); err != nil || !found || row != want {
+			t.Fatalf("GraphOnly Origin %v: %v, %t, %v", want.Origin, row, found, err)
+		}
 	}
 	if err := spool.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := file.Sync(); err != nil {
 		t.Fatal("closing the spool released its caller's file", err)
+	}
+}
+
+func TestSnapshotProofRejectsUnprovedReceiptHLCAndInvalidGraphHLC(t *testing.T) {
+	author := hlc.NodeID{1}
+	cutoff := hlc.Timestamp{NodeID: hlc.NodeID{2}, WallNs: 10}
+	for _, stamp := range []hlc.Timestamp{
+		{WallNs: 9, NodeID: cutoff.NodeID},
+		{WallNs: 11, NodeID: author},
+		{NodeID: author},
+	} {
+		raw := AppendRow(nil, Row{Origin: author, LastSeq: 1, LastHLC: stamp})
+		if err := NewGraphSnapshotProof(cutoff).Add(raw); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("GraphOnly Proof accepted invalid author HLC %v: %v", stamp, err)
+		}
+	}
+	if err := NewProof(cutoff).Add(AppendRow(nil, Row{Origin: author, LastSeq: 1})); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Receipt Proof accepted missing author HLC: %v", err)
 	}
 }
 

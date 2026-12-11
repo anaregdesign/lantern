@@ -50,7 +50,7 @@ func (i *initialTarpGraphSnapshot) coversPendingAdd(ctx context.Context, origin 
 	}
 	if i.originSource != nil {
 		cutoff, found, err := i.originSource.Point(ctx, origin)
-		return found && cutoff >= seq, err
+		return found && cutoff.LastSeq >= seq, err
 	}
 	return i.header.GetCutoffSeqPerOrigin()[hex.EncodeToString(origin[:])] >= seq, nil
 }

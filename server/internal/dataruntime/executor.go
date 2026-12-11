@@ -651,6 +651,7 @@ func (s *Executor) CommittedOriginSequence(ctx context.Context, origin hlc.NodeI
 type snapshotOriginCutoff struct {
 	origin hlc.NodeID
 	seq    uint64
+	stamp  hlc.Timestamp
 }
 
 // ApplySnapshotWatermarks binds the verified origin cutoffs to the install.

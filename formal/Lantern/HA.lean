@@ -415,15 +415,15 @@ structure D4CoverageEpoch where
 predecessor author. A lease or signature for a different incarnation or
 Graph Origin cannot serve as that author's fence. -/
 def coversD4Author (fences : List D4AuthorFence) (authorizedFence : D4AuthorFence → Prop)
-    (frontier : Nat → Nat × Nat) (prior : Nat) (required : D4Author) : Prop :=
+    (frontier : Nat → Nat × Option Nat) (prior : Nat) (required : D4Author) : Prop :=
   ∃ fence ∈ fences, fence.author = required ∧ fence.epoch = prior ∧ authorizedFence fence ∧
-    fence.sequence ≤ (frontier required.graphOrigin).1 ∧ fence.hlc ≤ (frontier required.graphOrigin).2
+    frontier required.graphOrigin = (fence.sequence, if fence.sequence = 0 then none else some fence.hlc)
 
 def boundedD4Fences (fences : List D4AuthorFence) : Prop :=
   fences.length ≤ 128 ∧ (fences.map fun fence => fence.author.graphOrigin).Nodup
 
 def canSelectD4Epoch (configuredPredecessors : List D4Author)
-    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Nat)
+    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Option Nat)
     (signaturesVerified : Bool) (prior : Nat) (epoch : D4CoverageEpoch)
     (selected : D4ReconciliationCut) : Prop :=
   signaturesVerified = true ∧ epoch.cut = selected ∧ epoch.predecessor = prior ∧ prior < epoch.epoch ∧
@@ -432,22 +432,70 @@ def canSelectD4Epoch (configuredPredecessors : List D4Author)
       coversD4Author epoch.predecessorFences authorizedFence frontier prior required
 
 theorem missing_predecessor_author_refuses_reconciliation (configured : List D4Author)
-    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Nat)
+    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Option Nat)
     (signed : Bool) (prior : Nat) (epoch : D4CoverageEpoch) (selected : D4ReconciliationCut)
     (missing : D4Author) (required : missing ∈ configured)
     (noFence : ∀ fence, fence.author = missing → ¬ authorizedFence fence) :
     ¬ canSelectD4Epoch configured authorizedFence frontier signed prior epoch selected := by
   rintro ⟨_, _, _, _, _, _, _, all⟩
-  obtain ⟨fence, _, author, _, authorized, _, _⟩ := all missing required
+  obtain ⟨fence, _, author, _, authorized, _⟩ := all missing required
   exact noFence fence author authorized
 
+theorem sequence_only_cut_cannot_cover_d4_fence (fences : List D4AuthorFence)
+    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Option Nat)
+    (prior sequence : Nat) (author : D4Author) (positive : sequence ≠ 0)
+    (sequenceOnly : frontier author.graphOrigin = (sequence, none)) :
+    ¬ coversD4Author fences authorizedFence frontier prior author := by
+  rintro ⟨fence, _, _, _, _, matchPoint⟩
+  have points := sequenceOnly.symm.trans matchPoint
+  have seqEqual : sequence = fence.sequence := congrArg Prod.fst points
+  have nonzero : fence.sequence ≠ 0 := fun zero => positive (seqEqual.trans zero)
+  have stamps := congrArg Prod.snd points
+  simp [nonzero] at stamps
+
 theorem selected_d4_fences_have_bounded_count (configured : List D4Author)
-    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Nat)
+    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Option Nat)
     (signed : Bool) (prior : Nat) (epoch : D4CoverageEpoch) (selected : D4ReconciliationCut)
     (allowed : canSelectD4Epoch configured authorizedFence frontier signed prior epoch selected) :
     epoch.predecessorFences.length + epoch.writerFences.length ≤ 256 := by
   obtain ⟨_, _, _, _, _, ⟨predecessor, _⟩, ⟨writer, _⟩, _⟩ := allowed
   omega
+
+inductive D4AuthorCustody where
+  | writing (epoch : Nat)
+  | frozen (fence : D4AuthorFence)
+
+/-- Restoring graph bytes preserves the separately owned local author fence.
+Only a verified, exactly selected successor can release it. -/
+def recoverD4AuthorCustody (fence : D4AuthorFence) (restored : D4ReconciliationCut)
+    (successor : Option D4CoverageEpoch) (verified : Bool) : D4AuthorCustody :=
+  match successor with
+  | some epoch =>
+    if verified = true ∧ epoch.predecessor = fence.epoch ∧ fence.epoch < epoch.epoch ∧
+        epoch.cut = restored then
+      .writing epoch.epoch
+    else
+      .frozen fence
+  | none => .frozen fence
+
+theorem restoring_graph_image_preserves_d4_author_fence (fence : D4AuthorFence)
+    (restored : D4ReconciliationCut) :
+    recoverD4AuthorCustody fence restored none false = .frozen fence := rfl
+
+theorem reopening_d4_author_requires_selected_successor (fence : D4AuthorFence)
+    (restored : D4ReconciliationCut) (successor : Option D4CoverageEpoch) (verified : Bool) (resumed : Nat)
+    (reopened : recoverD4AuthorCustody fence restored successor verified = .writing resumed) :
+    verified = true ∧ ∃ epoch, successor = some epoch ∧ epoch.predecessor = fence.epoch ∧
+      fence.epoch < resumed ∧ epoch.epoch = resumed ∧ epoch.cut = restored := by
+  cases successor with
+  | none => simp [recoverD4AuthorCustody] at reopened
+  | some epoch =>
+    simp only [recoverD4AuthorCustody] at reopened
+    split at reopened
+    · rename_i guards
+      have sameEpoch := D4AuthorCustody.writing.inj reopened
+      exact ⟨guards.1, epoch, rfl, guards.2.1, sameEpoch ▸ guards.2.2.1, sameEpoch, guards.2.2.2⟩
+    · cases reopened
 
 structure D4CoveredOriginal where
   author : D4Author
@@ -491,8 +539,38 @@ theorem accepted_d4_delete_deadline_covers_trusted_interval (active : D4Coverage
   rw [isDelete] at covers
   exact Nat.lt_of_lt_of_le before covers
 
+structure D4AuthorLease where
+  cohort : Nat
+  author : D4Author
+  starts : Nat
+  deadline : Nat
+
+def canAdmitRelayedD4Original (active : D4CoverageEpoch) (selected : D4ReconciliationCut)
+    (cohort : Nat) (lease : D4AuthorLease) (signatureVerified : Bool) (fence : D4AuthorFence)
+    (low high : Nat) (original : D4CoveredOriginal) : Prop :=
+  signatureVerified = true ∧ lease.cohort = cohort ∧ lease.starts ≤ low ∧ high < lease.deadline ∧
+    canAdmitD4EpochOriginal active selected lease.author fence low high original
+
+theorem unsigned_or_changed_cohort_cannot_relay_d4_original (active : D4CoverageEpoch)
+    (selected : D4ReconciliationCut) (cohort : Nat) (lease : D4AuthorLease) (signed : Bool)
+    (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal)
+    (unverified : signed = false ∨ lease.cohort ≠ cohort) :
+    ¬ canAdmitRelayedD4Original active selected cohort lease signed fence low high original := by
+  rintro ⟨signature, cohortMatches, _⟩
+  rcases unverified with unsigned | changed
+  · simp [unsigned] at signature
+  · exact changed cohortMatches
+
+theorem current_roster_lease_does_not_extend_d4_coverage (active : D4CoverageEpoch)
+    (selected : D4ReconciliationCut) (cohort : Nat) (lease : D4AuthorLease) (signed : Bool)
+    (fence : D4AuthorFence) (low high : Nat) (original : D4CoveredOriginal) (expired : active.deadline ≤ high) :
+    ¬ canAdmitRelayedD4Original active selected cohort lease signed fence low high original :=
+  fun ⟨_, _, _, _, admitted⟩ =>
+    expired_or_stale_d4_epoch_refuses_original active selected lease.author fence low high original
+      (Or.inl expired) admitted
+
 theorem reconciled_d4_replay_keeps_predecessor_and_current_origin (configured : List D4Author)
-    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Nat)
+    (authorizedFence : D4AuthorFence → Prop) (frontier : Nat → Nat × Option Nat)
     (signed : Bool) (prior : Nat) (active : D4CoverageEpoch) (selected : D4ReconciliationCut)
     (required verifiedAuthor : D4Author) (member : required ∈ configured) (fence : D4AuthorFence)
     (low high : Nat)

@@ -24,7 +24,7 @@ type tarpSnapshotOriginSection struct {
 func (s *tarpSnapshotOriginSection) certify(ctx context.Context, cutoff hlc.Timestamp) (*pb.SnapshotOriginSection, error) {
 	proof := snapshotorigin.NewProof(cutoff)
 	if s.graphOnly {
-		proof = snapshotorigin.NewGraphProof()
+		proof = snapshotorigin.NewGraphSnapshotProof(cutoff)
 	}
 	err := s.cut.visitRows(ctx, s.manifest, func(state OriginState) error {
 		var record [snapshotorigin.RowBytes]byte
@@ -38,8 +38,8 @@ func (s *tarpSnapshotOriginSection) certify(ctx context.Context, cutoff hlc.Time
 }
 
 func (s *tarpSnapshotOriginSection) appendRow(dst []byte, state OriginState) []byte {
-	if s.graphOnly {
-		return snapshotorigin.AppendGraphRow(dst, state.Origin, state.LastSeq)
+	if s.graphOnly && state.LastHLC.NodeID != state.Origin {
+		state.LastHLC = hlc.Timestamp{}
 	}
 	return snapshotorigin.AppendRow(dst, snapshotorigin.Row(state))
 }
@@ -76,10 +76,7 @@ func (s *tarpSnapshotOriginSection) bounds(ctx context.Context, cutoff hlc.Times
 func (s *tarpSnapshotOriginSection) send(ctx context.Context, maxFrame int, emit func(*pb.SnapshotResponse) error) error {
 	const frameOverhead = 32 // outer tag and length, uint64 position, and row bytes tag and length
 	const maxChunkRows = 256
-	rowBytes := snapshotorigin.RowBytes
-	if s.graphOnly {
-		rowBytes = snapshotorigin.GraphRowBytes
-	}
+	const rowBytes = snapshotorigin.RowBytes
 	rows := min(maxChunkRows, (maxFrame-frameOverhead)/rowBytes)
 	if s.manifest.origins == 0 {
 		return ctx.Err()

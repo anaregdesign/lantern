@@ -202,7 +202,7 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 			return err
 		}
 	} else if originSection != nil {
-		header.GraphOriginSection, err = originSection.certify(ctx, hlc.Timestamp{})
+		header.GraphOriginSection, err = originSection.certify(ctx, hlcFromProto(header.CutoffHlc))
 		if err != nil {
 			return err
 		}

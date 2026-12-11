@@ -191,11 +191,11 @@ func (s *Spool) openEphemeral(dir, prefix string) error {
 
 // NewGraphSpoolOn borrows a staged GraphOnly scratch file. The caller owns
 // its byte budget, sync and lifetime. Seal checks the section and flushes it.
-func NewGraphSpoolOn(file scratchFile, count uint64, digest []byte) (*Spool, error) {
+func NewGraphSpoolOn(file scratchFile, count uint64, digest []byte, cutoff hlc.Timestamp) (*Spool, error) {
 	if file == nil {
 		return nil, ErrInvalid
 	}
-	s, err := prepareSpool(count, digest, NewGraphProof())
+	s, err := prepareSpool(count, digest, NewGraphSnapshotProof(cutoff))
 	if err != nil {
 		return nil, err
 	}

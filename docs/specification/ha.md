@@ -159,17 +159,38 @@ signed predecessor cohort, fence new Originals and settle already admitted
 Graph and Receipt publication. Obtain each predecessor author's authenticated
 final sequence and HLC, bound to its exact workload incarnation and registered
 Graph Origin. Require the reconciled donor's selected Origin cut to cover
-all of those points. Each author can acknowledge data independently, so a
-control quorum can certify authority but cannot account for a missing author's
+those exact final sequence and HLC pairs. A sequence-only recovery point or a
+different sequence or HLC cannot establish that author's final cut. Each author
+can acknowledge data independently, so a control quorum can certify authority
+but cannot account for a missing author's
 final writes. An unavailable predecessor blocks continuity until its exact
 final cut can be proved. An explicitly authorized destructive restore enters
 a new lineage and retires the previous Origin authority. A new lineage starts
 from a certified empty or reconciled image.
 
+Retain an exclusive author custody record outside the Graph storage and its
+Backup and restore trees. It binds the deployment, workload, Graph Origin and
+previous history epoch. Drain local Graph and Receipt Originals under the
+publication owner, then durably freeze the exact final sequence and HLC in
+the custody record before issuing its signature. Startup and every same-Origin
+restore consult this record before permitting new Originals. A recovered image
+under the fenced epoch keeps the fence even if the image predates it. Release
+it only after verifying and selecting the successor certificate and its exact
+recoverable cut. A missing or contradictory custody record requires explicit
+reconciliation or a newly authorized Graph Origin before write admission.
+Same-Origin restart or archive restore also checks independent evidence of
+the last acknowledged local cut. For a publication whose custody update is
+interrupted, resolve the exact retained intent and storage outcome before
+granting a new Original. A committed Tarp effect with unsettled author custody
+keeps publication fenced until resolution.
+
 The portable certificate binds the deployment domain, predecessor and current
 history epochs, cohort, exact donor generation and revision, counted Origin
 digest, canonical Snapshot digest and coverage interval. Verify the authority
-signature and the donor's independent signature before selection. Bind their
+signature and the donor's independent signature before selection. Hash the
+canonical sequence of Snapshot records with length framing, excluding the
+certificate field to avoid self-reference. The exact selected donor pin owns
+the header, counted sections, body and footer used for that digest. Bind their
 verified evidence to the staged generation and select it with Graph, Origin,
 Relay and, for Receipt, the Store and clock. Persist the selected certificate
 and exact author fences across reopen. Bound the predecessor and active lists
@@ -177,12 +198,24 @@ independently by the signed roster limit of 128 and require one fence per
 Graph Origin in each list. Graph Origins beyond the cohort
 remain in the ordered on-disk Origin stream. Both OFF and OIDC use the cohort
 bound to the history epoch. A membership change requires a new certificate
-accounting for the predecessor cohort's final writes.
+accounting for the predecessor cohort's final writes. Sign a monotone cohort
+revision and its full roster digest separately from the short lease revision
+and validity window. An unchanged roster lease renewal preserves the cohort
+revision. A remove and re-add advances it even when the final member set is
+identical. Persist the cohort through missed lease updates and restart. Retain
+the signed roster used to authorize the history epoch. At admission, also
+verify that the current live lease attests the same cohort and workload.
+The lease and the D4 interval have independent deadlines.
 
 Admit an Original after the fence only when its authenticated author binding,
 Graph Origin and epoch match the selected certificate, its sequence follows
 the certified fence and the trusted time interval lies wholly inside coverage.
-Retain the existing exact Original and contiguous-sequence checks. Require
+Authenticate each Original with the certified author key over the epoch,
+certificate identity, sequence, HLC, effect, and applicable deadline. Preserve
+that evidence through Receipt preparation, the durable Original, and relays.
+The relay workload authenticates the transport hop. The originating workload's
+signature authenticates the data mutation. Retain the existing exact Original
+and contiguous-sequence checks. Require
 post-fence Deletes to carry an absolute D4 deadline at or beyond the end of
 coverage. The deadline remains unelapsed while an Original under the same
 interval is admissible. Renew at a verified
@@ -200,7 +233,12 @@ section preserves evidence about known Deletes. Only the all-author cut can
 establish coverage of Deletes absent from the donor's history.
 
 Both managed Snapshot profiles require a counted Origin section followed by
-the retired D4 section. A descriptor also binds an empty retirement section.
+the retired D4 section. Each Origin row binds its sequence and its original
+per-Origin HLC to the section digest. Verify the HLC's Origin and its upper
+bound against the Snapshot header. GraphOnly may carry a zero HLC for a
+sequence-only recovery point. Receipt requires an exact HLC. The header
+clock governs the recovered replica clock. It supplies no per-author HLC.
+A descriptor also binds an empty retirement section.
 The receiver verifies fixed-width cells in strict family and bucket order
 and stages them with the hidden generation. Generation selection publishes
 Graph and the merged retirement cells together. Incomplete or damaged
@@ -244,8 +282,11 @@ This local check covers retirements performed by the expiry owner. A miss
 establishes only the local result. The current Snapshot uses workload TLS
 under the operator-signed membership manifest, counted Origin and retirement
 digests, and receiver-local canonical spool checksums. The portable signed
-history certificate and its all-author fence remain to be implemented for
-GraphOnly and Receipt.
+certificate codec verifies the signed predecessor and active rosters,
+individual fences, donor and operator signatures, and exact Origin points.
+GraphOnly and Receipt selection still need the independent author custody,
+certificate transport and durable installation, and binding to freshly
+authenticated admissions across unchanged roster renewals.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -269,6 +310,9 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.local_d4_retired_stamp_survives_collision` checks conservative local retirement. `Lantern.HA.missing_cross_publisher_d4_coverage_cannot_admit_history` keeps the separate selected coverage obligation. New native peer Apply regression tests exercise local expiry and genuine Receipt Originals.
 - `Lantern.HA.incomplete_d4_transfer_keeps_predecessor` and `Lantern.HA.selected_d4_transfer_preserves_known_retirement` verify the retirement union at generation selection.
 - `Lantern.HA.missing_predecessor_author_refuses_reconciliation` and `Lantern.HA.selected_d4_fences_have_bounded_count` verify the all-author requirement and resource bound. `Lantern.HA.admitted_d4_epoch_binds_exact_graph_origin`, `Lantern.HA.expired_or_stale_d4_epoch_refuses_original` and `Lantern.HA.accepted_d4_delete_deadline_covers_trusted_interval` verify the selected epoch's admission and retention bounds. `Lantern.HA.reconciled_d4_replay_keeps_predecessor_and_current_origin` composes the selected certificate with Original admission.
+- `Lantern.HA.sequence_only_cut_cannot_cover_d4_fence` refuses a positive-sequence author fence when the donor has no exact Origin HLC.
+- `Lantern.HA.restoring_graph_image_preserves_d4_author_fence` and `Lantern.HA.reopening_d4_author_requires_selected_successor` check the independent custody and successor cut requirements.
+- `Lantern.HA.unsigned_or_changed_cohort_cannot_relay_d4_original` and `Lantern.HA.current_roster_lease_does_not_extend_d4_coverage` check the separate Original signature, signed cohort and lease requirements.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
 - `Lantern.HA.replicated_graph_only_start_requires_initialized_graph` verifies startup refuses a missing or uncertified Graph even with a scheduled recovery point.

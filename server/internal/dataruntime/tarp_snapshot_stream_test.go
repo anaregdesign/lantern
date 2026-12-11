@@ -580,7 +580,7 @@ func TestTarpGraphSnapshotStreamsCountedOriginsBelowInlineFrameSize(t *testing.T
 		}); err != nil {
 			t.Fatal(err)
 		}
-		expected = snapshotorigin.AppendGraphRow(expected, id, 1)
+		expected = snapshotorigin.AppendRow(expected, snapshotorigin.Row{Origin: id, LastSeq: 1, LastHLC: hlc.Timestamp{WallNs: int64(i + 1), NodeID: id}})
 	}
 	const format = pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1
 	inline := &replicationSnapshotRecorder{}
@@ -608,7 +608,7 @@ func TestTarpGraphSnapshotStreamsCountedOriginsBelowInlineFrameSize(t *testing.T
 		if chunk == nil {
 			break
 		}
-		if chunk.GetStart() != uint64(len(raw)/snapshotorigin.GraphRowBytes) {
+		if chunk.GetStart() != uint64(len(raw)/snapshotorigin.RowBytes) {
 			t.Fatalf("wrong Origin chunk position %d", chunk.GetStart())
 		}
 		chunks++
@@ -745,8 +745,9 @@ func TestNativeGraphSnapshotStreamsRetiredAndNormalizedD4(t *testing.T) {
 		}
 		header, origin, retirement, vertex, footer := frames[0].GetHeader(), frames[1].GetOriginChunk(),
 			frames[2].GetRetiredD4Chunk(), frames[3].GetVertex(), frames[4].GetFooter()
+		expectedOrigin := snapshotorigin.AppendRow(nil, snapshotorigin.Row{Origin: donor.NodeID(), LastSeq: 3, LastHLC: hlcFromProto(vertex.GetHlc())})
 		if header.GetGraphOriginSection().GetCount() != 1 || header.GetCutoffLocalSeq() != 3 || origin.GetStart() != 0 || origin == nil ||
-			!bytes.Equal(origin.GetRows(), snapshotorigin.AppendGraphRow(nil, donor.NodeID(), 3)) || vertex.GetVertex().GetKey() != keyspace.DataPrefix+"live" ||
+			!bytes.Equal(origin.GetRows(), expectedOrigin) || vertex.GetVertex().GetKey() != keyspace.DataPrefix+"live" ||
 			footer.GetVertexCount() != 1 || footer.GetOriginCount() != 1 || footer.GetVertexTombstoneCount() != 0 || footer.GetEdgeTombstoneCount() != 0 {
 			t.Fatalf("Snapshot Graph or Origin cuts differ from actual published state: %v", frames)
 		}
