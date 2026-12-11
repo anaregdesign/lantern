@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
@@ -45,8 +46,8 @@ import (
 )
 
 type enrolledLifecycleShape struct {
-	name              string
-	vertices, sources int
+	name                            string
+	vertices, sources, vertexFloors int
 }
 
 // Controlled UTC, real App ownership and transport. Each pair varies one
@@ -63,6 +64,8 @@ func TestOFFEnrolledLifecycleOverlap(t *testing.T) {
 		{name: "graph-1024", vertices: 1024},
 		{name: "source-16", vertices: 16, sources: 16},
 		{name: "source-1024", vertices: 16, sources: 1024},
+		{name: "vertex-floor-16", vertices: 16, vertexFloors: 16},
+		{name: "vertex-floor-1024", vertices: 16, vertexFloors: 1024},
 	} {
 		t.Run(shape.name, func(t *testing.T) {
 			runOFFEnrolledLifecycleOverlap(t, shape)
@@ -99,7 +102,7 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) 
 	const relay = 8
 	const seedWidth = 16
 	wideBytes, frameBytes, maxBatch := 64<<10, 1<<20, seedWidth
-	if shape.sources > 0 {
+	if shape.sources > 0 || shape.vertexFloors > 0 {
 		wideBytes, frameBytes, maxBatch = 4<<10, 8<<10, 80
 	}
 	metricsListener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
@@ -229,7 +232,7 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) 
 	}
 	batchesInImage := shape.vertices / seedWidth
 	seedPublications := batchesInImage
-	if shape.sources == 0 {
+	if shape.sources == 0 && shape.vertexFloors == 0 {
 		// Both Graph cells send 64 full batches. The smaller image repeatedly
 		// overwrites the same keys and the larger image writes distinct keys.
 		seedPublications = 1024 / seedWidth
@@ -247,6 +250,29 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) 
 		}
 		putLifecycleVertices(t, ctx, clients[donor], batch[:]...)
 	}
+	const floorPublications = 1024 / seedWidth
+	var floors [32]byte
+	if shape.vertexFloors > 0 {
+		// Both cells admit the same signed Delete batches. Only the set of
+		// distinct absent keys with a retained causal floor grows.
+		var keys [seedWidth]string
+		for publication := range floorPublications {
+			offset := publication * seedWidth % shape.vertexFloors
+			for i := range keys {
+				keys[i] = lifecycleFloorKey(offset + i)
+			}
+			resp, err := clients[donor].DeleteVertices(ctx, connect.NewRequest(&pb.DeleteVerticesRequest{Keys: keys[:]}))
+			if err != nil || resp.Msg.GetDeleted() != 0 || len(resp.Msg.GetExisted()) != len(keys) {
+				t.Fatalf("signed Delete of absent keys: %v", err)
+			}
+			for _, existed := range resp.Msg.GetExisted() {
+				if existed {
+					t.Fatal("causal workload changed live Graph cardinality")
+				}
+			}
+		}
+		floors = lifecycleVertexFloorDigest(t, ctx, sender, shape.vertexFloors)
+	}
 	// Leave only this narrow overwrite workload in the donor's retained
 	// Relay. The large Add envelopes and Graph seeding precede the suffix.
 	for sequence := range relay {
@@ -258,6 +284,9 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) 
 	if shape.sources > 0 {
 		wantAdvance += sourceBatches
 		verifyLifecycleSources(t, ctx, sender, shape.sources)
+	}
+	if shape.vertexFloors > 0 {
+		wantAdvance += floorPublications
 	}
 	if donorCut.Author.LastSeq != warm.Author.LastSeq+wantAdvance || donorCut.LocalSeq != warm.LocalSeq+wantAdvance ||
 		donorCut.OriginCount != warm.OriginCount {
@@ -397,6 +426,12 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) 
 		verifyLifecycleSourceFold(t, ctx, clients[target], shape.sources)
 		verifyLifecycleSources(t, ctx, receiver, shape.sources)
 	}
+	if shape.vertexFloors > 0 {
+		if got := lifecycleVertexFloorDigest(t, ctx, receiver, shape.vertexFloors); got != floors {
+			t.Fatal("signed Snapshot changed the exact Vertex floors")
+		}
+		verifyLifecycleFloorVisibility(t, ctx, clients[target])
+	}
 	g, search := receiver.runtime.TarpStorageObservations()
 	if g.BTreeMemoryBudgetBytes != 4<<20 || g.Engine.ValueCache.LimitBytes != 40<<20 ||
 		search.BTreeMemoryBudgetBytes != 4<<20 || search.Engine.ValueCache.LimitBytes != 8<<20 ||
@@ -405,19 +440,31 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) 
 		t.Fatalf("effective lifecycle budgets or samples differ: graph=%+v search=%+v peak=%+v", g, search, sample)
 	}
 	stopTarget()
-	if shape.sources > 0 {
+	if shape.sources > 0 || shape.vertexFloors > 0 {
 		cold, cleanup := open(target, nil)
 		cleanup = sync.OnceFunc(cleanup)
 		t.Cleanup(cleanup)
 		// Verify the reopened disk before the App starts any reconciliation.
-		verifyLifecycleSources(t, ctx, cold, shape.sources)
+		if shape.sources > 0 {
+			verifyLifecycleSources(t, ctx, cold, shape.sources)
+		}
+		if shape.vertexFloors > 0 {
+			if got := lifecycleVertexFloorDigest(t, ctx, cold, shape.vertexFloors); got != floors {
+				t.Fatal("ordinary restart changed the selected Vertex floors")
+			}
+		}
 		coldCut, _ := lifecycleGraphWitness(t, cold)
 		if coldCut != selected {
-			t.Fatal("ordinary restart opened a different selected Source/Original cut")
+			t.Fatal("ordinary restart opened a different selected Graph/Original cut")
 		}
 		closeCold := serve(target, cold, cleanup)
 		waitLifecycleHealth(t, ctx, public, fixture.Nodes[target].Public)
-		verifyLifecycleSourceFold(t, ctx, clients[target], shape.sources)
+		if shape.sources > 0 {
+			verifyLifecycleSourceFold(t, ctx, clients[target], shape.sources)
+		}
+		if shape.vertexFloors > 0 {
+			verifyLifecycleFloorVisibility(t, ctx, clients[target])
+		}
 		closeCold()
 	}
 	stopSpare()
@@ -432,9 +479,60 @@ func runOFFEnrolledLifecycleOverlap(t *testing.T, shape enrolledLifecycleShape) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("LIFECYCLE_OVERLAP_PASS %s predecessor=%d installed=%d exportReserved=%d relay=%d donorRelayAdvance=%d donorOriginAdvance=%d spool=134217728 frame=%d vertices=%d sources=%d peak=%s",
+	t.Logf("LIFECYCLE_OVERLAP_PASS %s predecessor=%d installed=%d exportReserved=%d relay=%d donorRelayAdvance=%d donorOriginAdvance=%d spool=134217728 frame=%d vertices=%d sources=%d vertexFloors=%d peak=%s",
 		shape.name, lineage, installed, reserved, relay, donorCut.LocalSeq-warm.LocalSeq, donorCut.Author.LastSeq-warm.Author.LastSeq,
-		frameBytes, shape.vertices, shape.sources, report)
+		frameBytes, shape.vertices, shape.sources, shape.vertexFloors, report)
+}
+
+const lifecycleFloorPrefix = "causal/"
+
+func lifecycleFloorKey(index int) string {
+	return fmt.Sprintf("%s%04d", lifecycleFloorPrefix, index)
+}
+
+func verifyLifecycleFloorVisibility(t *testing.T, ctx context.Context, client graphv1connect.LanternServiceClient) {
+	t.Helper()
+	count, err := client.CountVerticesByPrefix(ctx, connect.NewRequest(&pb.CountVerticesByPrefixRequest{Prefix: lifecycleFloorPrefix}))
+	if err != nil || count.Msg.GetCount() != 0 {
+		t.Fatalf("retained causal floors became visible Vertices: %v, %v", count, err)
+	}
+}
+
+func lifecycleVertexFloorDigest(t *testing.T, ctx context.Context, app *App, want int) [32]byte {
+	t.Helper()
+	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.New()
+	count := 0
+	now := time.Now()
+	if err := app.runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		for entry, err := range rows.FloorsOfKind(ctx, view.Snapshot, view.Generation, graphstore.VertexTombstone) {
+			if err != nil {
+				return err
+			}
+			floor := entry.Floor
+			if count >= want || entry.Key.Key != keyspace.DataPrefix+lifecycleFloorKey(count) ||
+				floor.HLC == (hlc.Timestamp{}) || !now.Before(floor.Expiration) {
+				return fmt.Errorf("unexpected retained Vertex floor %d: %+v", count, entry)
+			}
+			var raw [36]byte
+			binary.BigEndian.PutUint64(raw[:8], uint64(floor.HLC.WallNs))
+			binary.BigEndian.PutUint32(raw[8:12], floor.HLC.Logical)
+			copy(raw[12:28], floor.HLC.NodeID[:])
+			binary.BigEndian.PutUint64(raw[28:], uint64(floor.Expiration.UnixNano()))
+			_, _ = digest.Write(raw[:])
+			count++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count != want {
+		t.Fatalf("retained Vertex floor count = %d, want %d", count, want)
+	}
+	return [32]byte(digest.Sum(nil))
 }
 
 const (

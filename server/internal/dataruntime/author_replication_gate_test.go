@@ -32,6 +32,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/backup"
@@ -64,6 +65,9 @@ type enrolledGraphPeer struct {
 	graphPath, custodyPath         string
 	storeOptions                   peerauth.StoreOptions
 	beforeAuthorSnapshotSettlement func(context.Context, authorcustody.State) error
+	fixtureRosterKeys              []enrolledFixtureAuthor
+	fixtureCA                      []byte
+	fixtureSeed                    http.Handler
 }
 
 func TestEnrolledGraphOriginalSurvivesSignedLiveApplyAndReconnect(t *testing.T) {
@@ -703,6 +707,16 @@ type enrolledGraphFixtureOptions struct {
 	ReceiverGraphPath              string
 	ReceiverCustodyPath            string
 	BeforeAuthorSnapshotSettlement func(context.Context, authorcustody.State) error
+	AdditionalAuthors              int
+	GraphBudgets                   tarpstorage.Budgets
+	VolumeBytes                    uint64
+	Seed                           http.Handler
+}
+
+type enrolledFixtureAuthor struct {
+	member peerauth.Member
+	origin hlc.NodeID
+	key    ed25519.PrivateKey
 }
 
 func startEnrolledGraphCohortConfigured(t *testing.T, ctx context.Context, receipt *mutationreceipt.Config, options enrolledGraphFixtureOptions) (author, receiver *enrolledGraphPeer, coverage *historycoverage.Verified) {
@@ -768,10 +782,16 @@ func startEnrolledGraphCohortConfigured(t *testing.T, ctx context.Context, recei
 			}
 			peer.beforeAuthorSnapshotSettlement = options.BeforeAuthorSnapshotSettlement
 		}
-		peer.db, err = graphstore.Open(ctx, peer.graphPath, hlc.NodeID{})
+		peer.db, err = graphstore.OpenWithBudgets(ctx, peer.graphPath, hlc.NodeID{}, options.GraphBudgets)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if options.VolumeBytes != 0 {
+			if err := peer.db.SetVolumeBudget(scratch.NewVolumeBudget(options.VolumeBytes)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		peer.fixtureCA = caDER
 		identity := fmt.Sprintf("spiffe://d4.test/node-%d", i)
 		peer.workload, peer.key = enrolledGraphCertificate(t, ca, caPrivate, int64(i+2), identity)
 		peer.member = peerauth.Member{ID: [16]byte{byte(i + 1)}, Identity: identity,
@@ -790,6 +810,25 @@ func startEnrolledGraphCohortConfigured(t *testing.T, ctx context.Context, recei
 		}
 		manifest.Members = append(manifest.Members, peer.member)
 		peers[i] = peer
+	}
+	if options.AdditionalAuthors < 0 || options.AdditionalAuthors > historycoverage.MaxAuthors-len(peers) {
+		t.Fatal("invalid additional enrolled authors")
+	}
+	peers[0].fixtureSeed = options.Seed
+	for i := range options.AdditionalAuthors {
+		publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki, err := x509.MarshalPKIXPublicKey(publicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := byte(i + len(peers) + 1)
+		member := peerauth.Member{ID: [16]byte{id}, Identity: fmt.Sprintf("spiffe://d4.test/seed-%03d", id),
+			Origin: fmt.Sprintf("https://localhost:%d", 30000+int(id)), SPKI: sha256.Sum256(spki)}
+		manifest.Members = append(manifest.Members, member)
+		peers[0].fixtureRosterKeys = append(peers[0].fixtureRosterKeys, enrolledFixtureAuthor{member, hlc.NodeID{0xfe, id}, privateKey})
 	}
 	roster, err := peerauth.SignManifest(manifest, operatorKey)
 	if err != nil {
@@ -814,6 +853,13 @@ func startEnrolledGraphCohortConfigured(t *testing.T, ctx context.Context, recei
 		Ends: now.Add(2 * time.Minute).UnixNano(), Donor: peers[0].member.ID, Cut: cut}
 	for _, peer := range peers {
 		binding, err := historycoverage.BindAuthor(manifest.Cohort(), peer.member, peer.identity.Origin, peer.key.Public().(ed25519.PublicKey))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert.Authors = append(cert.Authors, historycoverage.Author{Binding: binding, FirstSeq: 1})
+	}
+	for _, extra := range peers[0].fixtureRosterKeys {
+		binding, err := historycoverage.BindAuthor(manifest.Cohort(), extra.member, extra.origin, extra.key.Public().(ed25519.PublicKey))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -890,6 +936,9 @@ func (p *enrolledGraphPeer) start(t *testing.T, ctx context.Context, verified *h
 	p.openRuntime(t, ctx, verified, receipt)
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(p.runtime.Replication())))
+	if p.fixtureSeed != nil {
+		mux.Handle("/test-seed-native-original/", p.fixtureSeed)
+	}
 	p.listener.Config.Handler = p.store.ProtectHandler(mux)
 	p.listener.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{p.workload},
 		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, SessionTicketsDisabled: true}

@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -23,7 +24,9 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -404,6 +407,23 @@ type lifecycleScaleMeasurement struct {
 	Samples        int
 	Start, Peak    lifecycleScaleReading
 	PostGCRetained lifecycleScaleReading
+}
+
+// MeasureEnrolledLifecyclePhase shares the same phase-local counters with the
+// external native-wire lifecycle tests.
+func MeasureEnrolledLifecyclePhase(name string, work func()) any {
+	return lifecycleScalePhase(name, work)
+}
+
+// SignEnrolledLifecycleOriginal encodes the same statement as native Relay
+// admission. The fixture will transport it before the Executor applies it.
+func SignEnrolledLifecycleOriginal(m *pb.Mutation, key ed25519.PrivateKey, coverage *historycoverage.Verified, cohort peerauth.Cohort, low, high time.Time) error {
+	statement, err := incomingOriginalStatement(m, false)
+	if err != nil {
+		return err
+	}
+	m.D4OriginalProof, err = coverage.SignOriginal(key, statement, cohort, low, high)
+	return err
 }
 
 func lifecycleScalePhase(name string, work func()) (result lifecycleScaleMeasurement) {
