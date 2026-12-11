@@ -6,11 +6,14 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -24,6 +27,105 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestNativeLoginFullAppEndUser(t *testing.T) {
+	binary := os.Getenv("LANTERN_NATIVE_APP_TEST_BINARY")
+	if binary == "" {
+		t.Skip("requires the isolated controlled Native App runner")
+	}
+	if !filepath.IsAbs(binary) {
+		t.Fatal("the controlled App test binary must have an absolute path")
+	}
+	root := securityProvisioningDirectory(t)
+	roots := filepath.Join(root, "oidc.pem")
+	if err := createPrivateTestFile(roots, nil); err != nil {
+		t.Fatal(err)
+	}
+	fixture := newNativeLoginWireFixture(t, root, roots)
+	ca, err := os.ReadFile(roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const clientID = "fixture.apps.googleusercontent.com"
+	input := securityProvisioningIntent(t, root, nativeGoogleIssuer, 1, true, false)
+	profile := input["issuers"].([]map[string]any)[0]
+	profile["algorithms"] = []string{"RS256"}
+	profile["native_clients"] = []map[string]string{{"id": "google", "kind": "google_id_token", "client_id": clientID}}
+	input["root_ca_pem"] = string(ca)
+	input["private_origins"] = map[string][]string{
+		nativeGoogleIssuer: {"127.0.0.1/32"}, "https://www.googleapis.com": {"127.0.0.1/32"},
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := securityProvisioningEnvironment(string(raw))
+	operator := filepath.Join(root, "operator")
+	if output, err := securityProvisioningCommand(t, binary, env, "provision-security", "--operator-directory", operator); err != nil {
+		t.Fatalf("Native App provisioning failed: %v\n%s", err, output)
+	}
+	address := securityProvisioningAddress(t)
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := filepath.Join(t.TempDir(), "graph")
+	env = append(env, "LANTERN_DATA_DIR="+graph, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false",
+		"LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
+	if output, err := securityProvisioningCommand(t, binary, env, "init-security"); err != nil {
+		t.Fatalf("Native App initialization failed: %v\n%s", err, output)
+	}
+	env = append(env, securityProvisioningAuthorCustodyEnv(t))
+	securityProvisioningGraphAuthors(t, binary, operator, []string{graph}, [][]string{env})
+	origin := "http://" + address
+	stop := securityProvisioningStart(t, binary, env, origin)
+
+	ctx := t.Context()
+	transport := &http.Client{Transport: authIngressRoundTripper{h2cClient().Transport}}
+	native := graphv1connect.NewLanternNativeAuthServiceClient(transport, origin)
+	control := graphv1connect.NewLanternSecurityServiceClient(transport, origin)
+	start, err := native.BeginNativeLogin(ctx, connect.NewRequest(&pb.BeginNativeLoginRequest{Issuer: nativeGoogleIssuer, ClientProfileId: "google"}))
+	if err != nil {
+		t.Fatal("Native App login start", err)
+	}
+	idToken := fixture.token(t, nativeGoogleIssuer, clientID, "admin", "", nil)
+	request := connect.NewRequest(&pb.CompleteNativeLoginRequest{AttemptId: start.Msg.GetAttemptId(), CompletionSecret: start.Msg.GetCompletionSecret(),
+		Provider: &pb.CompleteNativeLoginRequest_Google{Google: &pb.GoogleNativeCredential{IdToken: idToken}}})
+	request.Header().Set("Lantern-Native-Affinity", start.Msg.GetAffinity())
+	issued, err := native.CompleteNativeLogin(ctx, request)
+	if err != nil {
+		t.Fatal("Native App login completion", err)
+	}
+	credential := issued.Msg.GetCredential()
+	session := issued.Msg.GetSession()
+	if !strings.HasPrefix(credential, "lnu1_") || session.GetCredentialProfile() != "native_end_user" ||
+		session.GetIdentity().GetIssuer() != nativeGoogleIssuer || session.GetIdentity().GetSubject() != "admin" ||
+		session.GetAuthTime() != nil || session.GetExpiresAt().AsTime().Sub(session.GetCreatedAt().AsTime()) != 8*time.Hour {
+		t.Fatal("Native App did not issue the expected end-user session")
+	}
+	if _, err := control.GetCurrentPrincipal(ctx, securityWireRequest(idToken, &pb.GetCurrentPrincipalRequest{})); connect.CodeOf(err) != connect.CodeUnauthenticated {
+		t.Fatal("provider ID token was accepted as a public Bearer token", err)
+	}
+
+	// An ordinary Security change requires an EndUser and the seed's Security
+	// write grant. A data call alone cannot distinguish the actor class.
+	calls := fixture.fetches.Load()
+	role := &pb.SecurityRole{Id: "native_ordinary_fixture", Rules: []*pb.SecurityRule{{Id: "read", Permission: pb.SecurityPermission_SECURITY_PERMISSION_READ,
+		ResourceKind: pb.SecurityResource_SECURITY_RESOURCE_DATA, Resource: &pb.SecurityRule_Prefix{Prefix: "native:"}}}}
+	change := &pb.SecurityChange{Operation: &pb.SecurityChange_PutRole{PutRole: role}}
+	nativeWireApply(t, ctx, control, credential, change)
+	nativeWireAwait(t, ctx, func() error {
+		got, err := control.GetRole(ctx, securityWireRequest(credential, &pb.GetRoleRequest{Id: role.Id}))
+		if err == nil && !proto.Equal(got.Msg.GetRole(), role) {
+			t.Fatal("Native App did not retain the authorized Role change")
+		}
+		return err
+	})
+	if fixture.fetches.Load() != calls {
+		t.Fatal("Native App fetched provider metadata during session management use")
+	}
+	stop()
+}
 
 func runNativeLoginWireGate(t *testing.T, ctx context.Context, f *nativeLoginWireFixture, servers []*httptest.Server, controls []graphv1connect.LanternSecurityServiceClient, admin string, transport *http.Client, exportBoundary *atomic.Pointer[currentExportBoundary], serving *nativeFixtureServingOptions) {
 	t.Helper()
