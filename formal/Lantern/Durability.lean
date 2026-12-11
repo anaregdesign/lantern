@@ -400,8 +400,8 @@ theorem tailAdvancesOnlyOnePosition (s next : ResumeState) (responder scope seq 
     exact ⟨allowed, rfl, rfl, by rw [allowed.2.2]⟩
   next => simp at delivered
 
-/-- Old generations are unreadable only once all pins and settled repair/retirement
-owners are gone. Eligible sweeps still use admitted batch work. -/
+/-- Reclaim requires an inactive generation with no remaining borrowers or
+owners. Eligible sweeps still use admitted batch work. -/
 def mayReclaim (generation selected pins ownership : Nat) : Prop :=
   generation ≠ selected ∧ pins = 0 ∧ ownership = 0
 
@@ -410,6 +410,22 @@ theorem pinnedGenerationCannotBeReclaimed (generation selected pins ownership : 
   intro reclaim
   have zero := reclaim.2.1
   omega
+
+structure RetirementState where
+  selected : Nat
+  pins : Nat
+  pending : Nat
+  storageHealthy : Bool
+
+def fenceFailedReclaim (state : RetirementState) : RetirementState :=
+  { state with storageHealthy := false }
+
+theorem reclaimCapacityFailureFencesAndKeepsOwnership (before : RetirementState) :
+    (fenceFailedReclaim before).selected = before.selected ∧
+    (fenceFailedReclaim before).pins = before.pins ∧
+    (fenceFailedReclaim before).pending = before.pending ∧
+    (fenceFailedReclaim before).storageHealthy = false := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
 
 structure Backup where
   image : Cut

@@ -226,8 +226,12 @@ causal barriers, and don't treat housekeeping lag as logical liveness.
 Reclaim an inactive generation only after its last pin and pending lifecycle
 owner release it. Charge active, hidden and retired generations, archive runs
 and descriptors while they overlap. Cancellation can release reversible
-candidate work. Ambiguous cleanup remains owned until verified. Supported
-opens, restores and Snapshot receivers accept only the declared format and
+candidate work. Ambiguous cleanup remains owned until verified. A definite
+reclaim refusal preserves the selected cut and existing ownership. If Tarp
+marks its owner unhealthy after a failed active DATA append, fence reads
+through existing pins as well as new work. Keep pins charged through release
+and preserve pending retirement across close and certified reopen.
+Supported opens, restores and Snapshot receivers accept only the declared format and
 current authority profile. Remove operational production readers and alternate
 commit/repair coordinators that existed solely for retired contracts.
 
@@ -257,6 +261,7 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.fencedReopenRetainsOwnerAndSelectedCut` preserves the candidate owner and physical settlement through reopen while readers stay fenced.
 - `Lantern.Durability.postCommitRecoveryPreservesOriginal` retains the selected result and exact Original through post-commit interruption.
 - `Lantern.Durability.openingCannotOfferUnverifiedCut` requires matching cut, replay, Search and authority evidence before renewed visibility.
+- `Lantern.Durability.reclaimCapacityFailureFencesAndKeepsOwnership` preserves the selector, held pins and pending retirement while an unhealthy storage owner fences reads.
 - `Lantern.Durability.originCannotSkipGap` forbids exposing a queued future Origin sequence as committed.
 - `Lantern.Durability.onlyCommittedContiguousOriginAdvances` constrains every Origin advance to the exact authenticated next sequence after a commit.
 - `Lantern.Durability.missingSnapshotFormatCannotSelect` rejects omission in advertisement, request or header in either profile.

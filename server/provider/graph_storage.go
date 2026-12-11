@@ -74,6 +74,9 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	if err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
+	if cacheConfig.namespaceFormat != "" {
+		rt.RequireManagedGraphProjection()
+	}
 	if search.Enabled {
 		project := vertexSearchDocument
 		if cacheConfig.namespaceFormat != "" {

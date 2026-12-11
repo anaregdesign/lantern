@@ -152,6 +152,53 @@ publishes an empty store with a new random Origin at a nonexistent target.
 Reconcile the replacement through the configured authoritative cohort before
 routing to it. The operator performs both commands outside a serving process.
 
+## Cross-publisher D4 coverage
+
+Reconcile at an all-author cut before reopening unproved history. Under the
+signed predecessor cohort, fence new Originals and settle already admitted
+Graph and Receipt publication. Obtain each predecessor author's authenticated
+final sequence and HLC, bound to its exact workload incarnation and registered
+Graph Origin. Require the reconciled donor's selected Origin cut to cover
+all of those points. Each author can acknowledge data independently, so a
+control quorum can certify authority but cannot account for a missing author's
+final writes. An unavailable predecessor blocks continuity until its exact
+final cut can be proved. An explicitly authorized destructive restore enters
+a new lineage and retires the previous Origin authority. A new lineage starts
+from a certified empty or reconciled image.
+
+The portable certificate binds the deployment domain, predecessor and current
+history epochs, cohort, exact donor generation and revision, counted Origin
+digest, canonical Snapshot digest and coverage interval. Verify the authority
+signature and the donor's independent signature before selection. Bind their
+verified evidence to the staged generation and select it with Graph, Origin,
+Relay and, for Receipt, the Store and clock. Persist the selected certificate
+and exact author fences across reopen. Bound the predecessor and active lists
+independently by the signed roster limit of 128 and require one fence per
+Graph Origin in each list. Graph Origins beyond the cohort
+remain in the ordered on-disk Origin stream. Both OFF and OIDC use the cohort
+bound to the history epoch. A membership change requires a new certificate
+accounting for the predecessor cohort's final writes.
+
+Admit an Original after the fence only when its authenticated author binding,
+Graph Origin and epoch match the selected certificate, its sequence follows
+the certified fence and the trusted time interval lies wholly inside coverage.
+Retain the existing exact Original and contiguous-sequence checks. Require
+post-fence Deletes to carry an absolute D4 deadline at or beyond the end of
+coverage. The deadline remains unelapsed while an Original under the same
+interval is admissible. Renew at a verified
+all-author cut or quiesce affected admission when proof expires. An older
+Original needs established disposition or verified reconciliation before
+replay. Snapshot transport authentication or an HLC age estimate alone gives
+no permission to reopen history.
+
+Carry local retirement through Snapshot normalization with a bounded, ordered
+D4 section on the exact donor cut. Include retirements already recorded and
+timed floors omitted by donor normalization. Merge by maximum with retirement
+from the selected receiver predecessor and floors omitted during application.
+Verify the section's digest, count and order before durable selection. This
+section preserves evidence about known Deletes. Only the all-author cut can
+establish coverage of Deletes absent from the donor's history.
+
 ## Implementation and qualification
 
 | Owner | Implementation direction and evidence |
@@ -187,10 +234,11 @@ Check the elapsed primary again after reversible Graph preparation. A refusal
 leaves the Original unapplied and does not authorize Snapshot fallback.
 
 This local check covers retirements performed by the expiry owner. A miss
-establishes only the local result. Cross-publisher admission still needs
-independent coverage for Deletes the receiver never observed and floors
-omitted by Snapshot normalization. The current Snapshot carries neither a
-complete retirement witness nor a reconciliation proof of those omissions.
+establishes only the local result. The current Snapshot uses workload TLS
+under the operator-signed membership manifest, a counted Origin digest and
+receiver-local canonical spool checksums. The portable signed history
+certificate, its all-author fence and transfer of the retirement section
+remain to be implemented for GraphOnly and Receipt.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -212,6 +260,7 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.lww_replicas_select_same_original`, `Lantern.HA.mixed_history_converges_at_same_cut` and `Lantern.HA.elapsed_delete_can_allow_old_source` verify convergence and the D4 retention limit.
 - `Lantern.HA.unproved_d4_coverage_cannot_admit_history`, `Lantern.HA.unselected_reconciliation_cannot_admit_history` and `Lantern.HA.elapsed_coverage_cannot_admit_history` check historical admission.
 - `Lantern.HA.local_d4_retired_stamp_survives_collision` checks conservative local retirement. `Lantern.HA.missing_cross_publisher_d4_coverage_cannot_admit_history` keeps the separate selected coverage obligation. New native peer Apply regression tests exercise local expiry and genuine Receipt Originals.
+- `Lantern.HA.missing_predecessor_author_refuses_reconciliation` and `Lantern.HA.selected_d4_fences_have_bounded_count` verify the all-author requirement and resource bound. `Lantern.HA.admitted_d4_epoch_binds_exact_graph_origin`, `Lantern.HA.expired_or_stale_d4_epoch_refuses_original` and `Lantern.HA.accepted_d4_delete_deadline_covers_trusted_interval` verify the selected epoch's admission and retention bounds. `Lantern.HA.reconciled_d4_replay_keeps_predecessor_and_current_origin` composes the selected certificate with Original admission.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
 - `Lantern.HA.replicated_graph_only_start_requires_initialized_graph` verifies startup refuses a missing or uncertified Graph even with a scheduled recovery point.

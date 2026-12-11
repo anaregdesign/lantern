@@ -9,7 +9,7 @@ inductive Requirement where
   | logicalExport | watchStatus | admission | evictionTransparency
   | publication | receiptContinuity | orderedRelay | signedSnapshot | countedResume
   | certifiedReopen | retirement | physicalBackup | fixedBudgetQualification | cacheComparison
-  | haTopology | haMembership | haRouting | haSynchronization | haRecovery | haQualification
+  | haTopology | haMembership | haRouting | haSynchronization | haRecovery | haD4Coverage | haQualification
   | securityProfiles | credentials | roles | currentAuthority | management | securityQualification
   | serviceWire | serviceAdmission | serviceReadiness | clientContinuity | servicePerformance
   | serviceRecovery | serviceQualification
@@ -22,7 +22,7 @@ def requirements : List Requirement :=
    .watchStatus, .admission, .evictionTransparency, .publication, .receiptContinuity,
    .orderedRelay, .signedSnapshot, .countedResume, .certifiedReopen, .retirement,
    .physicalBackup, .fixedBudgetQualification, .cacheComparison,
-   .haTopology, .haMembership, .haRouting, .haSynchronization, .haRecovery, .haQualification,
+   .haTopology, .haMembership, .haRouting, .haSynchronization, .haRecovery, .haD4Coverage, .haQualification,
    .securityProfiles, .credentials, .roles, .currentAuthority, .management, .securityQualification,
    .serviceWire, .serviceAdmission, .serviceReadiness, .clientContinuity, .servicePerformance,
    .serviceRecovery, .serviceQualification]
@@ -63,6 +63,7 @@ def Requirement.section : Requirement → String × String
   | .haRouting => ("docs/specification/ha.md", "Routing and partition behavior")
   | .haSynchronization => ("docs/specification/ha.md", "Peer synchronization and resource ownership")
   | .haRecovery => ("docs/specification/ha.md", "Node recovery and destructive loss")
+  | .haD4Coverage => ("docs/specification/ha.md", "Cross-publisher D4 coverage")
   | .haQualification => ("docs/specification/ha.md", "Implementation and qualification")
   | .securityProfiles => ("docs/specification/security.md", "Profiles and private trust")
   | .credentials => ("docs/specification/security.md", "Credential verification and sessions")
@@ -105,6 +106,7 @@ def Requirement.evidence : Requirement → List EvidenceKind
   | .haMembership | .haRouting | .haSynchronization =>
     [.sourceAudit, .realWire, .signedPartitionRecovery]
   | .haRecovery => [.sourceAudit, .realWire, .signedPartitionRecovery, .interruptionRestart, .physicalCapacity]
+  | .haD4Coverage => [.sourceAudit, .realWire, .signedPartitionRecovery, .interruptionRestart]
   | .haQualification => [.signedPartitionRecovery, .interruptionRestart, .configuredAuthority]
   | .currentAuthority | .management | .securityQualification =>
     [.sourceAudit, .realWire, .configuredAuthority]
@@ -138,7 +140,7 @@ def plan : List Package :=
    ⟨.publicReads, [.readAuthorization, .pointScanCount, .degreeTraversal, .search, .logicalExport,
      .watchStatus, .roles, .currentAuthority], [.publicationAndReceipts]⟩,
    ⟨.peerContinuity, [.orderedRelay, .countedResume, .haMembership, .haRouting,
-     .haSynchronization, .serviceReadiness], [.publicationAndReceipts]⟩,
+     .haSynchronization, .haD4Coverage, .serviceReadiness], [.publicationAndReceipts]⟩,
    ⟨.storageLifecycle, [.signedSnapshot, .certifiedReopen, .retirement, .physicalBackup, .haRecovery, .serviceRecovery],
      [.publicReads, .peerContinuity]⟩,
    ⟨.resourceAdmission, [.admission, .evictionTransparency, .fixedBudgetQualification,

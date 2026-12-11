@@ -31,10 +31,11 @@ type runtimeSearchDocument string
 func TestManagedStartupRequiresCertifiedGraphProjection(t *testing.T) {
 	t.Run("certified sparse cut", func(t *testing.T) {
 		r, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
+		r.RequireManagedGraphProjection()
 		if err := r.CertifyStartupInstallation(executor, r.Replication(), 0); err != nil {
 			t.Fatal(err)
 		}
-		if !r.frames.nativeGraphStage || !executor.requiresNativeGraphStage() {
+		if !executor.requiresNativeGraphStage() {
 			t.Fatal("managed installation did not require the staged writer")
 		}
 	})
@@ -55,6 +56,7 @@ func TestManagedStartupRequiresCertifiedGraphProjection(t *testing.T) {
 			t.Fatal(errors.Join(err, db.Close()))
 		}
 		t.Cleanup(func() { _ = r.Close() })
+		r.RequireManagedGraphProjection()
 		executor, replication := r.Executor(), r.Replication()
 		err = r.CertifyStartupInstallation(executor, replication, 0)
 		if err == nil || !strings.Contains(err.Error(), "certified durable projection") {

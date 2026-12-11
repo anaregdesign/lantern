@@ -33,6 +33,7 @@ type ServingRuntime struct {
 	receipt         *receiptServingRuntime
 	owner           io.Closer
 	namespaceFormat string
+	managedGraph    bool
 	frames          *certifiedReplicationFrames
 	exportWork      exportWorkAdmission
 	closed          atomic.Bool
@@ -43,10 +44,7 @@ type ServingRuntime struct {
 
 // All three serving surfaces receive the same proof after retained frames and
 // receiver-local relay projections fit the configured send limit.
-type certifiedReplicationFrames struct {
-	maxBytes         int
-	nativeGraphStage bool
-}
+type certifiedReplicationFrames struct{ maxBytes int }
 
 type receiptLedger struct {
 	store *mutationreceipt.Store
@@ -312,6 +310,12 @@ func (r *ServingRuntime) CertifyStartupInstallation(
 	return r.certifyInstallation(primary, replication, maxSendBytes, true)
 }
 
+// RequireManagedGraphProjection binds the Server provider's durable writer
+// contract before it hands the runtime to any borrower.
+func (r *ServingRuntime) RequireManagedGraphProjection() {
+	r.managedGraph = true
+}
+
 func (r *ServingRuntime) certifyInstallation(
 	primary *Executor,
 	replication *Replication,
@@ -327,9 +331,7 @@ func (r *ServingRuntime) certifyInstallation(
 	if r.namespaceFormat != "" && !r.graph.RetainsDanglingEdgeHistory() {
 		return errors.New("service: private runtime lacks retained Edge history policy")
 	}
-	nativeTarp := r.tarp != nil && r.namespaceFormat != ""
-	nativeGraphStage := nativeTarp && r.graph.UsesSettledUnprojectedEdgeHeaders()
-	if startup && nativeTarp && !nativeGraphStage {
+	if r.managedGraph && (r.tarp == nil || r.namespaceFormat == "" || !r.graph.UsesSettledUnprojectedEdgeHeaders()) {
 		return errors.New("service: managed GraphStore lacks the certified durable projection")
 	}
 	if r.receipt == nil {
@@ -344,9 +346,6 @@ func (r *ServingRuntime) certifyInstallation(
 	}
 	if r.frames != nil && (r.frames.maxBytes != maxSendBytes || primary.frames != r.frames || replication.frames != r.frames) {
 		return errors.New("service: replication send limit differs from the certified serving runtime")
-	}
-	if startup && nativeGraphStage && r.frames != nil && !r.frames.nativeGraphStage {
-		return errors.New("service: managed GraphStore requires startup certification before installation")
 	}
 	visitRetained := r.log.VisitRetained
 	if startup && r.frames == nil && r.tarp != nil && r.namespaceFormat != "" {
@@ -390,7 +389,7 @@ func (r *ServingRuntime) certifyInstallation(
 		}
 	}
 	if r.frames == nil {
-		r.frames = &certifiedReplicationFrames{maxBytes: maxSendBytes, nativeGraphStage: nativeGraphStage}
+		r.frames = &certifiedReplicationFrames{maxBytes: maxSendBytes}
 		primary.frames = r.frames
 		replication.frames = r.frames
 	}

@@ -3,6 +3,7 @@ package dataruntime
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/replication"
 	"github.com/anaregdesign/tarp"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
@@ -1742,6 +1744,7 @@ func TestNativeTarpPhysicalENOSPC(t *testing.T) {
 		{"StartupExpiry", testPhysicalENOSPCStartupExpiry},
 		{"ReceiptClockHighWater", testPhysicalENOSPCReceiptClockHighWater},
 		{"RetainedPeerOriginal", testPhysicalENOSPCRetainedPeerOriginal},
+		{"PinnedGenerationRetirement", testPhysicalENOSPCPinnedGenerationRetirement},
 		{"ReceiptOriginRebuild", testPhysicalENOSPCReceiptOriginRebuild},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1835,6 +1838,229 @@ func requirePhysicalCapacityFailure(t *testing.T, err error) *tarp.OpError {
 	}
 	t.Logf("Lantern Tarp phase=%s outcome=%s syscall_ENOSPC=true", failure.Phase, failure.Outcome)
 	return failure
+}
+
+func testPhysicalENOSPCPinnedGenerationRetirement(t *testing.T, volume physicalENOSPCVolume, workspace string) {
+	ctx, dir := t.Context(), filepath.Join(workspace, "graph")
+	node := hlc.NodeID{1}
+	receiver := openDurableD3SnapshotTestRuntime(t, dir, node[0])
+	db := receiver.GraphStore()
+	vertex := func(key, value string) *pb.Vertex {
+		return &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+	}
+	oldVertices := make([]*pb.Vertex, 257)
+	oldVertices[0] = vertex("shared", "predecessor")
+	for i := 1; i < len(oldVertices); i++ {
+		oldVertices[i] = vertex(fmt.Sprintf("old-%03d-%s", i, strings.Repeat("k", 256)), "predecessor")
+	}
+	put, err := receiver.Executor().Public().PutVertices(ctx, &pb.PutVerticesRequest{Vertices: oldVertices})
+	if err != nil || len(put.GetOutcomes()) != len(oldVertices) {
+		t.Fatalf("seed predecessor: %v/%v", put, err)
+	}
+	for _, outcome := range put.GetOutcomes() {
+		if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("predecessor write was not live: %v", outcome)
+		}
+	}
+	old, err := db.ReadForQuery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	digest := func(view *graphstore.ReadView) [32]byte {
+		t.Helper()
+		got, err := graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	oldDigest := digest(old)
+
+	donor := openDurableD3SnapshotTestRuntime(t, filepath.Join(workspace, "donor"), 2)
+	if _, err := donor.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: vertex("shared", "selected")}); err != nil {
+		t.Fatal(err)
+	}
+	sink := new(snapshotFrameSink)
+	if err := donor.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+		NamespaceFormat: keyspace.Version, RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+	}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if err := donor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	spool, err := os.MkdirTemp(workspace, "snapshot-spool-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := receiver.Executor()
+	probe := &initialSnapshotTargetProbe{Executor: executor}
+	installer := replication.NewStoredGraphOnlySnapshotInstaller(executor, receiver.graph, probe,
+		replication.GraphSnapshotSpoolConfig{Directory: spool, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20})
+	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); err != nil || !probe.installed {
+		t.Fatalf("managed namespace Snapshot installed=%t: %v", probe.installed, err)
+	}
+
+	// The pinned predecessor admits no reclaim write. Also leave an unpinned
+	// inactive range so the ordinary reclaim pass must face ENOSPC while the
+	// predecessor is still borrowed.
+	abandoned, err := db.BeginGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer abandoned.Abort()
+	if err := abandoned.ApplyContext(ctx, func(gen uint64, w graphstore.Writer) error {
+		for i := range 257 {
+			key := fmt.Appendf(append(graphstore.ServicePrefix(gen), 1), "/abandoned/%03d/%s", i, strings.Repeat("k", 256))
+			w.Put(key, []byte("unselected"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	abandoned.Abort()
+
+	readCurrent := func() []byte {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	selectedCurrent := readCurrent()
+	rowCount := func(view *graphstore.ReadView, generation uint64) (count int) {
+		t.Helper()
+		for _, domain := range []byte{'G', 'S'} {
+			prefix := binary.BigEndian.AppendUint64([]byte{domain}, generation)
+			for _, err := range view.Snapshot.KeysPrefix(ctx, prefix) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				count++
+			}
+		}
+		return count
+	}
+	capture, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capture.Close()
+	selectedGeneration, selectedRevision := capture.Generation, capture.Revision
+	selectedDigest, selectedSequence := digest(capture), capture.Snapshot.Sequence()
+	oldRows, abandonedRows := rowCount(capture, old.Generation), rowCount(capture, abandoned.ID())
+	if selectedGeneration == old.Generation || oldRows <= 256 || abandonedRows != 257 {
+		t.Fatalf("invalid selected and inactive work: generation=%d/%d rows=%d/%d", selectedGeneration, old.Generation, oldRows, abandonedRows)
+	}
+	if err := capture.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check := func(db *graphstore.DB, predecessor, unselected int, checkPhysicalCut bool) {
+		t.Helper()
+		if checkPhysicalCut && !bytes.Equal(readCurrent(), selectedCurrent) {
+			t.Fatal("refusal changed the native CURRENT selector")
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if db.NodeID() != node || view.Generation != selectedGeneration || view.Revision != selectedRevision ||
+				digest(view) != selectedDigest || checkPhysicalCut && view.Snapshot.Sequence() != selectedSequence {
+				t.Fatal("retirement changed the selected namespace cut")
+			}
+			if got := rowCount(view, old.Generation); got != predecessor {
+				t.Fatalf("predecessor rows = %d, want %d", got, predecessor)
+			}
+			if got := rowCount(view, abandoned.ID()); got != unselected {
+				t.Fatalf("abandoned rows = %d, want %d", got, unselected)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := volume.exhaust(t, workspace)
+	if err := db.PrepareSnapshotGeneration(ctx); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) {
+		t.Fatalf("managed slot ignored the borrowed predecessor: %v", err)
+	}
+	check(db, oldRows, abandonedRows, true)
+	if digest(old) != oldDigest {
+		t.Fatal("pressure changed the readable predecessor before a failed write")
+	}
+	t.Logf("borrowed predecessor readable at zero blocks; selected generation %d revision %d, predecessor rows %d", selectedGeneration, selectedRevision, oldRows)
+	failed := requirePhysicalCapacityFailure(t, db.Reclaim(ctx))
+	if failed.Operation != "apply" || failed.Phase != "data.write" || failed.Outcome != tarp.NotApplied {
+		t.Fatalf("retirement did not stop at the active DATA append: %v", failed)
+	}
+	if !bytes.Equal(readCurrent(), selectedCurrent) || db.CommittedRevision() != selectedRevision {
+		t.Fatal("refusal changed the native selector or selected Graph revision")
+	}
+	rows, err := diskRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rows.GetVertex(old.Snapshot, old.Generation, keyspace.DataPrefix+"shared"); !errors.Is(err, tarp.ErrUnhealthy) {
+		t.Fatalf("borrowed predecessor did not observe the native health fence: %v", err)
+	}
+	if got := db.StorageObservation(); got.GraphRetiredQueryReadViews != 1 || got.GraphRetiredPinnedGenerations != 1 ||
+		got.GraphSnapshotGenerationReservations != 1 {
+		t.Fatalf("capacity refusal released predecessor ownership: %+v", got)
+	}
+	if competing, err := graphstore.OpenExisting(ctx, dir, node); competing != nil || !errors.Is(err, tarp.ErrLocked) {
+		if competing != nil {
+			t.Cleanup(func() { _ = competing.Close() })
+		}
+		t.Fatalf("fenced storage lost directory ownership: %v", err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PrepareSnapshotGeneration(ctx); !errors.Is(err, tarp.ErrUnhealthy) {
+		t.Fatalf("pin release reopened a fenced owner: %v", err)
+	}
+	if got := db.StorageObservation(); got.GraphRetiredPinnedGenerations != 0 || got.GraphSnapshotGenerationReservations != 1 {
+		t.Fatalf("pin release discarded durable retirement work: %+v", got)
+	}
+	t.Log("failed DATA append fenced Graph reads, retained the directory owner and left CURRENT unchanged")
+	release()
+	if err := receiver.Close(); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("closing the fenced owner lost the native capacity error: %v", err)
+	}
+	db, err = graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	check(db, oldRows, abandonedRows, true)
+	for left := oldRows; left > 0; {
+		left = max(0, left-256)
+		err := db.PrepareSnapshotGeneration(ctx)
+		if left > 0 && !errors.Is(err, graphstore.ErrSnapshotReclaimPending) || left == 0 && err != nil {
+			t.Fatalf("bounded reclaim with %d rows remaining: %v", left, err)
+		}
+		check(db, left, abandonedRows, false)
+		t.Logf("bounded managed retirement: %d predecessor rows remain", left)
+	}
+	if got := db.StorageObservation(); got.GraphRetiredPinnedGenerations != 0 || got.GraphSnapshotGenerationReservations != 0 {
+		t.Fatalf("completed retirement still holds the managed reservation: %+v", got)
+	}
+	if err := db.Reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(db, 0, 0, false)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := graphstore.OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	check(reopened, 0, 0, false)
+	runtime := restoreDurableD3SnapshotTestRuntime(t, reopened)
+	response, err := runtime.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: "shared"})
+	if err != nil || response.GetVertex().GetString_() != "selected" {
+		t.Fatalf("reopen changed the public namespace value: %v/%v", response, err)
+	}
 }
 
 func testPhysicalENOSPCStartupExpiry(t *testing.T, volume physicalENOSPCVolume, workspace string) {

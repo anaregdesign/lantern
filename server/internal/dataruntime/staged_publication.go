@@ -452,11 +452,8 @@ type stagedGraph interface {
 }
 
 func (s *Executor) requiresNativeGraphStage() bool {
-	if s.frames != nil && s.frames.nativeGraphStage {
-		return true
-	}
 	return s.runtime != nil && s.runtime.tarp != nil && s.runtime.namespaceFormat == keyspace.Version &&
-		s.runtime.graph.UsesSettledUnprojectedEdgeHeaders()
+		(s.runtime.managedGraph || s.runtime.graph.UsesSettledUnprojectedEdgeHeaders())
 }
 
 type emptyGraphRows struct{}
