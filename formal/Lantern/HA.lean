@@ -1080,4 +1080,55 @@ theorem native_peer_start_refuses_fresh_receipts_and_unverified_graph (e : Nativ
   · simp [fresh] at existing
   · simp [unverified] at verified
 
+structure ReceiptCohortSelection where
+  certificate : Nat
+  roster : Nat
+  epoch : Nat
+  policy : Nat
+  deriving DecidableEq
+
+structure ReceiptCohortMember where
+  node : Nat
+  origin : Nat
+  selection : ReceiptCohortSelection
+  nativeReady : Bool
+
+inductive AcquisitionPhase where
+  | initialize
+  | resume
+  deriving DecidableEq
+
+structure ReceiptSourceOwner where
+  phase : AcquisitionPhase
+  node : Nat
+  attempts : Nat
+  writes : Nat
+  installations : Nat
+  terminalSuccess : Bool
+
+def receiptSourceOwnerOrder : List (AcquisitionPhase × Nat) :=
+  [(.initialize, 1), (.initialize, 2), (.initialize, 3), (.resume, 1), (.resume, 2), (.resume, 3)]
+
+def canQualifyConfiguredReceiptCohort (configuredSource sdkWirePassed : Bool)
+    (selection : ReceiptCohortSelection) (members : List ReceiptCohortMember)
+    (owners : List ReceiptSourceOwner) : Prop :=
+  configuredSource = true ∧ sdkWirePassed = true ∧ members.map (·.node) = [1, 2, 3] ∧
+    (members.map (·.origin)).Nodup ∧
+    (∀ member ∈ members, member.nativeReady = true ∧ member.selection = selection) ∧
+    owners.map (fun owner => (owner.phase, owner.node)) = receiptSourceOwnerOrder ∧
+    (∀ owner ∈ owners, owner.terminalSuccess = true ∧ 0 < owner.installations ∧
+      owner.installations ≤ owner.writes ∧ owner.writes ≤ owner.attempts) ∧
+    (owners.map (·.attempts)).sum ≤ 12 ∧ (owners.map (·.writes)).sum ≤ 12
+
+theorem configured_receipt_qualification_requires_one_native_cohort_and_six_owners
+    (configuredSource sdkWirePassed : Bool) (selection : ReceiptCohortSelection)
+    (members : List ReceiptCohortMember) (owners : List ReceiptSourceOwner)
+    (qualified : canQualifyConfiguredReceiptCohort configuredSource sdkWirePassed selection members owners) :
+    configuredSource = true ∧ (members.map (·.origin)).Nodup ∧
+      (∀ member ∈ members, member.nativeReady = true ∧ member.selection = selection) ∧
+      owners.length = 6 ∧ (owners.map (·.attempts)).sum ≤ 12 ∧ (owners.map (·.writes)).sum ≤ 12 := by
+  obtain ⟨source, _, _, distinct, same, order, _, attempts, writes⟩ := qualified
+  refine ⟨source, distinct, same, ?_, attempts, writes⟩
+  simpa [receiptSourceOwnerOrder] using congrArg List.length order
+
 end Lantern.HA

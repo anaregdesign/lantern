@@ -66,6 +66,8 @@ RETAINED_ROOT_TESTS = (
     *RECEIPT_PROBE_TESTS,
 )
 SDK_TESTS = tuple(f"{ROOT_TEST}/{sdk}" for sdk in ("go", "bun", "dart", "cargo"))
+ENROLLED_RECEIPT_COHORT = f"{ROOT_TEST}/enrolled_Receipt_data_cohort"
+CONSTRUCTOR_PATTERN = re.compile(r"\bcurrent_constructor node=(\d+) mode=(fresh|resume) passed=(true|false)\s*$")
 FUNCTIONAL_VALIDATION_CASES = tuple(
     f"{ROOT_TEST}/{name}"
     for name in (
@@ -108,6 +110,7 @@ CONFIGURED_SOURCE_INTEGRATION_CASES = tuple(
         "reader_scoped_read_and_no_write_grant",
         "original_stop_observation_remains_separate_from_Apply",
         "active_export_grant_revocation",
+        "enrolled_Receipt_data_cohort",
         "source_acquisition_budget",
     )
 )
@@ -140,7 +143,7 @@ def proof_contract(kind):
         "synthetic_utc": kind == FUNCTIONAL_VALIDATION,
         "build_kind": "test-fixture" if kind == FUNCTIONAL_VALIDATION else "normal",
         "build_tags": [FIXTURE_TAG] if kind == FUNCTIONAL_VALIDATION else [],
-        "case_contract": "functional-full-v5" if kind == FUNCTIONAL_VALIDATION else "source-cohort-v5",
+        "case_contract": "functional-full-v5" if kind == FUNCTIONAL_VALIDATION else "source-cohort-v6",
     }
 
 
@@ -222,6 +225,47 @@ def acquisition_counts(path):
     if sum(r["attempts"] for r in rows) > 12 or sum(r["writes"] for r in rows) > 12:
         raise ValueError("source acquisition budget exceeded")
     return rows
+
+
+def enrolled_receipt_cohort(path):
+    pattern = re.compile(
+        r"\bcurrent_data_author node=(?P<node>[123]) origin=(?P<origin>[0-9a-f]{32}) "
+        r"certificate=(?P<certificate>[0-9a-f]{64}) roster=(?P<roster>[0-9a-f]{64}) "
+        r"receipt_epoch=(?P<receipt_epoch>[0-9a-f]{32}) receipt_policy=(?P<receipt_policy>[0-9a-f]{64})\s*$"
+    )
+    expected_owners = [(str(node), mode, "true") for mode in ("fresh", "resume") for node in (1, 2, 3)]
+    constructors, members = [], []
+    case_running = False
+    with path.open() as log:
+        for line in log:
+            event = json.loads(line)
+            if event.get("Package") != PACKAGE:
+                continue
+            action, test = event.get("Action"), event.get("Test")
+            output = event.get("Output", "")
+            if test == ROOT_TEST and action == "output":
+                if match := CONSTRUCTOR_PATTERN.search(output):
+                    constructors.append(match.groups())
+            if test == ENROLLED_RECEIPT_COHORT and action in ("run", "pass"):
+                case_running = action == "run"
+            if "current_data_author " not in output:
+                continue
+            if not case_running or action != "output" or test != ENROLLED_RECEIPT_COHORT or constructors != expected_owners:
+                raise ValueError("unexpected enrolled Receipt cohort evidence context")
+            match = pattern.search(output)
+            if match is None or output.count("current_data_author") != 1 or len(members) == 3:
+                raise ValueError("invalid enrolled Receipt cohort evidence")
+            row = match.groupdict()
+            if any(not value.strip("0") for value in row.values()):
+                raise ValueError("empty enrolled Receipt cohort identity")
+            row["node"] = int(row["node"])
+            members.append(row)
+    if [row["node"] for row in members] != [1, 2, 3] or len({row["origin"] for row in members}) != 3:
+        raise ValueError("enrolled Receipt cohort requires three distinct Origins in native owner order")
+    for field in ("certificate", "roster", "receipt_epoch", "receipt_policy"):
+        if len({row[field] for row in members}) != 1:
+            raise ValueError(f"enrolled Receipt cohort disagrees on {field}")
+    return members
 
 
 def observed_execution(evidence):
@@ -373,9 +417,7 @@ def required_execution_events(path, required, kind=CONFIGURED_SOURCE_INTEGRATION
                     raise ValueError("wrong proof constructor marker")
                 if marker in line:
                     native_markers += 1
-                match = re.search(
-                    r"current_constructor node=(\d+) mode=(fresh|resume) passed=(true|false)\s*$", line
-                )
+                match = CONSTRUCTOR_PATTERN.search(line)
                 if "current_constructor" in line and (
                     match is None or line.count("current_constructor") != 1
                 ):
@@ -420,6 +462,7 @@ def environment(root, env, kind=CONFIGURED_SOURCE_INTEGRATION):
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
         "LANTERN_CURRENT_FIXTURE_EXPORTER",
+        "LANTERN_CURRENT_CONTROLLED_RECEIPT_COHORT",
         "LD_PRELOAD",
         "DYLD_INSERT_LIBRARIES",
     ):
@@ -567,9 +610,14 @@ def verify(root, evidence, expected_head, trusted_digest, kind=CONFIGURED_SOURCE
         raise ValueError("partial execution result mismatch")
     if "export" in receipt:
         raise ValueError("separate export cohort is not part of the proof contract")
-    if kind == CONFIGURED_SOURCE_INTEGRATION and receipt.get("acquisition") != acquisition_counts(evidence / "events.jsonl"):
-        raise ValueError("single-cohort source acquisition evidence mismatch")
+    if kind == CONFIGURED_SOURCE_INTEGRATION:
+        if receipt.get("acquisition") != acquisition_counts(evidence / "events.jsonl"):
+            raise ValueError("single-cohort source acquisition evidence mismatch")
+        if receipt.get("data_author_cohort") != enrolled_receipt_cohort(evidence / "events.jsonl"):
+            raise ValueError("enrolled Receipt cohort evidence mismatch")
     if kind == FUNCTIONAL_VALIDATION:
+        if "data_author_cohort" in receipt:
+            raise ValueError("enrolled Receipt cohort receipt belongs to configured-source integration")
         mechanism = receipt.get("mechanism", {})
         if mechanism.get("command") != mechanism_command() or mechanism.get("exit") != 0:
             raise ValueError("native loopback loss/recovery execution missing")
@@ -642,6 +690,7 @@ def run(root, evidence, expected_head=None, kind=CONFIGURED_SOURCE_INTEGRATION):
         receipt["executed_tests"] = execution_events(evidence / "events.jsonl", kind)
         if kind == CONFIGURED_SOURCE_INTEGRATION:
             receipt["acquisition"] = acquisition_counts(evidence / "events.jsonl")
+            receipt["data_author_cohort"] = enrolled_receipt_cohort(evidence / "events.jsonl")
         if snapshot(root) != source or environment(root, env, kind) != runtime:
             raise ValueError("source/runtime configuration changed during SDK4 qualification")
         receipt["status"] = "PASS"

@@ -36,6 +36,11 @@ func exportComposeFixture(result *fixture, dir string) error {
 				}
 			}
 		}
+		if mode == "fresh" {
+			if err := prepareComposeReceiptEnvironment(node.Environment); err != nil {
+				return err
+			}
+		}
 	}
 	for i := range result.Nodes {
 		node := &result.Nodes[i]
@@ -118,6 +123,29 @@ func exportComposeFixture(result *fixture, dir string) error {
 
 	}
 	_, err := writeJSON(dir, "fixture.json", result)
+	return err
+}
+
+func prepareComposeReceiptEnvironment(env map[string]string) error {
+	if env["LANTERN_AUTH_MODE"] != "oidc" {
+		return errors.New("Compose Receipt requires provisioned OIDC")
+	}
+	values := make(map[string]string)
+	for _, name := range []string{"RETENTION", "MAX_ENTRIES", "MAX_BYTES"} {
+		if value, present := os.LookupEnv("LANTERN_BENCH_RECEIPT_" + name); present {
+			values["LANTERN_RECEIPT_"+name] = value
+		}
+	}
+	if len(values) != 0 && len(values) != 3 {
+		return errors.New("Compose Receipt overrides require the complete benchmark policy")
+	}
+	for name, value := range values {
+		env[name] = value
+	}
+	delete(env, "LANTERN_NODE_ID")
+	env["LANTERN_RECEIPT_MODE"] = "restart"
+	setComposeDataAuthorEnvironment(env)
+	_, err := composeReceiptPolicy(env)
 	return err
 }
 

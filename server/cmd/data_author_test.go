@@ -8,9 +8,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
+	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
@@ -67,6 +71,16 @@ func TestDataAuthorInitCreatesOnlyMarkedPendingGraph(t *testing.T) {
 	if err := dataAuthor(ctx, []string{"status", "--target", target}, &out, nil); err == nil {
 		t.Fatal("opened marked Graph without custody configuration")
 	}
+	out.Reset()
+	if err := dataAuthor(ctx, []string{"status", "--target", target, "--json"}, &out, environment); err != nil {
+		t.Fatal(err)
+	}
+	var status dataAuthorStatus
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil || status.Format != "graph-only" ||
+		status.Origin != initialized.Origin || status.Phase != authorcustody.Unenrolled ||
+		status.ReceiptEpoch != "" || status.ReceiptPolicySHA256 != "" {
+		t.Fatal("stopped GraphOnly status differs from the initialized cut", status, err)
+	}
 
 	cfg, err := provider.NewConfig([]string{"LANTERN_DATA_DIR=" + target, "LANTERN_BACKUP_RESTORE_ON_START=false"})
 	if err != nil {
@@ -75,5 +89,40 @@ func TestDataAuthorInitCreatesOnlyMarkedPendingGraph(t *testing.T) {
 	if _, closeRuntime, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil); err == nil {
 		closeRuntime()
 		t.Fatal("marked Graph opened through ordinary production startup without custody")
+	}
+}
+
+func TestDataAuthorStatusJSONReadsNativeReceiptEpochAndPolicy(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "graph")
+	custody := filepath.Join(root, "custody.json")
+	identity := authorcustody.Identity{Domain: [32]byte{1}, Member: [16]byte{2}, Key: [32]byte{3}}
+	receipt := mutationreceipt.Config{
+		Epoch: mutationreceipt.Epoch{4}, Retention: 90 * time.Minute, MaxEntries: 7, MaxBytes: 1 << 20,
+		ClockHighWater: time.Unix(1000, 0),
+	}
+	policy, err := mutationreceipt.New(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, err := backup.InitializeAuthorGraphStore(t.Context(), target, tarpstorage.Budgets{}, custody, identity, &receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	env := []string{envconfig.DataAuthorCustodyFile.Key() + "=" + custody}
+	if err := dataAuthor(t.Context(), []string{"status", "--target", target, "--json"}, &output, env); err != nil {
+		t.Fatal(err)
+	}
+	var status dataAuthorStatus
+	if err := json.Unmarshal(output.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	expectedPolicy := policy.PolicyFingerprint()
+	if status.Origin != hex.EncodeToString(origin[:]) || status.Domain != hex.EncodeToString(identity.Domain[:]) ||
+		status.Member != hex.EncodeToString(identity.Member[:]) || status.PublicKey != hex.EncodeToString(identity.Key[:]) ||
+		status.Phase != authorcustody.Unenrolled || status.Epoch != 0 || status.Pending || status.Format != "receipt" ||
+		status.ReceiptEpoch != hex.EncodeToString(receipt.Epoch[:]) || status.ReceiptPolicySHA256 != hex.EncodeToString(expectedPolicy[:]) {
+		t.Fatalf("status did not report the stored receipt policy and enrollment: %+v", status)
 	}
 }

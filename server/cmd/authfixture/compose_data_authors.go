@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +21,9 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/privatefile"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -55,6 +58,10 @@ func prepareComposeDataAuthors(ctx context.Context, dir, runner string) error {
 	if err != nil || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || !info.IsDir() || info.Mode().Perm() != 0700 {
 		return errors.New("an existing private Compose fixture directory is required")
 	}
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
 	operatorPath := filepath.Join(dir, "operator.key")
 	operator, err := provider.ReadDataAuthorSigningKey(operatorPath)
 	if err != nil {
@@ -73,8 +80,8 @@ func prepareComposeDataAuthors(ctx context.Context, dir, runner string) error {
 	}
 	manifest, err := peerauth.VerifyManifest(roster, operator.Public().(ed25519.PublicKey), envelope.Payload.Domain)
 	if err != nil || manifest.Version != 1 || manifest.CohortRevision != 1 || len(manifest.Members) != 3 ||
-		manifest.Domain.AuthMode != "off" || manifest.Domain.NamespaceFormat != keyspace.Version {
-		return errors.New("first start requires the original OFF Compose membership")
+		(manifest.Domain.AuthMode != "off" && manifest.Domain.AuthMode != "oidc") || manifest.Domain.NamespaceFormat != keyspace.Version {
+		return errors.New("first start requires the original signed Compose membership")
 	}
 	raw, err := readComposeAuthorFile(filepath.Join(dir, "fixture.json"), 1<<20)
 	if err != nil {
@@ -86,12 +93,32 @@ func prepareComposeDataAuthors(ctx context.Context, dir, runner string) error {
 	}
 
 	// Check the entire mounted profile before allowing the first mutable job.
-	enrollments := make([]provider.DataAuthorEnrollment, len(metadata.Nodes))
 	for i, node := range metadata.Nodes {
-		service := fmt.Sprintf("lantern-%d", i)
-		if err := checkComposeAuthorNode(dir, service, node, roster); err != nil {
+		if err := checkComposeAuthorNode(dir, i, node, roster, manifest.Domain.AuthMode); err != nil {
 			return err
 		}
+	}
+	plan := fixtureAuthorPlan{Domain: fmt.Sprintf("%x", manifest.Domain.Digest()),
+		Starts: manifest.IssuedAt, Ends: manifest.IssuedAt.Add(composeAuthorCoverage)}
+	if manifest.Domain.AuthMode == "off" {
+		err = prepareComposeGraphAuthors(ctx, dir, runner, metadata.Nodes, manifest, roster, &plan)
+	} else {
+		err = prepareComposeReceiptAuthors(ctx, dir, runner, metadata.Nodes, manifest, &plan)
+	}
+	if err != nil {
+		return err
+	}
+	plan.Donor = plan.Authors[0].Member
+	return signComposeAuthorGenesis(ctx, dir, runner, operatorPath, plan, roster)
+}
+
+func prepareComposeGraphAuthors(ctx context.Context, dir, runner string, nodes []fixtureNode,
+	manifest peerauth.Manifest, roster []byte, plan *fixtureAuthorPlan,
+) error {
+	plan.Format = "graph-only"
+	enrollments := make([]provider.DataAuthorEnrollment, len(nodes))
+	for i, node := range nodes {
+		service := fmt.Sprintf("lantern-%d", i)
 		raw, err := runComposeAuthor(ctx, dir, runner, service, "enrollment")
 		if err != nil {
 			return err
@@ -100,25 +127,12 @@ func prepareComposeDataAuthors(ctx context.Context, dir, runner string) error {
 		if err := json.Unmarshal(raw, value); err != nil {
 			return fmt.Errorf("%s returned invalid enrollment JSON", service)
 		}
-		key, err := hex.DecodeString(value.PublicKey)
-		if err != nil || len(key) != ed25519.PublicKeySize {
-			return fmt.Errorf("%s enrollment has an invalid Ed25519 key", service)
-		}
-		member := slices.IndexFunc(manifest.Members, func(member peerauth.Member) bool {
-			return member.Identity == node.Environment["LANTERN_PEER_WORKLOAD_ID"] && member.Origin == node.PeerOrigin
-		})
-		spki, err := x509.MarshalPKIXPublicKey(ed25519.PublicKey(key))
-		if member < 0 || value.DomainSHA256 != fmt.Sprintf("%x", manifest.Domain.Digest()) ||
-			value.RosterSHA256 != fmt.Sprintf("%x", historycoverage.RosterDigest(roster)) ||
-			value.MemberID != fmt.Sprintf("%x", manifest.Members[member].ID) ||
-			err != nil || sha256.Sum256(spki) != manifest.Members[member].SPKI {
+		if !matchesComposeAuthor(node, manifest, *value) || value.RosterSHA256 != fmt.Sprintf("%x", historycoverage.RosterDigest(roster)) {
 			return fmt.Errorf("%s enrollment differs from its exact signed workload slot", service)
 		}
 	}
 
-	plan := fixtureAuthorPlan{Domain: fmt.Sprintf("%x", manifest.Domain.Digest()), Donor: enrollments[0].MemberID, Format: "graph-only",
-		Starts: manifest.IssuedAt, Ends: manifest.IssuedAt.Add(composeAuthorCoverage)}
-	origins := make(map[hlc.NodeID]bool, len(enrollments))
+	origins := make(map[hlc.NodeID]bool, len(nodes))
 	for i, enrollment := range enrollments {
 		service := fmt.Sprintf("lantern-%d", i)
 		raw, err := runComposeAuthor(ctx, dir, runner, service, "init", "--target", composeAuthorGraph,
@@ -129,40 +143,139 @@ func prepareComposeDataAuthors(ctx context.Context, dir, runner string) error {
 		var result struct {
 			Origin string `json:"origin"`
 		}
-		var origin hlc.NodeID
-		if err := json.Unmarshal(raw, &result); err != nil || len(result.Origin) != hex.EncodedLen(len(origin)) {
-			return fmt.Errorf("%s did not return a canonical Graph Origin", service)
-		}
-		if _, err := hex.Decode(origin[:], []byte(result.Origin)); err != nil ||
-			hex.EncodeToString(origin[:]) != result.Origin || origin == (hlc.NodeID{}) || origins[origin] {
+		if err := json.Unmarshal(raw, &result); err != nil || !addComposeAuthor(plan, origins, enrollment, result.Origin) {
 			return fmt.Errorf("%s did not initialize a distinct Graph Origin", service)
 		}
-		origins[origin] = true
-		plan.Authors = append(plan.Authors, fixtureAuthorPlanSlot{Member: enrollment.MemberID, Origin: fmt.Sprintf("%x", origin), Key: enrollment.PublicKey})
 	}
-	return signComposeAuthorGenesis(ctx, dir, runner, operatorPath, plan, roster)
+	return nil
 }
 
-func checkComposeAuthorNode(dir, service string, node fixtureNode, roster []byte) error {
+func prepareComposeReceiptAuthors(ctx context.Context, dir, runner string, nodes []fixtureNode, manifest peerauth.Manifest, plan *fixtureAuthorPlan) error {
+	plan.Format = "receipt"
+	origins := make(map[hlc.NodeID]bool, len(nodes))
+	firstEpoch := nodes[0].Environment["LANTERN_RECEIPT_EPOCH"]
+	for i, node := range nodes {
+		service := fmt.Sprintf("lantern-%d", i)
+		env := node.Environment
+		policy, err := composeReceiptPolicy(env)
+		if err != nil {
+			return err
+		}
+		if i == 0 {
+			plan.ReceiptPolicy = fmt.Sprintf("%x", policy)
+		}
+		if plan.ReceiptPolicy != fmt.Sprintf("%x", policy) || firstEpoch != env["LANTERN_RECEIPT_EPOCH"] {
+			return errors.New("Compose Receipt workloads must share the exact configured Receipt policy and epoch")
+		}
+		raw, err := runComposeAuthor(ctx, dir, runner, service, "status", "--target", composeAuthorGraph, "--json")
+		if err != nil {
+			return err
+		}
+		var status struct {
+			provider.DataAuthorEnrollment
+			Origin        string              `json:"origin"`
+			Phase         authorcustody.Phase `json:"phase"`
+			Epoch         uint64              `json:"epoch"`
+			Pending       bool                `json:"pending_publication"`
+			Format        string              `json:"format"`
+			ReceiptPolicy string              `json:"receipt_policy_sha256"`
+			ReceiptEpoch  string              `json:"receipt_epoch"`
+		}
+		if err := json.Unmarshal(raw, &status); err != nil || status.Phase != authorcustody.Unenrolled ||
+			status.Epoch != 0 || status.Pending || status.Format != plan.Format || status.ReceiptPolicy != plan.ReceiptPolicy ||
+			status.ReceiptEpoch != firstEpoch || !matchesComposeAuthor(node, manifest, status.DataAuthorEnrollment) ||
+			!addComposeAuthor(plan, origins, status.DataAuthorEnrollment, status.Origin) {
+			return fmt.Errorf("%s does not own a distinct initialized empty Receipt cut with its exact policy, epoch and workload", service)
+		}
+	}
+	return nil
+}
+
+func composeReceiptPolicy(env map[string]string) ([32]byte, error) {
+	settings := make([]string, 0, len(env))
+	for key, value := range env {
+		settings = append(settings, key+"="+value)
+	}
+	config, err := provider.ReadDataAuthorReceiptPolicy(envconfig.NewReader(settings))
+	if err != nil || config == nil {
+		return [32]byte{}, errors.Join(errors.New("invalid Compose Receipt author policy"), err)
+	}
+	receipt, err := mutationreceipt.New(*config)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return receipt.PolicyFingerprint(), nil
+}
+
+func matchesComposeAuthor(node fixtureNode, manifest peerauth.Manifest, value provider.DataAuthorEnrollment) bool {
+	key, err := hex.DecodeString(value.PublicKey)
+	if err != nil || len(key) != ed25519.PublicKeySize || hex.EncodeToString(key) != value.PublicKey {
+		return false
+	}
+	member := slices.IndexFunc(manifest.Members, func(member peerauth.Member) bool {
+		identity := node.Environment["LANTERN_PEER_WORKLOAD_ID"]
+		return member.Origin == node.PeerOrigin && (identity == "" || member.Identity == identity)
+	})
+	spki, err := x509.MarshalPKIXPublicKey(ed25519.PublicKey(key))
+	return member >= 0 && value.DomainSHA256 == fmt.Sprintf("%x", manifest.Domain.Digest()) &&
+		value.MemberID == fmt.Sprintf("%x", manifest.Members[member].ID) &&
+		err == nil && sha256.Sum256(spki) == manifest.Members[member].SPKI
+}
+
+func addComposeAuthor(plan *fixtureAuthorPlan, origins map[hlc.NodeID]bool, enrollment provider.DataAuthorEnrollment, encoded string) bool {
+	var origin hlc.NodeID
+	if len(encoded) != hex.EncodedLen(len(origin)) {
+		return false
+	}
+	if _, err := hex.Decode(origin[:], []byte(encoded)); err != nil ||
+		hex.EncodeToString(origin[:]) != encoded || origin == (hlc.NodeID{}) || origins[origin] {
+		return false
+	}
+	origins[origin] = true
+	plan.Authors = append(plan.Authors, fixtureAuthorPlanSlot{Member: enrollment.MemberID, Origin: encoded, Key: enrollment.PublicKey})
+	return true
+}
+
+func checkComposeAuthorNode(dir string, i int, node fixtureNode, roster []byte, authMode string) error {
+	service := fmt.Sprintf("lantern-%d", i)
 	mount := filepath.Join(dir, service)
 	info, err := os.Lstat(mount)
 	env := node.Environment
-	mode := env["LANTERN_RECEIPT_MODE"]
-	if err != nil || !info.IsDir() || node.Name != "node-"+service[len("lantern-"):] || node.StartupFile != "" || node.RestartPrepared ||
-		env["LANTERN_AUTH_MODE"] != "off" || mode != "" && mode != "graph-only" || env["LANTERN_PEER_MEMBERSHIP_MODE"] != "fresh" ||
-		env["LANTERN_PEER_WORKLOAD_ID"] != "spiffe://lantern.fixture/"+node.Name || node.PeerOrigin != "https://"+service+":6381" ||
-		env["LANTERN_PEER_MEMBERSHIP_FILE"] != composeAuthorConfig+"membership.json" || env["LANTERN_DATA_DIR"] != composeAuthorGraph ||
+	if err != nil || !info.IsDir() || node.Name != fmt.Sprintf("node-%d", i) || node.RestartPrepared ||
+		env["LANTERN_AUTH_MODE"] != authMode || node.PeerOrigin != "https://"+service+":6381" || env["LANTERN_DATA_DIR"] != composeAuthorGraph ||
 		env[envconfig.DataAuthorCustodyFile.Key()] != composeAuthorCustody ||
 		env[envconfig.DataAuthorGenesisCertificateFile.Key()] != composeAuthorConfig+composeAuthorCertificate ||
 		env[envconfig.DataAuthorGenesisRosterFile.Key()] != composeAuthorConfig+composeAuthorRoster {
-		return fmt.Errorf("%s is not an original OFF GraphOnly author workload", service)
+		return fmt.Errorf("%s is not an original Compose author workload", service)
+	}
+	membershipPath := filepath.Join(mount, "membership.json")
+	if authMode == "off" {
+		mode := env["LANTERN_RECEIPT_MODE"]
+		if node.StartupFile != "" || mode != "" && mode != "graph-only" || env["LANTERN_PEER_MEMBERSHIP_MODE"] != "fresh" ||
+			env["LANTERN_PEER_WORKLOAD_ID"] != "spiffe://lantern.fixture/"+node.Name ||
+			env["LANTERN_PEER_MEMBERSHIP_FILE"] != composeAuthorConfig+"membership.json" {
+			return fmt.Errorf("%s is not an original OFF GraphOnly author workload", service)
+		}
+	} else {
+		member := fmt.Sprintf("node-%d", i+1)
+		if env["LANTERN_RECEIPT_MODE"] != "restart" || env["LANTERN_NODE_ID"] != "" ||
+			node.StartupFile != filepath.Join(dir, "authority", member, "startup.json") {
+			return fmt.Errorf("%s is not an original OIDC Receipt author workload", service)
+		}
+		startup, err := readComposeAuthorFile(node.StartupFile, 1<<20)
+		if err != nil {
+			return err
+		}
+		env = maps.Clone(env)
+		env["LANTERN_SECURITY_CONFIG_JSON"] = string(startup)
+		membershipPath = filepath.Join(mount, "identity", "nodes", member, "membership", "data.json")
 	}
 	expectedEnv, err := composeEnvFile(env)
-	exportedEnv, readErr := readComposeAuthorFile(filepath.Join(dir, service+".env"), 64<<10)
+	exportedEnv, readErr := readComposeAuthorFile(filepath.Join(dir, service+".env"), 1<<20)
 	if err != nil || readErr != nil || !bytes.Equal(expectedEnv, exportedEnv) {
 		return fmt.Errorf("%s exported environment differs from its original workload", service)
 	}
-	mounted, err := readComposeAuthorFile(filepath.Join(mount, "membership.json"), peerauth.MaxManifestBytes)
+	mounted, err := readComposeAuthorFile(membershipPath, peerauth.MaxManifestBytes)
 	if err != nil || !bytes.Equal(mounted, roster) {
 		return fmt.Errorf("%s mounted membership differs from original signed roster", service)
 	}

@@ -23,8 +23,8 @@ down_owned_compose() {
   owned_compose_project_absent "$project"
 }
 
-# Normalize the complete owned directory set. The OFF GraphOnly profile adds
-# a no-copy Snapshot spool and Author custody volume per member.
+# Normalize the complete owned directory set. Each member has independent
+# Author custody. The OFF GraphOnly profile additionally has a Snapshot spool.
 owned_compose_volume_layout() {
   local project="$1" owner="$2"
   jq -ec --arg project "$project" --arg owner "$owner" '
@@ -33,7 +33,7 @@ owned_compose_volume_layout() {
       $configuration.services[$service] | select(.user==$owner) |
       [.volumes[] | select(.type=="volume" or .target=="/state" or .target=="/data" or
         .target=="/var/lib/lantern-author" or .target=="/var/lib/lantern-snapshot-spool")] as $mounts |
-      select(($mounts | map(.target) | sort)==["/data","/state"] or
+      select(($mounts | map(.target) | sort)==["/data","/state","/var/lib/lantern-author"] or
         ($mounts | map(.target) | sort)==["/data","/state","/var/lib/lantern-author","/var/lib/lantern-snapshot-spool"]) |
       select(all($mounts[]; .type=="volume" and .read_only!=true and
         ((.target=="/data" or .target=="/state") or .volume.nocopy==true))) |
@@ -46,7 +46,7 @@ owned_compose_volume_layout() {
     select(($services|length)==3 and
       ([$services[].mounts|length] | unique | length)==1) |
     [$services[].mounts[]] as $mounts |
-    select(($mounts|length)==6 or ($mounts|length)==12) |
+    select(($mounts|length)==9 or ($mounts|length)==12) |
     select(($mounts|map(.volume)|unique|length)==($mounts|length) and
       ($configuration.volumes|keys|sort)==($mounts|map(.source)|sort)) |
     {count:($mounts|length),services:$services}
@@ -55,7 +55,7 @@ owned_compose_volume_layout() {
 
 # Called only after the named project was proven absent. Refuse an existing
 # workload, foreign/shared volume or any contents before changing ownership.
-# Only the exact six or twelve newly-created directories enter the initializer.
+# Only the exact nine or twelve newly-created directories enter the initializer.
 initialize_owned_compose_volumes() {
   local project="$1" image="$2" owner="$3"
   shift 3
@@ -115,7 +115,7 @@ initialize_owned_compose_volumes() {
     --entrypoint /bin/sh \
     "${mounts[@]}" "$image" -c '
       set -eu
-      case "$2" in 6|12) ;; *) exit 2 ;; esac
+      case "$2" in 9|12) ;; *) exit 2 ;; esac
       index=0
       while test "$index" -lt "$2"; do
         directory="/owned/$index"
@@ -275,7 +275,13 @@ run_owned_compose_initializer() {
     private="$(mktemp -d "${TMPDIR:-/tmp}/lantern-owned-init.XXXXXXXX")" || exit 1
     nonce="${private##*/}"
     if [[ "$kind" == compose-security-initializer || "$kind" == compose-author-preparer ]]; then
-      jq -er '.Config.Env | if length>0 and all(.[]; type=="string" and ((contains("\r") or contains("\n") or contains("\u0000"))|not)) then .[] else error("invalid initializer environment") end' <<<"$original" > "$private/environment" || exit 1
+      jq -er --arg kind "$kind" '
+        .Config.Env |
+        if length>0 and all(.[]; type=="string" and ((contains("\r") or contains("\n") or contains("\u0000"))|not)) then
+          .[] | select($kind!="compose-security-initializer" or
+            (startswith("LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=") or startswith("LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE=")|not))
+        else error("invalid initializer environment") end
+      ' <<<"$original" > "$private/environment" || exit 1
       environment_args=(--env-file "$private/environment")
     fi
     initializer_command docker create --pull never --name "$initializer" --user "$owner" \
@@ -370,6 +376,7 @@ run_owned_compose_author_request() {
          "$5" == --domain-sha256 && "$6" =~ ^[0-9a-f]{64}$ && "$7" == --member-id &&
          "$8" =~ ^[0-9a-f]{32}$ && "$9" == --public-key && "${10}" =~ ^[0-9a-f]{64}$ && "${11}" == --json ]] || return 1
       ;;
+    status) [[ "$#" == 5 && "$3" == --target && "$4" == /state/graph && "$5" == --json ]] || return 1 ;;
     propose-genesis)
       [[ "$member" == lantern-0 && "$#" == 9 && "$3" == --target && "$4" == /state/graph &&
          "$5" == --plan && "$6" == /run/lantern-config/data-author-genesis-plan.json &&
@@ -377,11 +384,23 @@ run_owned_compose_author_request() {
       ;;
     *) return 1 ;;
   esac
-  local material="$directory/$member" configuration layout container original state_volume author_volume spool_volume author_mounts author_command
+  local material="$directory/$member" configuration layout container original state_volume author_volume spool_volume="" receipt author_mounts author_command
   [[ "$material" == /* && -d "$material" && ! -L "$material" && "$material" != *','* && "$material" != *$'\n'* ]] || return 1
   configuration="$(docker compose "${author_compose_files[@]}" config --format json)" || return 1
   layout="$(owned_compose_volume_layout "$project" "$owner" <<<"$configuration")" || return 1
-  jq -e '.count==12' <<<"$layout" >/dev/null || return 1
+  case "$(jq -er '.count' <<<"$layout")" in
+    9)
+      receipt=true
+      [[ "$operation" == status || "$operation" == propose-genesis ]] || return 1
+      ;;
+    12)
+      receipt=false
+      [[ "$operation" != status ]] || return 1
+      spool_volume="$(jq -er --arg member "$member" '.services[] | select(.service==$member).mounts[] | select(.target=="/var/lib/lantern-snapshot-spool").volume' <<<"$layout")" || return 1
+      [[ "$spool_volume" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]+$ ]] || return 1
+      ;;
+    *) return 1 ;;
+  esac
   jq -e --arg member "$member" --arg material "$material" '
     [.services[$member].volumes[] | select(.target=="/run/lantern-config")] ==
     [.services[$member].volumes[] | select(.target=="/run/lantern-config" and .type=="bind" and .source==$material and .read_only==true)] and
@@ -389,9 +408,10 @@ run_owned_compose_author_request() {
   ' <<<"$configuration" >/dev/null || return 1
   state_volume="$(jq -er --arg member "$member" '.services[] | select(.service==$member).mounts[] | select(.target=="/state").volume' <<<"$layout")" || return 1
   author_volume="$(jq -er --arg member "$member" '.services[] | select(.service==$member).mounts[] | select(.target=="/var/lib/lantern-author").volume' <<<"$layout")" || return 1
-  spool_volume="$(jq -er --arg member "$member" '.services[] | select(.service==$member).mounts[] | select(.target=="/var/lib/lantern-snapshot-spool").volume' <<<"$layout")" || return 1
   local volume
-  for volume in "$state_volume" "$author_volume" "$spool_volume"; do
+  local -a owned_volumes=("$state_volume" "$author_volume")
+  if [[ "$receipt" == false ]]; then owned_volumes+=("$spool_volume"); fi
+  for volume in "${owned_volumes[@]}"; do
     [[ "$volume" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]+$ ]] || return 1
     [[ "$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$volume")" == "$project" ]] || return 1
   done
@@ -399,7 +419,7 @@ run_owned_compose_author_request() {
   [[ "$container" =~ ^[0-9a-f]{12,64}$ ]] || return 1
   original="$(docker inspect --format '{{json .}}' "$container")" || return 1
   author_mounts="$(jq -ec --arg member "$member" --arg project "$project" --arg image "$image" --arg owner "$owner" \
-    --arg material "$material" --arg state "$state_volume" --arg custody "$author_volume" --arg spool "$spool_volume" --arg operation "$operation" '
+    --arg material "$material" --arg state "$state_volume" --arg custody "$author_volume" --arg spool "$spool_volume" --arg operation "$operation" --argjson receipt "$receipt" '
     def env($key; $value): [.Config.Env[] | select(startswith($key+"="))]==[$key+"="+$value];
     def off($key; $value): [.Config.Env[] | select(startswith($key+"="))] | length==0 or .==[$key+"="+$value];
     select(.Config.Labels["com.docker.compose.project"]==$project and .Config.Labels["com.docker.compose.service"]==$member and
@@ -407,9 +427,12 @@ run_owned_compose_author_request() {
       env("LANTERN_DATA_DIR"; "/state/graph") and env("LANTERN_DATA_AUTHOR_CUSTODY_FILE"; "/var/lib/lantern-author/custody.json") and
       env("LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE"; "/run/lantern-config/data-author-genesis-certificate.bin") and
       env("LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE"; "/run/lantern-config/data-author-genesis-roster.json") and
-      off("LANTERN_AUTH_MODE"; "off") and off("LANTERN_RECEIPT_MODE"; "graph-only") and
+      (if $receipt then env("LANTERN_AUTH_MODE"; "oidc") and env("LANTERN_RECEIPT_MODE"; "restart") and
+        ([.Config.Env[] | select(startswith("LANTERN_SECURITY_CONFIG_JSON="))] | length==1)
+       else off("LANTERN_AUTH_MODE"; "off") and off("LANTERN_RECEIPT_MODE"; "graph-only") and
+        all(.Config.Env[]; startswith("LANTERN_SECURITY_CONFIG_JSON=")|not) end) and
       ([.Config.Env[] | split("=")[0]] | length==(unique|length)) and
-      all(.Config.Env[]; (test("^LANTERN_(SECURITY_CONFIG_JSON|AUTH_TOKENS|PEERS|PEER_DISCOVERY|NODE_ID)=")|not))) |
+      all(.Config.Env[]; (test("^LANTERN_(AUTH_TOKENS|PEERS|PEER_DISCOVERY|NODE_ID)=")|not))) |
     [.Mounts[] | select(.Destination=="/run/lantern-config" and .Type=="bind" and .RW==false and (.Source|endswith($material))) |
       {Destination,Kind:.Type,Name:.Source,RW}] as $read |
     [.Mounts[] | select(.Destination=="/state" or .Destination=="/var/lib/lantern-author") | {Destination,Kind:.Type,Name,RW}] as $write |
@@ -417,11 +440,14 @@ run_owned_compose_author_request() {
     select(($read|length)==1 and ($write|sort_by(.Destination))==[
       {Destination:"/state",Kind:"volume",Name:$state,RW:true},
       {Destination:"/var/lib/lantern-author",Kind:"volume",Name:$custody,RW:true}] and
-      $scratch==[{Destination:"/var/lib/lantern-snapshot-spool",Kind:"volume",Name:$spool,RW:true}]) |
+      (if $receipt then $scratch==[]
+       else $scratch==[{Destination:"/var/lib/lantern-snapshot-spool",Kind:"volume",Name:$spool,RW:true}] end)) |
     $read + ($scratch | map(.RW=false)) + (if $operation=="enrollment" then [] else $write end)
   ' <<<"$original")" || return 1
-  local -a mounts=(--mount "type=bind,source=$material,target=/run/lantern-config,readonly"
-    --mount "type=volume,source=$spool_volume,target=/var/lib/lantern-snapshot-spool,readonly,volume-nocopy")
+  local -a mounts=(--mount "type=bind,source=$material,target=/run/lantern-config,readonly")
+  if [[ "$receipt" == false ]]; then
+    mounts+=(--mount "type=volume,source=$spool_volume,target=/var/lib/lantern-snapshot-spool,readonly,volume-nocopy")
+  fi
   if [[ "$operation" != enrollment ]]; then
     mounts+=(--mount "type=volume,source=$state_volume,target=/state,volume-nocopy"
       --mount "type=volume,source=$author_volume,target=/var/lib/lantern-author,volume-nocopy")
@@ -513,7 +539,7 @@ validate_owned_compose_heap_mount() {
     $effective[0].Type=="bind" and ($effective[0].Source|type)=="string" and
     ($effective[0].Source|startswith("/")) and $effective[0].RW==true and
     ($effective[0].Mode=="" or $effective[0].Mode=="rw") and $effective[0].Propagation=="rprivate" and
-    (.Mounts|length)==5
+    (.Mounts|length)==6
   '
 }
 
@@ -557,17 +583,17 @@ validate_owned_compose_security_initializer() {
           (split(":")|length==3 and (.[0]|startswith("/")))) and
         (map(split(":")|.[1:])|sort)==[["/etc/ntp.conf","ro"],["/run/lantern-config","ro"]];
       def nocopy_volumes:
-        type=="array" and length==2 and (map(.Target)|sort)==["/data","/state"] and
+        type=="array" and length==3 and (map(.Target)|sort)==["/data","/state","/var/lib/lantern-author"] and
         all(.[]; type=="object" and (keys|sort)==["Source","Target","Type","VolumeOptions"] and
           .Type=="volume" and (.Source|type)=="string" and (.Source|test("^[A-Za-z0-9][A-Za-z0-9_.-]+$")) and
           .VolumeOptions=={NoCopy:true});
       def initializer_mounts:
         if $heap_source=="" then nocopy_volumes else
-          type=="array" and length==3 and ([.[]|select(.Type=="volume")]|nocopy_volumes) and
+          type=="array" and length==4 and ([.[]|select(.Type=="volume")]|nocopy_volumes) and
           ([.[]|select(.Type=="bind")]|length)==1 end;
       def requests: map(if $heap_source!="" and .Type=="bind" and .Target=="/run/lantern-bench-heap" then del(.Source) else . end)|sort_by(.Target);
       .[0] as $original | .[1] |
-      .Config.Entrypoint==["/app/lantern"] and .Config.Cmd==["init-security"] and
+      .Config.Entrypoint==["/app/lantern"] and .Config.Cmd==["init-security","--data-author"] and
       .Config.WorkingDir==$original.Config.WorkingDir and .HostConfig.NetworkMode==$original.HostConfig.NetworkMode and
       .Config.User==$original.Config.User and .Image==$original.Image and
       .Config.Labels["com.docker.compose.project"]==$original.Config.Labels["com.docker.compose.project"] and
@@ -577,7 +603,8 @@ validate_owned_compose_security_initializer() {
       ($original.HostConfig.Binds|readonly_binds) and (.HostConfig.Binds|readonly_binds) and
       ($original.HostConfig.Mounts|initializer_mounts) and (.HostConfig.Mounts|initializer_mounts) and
       (.HostConfig.Mounts|requests)==($original.HostConfig.Mounts|requests) and
-      (.Config.Env|sort)==($original.Config.Env|sort)' >/dev/null || return 1
+      (.Config.Env|sort)==([$original.Config.Env[] |
+        select((startswith("LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=") or startswith("LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE="))|not)]|sort)' >/dev/null || return 1
   if [[ -n "${heap_source:-}" ]]; then
     printf '%s\n%s\n' "$original" "$initialized" | jq -se '
       (.[0].Mounts|map(select(.Destination=="/run/lantern-bench-heap")|del(.Source)))==
@@ -786,10 +813,14 @@ initialize_owned_compose_security() {
   fi
   configuration="$(LANTERN_IMAGE="$image" docker compose "$@" config --format json)" || return 1
   layout="$(owned_compose_volume_layout "$project" "$owner" <<<"$configuration")" || return 1
-  [[ "$(jq -er '.count' <<<"$layout")" == 6 ]] || return 1
+  [[ "$(jq -er '.count' <<<"$layout")" == 9 ]] || return 1
   jq -e --arg image "$image" '
     [.services|to_entries[]|select(.key|test("^lantern-[012]$"))|.value] |
     length==3 and all(.[]; .image==$image and .environment.LANTERN_AUTH_MODE=="oidc" and
+      .environment.LANTERN_RECEIPT_MODE=="restart" and (.environment|has("LANTERN_NODE_ID")|not) and
+      .environment.LANTERN_DATA_DIR=="/state/graph" and .environment.LANTERN_DATA_AUTHOR_CUSTODY_FILE=="/var/lib/lantern-author/custody.json" and
+      .environment.LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=="/run/lantern-config/data-author-genesis-certificate.bin" and
+      .environment.LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE=="/run/lantern-config/data-author-genesis-roster.json" and
       (.environment.LANTERN_SECURITY_CONFIG_JSON|type)=="string" and (.environment.LANTERN_SECURITY_CONFIG_JSON|length)>0 and
       all(.volumes[]|select(.type=="volume"); .volume.nocopy==true))
   ' <<<"$configuration" >/dev/null || return 1
@@ -848,7 +879,7 @@ initialize_owned_compose_security() {
       time_arguments=(--add-host "time.asia.apple.com:$LOCAL_TIME_FIXTURE_IP" --label io.lantern.bench-time.profile=bench_local_udp_v1)
     fi
     run_owned_compose_initializer "$project" "$image" "$owner" compose-security-initializer "${service}-security-init" 900 validate_owned_compose_security_initializer \
-      --network "$network" "${time_arguments[@]}" "${mounts[@]}" --entrypoint /app/lantern "$image" init-security || return "$?"
+      --network "$network" "${time_arguments[@]}" "${mounts[@]}" --entrypoint /app/lantern "$image" init-security --data-author || return "$?"
     index=$((index + 1))
   done
 }

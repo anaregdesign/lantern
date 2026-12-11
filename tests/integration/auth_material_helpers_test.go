@@ -175,6 +175,11 @@ func reserveSecurityWireOrigins(count int, listen func(string, string) (net.List
 // format that an independently provisioned deployment must satisfy.
 func prepareAuthorityWireSecurityMaterial(t *testing.T, dir string) {
 	t.Helper()
+	prepareAuthorityWireSecurityMaterialWithDataOperator(t, dir, "")
+}
+
+func prepareAuthorityWireSecurityMaterialWithDataOperator(t *testing.T, dir, dataOperatorFile string) {
+	t.Helper()
 	metadata := readAuthorityWireMaterialMetadata(t, dir)
 	materialRoot := filepath.Join(dir, "identity")
 	if err := os.Mkdir(materialRoot, 0700); err != nil {
@@ -190,6 +195,9 @@ func prepareAuthorityWireSecurityMaterial(t *testing.T, dir string) {
 	manifest := peerOperatorManifest{Version: 1, CohortRevision: 1, Domain: peerOperatorDomain{NamespaceFormat: "namespaced-v1", AuthMode: "oidc", SecurityGeneration: metadata.Profile.Generation, CurrentProfile: metadata.ProfileBinding}}
 	publisherRaw, err := os.ReadFile(filepath.Join(dir, "publisher.json"))
 	if err == nil {
+		if dataOperatorFile != "" {
+			t.Fatal("stopped Receipt authoring requires the independent original data operator")
+		}
 		publisher = new(authorityWirePublisher)
 		if json.Unmarshal(publisherRaw, publisher) != nil || len(publisher.Streams) != 2 {
 			t.Fatal("complete original operator publication required")
@@ -321,6 +329,18 @@ func prepareAuthorityWireSecurityMaterial(t *testing.T, dir string) {
 	}
 	if publisher == nil {
 		dataManifest = peerSecuritySign(t, manifest, signing)
+		if dataOperatorFile != "" {
+			encoded, err := x509.MarshalPKCS8PrivateKey(signing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear(encoded)
+			key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encoded})
+			defer clear(key)
+			if err := createPrivateTestFile(dataOperatorFile, key); err != nil {
+				t.Fatal("store the offline fixture data operator", err)
+			}
+		}
 	}
 	peerPin, _ := json.Marshal(map[string]any{"domain": manifest.Domain, "members": manifest.Members, "verification_key": public})
 	for i, original := range originals {
@@ -414,6 +434,17 @@ func readAuthorityWireMaterialMetadata(t *testing.T, dir string) authorityWireMa
 
 func loadAuthorityWireSecurityConfig(t *testing.T, dir string, node int, providerURL, rootCAPEM string, configure ...func(map[string]any)) provider.SecurityConfig {
 	t.Helper()
+	current, nodes := authorityWireSecurityJSON(t, dir, node, providerURL, rootCAPEM, configure...)
+	config, err := provider.LoadSecurityConfigJSON(string(current), os.Environ())
+	if err != nil {
+		t.Log(authorityWireMaterialDiagnostic(node, nodes))
+		t.Fatal("same-input independent material validation", err)
+	}
+	return config
+}
+
+func authorityWireSecurityJSON(t *testing.T, dir string, node int, providerURL, rootCAPEM string, configure ...func(map[string]any)) ([]byte, []provider.SecurityMaterialNode) {
+	t.Helper()
 	metadata := readAuthorityWireMaterialMetadata(t, dir)
 	name := fmt.Sprintf("node-%d", node)
 	materialRoot := filepath.Join(dir, "identity")
@@ -456,12 +487,7 @@ func loadAuthorityWireSecurityConfig(t *testing.T, dir string, node int, provide
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := provider.LoadSecurityConfigJSON(string(current), os.Environ())
-	if err != nil {
-		t.Log(authorityWireMaterialDiagnostic(node, document.Nodes))
-		t.Fatal("same-input independent material validation", err)
-	}
-	return config
+	return current, document.Nodes
 }
 
 func authorityWireMaterialDiagnostic(node int, nodes []provider.SecurityMaterialNode) string {

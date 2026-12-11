@@ -53,6 +53,7 @@ fn unknown_or_malformed_frames_fail_closed_before_cursor_advances() {
             }),
             tombstone_expiration: None,
             namespace_format: String::new(),
+            d4_original_proof: Vec::new(),
         })),
     };
     let mut payload = known.encode_to_vec();
@@ -63,12 +64,22 @@ fn unknown_or_malformed_frames_fail_closed_before_cursor_advances() {
         decode_frame(&payload),
         Err(LanternError::CdcGap(_))
     ));
-    // Future MutationOp arm nested inside a known full-Mutation frame.
     let mut mutation = if let Some(Event::Mutation(mutation)) = known.event {
         mutation
     } else {
         unreachable!()
     };
+    // Prost keeps known private fields, so test the application boundary too.
+    mutation.d4_original_proof = vec![1, 2, 3];
+    let proof_frame = SubscribeResponse {
+        event: Some(Event::Mutation(mutation.clone())),
+    };
+    assert!(matches!(
+        decode_frame(&proof_frame.encode_to_vec()),
+        Err(LanternError::CdcGap(_))
+    ));
+    // Future MutationOp arm nested inside a known full-Mutation frame.
+    mutation.d4_original_proof.clear();
     mutation.op = None;
     let mut raw_mutation = mutation.encode_to_vec();
     let unknown_op = [0xa2, 0x06, 0x00];

@@ -35,17 +35,18 @@ def inspect_row(root,index,clone=False):
     canonical=str(root/service)
     requests=[{'Type':'volume','Source':f'{project}_state-{index}','Target':'/state','VolumeOptions':{'NoCopy':True}},
               {'Type':'volume','Source':f'{project}_backup-{index}','Target':'/data','VolumeOptions':{'NoCopy':True}},
+              {'Type':'volume','Source':f'{project}_author-{index}','Target':'/var/lib/lantern-author','VolumeOptions':{'NoCopy':True}},
               {'Type':'bind','Source':canonical,'Target':control.TARGET_DIRECTORY,'ReadOnly':False,'BindOptions':{'Propagation':'rprivate'}}]
     mounts=[{'Type':'bind','Source':'/private/config','Destination':'/run/lantern-config','Mode':'ro','RW':False,'Propagation':'rprivate'},
             {'Type':'bind','Source':'/private/config/ntp.conf','Destination':'/etc/ntp.conf','Mode':'ro','RW':False,'Propagation':'rprivate'}]
-    for name,target in (('state','/state'),('backup','/data')):
+    for name,target in (('state','/state'),('backup','/data'),('author','/var/lib/lantern-author')):
         volume=f'{project}_{name}-{index}'
         mounts.append({'Type':'volume','Source':'/var/lib/docker/volumes/'+volume+'/_data','Destination':target,'Mode':'z','RW':True,'Propagation':'','Name':volume,'Driver':'local'})
     mounts.append({'Type':'bind','Source':canonical,'Destination':control.TARGET_DIRECTORY,'Mode':'','RW':True,'Propagation':'rprivate'})
     labels={'com.docker.compose.project':project,'com.docker.compose.service':service,'com.docker.compose.oneoff':'True' if clone else 'False'}
     if clone: labels.update({'lantern.owner':'compose-security-initializer','lantern.initializer':'lantern-owned-init.test'+str(index)})
     return {'Id':f'{index+(11 if clone else 1):064x}','Name':'/'+project+'-'+service+('-security-init' if clone else '-1'),'Image':image,
-            'Config':{'Image':image,'User':f'{os.getuid()}:{os.getgid()}','Labels':labels,'Entrypoint':['/app/lantern'],'Cmd':['init-security'] if clone else None,'WorkingDir':'/app','Env':['DO_NOT_PERSIST=secret-sentinel'],'LogConfig':{'private':'secret'}},
+            'Config':{'Image':image,'User':f'{os.getuid()}:{os.getgid()}','Labels':labels,'Entrypoint':['/app/lantern'],'Cmd':['init-security', '--data-author'] if clone else None,'WorkingDir':'/app','Env':['DO_NOT_PERSIST=secret-sentinel'],'LogConfig':{'private':'secret'}},
             'HostConfig':{'NetworkMode':project+'_default','Binds':['/private/config:/run/lantern-config:ro','/private/config/ntp.conf:/etc/ntp.conf:ro'],'Mounts':requests,'ReadonlyRootfs':False,'Privileged':False,'AutoRemove':False,'CapAdd':None,'CapDrop':None,'SecurityOpt':None,'PidMode':'','IpcMode':'private','UTSMode':'','UsernsMode':'','RestartPolicy':{'Name':'no','MaximumRetryCount':0},'Tmpfs':None},
             'Mounts':mounts,'State':{'Status':'created','Running':False,'Pid':0,'StartedAt':'0001-01-01T00:00:00Z','ExitCode':0,'OOMKilled':False,'Restarting':False,'Paused':False},'RestartCount':0}
 

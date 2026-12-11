@@ -28,16 +28,18 @@ empty Graph, verifies the donor proposal and signs the shared genesis offline.
 Each member receives both genesis file paths and its own custody path. The
 first Server start selects genesis using that Server's workload time owner.
 
-The OFF GraphOnly Compose fixture uses the same first-start handoff. Generate
-the fixture, then run `-compose -directory DIR -prepare-data-author-startup
-/absolute/runner` with all three workload volumes stopped and before starting
-membership renewal. The runner accepts a service name followed by the normal
-`data-author` command. It runs the exact serving image with only that service's
-Graph and author custody volumes, read-only configuration, and its read-only
-Snapshot spool for configuration validation.
-Enrollment and initialization return JSON. The donor returns an ASCII base64
-proposal, which the host fixture verifies and signs using its offline operator
-key. Each workload receives the same certificate and original signed roster.
+The Compose fixture uses the same first-start handoff for OFF GraphOnly and
+OIDC Receipt. Run `-compose -directory DIR -prepare-data-author-startup
+/absolute/runner` with all three workload volumes stopped and before membership
+renewal. The runner accepts a service name followed by the normal
+`data-author` command and runs the exact serving image using that service's
+Graph and independent author custody volumes and read-only configuration.
+OFF GraphOnly prepares its original volumes through enrollment and initialization.
+OIDC Receipt reads its exact empty policy, epoch and Origin through
+`data-author status --json` after each node's `init-security --data-author`.
+Those stopped commands have no workload time acquisition. The donor returns
+an ASCII base64 proposal for the host to verify and sign with its offline
+operator key. Each workload receives the same certificate and signed roster.
 The fixture bounds D4 coverage to 25 minutes from the original membership
 issue time to cover preparation and the longest benchmark. The renewed
 workload membership lease retains its independent deadline.

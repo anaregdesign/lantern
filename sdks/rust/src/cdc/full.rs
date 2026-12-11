@@ -667,6 +667,7 @@ mod tests {
             }),
             tombstone_expiration: None,
             namespace_format: String::new(),
+            d4_original_proof: Vec::new(),
         }
     }
 

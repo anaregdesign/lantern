@@ -12,7 +12,7 @@ use crate::{
     LanternClient, LanternError,
     error::CdcGap,
     generated::graph::v1::{
-        HlcTimestamp, SubscribeProjection, SubscribeRequest, SubscribeResponse,
+        HlcTimestamp, SubscribeProjection, SubscribeRequest, SubscribeResponse, subscribe_response,
     },
     transport::{DataStream, StreamOptions},
 };
@@ -342,6 +342,10 @@ fn decode_frame(raw: &[u8]) -> Result<SubscribeResponse, LanternError> {
     let frame = SubscribeResponse::decode(raw).map_err(|_| gap("malformed Subscribe frame"))?;
     if frame.encoded_len() != raw.len() {
         return Err(gap("unknown or noncanonical Subscribe protobuf fields"));
+    }
+    if matches!(&frame.event, Some(subscribe_response::Event::Mutation(mutation)) if !mutation.d4_original_proof.is_empty())
+    {
+        return Err(gap("Subscribe frame contains private D4 author evidence"));
     }
     Ok(frame)
 }

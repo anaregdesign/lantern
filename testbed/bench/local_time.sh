@@ -103,7 +103,7 @@ def sources(v):
 
 def target(v,target_role):
     labels=v['Config']['Labels']; state=v['State']; initial=target_role=='initializer'
-    if v['Image']!=image or v['Config']['User']!=user or labels.get('com.docker.compose.project')!=project or labels.get('com.docker.compose.service')!=service or labels.get('com.docker.compose.oneoff')!=('True' if initial else 'False') or labels.get('io.lantern.bench-time.profile')!='bench_local_udp_v1' or v['Config']['Entrypoint']!=['/app/lantern'] or (initial and (labels.get('lantern.owner')!='compose-security-initializer' or v['Config']['Cmd']!=['init-security'])) or not re.fullmatch(r'[0-9a-f]{64}',v['Id']): fail('time binding target identity differs')
+    if v['Image']!=image or v['Config']['User']!=user or labels.get('com.docker.compose.project')!=project or labels.get('com.docker.compose.service')!=service or labels.get('com.docker.compose.oneoff')!=('True' if initial else 'False') or labels.get('io.lantern.bench-time.profile')!='bench_local_udp_v1' or v['Config']['Entrypoint']!=['/app/lantern'] or (initial and (labels.get('lantern.owner')!='compose-security-initializer' or v['Config']['Cmd']!=['init-security','--data-author'])) or not re.fullmatch(r'[0-9a-f]{64}',v['Id']): fail('time binding target identity differs')
     return sources(v)
 
 def ref(path): return {'path':str(path),'sha256':hashlib.sha256(load(path)).hexdigest()}

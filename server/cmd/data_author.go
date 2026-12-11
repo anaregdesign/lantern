@@ -12,6 +12,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -185,6 +186,7 @@ func statusDataAuthor(ctx context.Context, args []string, out io.Writer, environ
 	flags := flag.NewFlagSet("data-author status", flag.ContinueOnError)
 	flags.SetOutput(out)
 	target := flags.String("target", "", "existing Graph directory of a stopped Lantern node")
+	jsonOutput := flags.Bool("json", false, "emit the stopped custody and initialized genesis profile as JSON")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -203,6 +205,9 @@ func statusDataAuthor(ctx context.Context, args []string, out io.Writer, environ
 	if err != nil {
 		return err
 	}
+	if *jsonOutput {
+		return writeDataAuthorStatus(ctx, out, db, owner, state)
+	}
 	if _, err = fmt.Fprintf(out, "Custody Origin %x, phase %s, epoch %d, pending publication %t.\n", state.Identity.Origin, state.Phase, state.Epoch.Number, state.Pending != nil); err != nil {
 		return err
 	}
@@ -212,6 +217,49 @@ func statusDataAuthor(ctx context.Context, args []string, out io.Writer, environ
 		}
 	}
 	return err
+}
+
+type dataAuthorStatus struct {
+	Origin              string              `json:"origin"`
+	Domain              string              `json:"domain_sha256"`
+	Member              string              `json:"member_id"`
+	PublicKey           string              `json:"public_key"`
+	Phase               authorcustody.Phase `json:"phase"`
+	Epoch               uint64              `json:"epoch"`
+	Pending             bool                `json:"pending_publication"`
+	Format              string              `json:"format,omitempty"`
+	ReceiptPolicySHA256 string              `json:"receipt_policy_sha256,omitempty"`
+	ReceiptEpoch        string              `json:"receipt_epoch,omitempty"`
+}
+
+func writeDataAuthorStatus(ctx context.Context, out io.Writer, db *graphstore.DB, owner *authorcustody.Owner, state authorcustody.State) error {
+	report := dataAuthorStatus{
+		Origin: fmt.Sprintf("%x", state.Identity.Origin), Domain: fmt.Sprintf("%x", state.Identity.Domain),
+		Member: fmt.Sprintf("%x", state.Identity.Member), PublicKey: fmt.Sprintf("%x", state.Identity.Key),
+		Phase: state.Phase, Epoch: state.Epoch.Number, Pending: state.Pending != nil,
+	}
+	if state.Phase == authorcustody.Unenrolled {
+		format, policy, err := dataruntime.ReadAuthorGenesisProfile(ctx, db, owner, keyspace.Version)
+		if err != nil {
+			return err
+		}
+		report.Format = "graph-only"
+		if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+			report.Format, report.ReceiptPolicySHA256 = "receipt", fmt.Sprintf("%x", policy)
+			err := db.WithReadView(func(view *graphstore.ReadView) error {
+				cut, err := dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, false)
+				if err != nil {
+					return err
+				}
+				report.ReceiptEpoch = fmt.Sprintf("%x", cut.Receipt.Epoch)
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return json.NewEncoder(out).Encode(report)
 }
 
 func fenceDataAuthor(ctx context.Context, args []string, out io.Writer, environment []string) (err error) {

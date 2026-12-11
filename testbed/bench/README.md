@@ -289,8 +289,10 @@ not carry into the new exact-source matrix.
 
 This is performance evidence with controlled UTC, not external time-source
 qualification. The independent normal-build configured-source-integration gate
-retains its single three-member cohort, six init/resume acquisitions, schema 3,
-SDK4, native 15s checks and final export revocation. Its aggregate <=12 attempts
+uses one three-member enrolled Receipt cohort, six init/resume acquisitions,
+schema 3, SDK4, native 15s checks and final export revocation. The receipt
+verifies three distinct Graph Origins with one selected certificate, roster,
+Receipt epoch and policy. Its aggregate <=12 attempts
 and <=12 writes are checked after owners stop: they are PASS-admission limits,
 not a physical send quota for a failed run. Required PR, main, release and chosen
 environment gates remain separate. Public OIDC acceptance is not implicitly
@@ -314,10 +316,10 @@ host publisher and serving processes can read the same owner-only authority
 inputs after atomic renewal. Every original authority input remains mode 0600;
 operator signing keys stay outside Server mounts. After proving its fresh named
 project absent, the driver creates its containers and validates every distinct
-state/backup volume against its project labels. Receipt cohorts retain exactly
-six such volumes. Their receipt overlay sets `nocopy: true` on each state/backup
-mount so native clone creation preserves the initializer's selected UID/GID
-instead of copying the image user's directory metadata. OFF GraphOnly cohorts
+state, backup and author custody volume against its project labels. Receipt
+cohorts require nine volumes. Their overlay sets `nocopy: true` for the state,
+backup and independent author custody mounts to preserve their selected UID/GID.
+OFF GraphOnly cohorts
 select [`compose.graph-snapshot.yml`](compose.graph-snapshot.yml). Each node adds
 a named Snapshot spool at `/var/lib/lantern-snapshot-spool` and a separate
 Author custody volume at `/var/lib/lantern-author`, for exactly twelve owned
@@ -325,19 +327,19 @@ volumes. The network-free ownership initializer prepares the empty directories
 for the selected UID/GID and mode 0700. Unexpected contents or ownership drift
 refuses setup and retains the named project for review.
 
-The stopped D4 preparation runs enrollment, Graph initialization and the
-donor proposal in the same immutable image as serving. Each command sees only
-its node's configuration and required volumes. The Snapshot spool mount is
-read-only during preparation. The fixture signs the genesis on the host with
-the operator key and publishes the same certificate and immutable roster to
-the three read-only configuration mounts before renewal starts. First App
-startup verifies and selects the genesis using the workload time owner used
-for serving. There is no separate time acquisition during GraphOnly
-preparation. The benchmark retains the certificate and roster digests in
-`native_author_genesis.json` and checks those digests and the private custody
-mounts before and after traffic. Ordinary renewal keeps the same workload roster
-current. It does not extend the finite signed author interval. This fixture
-qualifies the fixed OFF GraphOnly topology within that interval.
+Stopped D4 preparation uses the same immutable image as serving. OFF enrollment
+and Graph initialization are networkless. OIDC Receipt runs `init-security
+--data-author` with its declared time source, then reads each stopped Receipt ledger's
+Origin, epoch and policy without opening a time owner. The donor proposal is
+networkless in both profiles. Each command sees its own node configuration and
+required volumes. The OFF Snapshot spool is read-only during preparation.
+The host fixture signs and publishes the same certificate and immutable roster
+to all three read-only configuration mounts before renewal starts. First App
+startup selects genesis with the workload time owner used for serving. The
+benchmark retains the certificate and roster digests in
+`native_author_genesis.json` and checks those digests and private custody mounts
+before and after traffic. Ordinary renewal keeps the same workload roster
+current; the signed author interval remains finite.
 
 Run the eight scenarios and four receipt pairs on one recorded ARM or x86
 host. The local driver holds the benchmark lock and permits ordinary use of
@@ -666,9 +668,9 @@ allowance and a 32 MiB frame limit through the three
 server or operator deployment defaults. The allowance includes payload, indexes,
 sort/merge workspace and charged metadata; it does not reserve filesystem space
 or bound decoded-frame/whole-process memory. Quota or disk errors fail closed.
-Receipt fixtures omit those settings and the graph staging overlay, preserving
-their six existing state/backup volumes. No existing state, backup, runtime or
-temporary directory is selected as staging storage.
+Receipt fixtures omit those settings and the graph staging overlay. Each node
+owns state, backup and independent author custody on separate volumes. The
+GraphOnly spool is dedicated staging storage.
 
 An owned operator helper renews the same membership every two minutes. Each
 successor preserves the domain/member identities and increments its version;

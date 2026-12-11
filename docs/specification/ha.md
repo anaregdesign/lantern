@@ -450,8 +450,8 @@ Original proof while the current cohort lease and coverage interval admit
 publication. The stopped successor installer uses the same bounded GraphOnly
 and Receipt collectors. It verifies the exact donor artifact and every
 predecessor fence before hidden selection and uses the preserved native digest
-to settle interrupted custody. Automated signed peer recovery still needs
-its complete authority and lifecycle integration.
+to settle interrupted custody. Qualify automated signed peer recovery with
+the same native authority and lifecycle checks on the exact candidate.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -459,6 +459,16 @@ actual authority/clock provenance and exercise faults in the supported
 topology. The Lean model assumes certified storage reads, authentic signed
 messages and bounded trusted time. Actual storage ordering, delivery,
 network/service performance and time accuracy require runtime evidence.
+
+The OIDC configured-source SDK4 qualification uses three native Receipt data
+peers in one enrolled cohort. Each has a distinct Graph Origin, native
+readiness, and the same selected D4 certificate, exact signed roster, Receipt
+epoch and policy fingerprint. Retain the existing SDK4 and public control
+checks through final export revocation. Collect terminal acquisition counts
+from exactly three initialization owners and three serving owners of that
+cohort. Accept up to twelve attempts and twelve writes across the six owners.
+Controlled time evidence records its separate scope and does not qualify the
+configured time source.
 
 ## Verification
 
@@ -495,3 +505,4 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.native_peer_start_requires_bound_custody` and `Lantern.HA.native_peer_start_refuses_fresh_receipts_and_unverified_graph` verify startup for every cohort size, configured custody, matching Graph identity and certified existing state.
 - `Lantern.HA.prepared_genesis_requires_exact_request_and_workload`, `Lantern.HA.prepared_genesis_carries_one_time_owner_into_serving` and `Lantern.HA.prepared_oidc_genesis_reuses_provisioned_control_time` verify the exact handoff and the same owner across activation and serving, including OIDC control binding.
 - `Lantern.HA.oidc_receipt_preparation_persists_the_same_qualified_upper_bound` checks the exact Receipt profile and persisted clock from the stopped control owner's qualified interval.
+- `Lantern.HA.configured_receipt_qualification_requires_one_native_cohort_and_six_owners` checks that configured-source evidence binds each ready Receipt peer to one selection and that its six owners meet the aggregate acquisition budgets.

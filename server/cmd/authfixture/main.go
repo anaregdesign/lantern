@@ -82,7 +82,7 @@ func main() {
 	peerPorts := flag.String("peer-ports", "", "comma-separated private loopback ports; empty disables HA")
 	mode := flag.String("mode", "oidc", "off or oidc")
 	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
-	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed OFF GraphOnly author inputs using this Server binary or the existing Compose fixture's runner")
+	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed author inputs using an OFF GraphOnly Server binary or the existing Compose fixture's runner")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
