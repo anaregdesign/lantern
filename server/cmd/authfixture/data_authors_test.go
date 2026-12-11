@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +26,12 @@ func TestFixturePreparesOFFReceiptAuthorStartup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	directory := filepath.Join(t.TempDir(), "trust")
-	f, err := generate(directory, []int{16380, 16381, 16382}, []int{6381, 6382, 6383}, "off", "")
+	launches, public, peer, err := reserveFixtureCohort(ctx, binary, directory, 3, true, 45*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFixtureLaunches(launches)
+	f, err := generate(directory, public, peer, "off", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +89,33 @@ func TestFixturePreparesOFFReceiptAuthorStartup(t *testing.T) {
 		if err != nil || len(verified.Authors) != 3 {
 			t.Fatalf("%s has no exact three-member Receipt genesis: %v", node.Name, err)
 		}
+	}
+	var workers sync.WaitGroup
+	var launchErr [3]error
+	var children [3]*fixtureProcess
+	for i, node := range f.Nodes {
+		node.Environment["LANTERN_DRAIN_DELAY_SECONDS"] = "0"
+		node.Environment["LANTERN_BACKUP_ENABLED"] = "false"
+		node.Environment["LANTERN_BACKUP_RESTORE_ON_START"] = "false"
+		environment, err := fixtureEnvironment(node, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		children[i] = launches[i].process
+		workers.Go(func() { launchErr[i] = launches[i].configure(ctx, environment) })
+	}
+	workers.Wait()
+	for i, err := range launchErr {
+		if err != nil {
+			log, readErr := os.ReadFile(children[i].log.Name())
+			t.Errorf("%s failed App construction: %v\nchild log (%v):\n%s", f.Nodes[i].Name, err, readErr, log)
+		}
+	}
+	if t.Failed() {
+		return
+	}
+	if err := waitFixtureReady(ctx, f, children[:]); err != nil {
+		t.Fatal(err)
 	}
 }
 

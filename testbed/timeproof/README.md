@@ -75,6 +75,12 @@ and use new preparation and evidence directories. The profile is covered by
 the trusted preparation digest. A GraphOnly preparation cannot launch or
 verify a Receipt run.
 
+For Linux containers on Docker Desktop, put both writable proof directories on
+a native Linux volume. On a macOS-backed bind mount the controlled App returned
+`ENOENT` when Tarp resized an already unlinked scratch index through its open
+file descriptor. The same controlled App started on an ext4 volume. The exact
+checkout and the configured UTC source file can be mounted read-only.
+
 The fixture prepares three distinct enrolled Graph Origins with the same
 reviewed `restart` Receipt epoch and policy, then signs the exact typed genesis
 with separate offline issuance custody. Three stopped Receipt initializers
