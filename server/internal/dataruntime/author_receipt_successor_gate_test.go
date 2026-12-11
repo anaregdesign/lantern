@@ -338,9 +338,22 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 		t.Fatal(err)
 	}
 	const graphFrames = 32
+	interrupted := errors.New("interrupted after preparing the Receipt selector")
+	observe := func(context.Context, authorcustody.Identity, authorcustody.Epoch) (time.Time, time.Time, error) {
+		return successorAt, successorAt, nil
+	}
 	err = dataruntime.InstallStoppedAuthorSuccessor(ctx, receiver.db, newGraph(), keyspace.Version, &installConfig, false,
 		dataruntime.AuthorSuccessorSnapshot{Owner: receiver.owner, Prior: receiver.coverage, Successor: verified,
-			Roster: roster, Stream: stream, Observe: func() (time.Time, time.Time, error) { return successorAt, successorAt, nil }},
+			Roster: roster, Stream: stream, Observe: func() (time.Time, time.Time, error) {
+				state, err := receiver.owner.State()
+				if err != nil {
+					return time.Time{}, time.Time{}, err
+				}
+				if state.Phase == authorcustody.Selecting {
+					return time.Time{}, time.Time{}, interrupted
+				}
+				return successorAt, successorAt, nil
+			}},
 		func(rt *dataruntime.ServingRuntime) (replication.SnapshotInstaller, error) {
 			collector, err := backup.NewReceiptSnapshotCollector(backup.ReceiptSnapshotCollectorConfig{TempDir: spool,
 				ExpectedNamespaceFormat: keyspace.Version, ExpectedPolicy: policy, DefaultTTL: time.Hour, ConfigureGraph: configure,
@@ -354,7 +367,43 @@ func TestNativeReceiptAuthorSuccessorRetainsOriginalOutcomeOnColdReopen(t *testi
 			}
 			return backup.NewReceiptSnapshotInstaller(collector, rt.Executor(), nil)
 		})
-	if err != nil {
+	if !errors.Is(err, interrupted) {
+		t.Fatalf("Receipt selector did not stop after preparation: %v", err)
+	}
+	if err := errors.Join(receiver.owner.Close(), receiver.db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	openStopped(receiver)
+	verify := func(selected dataruntime.AuthorCoverageSelection, _ authorcustody.Identity, epoch authorcustody.Epoch) (*historycoverage.Verified, error) {
+		return historycoverage.RestoreSelected(selected.Certificate, domain, operatorPublic, selected.Roster,
+			historycoverage.Selection{Epoch: epoch.Number, Certificate: epoch.Certificate, ActiveRoster: epoch.Roster})
+	}
+	wrongEpoch, wrongFingerprint := policy, policy
+	wrongEpoch.Epoch[0]++
+	wrongFingerprint.MaxEntries++
+	for _, mismatch := range []struct {
+		name   string
+		policy *mutationreceipt.Config
+	}{{"profile", nil}, {"epoch", &wrongEpoch}, {"policy fingerprint", &wrongFingerprint}} {
+		if err := dataruntime.SelectStoppedAuthorPrepared(ctx, receiver.db, receiver.owner, keyspace.Version, mismatch.policy, verify, observe); !errors.Is(err, authorcustody.ErrConflict) {
+			t.Fatalf("prepared Receipt selection accepted an incorrect %s: %v", mismatch.name, err)
+		}
+		cut, err := dataruntime.VerifyStoppedAuthorCut(ctx, receiver.db, keyspace.Version, receiver.coverage, &policy, false)
+		if err != nil || cut != receiver.frozen {
+			t.Fatalf("incorrect %s changed the frozen predecessor: %+v, %v", mismatch.name, cut, err)
+		}
+	}
+	if err := dataruntime.SelectStoppedAuthorPrepared(ctx, receiver.db, receiver.owner, keyspace.Version, &policy, verify, observe); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dataruntime.ReconcileAuthorSuccessor(ctx, receiver.db, receiver.owner, keyspace.Version, &policy,
+		func(ctx context.Context, id authorcustody.Identity, epoch authorcustody.Epoch) (*historycoverage.Verified, error) {
+			selected, err := dataruntime.ReadAuthorCoverageSelection(ctx, receiver.db)
+			if err != nil {
+				return nil, err
+			}
+			return verify(selected, id, epoch)
+		}, observe); err != nil {
 		t.Fatal(err)
 	}
 	if err := errors.Join(receiver.owner.Close(), receiver.db.Close()); err != nil {

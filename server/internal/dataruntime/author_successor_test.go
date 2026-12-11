@@ -21,6 +21,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
@@ -537,7 +538,14 @@ func testStoppedAuthorSuccessorGraph(t *testing.T, restart, join bool, custodyVo
 		if _, err := reconcile(); !errors.Is(err, authorcustody.ErrFrozen) {
 			t.Fatalf("predecessor reopened before native selector commit: %v", err)
 		}
-		if err := SelectStoppedAuthorPrepared(ctx, target.db, target.owner, keyspace.Version, verifySelection, observeSelection); err != nil {
+		wrongProfile := mutationreceipt.Config{Epoch: mutationreceipt.Epoch{1}, Retention: time.Hour, MaxEntries: 16, MaxBytes: 4096}
+		if err := SelectStoppedAuthorPrepared(ctx, target.db, target.owner, keyspace.Version, &wrongProfile, verifySelection, observeSelection); !errors.Is(err, authorcustody.ErrConflict) {
+			t.Fatalf("prepared GraphOnly successor accepted a Receipt policy: %v", err)
+		}
+		if _, err := reconcile(); !errors.Is(err, authorcustody.ErrFrozen) {
+			t.Fatalf("mismatched configuration changed the predecessor: %v", err)
+		}
+		if err := SelectStoppedAuthorPrepared(ctx, target.db, target.owner, keyspace.Version, nil, verifySelection, observeSelection); err != nil {
 			t.Fatal(err)
 		}
 		if err := errors.Join(target.owner.Close(), target.db.Close()); err != nil {

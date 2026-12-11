@@ -456,10 +456,12 @@ func newStoppedAuthorRuntime(ctx context.Context, db *graphstore.DB, graph *grap
 }
 
 // SelectStoppedAuthorPrepared resumes a previously persisted independent
-// selector. No new Generation is allocated. The caller finishes custody from
-// the verified selected image after this storage operation.
+// selector. The configured Receipt policy must match the exact staged cut
+// before the selector can write. The caller finishes custody from the verified
+// selected image after this storage operation.
 func SelectStoppedAuthorPrepared(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner,
-	namespace string, verify func(AuthorCoverageSelection, authorcustody.Identity, authorcustody.Epoch) (*historycoverage.Verified, error),
+	namespace string, receipt *mutationreceipt.Config,
+	verify func(AuthorCoverageSelection, authorcustody.Identity, authorcustody.Epoch) (*historycoverage.Verified, error),
 	observe func(context.Context, authorcustody.Identity, authorcustody.Epoch) (time.Time, time.Time, error),
 ) error {
 	if db == nil || owner == nil || namespace == "" || verify == nil || observe == nil {
@@ -473,6 +475,19 @@ func SelectStoppedAuthorPrepared(ctx context.Context, db *graphstore.DB, owner *
 		return authorcustody.ErrConflict
 	}
 	plan := state.Selection
+	var receiptEpoch mutationreceipt.Epoch
+	var receiptFingerprint [32]byte
+	if receipt != nil {
+		policy := clearReceiptClockHighWater(*receipt)
+		validator, err := mutationreceipt.New(policy)
+		if err != nil {
+			return err
+		}
+		receiptEpoch, receiptFingerprint = policy.Epoch, validator.PolicyFingerprint()
+	}
+	if receiptEpoch != plan.After.Receipt.Epoch {
+		return authorcustody.ErrConflict
+	}
 	point := func(cut authorcustody.Cut) graphstore.GenerationSelectionPoint {
 		return graphstore.GenerationSelectionPoint{Generation: cut.Generation, Revision: cut.Revision, Digest: cut.Rows}
 	}
@@ -514,6 +529,15 @@ func SelectStoppedAuthorPrepared(ctx context.Context, db *graphstore.DB, owner *
 			cut.Rows = plan.After.Rows // The GraphStore selector verifies the full digest independently.
 			if cut != plan.After {
 				return authorcustody.ErrConflict
+			}
+			if receipt != nil {
+				ledger, err := readTarpReceiptCutContext(ctx, snap, staged)
+				if err != nil {
+					return err
+				}
+				if ledger.policy != receiptFingerprint {
+					return authorcustody.ErrConflict
+				}
 			}
 			if err := owner.CheckPreparedSelection(*plan); err != nil {
 				return err

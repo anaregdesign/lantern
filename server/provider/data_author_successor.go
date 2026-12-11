@@ -358,7 +358,7 @@ func ResumeDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *au
 		return err
 	}
 	if before {
-		if err := dataruntime.SelectStoppedAuthorPrepared(ctx, db, owner, keyspace.Version, verify, observe); err != nil {
+		if err := dataruntime.SelectStoppedAuthorPrepared(ctx, db, owner, keyspace.Version, receipt, verify, observe); err != nil {
 			return err
 		}
 	}
