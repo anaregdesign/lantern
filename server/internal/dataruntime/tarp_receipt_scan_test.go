@@ -40,7 +40,7 @@ func TestTarpReceiptLiveWitnessOnPinnedCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pin.Close() })
-	if _, err := readTarpReceiptStartupState(t.Context(), pin.Snapshot, pin.Generation, policy, runtime.receipt.retiredSpoolPath, true); !errors.Is(err, errUnprovenReceiptResource) {
+	if _, err := readTarpReceiptStartupState(t.Context(), runtime.GraphStore(), pin.Snapshot, pin.Generation, policy, runtime.receipt.retiredSpoolPath, true); !errors.Is(err, errUnprovenReceiptResource) {
 		t.Fatalf("namespaced startup accepted previously retained rows without provenance: %v", err)
 	}
 	table, err := openTarpReceiptTable(t.Context(), pin.Generation, pin.Snapshot, policy, false)

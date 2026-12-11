@@ -5,6 +5,7 @@ package scratch
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,6 +74,52 @@ func TestVolumeBudgetSharesCapacityAcrossDirectories(t *testing.T) {
 	cancel()
 	if _, err := budget.Reserve(canceled, second, block, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled reservation = %v", err)
+	}
+}
+
+func TestVolumeBudgetAccountsForAcceptedWorkBeyondFreshCap(t *testing.T) {
+	ctx := t.Context()
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dir.Close() })
+	_, block, err := identifyVolume(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := NewVolumeBudget(3 * block)
+	fresh, err := budget.Reserve(ctx, dir, block, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Release()
+	accepted, err := budget.ReserveAccepted(ctx, dir, block, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accepted.Release()
+	if got := budget.Observe(); got != (VolumeObservation{AccountedBytes: 6 * block}) {
+		t.Fatalf("accepted scratch was not charged: %+v", got)
+	}
+	if lease, err := budget.ReserveAccepted(ctx, dir, math.MaxUint64, 1); lease != nil || err == nil || errors.Is(err, ErrVolumeBudget) {
+		t.Fatalf("overflowing accepted lease: %v, %v", lease, err)
+	}
+	if _, err := budget.Reserve(ctx, dir, block, 1); !errors.Is(err, ErrVolumeBudget) {
+		t.Fatalf("fresh capacity with accepted charge above the cap: %v", err)
+	}
+	fresh.Release()
+	if _, err := budget.Reserve(ctx, dir, block, 1); !errors.Is(err, ErrVolumeBudget) {
+		t.Fatalf("fresh capacity with accepted charge equal to the cap: %v", err)
+	}
+	accepted.Release()
+	retry, err := budget.Reserve(ctx, dir, block, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry.Release()
+	if got := budget.Observe(); got != (VolumeObservation{Refusals: 2}) {
+		t.Fatalf("completed reservations retained capacity: %+v", got)
 	}
 }
 

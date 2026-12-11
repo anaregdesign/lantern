@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
@@ -567,6 +568,10 @@ func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
 			}
 			var before TarpBackupWitness
 			db := runtime.GraphStore()
+			budget := scratch.NewVolumeBudget(0)
+			if err := db.SetVolumeBudget(budget); err != nil {
+				t.Fatal(err)
+			}
 			revision := db.CommittedRevision()
 			scratchDir := runtime.receipt.retiredSpoolPath
 			unavailable := filepath.Join(t.TempDir(), "missing-parent", "proof")
@@ -576,13 +581,20 @@ func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				cut, err := readTarpReceiptStartupState(ctx, snap, gen, runtime.receipt.policy, unavailable, false)
+				cut, err := readTarpReceiptStartupState(ctx, db, snap, gen, runtime.receipt.policy, unavailable, false)
 				if tc.spill {
 					if !errors.Is(err, os.ErrNotExist) {
 						t.Errorf("spilled proof without workspace = %v, want missing directory", err)
 					}
 				} else if err != nil || cut.endpoint != before.ReceiptGeneration || cut.retiredDigest != before.ReceiptRetiredDigest {
 					t.Errorf("resident proof required a writable workspace or changed the cut: %v", err)
+				}
+				cut, err = readTarpReceiptStartupState(ctx, db, snap, gen, runtime.receipt.policy, scratchDir, false)
+				if err != nil || cut.endpoint != before.ReceiptGeneration || cut.retiredDigest != before.ReceiptRetiredDigest {
+					t.Fatalf("accepted proof at zero fresh capacity changed or rejected the cut: %v", err)
+				}
+				if got := budget.Observe(); got != (scratch.VolumeObservation{}) {
+					t.Fatalf("accepted Receipt proof refused or retained scratch: %+v", got)
 				}
 				return nil
 			}); err != nil {
@@ -592,7 +604,23 @@ func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			reopened, err := OpenReceiptDatabase(ctx, config, false)
+			db, err := graphstore.OpenExisting(ctx, config.Path, config.NodeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			if err := db.SetVolumeBudget(budget); err != nil {
+				t.Fatal(err)
+			}
+			graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](config.DefaultTTL)
+			if err := durableRuntimeGraphPolicy(config)(graph); err != nil {
+				t.Fatal(err)
+			}
+			stage, err := RestoreGraphStorage(ctx, graph, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, config, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -603,6 +631,9 @@ func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
 			}
 			if _, err := os.Lstat(scratchDir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("Full reopen left a retired proof workspace: %v", err)
+			}
+			if got := budget.Observe(); got.AccountedBytes != 0 {
+				t.Fatalf("Full reopen retained proof scratch: %+v", got)
 			}
 			if reopened.GraphStore().CommittedRevision() != revision || primary.LocalSeq(image.origin) != 1 {
 				t.Fatal("Full reopen changed the accepted revision or origin")

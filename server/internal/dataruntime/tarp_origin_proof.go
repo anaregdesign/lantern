@@ -11,7 +11,6 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
-	"github.com/anaregdesign/lantern/core/storage/scratch"
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
@@ -381,7 +380,7 @@ type tarpSealedOrigins struct {
 	recovery        *originRecoveryImage
 	delta           []OriginState
 	reuse           tarpOriginRecoveryReuse
-	volume          *scratch.VolumeBudget
+	repairing       bool
 	overlap         *tarpOriginRecovery
 }
 
@@ -448,10 +447,7 @@ func (s *tarpSealedOrigins) publishRecovery(owner *tarpOriginRecovery, next tarp
 }
 
 func (r *tarpRelay) sealStagedOrigins(ctx context.Context, target *graphstore.Generation, cut tarpRelayCut, repairingAccepted bool) (tarpSealedOrigins, error) {
-	verified := tarpSealedOrigins{count: cut.origins, root: cut.originProof, receipts: cut.receipts}
-	if r.requiresOriginRecovery() && !repairingAccepted {
-		verified.volume = r.db.VolumeBudget()
-	}
+	verified := tarpSealedOrigins{count: cut.origins, root: cut.originProof, receipts: cut.receipts, repairing: repairingAccepted}
 	seal, err := target.SealServiceRows(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
 		if r.requiresOriginRecovery() {
 			prior := r.acknowledgedOrigins.Load()
@@ -482,7 +478,7 @@ func (s *tarpSealedOrigins) verifyRecovery(ctx context.Context, active *graphsto
 	if build {
 		owner := &relay.recoveryOrigins
 		if relay.requiresOriginRecovery() {
-			base, builder, scratchErr = owner.beginSnapshotRecovery(ctx, active.Database().Directory(), cut.originWitness(), s.volume)
+			base, builder, scratchErr = owner.beginSnapshotRecovery(ctx, active.Database().Directory(), cut.originWitness(), relay.db.VolumeBudget(), s.repairing)
 			if scratchErr != nil {
 				return fmt.Errorf("admit selected Origin recovery image: %w", originRecoveryReadError(scratchErr))
 			}
@@ -491,7 +487,7 @@ func (s *tarpSealedOrigins) verifyRecovery(ctx context.Context, active *graphsto
 				delta = make([]OriginState, 0, tarpOriginChunkRows)
 			}
 		} else {
-			builder, scratchErr = owner.scratch.newBuilder(ctx, active.Database().Directory(), cut.originWitness())
+			builder, scratchErr = owner.scratch.newBuilder(ctx, active.Database().Directory(), cut.originWitness(), nil, false)
 			if builder != nil {
 				defer builder.close()
 			}

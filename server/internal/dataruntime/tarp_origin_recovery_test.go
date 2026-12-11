@@ -23,19 +23,19 @@ func TestOriginRecoveryScratchReservesBeforeBuildAndRefundsAfterCleanup(t *testi
 	dir := t.TempDir()
 	var scratch originRecoveryScratch
 	witness := tarpOriginWitness{count: 2}
-	if builder, err := scratch.newBuilder(ctx, filepath.Join(dir, "missing"), witness); builder != nil || !errors.Is(err, os.ErrNotExist) || scratch.reserved.Load() != 0 {
+	if builder, err := scratch.newBuilder(ctx, filepath.Join(dir, "missing"), witness, nil, false); builder != nil || !errors.Is(err, os.ErrNotExist) || scratch.reserved.Load() != 0 {
 		t.Fatalf("failed open retained a scratch lease: %d/%v", scratch.reserved.Load(), err)
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if builder, err := scratch.newBuilder(canceled, dir, witness); builder != nil || !errors.Is(err, context.Canceled) || scratch.reserved.Load() != 0 {
+	if builder, err := scratch.newBuilder(canceled, dir, witness, nil, false); builder != nil || !errors.Is(err, context.Canceled) || scratch.reserved.Load() != 0 {
 		t.Fatalf("canceled builder retained a scratch lease: %d/%v", scratch.reserved.Load(), err)
 	}
 	overflow := tarpOriginWitness{count: uint64(math.MaxInt64)/originRecoveryRecordBytes + 1}
-	if builder, err := scratch.newBuilder(ctx, dir, overflow); builder != nil || !errors.Is(err, errInvalidTarpOriginProof) || scratch.reserved.Load() != 0 {
+	if builder, err := scratch.newBuilder(ctx, dir, overflow, nil, false); builder != nil || !errors.Is(err, errInvalidTarpOriginProof) || scratch.reserved.Load() != 0 {
 		t.Fatalf("impossible witness acquired scratch: %d/%v", scratch.reserved.Load(), err)
 	}
-	builder, err := scratch.newBuilder(ctx, dir, witness)
+	builder, err := scratch.newBuilder(ctx, dir, witness, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestFreshNativeOriginRotationRefusesVolumeBeforeAcceptance(t *testing.T) {
 	}
 	checkPrior()
 	if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: capacity, Refusals: 1}) ||
-		state.base != base || len(state.delta) != 1 || state.rotationCleanup.image != nil {
+		state.base != base || len(state.delta) != 1 || state.rotationCleanup != nil {
 		t.Fatalf("refused Origin rotation changed ownership: %+v", got)
 	}
 	full.Release()
@@ -146,21 +146,24 @@ func TestFreshNativeOriginRotationRefusesVolumeBeforeAcceptance(t *testing.T) {
 	work := requireEmptyOriginScratch(t, &state.scratch, db.Directory())
 	checkPrior()
 	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) ||
-		state.base != base || len(state.delta) != 1 || state.rotationCleanup.image != nil {
+		state.base != base || len(state.delta) != 1 || state.rotationCleanup != nil {
 		t.Fatalf("an empty named file acquired an overlap charge: %+v", got)
 	}
 	allow()
 	if _, err := public.PutVertex(ctx, request); err != nil {
 		t.Fatal(err)
 	}
-	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) ||
-		state.scratch.files.pending != nil || state.rotationCleanup.image != nil || db.CommittedRevision() != revision+1 ||
+	if got := budget.Observe(); got.AccountedBytes == 0 || got.Refusals != 1 || state.base.volume == nil ||
+		state.scratch.files.pending != nil || state.rotationCleanup != nil || db.CommittedRevision() != revision+1 ||
 		rt.log.Len() != entries+1 || requireCommittedOriginSequence(t, executor, rt.NodeID()) != 1 ||
 		requireCommittedOriginSequence(t, executor, peer) != 1 {
-		t.Fatalf("retry did not settle once and release the overlap: %+v", got)
+		t.Fatalf("retry did not settle once with a charged selected image: %+v", got)
 	}
 	if _, err := os.Lstat(work.dir.Name()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rotation retry left the fallback workspace: %v", err)
+	}
+	if err := rt.Close(); err != nil || budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+		t.Fatalf("shutdown retained the selected rotation charge: %+v/%v", budget.Observe(), err)
 	}
 }
 
@@ -222,7 +225,7 @@ func TestNativeOriginRotationRetriesEmptyScratch(t *testing.T) {
 		if connect.CodeOf(err) != connect.CodeUnavailable || executor.publicationFaultCount != 0 ||
 			pending == nil || pending.applied || pending.faulted || !proto.Equal(pending.mutation, original) ||
 			rt.tarp.acknowledgedOrigins.Load() != prior || db.CommittedRevision() != old.view.Revision || tip != prior.tip ||
-			state.base != base || state.rotationCleanup.image != nil || len(state.delta) != slots ||
+			state.base != base || state.rotationCleanup != nil || len(state.delta) != slots ||
 			base.fileClosed || state.scratch.reserved.Load() != base.scratchBytes {
 			t.Fatalf("blocked creation changed the exact prior cut or unapplied delivery: %v", err)
 		}
@@ -245,7 +248,7 @@ func TestNativeOriginRotationRetriesEmptyScratch(t *testing.T) {
 	if _, err := os.Stat(work.dir.Name()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("recovered retry did not remove the empty workspace: %v", err)
 	}
-	if state.scratch.files.pending != nil || !base.fileClosed || state.rotationCleanup.image != nil ||
+	if state.scratch.files.pending != nil || !base.fileClosed || state.rotationCleanup != nil ||
 		state.scratch.reserved.Load() != prior.count*originRecoveryRecordBytes ||
 		state.base.witness != prior.tarpOriginWitness || len(state.delta) != 1 ||
 		after.count != prior.count+1 || after.tip != prior.tip+1 || db.CommittedRevision() != revision+1 {
@@ -312,6 +315,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 	ctx := t.Context()
 	dir := t.TempDir()
 	var state tarpOriginRecovery
+	volume := scratch.NewVolumeBudget(1 << 20)
 	id := hlc.NodeID{1}
 	build := func(seq uint64) (*originRecoveryImage, tarpAcknowledgedOrigins, OriginState) {
 		t.Helper()
@@ -325,7 +329,15 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 			t.Fatal(err)
 		}
 		witness := tarpOriginWitness{tip: seq, count: 1, root: root}
-		image, err := buildTestOriginRecovery(ctx, &state.scratch, dir, witness, func(accept func(OriginState) error) error { return accept(row) })
+		builder, err := state.scratch.newBuilder(ctx, dir, witness, volume, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer builder.close()
+		if err := builder.add(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+		image, err := builder.finish(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -334,6 +346,10 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 	}
 	base, prior, previous := build(1)
 	state.adoptInitial(base, nil, base.witness)
+	imageCharge := volume.Observe().AccountedBytes
+	if imageCharge == 0 {
+		t.Fatal("selected recovery image is uncharged")
+	}
 	next, after, current := build(2)
 	entered, release := make(chan struct{}), make(chan struct{})
 	finishRead := sync.OnceFunc(func() { close(release) })
@@ -380,19 +396,19 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 		t.Fatal("replacement retired the image before its reader finished")
 	default:
 	}
-	if reserved := state.scratch.reserved.Load(); reserved != 2*originRecoveryRecordBytes {
-		t.Fatalf("overlap reserved %d bytes", reserved)
+	if reserved := state.scratch.reserved.Load(); reserved != 2*originRecoveryRecordBytes || volume.Observe().AccountedBytes != 2*imageCharge {
+		t.Fatalf("overlap reserved %d logical bytes and %+v on the volume", reserved, volume.Observe())
 	}
 	finishRead()
 	if err := <-readDone; err != nil {
 		t.Fatal(err)
 	}
 	old := <-replaced
-	if old != base || state.scratch.reserved.Load() != 2*originRecoveryRecordBytes {
+	if old != base || state.scratch.reserved.Load() != 2*originRecoveryRecordBytes || volume.Observe().AccountedBytes != 2*imageCharge {
 		t.Fatal("published replacement released the retired file before close")
 	}
-	if err := old.close(); err != nil || state.scratch.reserved.Load() != originRecoveryRecordBytes {
-		t.Fatalf("retired image lease = %d/%v", state.scratch.reserved.Load(), err)
+	if err := old.close(); err != nil || state.scratch.reserved.Load() != originRecoveryRecordBytes || volume.Observe().AccountedBytes != imageCharge {
+		t.Fatalf("retired image lease = %d/%+v/%v", state.scratch.reserved.Load(), volume.Observe(), err)
 	}
 	if owned, err := state.visit(ctx, &after, func(row OriginState) error {
 		if row != current {
@@ -402,7 +418,7 @@ func TestOriginRecoveryScratchHoldsOldAndNewThroughReaderAndReplacement(t *testi
 	}); !owned || err != nil {
 		t.Fatalf("replacement image ownership = %t/%v", owned, err)
 	}
-	if err := state.close(); err != nil || state.scratch.reserved.Load() != 0 {
-		t.Fatalf("shutdown retained scratch = %d/%v", state.scratch.reserved.Load(), err)
+	if err := state.close(); err != nil || state.scratch.reserved.Load() != 0 || volume.Observe().AccountedBytes != 0 {
+		t.Fatalf("shutdown retained scratch = %d/%+v/%v", state.scratch.reserved.Load(), volume.Observe(), err)
 	}
 }

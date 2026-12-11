@@ -520,7 +520,11 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	if boundedOrigins {
 		restored.recoveryDelta = make([]OriginState, 0, tarpOriginChunkRows)
 	} else {
-		builder, scratchErr = r.recoveryOrigins.scratch.newBuilder(ctx, r.db.Directory(), cut.originWitness())
+		volume := r.db.VolumeBudget()
+		if !nativeOrigins {
+			volume = nil
+		}
+		builder, scratchErr = r.recoveryOrigins.scratch.newBuilder(ctx, r.db.Directory(), cut.originWitness(), volume, false)
 		if builder != nil {
 			defer builder.close()
 		}

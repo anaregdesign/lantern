@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -158,10 +159,7 @@ func TestStoppedAuthorSuccessorsPreserveDiskBackedOrigins(t *testing.T) {
 		}
 		epoch = next
 	}
-	db, owner := openOriginSuccessor(t, ctx, donor, false, epoch.at)
-	rt := startOriginSuccessor(t, ctx, donor, epoch, db, owner, domain, operatorPublic)
-	defer rt.Close()
-	verifyOriginSuccessorRecovery(t, ctx, rt, points, originSuccessorDonorValue(epoch))
+	verifyOriginSuccessorStartupBudget(t, ctx, donor, epoch, operatorPublic, points)
 }
 
 func newOriginSuccessorMember(t *testing.T, directory string, domain peerauth.Domain, number int) originSuccessorMember {
@@ -238,6 +236,13 @@ func signOriginGenesis(t *testing.T, cert historycoverage.Certificate, donor, op
 
 func openOriginSuccessor(t *testing.T, ctx context.Context, member originSuccessorMember, fresh bool, at time.Time) (*graphstore.DB, *authorcustody.Owner) {
 	t.Helper()
+	return openOriginSuccessorWithVolume(t, ctx, member, fresh, at, scratch.NewVolumeBudget(32<<20))
+}
+
+func openOriginSuccessorWithVolume(t *testing.T, ctx context.Context, member originSuccessorMember, fresh bool, at time.Time,
+	budget *scratch.VolumeBudget,
+) (*graphstore.DB, *authorcustody.Owner) {
+	t.Helper()
 	open := graphstore.OpenExistingWithBudgets
 	if fresh {
 		open = graphstore.OpenWithBudgets
@@ -247,7 +252,7 @@ func openOriginSuccessor(t *testing.T, ctx context.Context, member originSuccess
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := db.SetVolumeBudget(scratch.NewVolumeBudget(32 << 20)); err != nil {
+	if err := db.SetVolumeBudget(budget); err != nil {
 		t.Fatal(err)
 	}
 	var owner *authorcustody.Owner
@@ -317,6 +322,21 @@ func startOriginSuccessor(t *testing.T, ctx context.Context, member originSucces
 	db *graphstore.DB, owner *authorcustody.Owner, domain peerauth.Domain, operator ed25519.PublicKey,
 ) *ServingRuntime {
 	t.Helper()
+	rt, err := buildOriginSuccessorRuntime(t, ctx, member, epoch, db, owner, domain, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	if err := rt.CertifyStartupInstallation(rt.Executor(), rt.Replication(), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	return rt
+}
+
+func buildOriginSuccessorRuntime(t *testing.T, ctx context.Context, member originSuccessorMember, epoch *originSuccessorEpoch,
+	db *graphstore.DB, owner *authorcustody.Owner, domain peerauth.Domain, operator ed25519.PublicKey,
+) (*ServingRuntime, error) {
+	t.Helper()
 	state, err := owner.State()
 	if err != nil {
 		t.Fatal(err)
@@ -338,7 +358,7 @@ func startOriginSuccessor(t *testing.T, ctx context.Context, member originSucces
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := NewTarpGraphServingRuntimeWithAuthor(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version,
+	return NewTarpGraphServingRuntimeWithAuthor(ctx, graph, db, mutationlog.Options{Capacity: 8}, stage, keyspace.Version,
 		&AuthorCustodyRuntime{Owner: owner, Coverage: verified,
 			Authorize: func(_ context.Context, active authorcustody.Epoch) error {
 				return CheckAuthorCoverageEpoch(verified, member.identity, active)
@@ -346,14 +366,6 @@ func startOriginSuccessor(t *testing.T, ctx context.Context, member originSucces
 			SignOriginal: func(_ context.Context, active authorcustody.Epoch, original historycoverage.Original) ([]byte, error) {
 				return verified.SignOriginal(member.key, original, active.Cohort, epoch.at, epoch.at)
 			}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = rt.Close() })
-	if err := rt.CertifyStartupInstallation(rt.Executor(), rt.Replication(), 1<<20); err != nil {
-		t.Fatal(err)
-	}
-	return rt
 }
 
 func originSuccessorDonorValue(epoch *originSuccessorEpoch) string {
@@ -494,6 +506,103 @@ func prepareOriginSuccessor(t *testing.T, ctx context.Context, db *graphstore.DB
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func verifyOriginSuccessorStartupBudget(t *testing.T, ctx context.Context, donor originSuccessorMember, epoch *originSuccessorEpoch,
+	operator ed25519.PublicKey, points map[hlc.NodeID]historycoverage.OriginPoint,
+) {
+	t.Helper()
+	dir, err := os.Open(donor.graph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	parent, err := os.Open(filepath.Dir(donor.graph))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	// File-backed recovery uses either an unnamed inode on the Graph
+	// filesystem or an unlinked same-filesystem sibling. Measure the
+	// platform's single-file charge without relying on host block sizes.
+	probe := scratch.NewVolumeBudget(32 << 20)
+	lease, err := probe.Reserve(ctx, dir, originSuccessorCount*originRecoveryRecordBytes, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	charge := probe.Observe().AccountedBytes
+	err = lease.CheckFile(parent)
+	lease.Release()
+	if err != nil || charge == 0 {
+		t.Fatalf("cannot establish same-filesystem Origin scratch charge %d: %v", charge, err)
+	}
+	snapshot := func(db *graphstore.DB, owner *authorcustody.Owner) (authorcustody.Cut, authorcustody.State) {
+		t.Helper()
+		view, err := db.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut, err := ReadAuthorCustodyCut(ctx, view, keyspace.Version, true)
+		if err := errors.Join(err, view.Close()); err != nil {
+			t.Fatal(err)
+		}
+		state, err := owner.State()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cut, state
+	}
+
+	domain := epoch.manifest.Domain
+	low := scratch.NewVolumeBudget(charge - 1)
+	db, owner := openOriginSuccessorWithVolume(t, ctx, donor, false, epoch.at, low)
+	savedCut, savedState := snapshot(db, owner)
+	rt, err := buildOriginSuccessorRuntime(t, ctx, donor, epoch, db, owner, domain, operator)
+	if rt != nil {
+		_ = rt.Close()
+	}
+	if rt != nil || !errors.Is(err, scratch.ErrVolumeBudget) || low.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+		t.Fatalf("Origin startup with one byte less than %d = %v, budget %+v", charge, err, low.Observe())
+	}
+	if cut, state := snapshot(db, owner); cut != savedCut || !reflect.DeepEqual(state, savedState) {
+		t.Fatal("capacity refusal changed the selected Graph/Relay cut or independent custody")
+	}
+	if err := errors.Join(owner.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	exact := scratch.NewVolumeBudget(charge)
+	db, owner = openOriginSuccessorWithVolume(t, ctx, donor, false, epoch.at, exact)
+	if cut, state := snapshot(db, owner); cut != savedCut || !reflect.DeepEqual(state, savedState) {
+		t.Fatal("retry opened a different selected Graph/Relay cut or independent custody")
+	}
+	rt = startOriginSuccessor(t, ctx, donor, epoch, db, owner, domain, operator)
+	if cut, state := snapshot(db, owner); cut != savedCut || !reflect.DeepEqual(state, savedState) {
+		t.Fatal("successful startup changed the selected Graph/Relay cut or independent custody")
+	}
+	verifyOriginSuccessorRecovery(t, ctx, rt, points, originSuccessorDonorValue(epoch))
+	if got := exact.Observe(); got != (scratch.VolumeObservation{AccountedBytes: charge}) {
+		t.Fatalf("live recovered Origin image charge = %+v, want %d", got, charge)
+	}
+	lease, err = exact.Reserve(ctx, parent, 1, 1)
+	if lease != nil {
+		lease.Release()
+	}
+	if !errors.Is(err, scratch.ErrVolumeBudget) {
+		t.Fatalf("another scratch producer used the live Origin image's allocation: %v", err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := exact.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) || rt.OriginRecoveryScratchBytes() != 0 {
+		t.Fatalf("cold recovery close retained scratch: shared %+v, logical %d", got, rt.OriginRecoveryScratchBytes())
+	}
+	lease, err = exact.Reserve(ctx, parent, originSuccessorCount*originRecoveryRecordBytes, 1)
+	if err != nil {
+		t.Fatalf("cannot reuse the released Origin recovery allowance: %v", err)
+	}
+	lease.Release()
+	t.Logf("D4 cold startup refused a shared cap of %d bytes, used %d bytes on exact retry, and released all charges on close", charge-1, charge)
 }
 
 func verifyOriginSuccessorRecovery(t *testing.T, ctx context.Context, rt *ServingRuntime, points map[hlc.NodeID]historycoverage.OriginPoint, wantValue string) {

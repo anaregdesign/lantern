@@ -1225,7 +1225,7 @@ func TestNamespacedTarpOriginRecoveryFullReopen(t *testing.T) {
 	pending := executor.pendingMutations[id][1]
 	if pending == nil || pending.applied || pending.faulted || !proto.Equal(pending.mutation, next) ||
 		rt.tarp.acknowledgedOrigins.Load() != prior || db.CommittedRevision() != revision || owner.base != base ||
-		owner.rotationCleanup.image != nil || rt.OriginRecoveryScratchBytes() != 0 ||
+		owner.rotationCleanup != nil || rt.OriginRecoveryScratchBytes() != 0 ||
 		budget.Observe() != (scratch.VolumeObservation{AccountedBytes: originRotationTestVolumeBytes, Refusals: 1}) {
 		t.Fatal("first rotation refusal changed the cut or retained an image")
 	}
@@ -1235,13 +1235,17 @@ func TestNamespacedTarpOriginRecoveryFullReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	charge := budget.Observe()
 	if tip, _ := rt.log.LastSeq(); tip != prior.tip+1 || db.CommittedRevision() != revision+1 ||
 		owner.base.witness != prior.tarpOriginWitness || len(owner.delta) != 1 || owner.delta[0].Origin != id ||
 		rt.OriginRecoveryScratchBytes() != prior.count*originRecoveryRecordBytes ||
-		budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+		charge.AccountedBytes == 0 || charge.Refusals != 1 || owner.base.volume == nil {
 		t.Fatal("next Origin did not rotate the exact base and select the original once")
 	}
 	reopen("full-above")
+	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) {
+		t.Fatalf("old owner retained its rotation charge across Close: %+v", got)
+	}
 
 	// Keep the real primaries and proof but claim that one fewer row exists.
 	// Startup must not accept extra rows or grow the resident backing.

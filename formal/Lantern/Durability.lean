@@ -143,6 +143,15 @@ theorem unprovenReceiptCannotUseWholeDomainGrant (result : Bytes) (detail : Bool
     protectedReceiptStatus true true detail false (some result) = .forbidden := by
   rfl
 
+def receiptBaselineClock (observed incoming : Nat) (pristine : Bool) : Option Nat :=
+  if observed ≤ incoming then some incoming else if pristine then some observed else none
+
+theorem lowerReceiptBaselineClockRequiresPristine (observed incoming : Nat)
+    (older : incoming < observed) :
+    receiptBaselineClock observed incoming false = none ∧
+      receiptBaselineClock observed incoming true = some observed := by
+  simp [receiptBaselineClock, Nat.not_le.mpr older]
+
 inductive Pool where
   | workspace
   | cache
@@ -187,6 +196,14 @@ theorem replacementChargesBothWhileBorrowed (limit old replacement : Nat)
     (fits : borrowedFits limit old replacement) : old ≤ limit ∧ replacement ≤ limit := by
   unfold borrowedFits at fits
   omega
+
+def admitFreshVolume (limit owned request : Nat) : Option Nat :=
+  if owned + request ≤ limit then some (owned + request) else none
+
+theorem acceptedRecoveryChargeReducesFreshVolume (limit owned recovery request : Nat)
+    (excess : limit < owned + recovery + request) :
+    admitFreshVolume limit (owned + recovery) request = none := by
+  simp [admitFreshVolume, Nat.not_le.mpr excess]
 
 /-- The input is an abstract sequence of durable page widths. It represents the
 backing store and is not part of the resident workspace. Each page is released

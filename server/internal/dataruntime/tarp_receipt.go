@@ -406,7 +406,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy, retiredSpoolPath, config.NamespaceFormat != "")
+	cut, err := readTarpReceiptStartupState(ctx, db, view.Snapshot, view.Generation, policy, retiredSpoolPath, config.NamespaceFormat != "")
 	_ = view.Close()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
@@ -473,7 +473,7 @@ func tarpReceiptStartupClock(config ReceiptDatabaseConfig, recoveredMillis int64
 // readTarpReceiptStartupState certifies both ledger families before attaching
 // the Store's clock sink. Active groups are joined in index order; retired
 // relationships use fixed-width scratch runs. Result bytes stay in the scan.
-func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, scratchDir string, requireResource bool) (_ tarpReceiptCut, err error) {
+func readTarpReceiptStartupState(ctx context.Context, db *graphstore.DB, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, scratchDir string, requireResource bool) (_ tarpReceiptCut, err error) {
 	t, err := openTarpReceiptTable(ctx, gen, snap, policy, requireResource)
 	if err != nil {
 		return tarpReceiptCut{}, err
@@ -493,8 +493,8 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 		return tarpReceiptCut{}, errors.New("receipt ledger differs from committed witness")
 	}
 	maxRetiredRows := min(uint64(retiredConfig.MaxEntries), t.cut.retiredCount-policies)
-	// Small histories need no sorter. Larger histories prepare the private
-	// workspace only if their proof spills, without fresh volume admission.
+	// Small histories need no sorter. Larger histories charge the shared volume
+	// owner only if the accepted-state proof spills.
 	const maxInMemoryRetiredRelationships = 256
 	if maxRetiredRows <= maxInMemoryRetiredRelationships {
 		retiredConfig.MaxEntries = int(max(1, maxRetiredRows))
@@ -518,7 +518,7 @@ func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen u
 		return nil
 	}
 	verify := func(ctx context.Context, width int, maxKeys uint64, build func(func([]byte) error) error, visit func(string) error) error {
-		return graphstore.VerifyOrderedScratchKeysWithSpillDirectory(ctx, scratchDir, prepare, width, maxKeys, build, visit)
+		return db.VerifyAcceptedOrderedScratchKeysWithSpillDirectory(ctx, scratchDir, prepare, width, maxKeys, build, visit)
 	}
 	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch, verify,
 		func(record func(mutationreceipt.SnapshotRelationship) error) error {

@@ -37,14 +37,14 @@ type originRecoveryImage struct {
 	key          [32]byte
 	scratch      *originRecoveryScratch
 	scratchBytes uint64
+	volume       *scratch.VolumeLease
 	fileClosed   bool
 	fileCloseErr error
 }
 
 // originRecoveryScratch accounts for the logical record bytes owned by the
 // runtime's active, building or retiring images. The witnessed row count
-// bounds each lease. An aggregate policy can only be imposed at Origin
-// admission, where every later rotation and repair can be covered.
+// bounds each image. Its shared volume charge also follows the file lifetime.
 type originRecoveryScratch struct {
 	reserved atomic.Uint64
 	files    originScratchFiles
@@ -95,7 +95,7 @@ type originRecoveryImageBuilder struct {
 	out   *bufio.Writer
 }
 
-func (scratch *originRecoveryScratch) newBuilder(ctx context.Context, dir string, witness tarpOriginWitness) (*originRecoveryImageBuilder, error) {
+func (scratch *originRecoveryScratch) newBuilder(ctx context.Context, dir string, witness tarpOriginWitness, volume *scratch.VolumeBudget, accepted bool) (*originRecoveryImageBuilder, error) {
 	bytes, err := scratch.reserve(ctx, witness.count)
 	if err != nil {
 		return nil, err
@@ -111,6 +111,16 @@ func (scratch *originRecoveryScratch) newBuilder(ctx context.Context, dir string
 		return nil, err
 	}
 	image.file = file
+	if volume != nil {
+		if accepted {
+			image.volume, err = volume.ReserveAccepted(ctx, file, bytes, 1)
+		} else {
+			image.volume, err = volume.Reserve(ctx, file, bytes, 1)
+		}
+		if err != nil {
+			return nil, errors.Join(err, image.close())
+		}
+	}
 	return &originRecoveryImageBuilder{image: image, out: bufio.NewWriter(file)}, nil
 }
 
@@ -167,7 +177,7 @@ func (builder *originRecoveryImageBuilder) close() {
 // close has exclusive custody either before publication or after the last
 // reader has left the retired image.
 func (image *originRecoveryImage) close() error {
-	if image.scratch == nil {
+	if image == nil || image.scratch == nil {
 		return nil
 	}
 	if !image.fileClosed {
@@ -178,6 +188,8 @@ func (image *originRecoveryImage) close() error {
 		}
 	}
 	if image.fileCloseErr == nil {
+		image.volume.Release()
+		image.volume = nil
 		image.scratch.release(image.scratchBytes)
 		image.scratch = nil
 	}
@@ -330,41 +342,32 @@ type tarpOriginRecovery struct {
 	base            *originRecoveryImage
 	delta           []OriginState
 	acknowledged    tarpOriginWitness
-	rotationCleanup originOverlapCleanup
-	snapshotCleanup originOverlapCleanup
+	rotationCleanup *originRecoveryImage
+	snapshotCleanup *originRecoveryImage
 	snapshotActive  bool
 	closed          bool
 }
 
-// originOverlapCleanup owns a candidate base or replaced file, and any extra
-// volume charge, until the already anonymous file has closed.
-type originOverlapCleanup struct {
-	image *originRecoveryImage
-	lease *scratch.VolumeLease
-}
-
-func (cleanup *originOverlapCleanup) close() error {
-	if cleanup.image != nil {
-		if err := cleanup.image.close(); err != nil {
-			return err
-		}
+// Keep the image in its slot if its close leaves ownership unresolved.
+func closeOriginRecoveryImage(slot **originRecoveryImage) error {
+	if err := (*slot).close(); err != nil {
+		return err
 	}
-	cleanup.lease.Release()
-	*cleanup = originOverlapCleanup{}
+	*slot = nil
 	return nil
 }
 
 // Claim the same slot for the empty base of a resident candidate or a file
 // builder. A failed cleanup blocks either replacement.
 func (state *tarpOriginRecovery) beginSnapshotRecovery(
-	ctx context.Context, dir string, witness tarpOriginWitness, volume *scratch.VolumeBudget,
+	ctx context.Context, dir string, witness tarpOriginWitness, volume *scratch.VolumeBudget, accepted bool,
 ) (*originRecoveryImage, *originRecoveryImageBuilder, error) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.closed || state.snapshotActive {
 		return nil, nil, errOriginRecoveryUnavailable
 	}
-	if err := state.snapshotCleanup.close(); err != nil {
+	if err := closeOriginRecoveryImage(&state.snapshotCleanup); err != nil {
 		return nil, nil, err
 	}
 	if witness.count <= tarpOriginChunkRows {
@@ -372,27 +375,21 @@ func (state *tarpOriginRecovery) beginSnapshotRecovery(
 			return nil, nil, err
 		}
 		base := new(originRecoveryImage)
-		state.snapshotCleanup.image = base
+		state.snapshotCleanup = base
 		state.snapshotActive = true
 		return base, nil, nil
 	}
-	builder, err := state.scratch.newBuilder(ctx, dir, witness)
+	builder, err := state.scratch.newBuilder(ctx, dir, witness, volume, accepted)
 	if err != nil {
 		return nil, nil, err
 	}
-	state.snapshotCleanup.image = builder.image
-	if volume != nil {
-		state.snapshotCleanup.lease, err = volume.Reserve(ctx, builder.image.file, builder.image.scratchBytes, 1)
-		if err != nil {
-			return nil, nil, errors.Join(err, state.snapshotCleanup.close())
-		}
-	}
+	state.snapshotCleanup = builder.image
 	state.snapshotActive = true
 	return nil, builder, nil
 }
 
 func (state *tarpOriginRecovery) ownsSnapshotDeltaLocked(base *originRecoveryImage) bool {
-	return !state.closed && state.snapshotActive && base != nil && state.snapshotCleanup.image == base && base.file == nil
+	return !state.closed && state.snapshotActive && base != nil && state.snapshotCleanup == base && base.file == nil
 }
 
 func (state *tarpOriginRecovery) checkSnapshotDelta(base *originRecoveryImage) error {
@@ -408,7 +405,7 @@ func (state *tarpOriginRecovery) finishSnapshotRecovery() {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	state.snapshotActive = false
-	_ = state.snapshotCleanup.close()
+	_ = closeOriginRecoveryImage(&state.snapshotCleanup)
 }
 
 // tarpOriginRecoveryReuse identifies a checked independent image and its
@@ -500,8 +497,8 @@ func (state *tarpOriginRecovery) replace(base *originRecoveryImage, delta []Orig
 	old := state.base
 	state.base = base
 	state.acknowledged = next.tarpOriginWitness
-	if state.snapshotActive && state.snapshotCleanup.image == base {
-		state.snapshotCleanup.image = old
+	if state.snapshotActive && state.snapshotCleanup == base {
+		state.snapshotCleanup = old
 		old = nil
 	}
 	return old, true
@@ -518,7 +515,7 @@ func (state *tarpOriginRecovery) matches(witness *tarpAcknowledgedOrigins) bool 
 // Reserve room before the GraphStore WAL runs. Rotation rewrites an already
 // acknowledged image and may fail without making the subsequent write
 // indeterminate. A qualified native writer requires a prepared successor.
-func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior *tarpAcknowledgedOrigins, id hlc.NodeID, volume *scratch.VolumeBudget) error {
+func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior *tarpAcknowledgedOrigins, id hlc.NodeID, volume *scratch.VolumeBudget, accepted bool) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if !state.matches(prior) {
@@ -527,7 +524,7 @@ func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior 
 	if err := state.base.check(state.base.witness); err != nil {
 		return err
 	}
-	cleanupErr := state.rotationCleanup.close()
+	cleanupErr := closeOriginRecoveryImage(&state.rotationCleanup)
 	index := state.deltaIndex(id)
 	if len(state.delta) < cap(state.delta) || index < len(state.delta) && state.delta[index].Origin == id {
 		return nil
@@ -535,29 +532,23 @@ func (state *tarpOriginRecovery) prepare(ctx context.Context, dir string, prior 
 	if cleanupErr != nil {
 		return cleanupErr
 	}
-	return state.rotate(ctx, dir, volume)
+	return state.rotate(ctx, dir, volume, accepted)
 }
 
-// rotate runs under the recovery owner lock. Only fresh admission supplies
-// the optional volume budget; both paths retain unresolved cleanup.
-func (state *tarpOriginRecovery) rotate(ctx context.Context, dir string, volume *scratch.VolumeBudget) (result error) {
-	builder, err := state.scratch.newBuilder(ctx, dir, state.acknowledged)
+// rotate runs under the recovery owner lock. Both images stay charged until
+// the discarded or replaced descriptor closes.
+func (state *tarpOriginRecovery) rotate(ctx context.Context, dir string, volume *scratch.VolumeBudget, accepted bool) (result error) {
+	builder, err := state.scratch.newBuilder(ctx, dir, state.acknowledged, volume, accepted)
 	if err != nil {
 		return err
 	}
-	cleanup := originOverlapCleanup{image: builder.image}
+	cleanup := builder.image
 	defer func() {
 		if err := cleanup.close(); err != nil {
 			state.rotationCleanup = cleanup
 			result = errors.Join(result, err)
 		}
 	}()
-	if volume != nil {
-		cleanup.lease, err = volume.Reserve(ctx, cleanup.image.file, cleanup.image.scratchBytes, 1)
-		if err != nil {
-			return err
-		}
-	}
 	if err := state.base.visitMerged(ctx, state.delta, func(row OriginState) error {
 		return builder.add(ctx, row)
 	}); err != nil {
@@ -569,7 +560,7 @@ func (state *tarpOriginRecovery) rotate(ctx context.Context, dir string, volume 
 	}
 	// The equivalent verified image becomes the base. The overlap remains
 	// charged until the prior image's descriptor has closed.
-	cleanup.image = state.base
+	cleanup = state.base
 	state.base = next
 	state.delta = state.delta[:0]
 	return nil
@@ -624,17 +615,12 @@ func (state *tarpOriginRecovery) close() error {
 	defer state.mu.Unlock()
 	state.closed = true
 	state.delta = nil
-	cleanupErr := state.rotationCleanup.close()
+	cleanupErr := closeOriginRecoveryImage(&state.rotationCleanup)
 	if !state.snapshotActive {
-		cleanupErr = errors.Join(cleanupErr, state.snapshotCleanup.close())
+		cleanupErr = errors.Join(cleanupErr, closeOriginRecoveryImage(&state.snapshotCleanup))
 	}
 	cleanupErr = errors.Join(cleanupErr, state.scratch.files.close())
-	if state.base == nil {
-		return cleanupErr
-	}
-	err := state.base.close()
-	state.base = nil
-	return errors.Join(cleanupErr, err)
+	return errors.Join(cleanupErr, closeOriginRecoveryImage(&state.base))
 }
 
 func originRecoveryReadError(err error) error {

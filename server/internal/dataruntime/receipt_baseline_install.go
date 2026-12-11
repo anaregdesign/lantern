@@ -237,20 +237,17 @@ func emptyReceiptGraph(ctx context.Context, graph *graphcache.GraphCache[string,
 		terms != 0 || documents != 0 || causal.VertexEntries != 0 || causal.EdgeEntries != 0 {
 		return false, nil
 	}
-	empty, err := view.Rows().EmptyGraph(ctx)
-	if err != nil || empty {
+	cut := view.Rows()
+	empty, err := cut.EmptyGraph(ctx)
+	if err != nil || !empty {
 		return empty, err
 	}
-	// A compatibility cut may keep physical expiry metadata outside its live
-	// graph. Preserve that profile's logical check only when it has all floors.
-	snapshot, err := graph.SnapshotReplicationContext(ctx)
-	if err != nil {
+	// Retired D4 witnesses live outside the Graph row domain.
+	for _, err := range cut.RetiredD4Cells(ctx) {
 		return false, err
 	}
-	return len(snapshot.Barriers.Vertices) == 0 && len(snapshot.Barriers.Edges) == 0 &&
-		len(snapshot.Tombstones.Vertices) == 0 && len(snapshot.Tombstones.Edges) == 0 &&
-		len(snapshot.Tombstones.EdgeContributions) == 0 &&
-		len(snapshot.Graph.Vertices) == 0 && len(snapshot.Graph.Edges) == 0, nil
+	err = ctx.Err()
+	return err == nil, err
 }
 
 func (s *Executor) prepareReceiptBaselineAttempt(

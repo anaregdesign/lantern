@@ -15,6 +15,7 @@ type orderedScratchPlacement struct {
 	directory   string
 	prepare     func() error
 	storageRoot bool
+	accepted    bool
 }
 
 func (db *DB) orderedScratchPlacement() orderedScratchPlacement {
@@ -28,18 +29,7 @@ func VerifyOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
-	return VerifyOrderedScratchKeysWithSpillDirectory(ctx, directory, nil, width, maxKeys, build, verify)
-}
-
-// VerifyOrderedScratchKeysWithSpillDirectory verifies previously accepted
-// state in a caller-owned workspace, without fresh volume admission. It calls
-// prepare only before the first file open, never for a resident proof, and
-// closes all runs before returning. The caller owns cleanup of the directory.
-func VerifyOrderedScratchKeysWithSpillDirectory(
-	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64,
-	build func(add func([]byte) error) error, verify func(string) error,
-) error {
-	return verifyOrderedScratchKeys(ctx, orderedScratchPlacement{directory: directory, prepare: prepare}, width, maxKeys, nil, build, verify)
+	return verifyOrderedScratchKeys(ctx, orderedScratchPlacement{directory: directory}, width, maxKeys, nil, build, verify)
 }
 
 // VerifyOrderedScratchKeys charges a fresh verification's sort runs to the
@@ -52,14 +42,27 @@ func (db *DB) VerifyOrderedScratchKeys(
 	return verifyOrderedScratchKeys(ctx, db.orderedScratchPlacement(), width, maxKeys, db.VolumeBudget(), build, verify)
 }
 
-// VerifyAcceptedOrderedScratchKeys verifies committed database state without
-// fresh volume admission. Spills obey the same storage-root placement as a
-// fresh database-bound verification.
+// VerifyAcceptedOrderedScratchKeys accounts for proof spills from committed
+// database state outside fresh admission. Spills obey the same storage-root
+// placement as a fresh database-bound verification.
 func (db *DB) VerifyAcceptedOrderedScratchKeys(
 	ctx context.Context, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
-	return verifyOrderedScratchKeys(ctx, db.orderedScratchPlacement(), width, maxKeys, nil, build, verify)
+	placement := db.orderedScratchPlacement()
+	placement.accepted = true
+	return verifyOrderedScratchKeys(ctx, placement, width, maxKeys, db.VolumeBudget(), build, verify)
+}
+
+// VerifyAcceptedOrderedScratchKeysWithSpillDirectory accounts for committed
+// state proof in an explicit workspace. It calls prepare only at first spill.
+// Runs close on return. The caller owns directory cleanup.
+func (db *DB) VerifyAcceptedOrderedScratchKeysWithSpillDirectory(
+	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64,
+	build func(add func([]byte) error) error, verify func(string) error,
+) error {
+	placement := orderedScratchPlacement{directory: directory, prepare: prepare, accepted: true}
+	return verifyOrderedScratchKeys(ctx, placement, width, maxKeys, db.VolumeBudget(), build, verify)
 }
 
 func verifyOrderedScratchKeys(
@@ -128,7 +131,7 @@ func withOrderedScratchKeys(
 		// Each key belongs to one input run. During a merge, the same
 		// encoded rows can also reside in its output until the inputs close.
 		recordBytes := uint64(width) + ordinalWidth + rowrun.EditHeaderBytes
-		lease = rowrun.NewPerRunByteLease(2*maxKeys*recordBytes, volume)
+		lease = rowrun.NewPerRunByteLease(2*maxKeys*recordBytes, volume, placement.accepted)
 	}
 	var sorter *rowrun.Sorter
 	if placement.storageRoot {

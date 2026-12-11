@@ -13,10 +13,11 @@ import (
 // capacity of the cooperating scratch writers on its filesystem.
 var ErrVolumeBudget = errors.New("scratch: volume reservation exceeds its accounted byte budget")
 
-// VolumeBudget bounds the simultaneous reservations charged to one filesystem.
-// Every cooperating caller must share the same owner. The cap covers rounded
-// logical scratch bytes and per-file allowances, not free space or files
-// written outside this owner. A nil configuration disables shared admission.
+// VolumeBudget accounts for simultaneous reservations on each filesystem.
+// Every cooperating caller must share the same owner. Fresh admission compares
+// rounded logical scratch bytes and per-file allowances with the configured
+// cap. Mandatory accepted work can charge the same owner beyond that cap.
+// A nil configuration disables shared admission.
 type VolumeBudget struct {
 	maxBytes uint64
 	mu       sync.Mutex
@@ -25,8 +26,8 @@ type VolumeBudget struct {
 	refusals uint64
 }
 
-// NewVolumeBudget assigns the same accounted byte cap independently to each
-// filesystem. A zero cap allows no scratch reservation.
+// NewVolumeBudget assigns the same fresh admission cap independently to each
+// filesystem. A zero cap allows no fresh reservation.
 func NewVolumeBudget(maxBytes uint64) *VolumeBudget {
 	return &VolumeBudget{maxBytes: maxBytes, live: make(map[volumeIdentity]uint64)}
 }
@@ -65,6 +66,18 @@ type VolumeLease struct {
 // file or directory. The charge covers the maximum simultaneous payload and
 // one block each for per-file rounding and metadata.
 func (b *VolumeBudget) Reserve(ctx context.Context, file *os.File, payloadBytes, files uint64) (*VolumeLease, error) {
+	return b.reserveFile(ctx, file, payloadBytes, files, false)
+}
+
+// ReserveAccepted accounts for mandatory verification or repair of already
+// selected state. It charges the opened filesystem for the lease lifetime and
+// reduces capacity for fresh work even if the fresh cap is already exhausted.
+// The caller proves the accepted work's own finite bound before reserving it.
+func (b *VolumeBudget) ReserveAccepted(ctx context.Context, file *os.File, payloadBytes, files uint64) (*VolumeLease, error) {
+	return b.reserveFile(ctx, file, payloadBytes, files, true)
+}
+
+func (b *VolumeBudget) reserveFile(ctx context.Context, file *os.File, payloadBytes, files uint64, accepted bool) (*VolumeLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -75,12 +88,16 @@ func (b *VolumeBudget) Reserve(ctx context.Context, file *os.File, payloadBytes,
 	if err != nil {
 		return nil, err
 	}
-	return b.ReserveConnection(ctx, raw, payloadBytes, files)
+	return b.reserveConnection(ctx, raw, payloadBytes, files, accepted)
 }
 
 // ReserveConnection borrows the connection only for filesystem inspection.
 // A zero file count accounts only for the rounded aggregate payload bytes.
 func (b *VolumeBudget) ReserveConnection(ctx context.Context, raw syscall.RawConn, payloadBytes, files uint64) (*VolumeLease, error) {
+	return b.reserveConnection(ctx, raw, payloadBytes, files, false)
+}
+
+func (b *VolumeBudget) reserveConnection(ctx context.Context, raw syscall.RawConn, payloadBytes, files uint64, accepted bool) (*VolumeLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -100,13 +117,21 @@ func (b *VolumeBudget) ReserveConnection(ctx context.Context, raw syscall.RawCon
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	availableBlocks := (b.maxBytes - b.live[volume]) / blockSize
+	limit := b.maxBytes
+	if accepted {
+		limit = math.MaxUint64
+	}
+	used := b.live[volume]
+	availableBlocks := (limit - min(used, limit)) / blockSize
 	if blocks > availableBlocks || files > (availableBlocks-blocks)/2 {
+		if accepted {
+			return nil, errors.New("scratch: accepted volume charge exceeds representable bytes")
+		}
 		b.refusals += min(uint64(1), math.MaxUint64-b.refusals)
 		return nil, ErrVolumeBudget
 	}
 	bytes := (blocks + 2*files) * blockSize
-	b.live[volume] += bytes
+	b.live[volume] = used + bytes
 	return &VolumeLease{owner: b, volume: volume, bytes: bytes}, nil
 }
 

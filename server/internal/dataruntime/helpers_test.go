@@ -303,13 +303,13 @@ func foldTestOriginRecovery(t *testing.T, rt *ServingRuntime) {
 	owner := &rt.tarp.recoveryOrigins
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if err := owner.rotate(t.Context(), rt.tarp.db.Directory(), nil); err != nil {
+	if err := owner.rotate(t.Context(), rt.tarp.db.Directory(), nil, false); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func buildTestOriginRecovery(ctx context.Context, scratch *originRecoveryScratch, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originRecoveryImage, error) {
-	builder, err := scratch.newBuilder(ctx, dir, witness)
+	builder, err := scratch.newBuilder(ctx, dir, witness, nil, false)
 	if err != nil {
 		return nil, err
 	}

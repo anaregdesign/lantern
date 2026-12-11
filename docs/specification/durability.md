@@ -141,9 +141,12 @@ configured policy and authority. Restart reopens the existing state and
 retains its authenticated epoch only when its in-horizon evidence is complete.
 A signed complete Receipt Snapshot may establish the certified active epoch and
 policy with its required retained evidence. A stale image alone must not
-re-activate an earlier epoch. Source contribution identity is independent from
-receipt operation identity, so deleting a Source cannot rewrite the Add
-Original. Active and retired catalogs, including deadlines, are durable and
+re-activate an earlier epoch. A lower incoming Receipt clock requires proof
+that the receiver has no installed baseline, accepted Receipt, Origin, Relay,
+Graph row or retired D4 evidence. Preserve the higher local clock in that empty
+receiver and compute retained outcomes at that clock. Source contribution
+identity is independent from receipt operation identity, so deleting a Source
+cannot rewrite the Add Original. Active and retired catalogs, including deadlines, are durable and
 queried by bounded lookup or ordered verification. Release expired physical
 rows in bounded turns without changing the high-water or expanding old-ID
 eligibility. Ordinary reclaim visits one retired policy at a time and removes
@@ -254,6 +257,16 @@ resumable ownership. Failed reopen remains unavailable until capacity and a
 certified complete reopen are established. Test logical quota refusal separately
 from kernel ENOSPC and restart after capacity returns.
 
+Keep a file-backed Origin image charged to its actual filesystem while it is
+being built, selected or awaiting descriptor retirement. Fresh rotation and
+Snapshot selection must fit both images before the candidate can replace the
+selected one. Cold serving startup must admit its selected image before
+readiness. Account mandatory repair of a previously accepted Original and
+verification of committed Relay and Receipt histories against the same owner.
+This accepted work bypasses fresh admission and reduces the capacity available
+to fresh work until its files release. Memory-only Origin frontiers and
+verification without spill carry no file reservation.
+
 Sweep expired and superseded rows against a fresh checked preimage using
 bounded row, byte and time turns with fair resume. Keep exact deadlines and
 causal barriers, and don't treat housekeeping lag as logical liveness.
@@ -287,8 +300,10 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.blindReplayDoesNotDiscloseResultOrConflict` gives the same typed acceptance for undisclosed result, conflict and missing evidence.
 - `Lantern.Durability.missingReceiptDoesNotDiscloseAbsenceToScopedReader` denies a scoped reader absence information when there is no resource evidence.
 - `Lantern.Durability.unprovenReceiptCannotUseWholeDomainGrant` requires original resource provenance even when the caller has whole-domain authority.
+- `Lantern.Durability.lowerReceiptBaselineClockRequiresPristine` verifies the empty receiver exception and preservation of its higher local clock.
 - `Lantern.Durability.accountStepPreservesLimit` proves that acquisition, release and refusal preserve every configured resource limit.
 - `Lantern.Durability.replacementChargesBothWhileBorrowed` bounds both versions during overlap.
+- `Lantern.Durability.acceptedRecoveryChargeReducesFreshVolume` checks that charged recovery workspace can prevent further fresh volume admission.
 - `Lantern.Durability.retainedHistoryDoesNotEnlargeAdmittedPage` bounds peak admitted page workspace for arbitrary-length durable histories.
 - `Lantern.Durability.recoveryAllowanceSurvivesExecution` preserves the accepted owner's recovery allowance across any modeled execution, interruption and reopen.
 - `Lantern.Durability.publicUsesExactlySelectedCut` establishes that a public view is an entire selected cut.
