@@ -115,10 +115,9 @@ func newApp(
 	// is broken by deferring the binding until after both have been
 	// constructed. Safe to write the field now — the listener has not
 	// started serving yet, so no goroutine can be reading
-	// replicationSnapshotter concurrently. enabled reflects "this server
-	// is wired to talk to peers": static peer list non-empty OR DNS
-	// discovery configured.
-	enabled := peerPlane.ListenAddress != "" || len(pc.Peers) > 0 || pc.Discovery == "dns"
+	// replicationSnapshotter concurrently. The private listener enables
+	// signed peers. Explicit in-process composition can provide its peers.
+	enabled := peerPlane.ListenAddress != "" || len(pc.Peers) > 0
 	svc.WithReplicationStatus(pump, dataruntime.ReplicationStatusInfo{
 		NodeID:  runtime.NodeID(),
 		Enabled: enabled,

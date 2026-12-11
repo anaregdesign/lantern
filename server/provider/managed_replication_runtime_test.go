@@ -144,7 +144,7 @@ func TestManagedReplicationRuntime(t *testing.T) {
 
 func TestResolveReplicationPolicy(t *testing.T) {
 	values := operationalpolicy.Replication{AntiEntropyGapWarnThreshold: 0, AntiEntropyIntervalMS: 0, AntiEntropySubscribeTimeoutMS: 15, PumpBackoffMinMS: 2, PumpBackoffMaxMS: 3}
-	peer := PeerConfig{Peers: []string{"external-peer"}, CAFile: "external-ca", Discovery: "dns", DNSName: "external-name", DefaultPort: "6400", DiscoveryInterval: time.Minute}
+	peer := PeerConfig{Peers: []string{"external-peer"}, DiscoveryInterval: time.Minute}
 	anti := AntiEntropyConfig{Interval: time.Hour, SubscribeTimeout: time.Hour, GapWarnThreshold: 9}
 	p, a, err := resolveReplicationPolicy(values, peer, anti)
 	if err != nil || p.BackoffMin != 2*time.Millisecond || p.BackoffMax != 3*time.Millisecond || a.Interval != 0 || a.SubscribeTimeout != 15*time.Millisecond || a.GapWarnThreshold != 0 {

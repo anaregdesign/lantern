@@ -17,14 +17,8 @@ import (
 // their own peer inputs.
 type PeerConfig struct {
 	Peers             []string
-	CAFile            string
-	ClientCertFile    string
-	ClientKeyFile     string
 	BackoffMin        time.Duration
 	BackoffMax        time.Duration
-	Discovery         string
-	DNSName           string
-	DefaultPort       string
 	DiscoveryInterval time.Duration
 }
 
@@ -41,10 +35,8 @@ func loadPeerConfig(reader *envconfig.Reader) PeerConfig {
 	}
 }
 
-// NewReplicationPump constructs the peer-replication pump. Empty
-// PeerConfig.Peers yields a Pump whose Run is a no-op (returns
-// immediately) so the same composition supports both single-instance
-// and multi-peer topologies.
+// NewReplicationPump constructs the peer-replication pump. With no resolver
+// source or explicit peers, Run returns immediately.
 func NewReplicationPump(
 	pc PeerConfig,
 	resolver *PeerResolver,
@@ -94,8 +86,7 @@ func (c searchPumpCertified) validFor(certified runtimeCertified, manager *Manag
 }
 
 // NewSearchCertifiedReplicationPump constructs peer workers only after the
-// actual primary's managed Search installation has been sealed. The ordinary
-// constructor remains available for isolated legacy compositions.
+// actual primary's managed Search installation has been sealed.
 func NewSearchCertifiedReplicationPump(
 	pc PeerConfig,
 	resolver *PeerResolver,
