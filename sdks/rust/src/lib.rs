@@ -8,6 +8,10 @@
 #![forbid(unsafe_code)]
 
 #[allow(dead_code)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The shared protobuf generator determines the layouts of private wire enums."
+)]
 mod generated {
     pub(crate) mod graph {
         pub(crate) mod v1 {
@@ -18,7 +22,6 @@ mod generated {
 
 mod backup;
 mod batch;
-mod cdc;
 mod contrib;
 mod crud;
 mod discovery;
@@ -40,14 +43,6 @@ pub use backup::{
     RestoreReport,
 };
 pub use batch::{AddBatch, DeleteBatch, GetBatch};
-pub use cdc::{
-    CdcCursor, CdcHlc, EdgeCreateEffect, EdgeCreateEffectItem, EdgeWrite, FullMutation,
-    FullMutationOp, FullMutationStream, IdentityCategory, IdentityCheckpoint, IdentityChunk,
-    IdentityEvent, IdentityStream, OriginId, Receipt, ReceiptEdgeAdd, ReceiptEdgeAddItem,
-    ReceiptEdgeContributionDelete, ReceiptEdgeContributionDeleteItem, ReceiptEdgeDelete,
-    ReceiptEdgeDeleteItem, ReceiptMetadata, ReceiptOriginalResult, ReceiptVertexDelete,
-    ReceiptVertexDeleteItem, ReceiptVertexPut, ReceiptVertexPutItem, VertexWrite,
-};
 pub use contrib::{AddInput, ContribId, PreparedAdd};
 pub use discovery::{
     DegreeDirection, DegreeEntry, DegreeRankingOptions, ReplicationPeer, ReplicationPeerState,

@@ -314,7 +314,8 @@ APIs or retry policy.
 | Other service RPC | Go SDK counterpart | Rust v0.1 facade / status | Contract |
 | --- | --- | --- | --- |
 | `grpc.health.v1.Health/Check` | `Ping` (Connect+JSON) | `ping` via gRPC Health v1 | Auth-exempt; require `SERVING`, no bearer/provider. |
-| `LanternReplicationService.Subscribe` | `Subscribe`, `BootstrapIdentity`, `SubscribeIdentity` | **Deferred: #1380** | Wire service is registered on the production singleton and provides CDC; Rust stream facade deferred. |
+| `LanternReplicationService.Subscribe` | Historical `Subscribe`, `BootstrapIdentity`, `SubscribeIdentity` | **Deferred at v0.1: #1380** | Historical public CDC surface. Current peer replication requires private workload authority. |
+| `LanternChangeService.WatchChanges` | `WatchChanges` | Post-v0.1 `watch_changes` | Current public CDC uses scoped invalidations and responder-bound opaque checkpoints. |
 | `LanternReplicationService.Snapshot` | No public Go SDK peer Snapshot facade | **Deferred: #1380** | Internal replication bootstrap, not `BackupSnapshot`. |
 | `LanternReplicationService.PeerStatus` | No public Go SDK peer-status facade | **Deferred: peer administration** | Not `GetReplicationStatus`; not an application v0.1 RPC. |
 
@@ -325,5 +326,6 @@ does not promise these helpers. The receipt-bearing variants of
 `PutVertex`, `DeleteVertex`, `DeleteEdge`, and `AddEdge` are also
 deferred even though their optional `receipt_context` shares the
 same four RPC names in the table; v0.1 sends no receipt context.
-The supported singleton `Subscribe` wire surface and available
-single-node `BackupSnapshot` stream remain distinct.
+On current standalone and HA Servers, `WatchChanges` provides the scoped
+change stream and `BackupSnapshot` authorizes a separate pinned logical
+export. See the [current stream contracts](specification/queries.md#exports-change-stream-and-status).

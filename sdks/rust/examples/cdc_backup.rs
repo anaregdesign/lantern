@@ -1,8 +1,9 @@
-//! Verified-HTTPS CDC and graph-only backup example. The archive and
+//! Verified-HTTPS WatchChanges and graph-only backup example. The archive and
 //! separately retained manifest are created only at user-selected paths.
 //! Restore is opt-in and writes to a separately named destination.
 
 use std::{
+    collections::HashSet,
     env,
     error::Error,
     fs::{self, File, OpenOptions},
@@ -14,8 +15,8 @@ use std::{
 };
 
 use lantern_client::{
-    BackupFormat, BackupManifest, IdentityEvent, LanternClient, LanternError, RestoreOptions,
-    StreamOptions, TokenError, TokenProvider,
+    BackupFormat, BackupManifest, ChangeFrame, ChangeInvalidation, ChangeProjection, LanternClient,
+    LanternError, RestoreOptions, StreamOptions, TokenError, TokenProvider, WatchChangesOptions,
 };
 
 struct EnvironmentToken;
@@ -73,6 +74,111 @@ fn read_manifest(path: &str) -> Result<BackupManifest, Box<dyn Error>> {
     Ok(BackupManifest::from_json(std::str::from_utf8(&bytes)?)?)
 }
 
+async fn observe_changes(client: &LanternClient, prefix: &str) -> Result<(), Box<dyn Error>> {
+    let projection = match env::var("LANTERN_CHANGE_PROJECTION").as_deref() {
+        Ok("identity") | Err(_) => ChangeProjection::Identity,
+        Ok("value") => ChangeProjection::Value,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "change projection must be identity or value",
+            )
+            .into());
+        }
+    };
+    let scope = WatchChangesOptions {
+        prefix: prefix.to_owned(),
+        projection,
+        bootstrap: true,
+        cursor: None,
+    };
+    let mut watch = client
+        .watch_changes(
+            scope.clone(),
+            StreamOptions::default()
+                .with_idle(Duration::from_secs(3))
+                .with_lifetime(Duration::from_secs(10)),
+        )
+        .await?;
+    let ChangeFrame {
+        bootstrap: true,
+        cursor: Some(checkpoint),
+        ..
+    } = watch.next_frame().await?
+    else {
+        return Err(io::Error::other("bootstrap did not begin with a checkpoint").into());
+    };
+
+    // Keep the bootstrap tail open during the authorized reads. This example
+    // keeps only resident Vertex identities in memory. A persistent cache
+    // would commit its rebuilt state and the checkpoint in one transaction.
+    let resident_keys = env::var("LANTERN_RESIDENT_KEYS").unwrap_or_default();
+    let mut resident = HashSet::new();
+    let mut checked = 0;
+    for key in resident_keys.split(',').filter(|key| !key.is_empty()) {
+        if !key.starts_with(prefix) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resident keys must be inside the selected private prefix",
+            )
+            .into());
+        }
+        match client.get_vertex(key).await {
+            Ok(_) => {
+                resident.insert(key);
+            }
+            Err(LanternError::NotFound) => {}
+            Err(error) => return Err(error.into()),
+        }
+        checked += 1;
+    }
+    println!("revalidated {checked} resident Vertex identities");
+    drop(watch);
+
+    let mut resumed = client
+        .watch_changes(
+            WatchChangesOptions {
+                bootstrap: false,
+                cursor: Some(checkpoint),
+                ..scope
+            },
+            StreamOptions::default()
+                .with_idle(Duration::from_secs(2))
+                .with_lifetime(Duration::from_secs(10)),
+        )
+        .await?;
+    let mut incomplete = false;
+    let mut observed = 0;
+    loop {
+        match resumed.next_frame().await {
+            Ok(frame) => {
+                observed += frame.invalidations.len();
+                for invalidation in frame.invalidations {
+                    if let ChangeInvalidation::Vertex { key, .. } = invalidation {
+                        resident.remove(key.as_str());
+                    }
+                }
+                // An application may commit this opaque cursor with its cache
+                // update after processing the full frame.
+                incomplete = frame.cursor.is_none();
+                if !incomplete {
+                    println!("observed {observed} scoped invalidations through a complete change");
+                    break;
+                }
+            }
+            Err(LanternError::StreamIdleTimeout) if !incomplete => break,
+            Err(LanternError::StreamIdleTimeout) => {
+                return Err(io::Error::other(
+                    "change stream became idle before its final checkpoint",
+                )
+                .into());
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let endpoint = env::var("LANTERN_ENDPOINT")?;
@@ -87,89 +193,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
     let client = connect(&endpoint).await?;
-    let mut identities = client
-        .bootstrap_identities(
-            StreamOptions::default()
-                .with_idle(Duration::from_secs(3))
-                .with_lifetime(Duration::from_secs(10)),
-        )
-        .await?;
-    let IdentityEvent::Checkpoint(checkpoint) = identities.next_event().await? else {
-        return Err(io::Error::other("bootstrap did not begin with a checkpoint").into());
-    };
+    observe_changes(&client, &prefix).await?;
 
-    // Replace this demonstration with your resident-cache revalidation and
-    // atomic invalidation+cursor transaction before using CDC in production.
-    let resident = env::var("LANTERN_RESIDENT_KEYS").unwrap_or_default();
-    let mut checked = 0;
-    for key in resident.split(',').filter(|key| !key.is_empty()) {
-        if !key.starts_with(&prefix) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "resident keys must be inside the selected private prefix",
-            )
-            .into());
-        }
-        match client.get_vertex(key).await {
-            Ok(_) | Err(LanternError::NotFound) => checked += 1,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let mut cursor = checkpoint.cursor_after_revalidation()?;
-    println!("revalidated {checked} resident identities at the responder's cut");
-    drop(identities);
-
-    let mut resumed = client
-        .resume_identities(
-            cursor.clone(),
-            StreamOptions::default().with_idle(Duration::from_secs(2)),
-        )
-        .await?;
-    let mut incomplete = false;
-    loop {
-        match resumed.next_event().await {
-            Ok(IdentityEvent::Chunk(chunk)) => {
-                incomplete = chunk.next_cursor.is_none();
-                if let Some(next) = chunk.next_cursor {
-                    cursor = next;
-                    println!(
-                        "observed a complete identity invalidation at origin {} seq {}",
-                        chunk.origin, chunk.seq
-                    );
-                    break;
-                }
-            }
-            Ok(IdentityEvent::Checkpoint(_)) => {
-                return Err(io::Error::other("resumed CDC unexpectedly sent a checkpoint").into());
-            }
-            Err(LanternError::StreamIdleTimeout) if !incomplete => break,
-            Err(LanternError::StreamIdleTimeout) => {
-                return Err(io::Error::other(
-                    "identity chunks stopped before the final marker: rebootstrap and revalidate",
-                )
-                .into());
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    drop(resumed);
-    if env::var("LANTERN_SHOW_FULL_CDC").as_deref() == Ok("1") {
-        let mut full = client
-            .subscribe_full_mutations(
-                cursor,
-                StreamOptions::default().with_idle(Duration::from_secs(2)),
-            )
-            .await?;
-        match full.next_mutation().await {
-            Ok(mutation) => println!(
-                "observed explicit full-mode mutation at origin {} seq {}; payload not printed",
-                mutation.origin, mutation.seq
-            ),
-            Err(LanternError::StreamIdleTimeout) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-
+    // BackupSnapshot authorizes a separate export and chooses its own pinned cut.
     let format = match env::var("LANTERN_BACKUP_FORMAT").as_deref() {
         Ok("rust-ndjson-v1") => BackupFormat::RustNdjsonV1,
         Ok("protobuf") | Err(_) => BackupFormat::LengthDelimitedProtobuf,

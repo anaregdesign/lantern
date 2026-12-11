@@ -9,6 +9,7 @@ use crate::{
     transport::DataStream,
 };
 use prost::Message;
+use tonic::Code;
 
 /// Opaque Server checkpoint. Persist only after applying its whole frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,7 +101,7 @@ impl LanternClient {
                 stream,
             )
             .await
-            .map_err(crate::cdc::cdc_rpc_error)?;
+            .map_err(cdc_rpc_error)?;
         Ok(ChangeStream {
             wire: Some(wire),
             projection: options.projection,
@@ -126,7 +127,7 @@ impl ChangeStream {
             .ok_or_else(|| gap("public change stream has ended"))?
             .next()
             .await
-            .map_err(crate::cdc::cdc_rpc_error)?
+            .map_err(cdc_rpc_error)?
             .ok_or_else(|| gap("public change stream ended unexpectedly"))?;
         let frame = decode_frame(&raw, self.projection)?;
         if frame.bootstrap && (!self.bootstrap || self.bootstrapped)
@@ -136,6 +137,14 @@ impl ChangeStream {
         }
         self.bootstrapped |= frame.bootstrap;
         Ok(frame)
+    }
+}
+fn cdc_rpc_error(error: LanternError) -> LanternError {
+    match error {
+        LanternError::Rpc(failure) if failure.status().code() == Code::FailedPrecondition => {
+            LanternError::CdcGap(CdcGap::rpc(failure))
+        }
+        other => other,
     }
 }
 fn gap(reason: &'static str) -> LanternError {
@@ -262,6 +271,28 @@ mod tests {
         assert!(ChangeCursor::new(vec![]).is_err());
         assert!(ChangeCursor::new(vec![1; 8193]).is_err());
     }
+
+    #[test]
+    fn explicit_gap_keeps_original_failed_precondition_status() {
+        for cause in [
+            "gapped: retained history evicted",
+            "publication generation changed after Snapshot",
+        ] {
+            let status = tonic::Status::failed_precondition(cause);
+            let LanternError::CdcGap(gap) = cdc_rpc_error(LanternError::from(status)) else {
+                panic!("expected a typed gap");
+            };
+            let failure = gap.failure().expect("original server status");
+            assert_eq!(failure.status().code(), Code::FailedPrecondition);
+            assert_eq!(failure.status().message(), cause);
+        }
+        let unauthorized = tonic::Status::unauthenticated("token invalid");
+        assert!(matches!(
+            cdc_rpc_error(LanternError::from(unauthorized)),
+            LanternError::Rpc(_)
+        ));
+    }
+
     #[tokio::test]
     #[ignore = "run through the certified OIDC root integration fixture"]
     async fn real_public_scoped_wire() -> Result<(), Box<dyn std::error::Error>> {
