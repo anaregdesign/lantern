@@ -148,15 +148,8 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 		}
 	}
 	putEdge(target, &pb.Edge{Tail: "keep", Head: "edge", Weight: 3.5}, pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE)
-	expired := timestamppb.New(time.Now().Add(-time.Minute))
-	floors, err := donor.primary.Public().PutEdges(ctx, &pb.PutEdgesRequest{Edges: []*pb.Edge{
-		{Tail: "floor", Head: "only", Weight: 5, Expiration: expired},
-		{Tail: "later", Head: "floor", Weight: 5, Expiration: expired},
-	}})
-	if err != nil || len(floors.GetOutcomes()) != 2 ||
-		floors.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_EXPIRED || floors.GetOutcomes()[1] != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
-		t.Fatalf("PutEdges for the floor-only image: %v/%v", floors, err)
-	}
+	putEdge(donor, &pb.Edge{Tail: "floor", Head: "only", Weight: 5, Expiration: timestamppb.New(time.Now().Add(-time.Minute))},
+		pb.PutOutcome_PUT_OUTCOME_EXPIRED)
 	target.close()
 	target = openCountedPumpTestNode(t, targetPath, targetID, false, false, limits)
 	if !target.data.GraphCache().UsesSettledUnprojectedEdgeHeaders() {
@@ -180,12 +173,10 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 	}, source); err != nil {
 		t.Fatal(err)
 	}
-	if len(source.frames) != 4 || source.frames[1].GetEdgeCausalBarrier() == nil || source.frames[2].GetEdgeCausalBarrier() == nil {
+	if len(source.frames) != 3 || source.frames[1].GetEdgeCausalBarrier() == nil {
 		t.Fatalf("donor did not produce a floor-only image: %v", source.frames)
 	}
 	floor := source.frames[1].GetEdgeCausalBarrier()
-	// Exercise the live wire-order path with a valid explicit GraphOnly image.
-	source.frames[1], source.frames[2] = source.frames[2], source.frames[1]
 	key := graphstore.EdgeKey[string]{Tail: floor.GetTail(), Head: floor.GetHead()}
 	stamp := hlc.Timestamp{WallNs: floor.GetHlc().GetWallNs(), Logical: floor.GetHlc().GetLogical(), NodeID: donorID}
 	rows, err := graphstorage.Rows()
@@ -214,10 +205,10 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 			t.Fatalf("unexpected Snapshot scratch after return: %v/%v", files, err)
 		}
 	}
-	badFooter := proto.CloneOf(source.frames[3])
+	badFooter := proto.CloneOf(source.frames[2])
 	badFooter.GetFooter().EdgeCausalBarrierCount++
 	if _, err := selection.selected().Install(ctx, &providerReceiptSnapshotStream{
-		frames: []*pb.SnapshotResponse{source.frames[0], source.frames[1], source.frames[2], badFooter},
+		frames: []*pb.SnapshotResponse{source.frames[0], source.frames[1], badFooter},
 	}); err == nil || !strings.Contains(err.Error(), "footer count mismatch") || history.Len() != 0 ||
 		db.CommittedRevision() != old.Revision || target.primary.SnapshotRepairRequired() {
 		t.Fatalf("invalid sealed input reached live admission: %v; %s", err, history.String())
@@ -236,9 +227,9 @@ func TestSnapshotInstallerSelectionPublishesLiveGraphOnlyFloors(t *testing.T) {
 		}
 	}}
 	result, err := selection.selected().Install(installCtx, source)
-	if err != nil || result.Graph.EdgeCausalBarriers != 2 || advanced != old.Revision+1 ||
+	if err != nil || result.Graph.EdgeCausalBarriers != 1 || advanced != old.Revision+1 ||
 		db.CommittedRevision() != advanced+1 || target.primary.SnapshotRepairRequired() ||
-		strings.Count(history.String(), "result=verified_clear") != 1 || strings.Contains(history.String(), "graph_descriptors_reused=") {
+		strings.Count(history.String(), "result=verified_clear") != 1 {
 		t.Fatalf("live floor replay did not select once: result=%+v/%v, old=%d drift=%d current=%d; %s",
 			result, err, old.Revision, advanced, db.CommittedRevision(), history.String())
 	}

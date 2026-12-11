@@ -130,7 +130,7 @@ survives ordinary collection until a qualifying write replaces it.
 
 ## Endpoint policy and disclosure
 
-OFF supports implicit endpoint creation for ordinary Add and Put: an admitted
+OFF supports implicit endpoint creation for ordinary Add and Put. An admitted
 live effect can create a present nil-valued Vertex with the Edge input deadline
 when an endpoint is missing or expired. Existing live endpoints keep their
 value and lifetime. A duplicate, causal refusal, or a born-expired effect does
@@ -144,7 +144,7 @@ and `WR` require the corresponding read or write grant on the ordered tail
 and head. Grants union across authorized Roles. `RR` is the fresh default and
 permits mutation with both reads. Read and effect disclosure require read on
 both endpoints. Protected Add and Put require live endpoints for a live effect
-at application; their accepted effects never create, extend or resurrect a
+at application. Their accepted effects never create, extend or resurrect a
 Vertex. Existing-endpoint Create and mixed mutation Adds have the same
 endpoint-preserving rule even in OFF. An admitted deletion can remove a
 hidden retained Source or install a floor when its authorized endpoints are

@@ -31,7 +31,7 @@ retained history. Production callers use durable point reads and range iterators
 with bounded pages or bounded batches. One maximum admissible row and its
 simultaneous copies must fit the applicable budgets, or admission must refuse
 before materialization. Large plans that cannot be streamed or paged within a
-memory limit require separately charged, rewindable storage; incomplete runs
+memory limit require separately charged, rewindable storage. Incomplete runs
 stay hidden.
 
 Charge separately for operations, queued work, maximum decoded and encoded row
@@ -49,7 +49,7 @@ refuse fresh work without changing committed state. Apply bounded work limits to
 CPU/time and skipped or denied rows as well as rows emitted.
 
 Use Tarp's own value and index caches for storage reuse. A shared Lantern LRU
-may reuse decoded or derived work; each consumer owns validity and invalidation
+may reuse decoded or derived work. Each consumer owns validity and invalidation
 by store, generation or proved narrower version, observation time, TTL and
 authorization scope. Cache bypass, miss and eviction cannot change the result,
 the work-limit decision or the authority of accepted and repair state. Charge
@@ -147,7 +147,7 @@ authority, scope, format, order and same-ID evidence before Apply. Accepting an
 out-of-order frame for bounded waiting does not update the committed frontier.
 Keep enough separately charged work to admit the legal next contiguous record
 or refuse speculative future work. A duplicate with matching evidence does not
-re-execute; contradictory evidence is rejected. Advance Origin and Relay only
+re-execute. Contradictory evidence is rejected. Advance Origin and Relay only
 with the committed effect, including admitted no-op outcomes. Reply to
 replication from one certified contiguous prefix. Retain the configured bounded
 Relay window and keep any history proof needed beyond it in durable, ordered
@@ -164,7 +164,7 @@ clock, contiguous Origin witnesses and the shared cutoff. Validate identity,
 namespace, selected rows, digests, epoch, HLC, Relay/Origin consistency and Search
 evidence as applicable before selection. Use point lookup, streaming joins,
 bounded scratch and an exact candidate witness. Bind tail resumption to the
-same authenticated responder, cut and reserved position; the next sequence
+same authenticated responder, cut and reserved position. The next sequence
 must be contiguous. A mismatched, truncated, invalid, over-limit or unsupported
 candidate fails before selection and leaves the installed cut unchanged. If a
 valid image was already selected, a subsequently invalid tail leaves that cut
@@ -189,7 +189,7 @@ Search observes a certified base/suffix or follows its declared rebuild and
 unavailability contract. Validate the configured workload and public
 authorization authority independently. The selected revision is the only
 basis for new visibility. A definite pre-selection refusal leaves the old cut
-selected; if the process stops after actual selection, recovery proves and
+selected. If the process stops after actual selection, recovery proves and
 opens the new cut. Check the selector and manifests before considering any
 candidate disposable. Missing, corrupt, foreign or unsupported state fails
 closed. An explicit fresh initialization of an empty directory has distinct
@@ -226,7 +226,7 @@ causal barriers, and don't treat housekeeping lag as logical liveness.
 Reclaim an inactive generation only after its last pin and pending lifecycle
 owner release it. Charge active, hidden and retired generations, archive runs
 and descriptors while they overlap. Cancellation can release reversible
-candidate work; ambiguous cleanup remains owned until verified. Supported
+candidate work. Ambiguous cleanup remains owned until verified. Supported
 opens, restores and Snapshot receivers accept only the declared format and
 current authority profile. Remove operational production readers and alternate
 commit/repair coordinators that existed solely for retired contracts.
