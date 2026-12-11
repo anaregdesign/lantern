@@ -57,11 +57,15 @@ func (s *initialSnapshotTestStream) Err() error                { return nil }
 
 type initialSnapshotTargetProbe struct {
 	*Executor
+	declineInitial bool
 	installed      bool
 	searchIndexErr error
 }
 
 func (p *initialSnapshotTargetProbe) InstallInitialGraphSnapshot(ctx context.Context, source *replication.InitialGraphSnapshotSource) (bool, error, error) {
+	if p.declineInitial {
+		return false, nil, nil
+	}
 	installed, searchErr, err := p.Executor.InstallInitialGraphSnapshot(ctx, source)
 	p.installed = installed
 	return installed, searchErr, err
@@ -5759,7 +5763,9 @@ func TestTarpFallbackSnapshotRejectsMissingCommittedVertexPreimage(t *testing.T)
 		t.Fatal(err)
 	}
 	spool := replication.GraphSnapshotSpoolConfig{Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20}
-	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(receiver, spool, nil)
+	// Select the live path with a valid GraphOnly header.
+	probe := &initialSnapshotTargetProbe{Executor: receiver, declineInitial: true}
+	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(probe, spool, nil)
 	if _, err := installer.Install(ctx, &initialSnapshotTestStream{frames: sink.frames}); !errors.Is(err, graphstore.ErrInvalidRow) {
 		t.Fatalf("fallback install error = %v, want unreadable cold preimage", err)
 	}
@@ -5801,7 +5807,7 @@ func TestTarpLiveGraphSnapshotSeparatesSearchRebuildFailure(t *testing.T) {
 	if err := os.Chmod(scratch, 0700); err != nil {
 		t.Fatal(err)
 	}
-	probe := &initialSnapshotTargetProbe{Executor: receiver}
+	probe := &initialSnapshotTargetProbe{Executor: receiver, declineInitial: true}
 	installer := replication.NewCertifiedGraphOnlySnapshotInstaller(probe, replication.GraphSnapshotSpoolConfig{
 		Directory: scratch, MaxDiskBytes: 8 << 20, MaxFrameBytes: 1 << 20,
 	}, nil)
