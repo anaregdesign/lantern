@@ -8,6 +8,90 @@ inductive Write where
   | put (key value : Bytes)
   | delete (key : Bytes)
 
+def Write.key : Write → Bytes
+  | .put key _ | .delete key => key
+
+def Write.value : Write → Option Bytes
+  | .put _ value => some value
+  | .delete _ => none
+
+abbrev View := Bytes → Option Bytes
+
+/-- Coalescing has already selected the final edit for each key. -/
+def readEdited (before : View) (key : Bytes) : List Write → Option Bytes
+  | [] => before key
+  | write :: rest => if key = write.key then write.value else readEdited before key rest
+
+private theorem readEdited_of_absent_key (before : View) (key : Bytes) (writes : List Write)
+    (absent : key ∉ writes.map Write.key) : readEdited before key writes = before key := by
+  induction writes with
+  | nil => rfl
+  | cons write rest ih =>
+    have parts : key ≠ write.key ∧ key ∉ rest.map Write.key := by
+      simpa using absent
+    simp [readEdited, parts.1, ih parts.2]
+
+def effectiveWrite (pinned : View) : Write → Bool
+  | .put _ _ => true
+  | .delete key => (pinned key).isSome
+
+/-- Seal the final edits under a pinned application cut. The engine receives
+only the resulting puts and deletes and does not query the cut for the planner. -/
+def sealWrites (pinned : View) : List Write → List Write
+  | [] => []
+  | write :: rest =>
+    if effectiveWrite pinned write then write :: sealWrites pinned rest else sealWrites pinned rest
+
+theorem sealed_writes_preserve_exact_pinned_effect (pinned : View) (key : Bytes)
+    (writes : List Write) (unique : (writes.map Write.key).Nodup) :
+    readEdited pinned key (sealWrites pinned writes) = readEdited pinned key writes := by
+  induction writes with
+  | nil => rfl
+  | cons write rest ih =>
+    have tail := (List.nodup_cons.mp unique).2
+    have head := (List.nodup_cons.mp unique).1
+    cases write with
+    | put row value =>
+      simp [sealWrites, effectiveWrite, readEdited, ih tail]
+    | delete row =>
+      cases before : pinned row with
+      | some value =>
+        simp [sealWrites, effectiveWrite, readEdited, before, ih tail]
+      | none =>
+        by_cases sameKey : key = row
+        · subst key
+          have absent : row ∉ rest.map Write.key := head
+          simpa [sealWrites, effectiveWrite, readEdited, before, ih tail, Write.key, Write.value]
+            using readEdited_of_absent_key pinned row rest absent
+        · simp [sealWrites, effectiveWrite, readEdited, before, sameKey, ih tail,
+            Write.key]
+
+theorem sealed_writes_restaging_matches_same_cut (left right : View) (writes : List Write)
+    (same : ∀ key, (left key).isSome = (right key).isSome) :
+    sealWrites left writes = sealWrites right writes := by
+  have decisions : effectiveWrite left = effectiveWrite right := by
+    funext write
+    cases write with
+    | put key value => rfl
+    | delete key => exact same key
+  induction writes with
+  | nil => rfl
+  | cons write rest ih => simp [sealWrites, decisions, ih]
+
+/-- A count-limited input needs at most one additional edit to identify the
+first excessive entry. A byte limit may stop the plan earlier. -/
+def stagedCountPrefix (limit : Nat) (sealed : List Write) : List Write :=
+  sealed.take (limit + 1)
+
+theorem staged_count_prefix_is_bounded (limit : Nat) (sealed : List Write) :
+    (stagedCountPrefix limit sealed).length ≤ limit + 1 := by
+  rw [stagedCountPrefix, List.length_take]
+  exact Nat.min_le_left _ _
+
+theorem staged_count_prefix_keeps_every_admissible_edit (limit : Nat) (sealed : List Write)
+    (fits : sealed.length ≤ limit) : stagedCountPrefix limit sealed = sealed := by
+  exact List.take_of_length_le (by omega)
+
 /-- This is the complete application-to-engine vocabulary of the model.
 The caller encodes its rows before issuing an operation. -/
 inductive Operation where

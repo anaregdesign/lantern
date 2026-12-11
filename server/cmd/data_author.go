@@ -87,6 +87,7 @@ func initDataAuthor(ctx context.Context, args []string, out io.Writer, environme
 	domain := flags.String("domain-sha256", "", "independently retained data workload Domain digest in hex")
 	member := flags.String("member-id", "", "operator-approved 16-byte data workload Member ID in hex")
 	key := flags.String("public-key", "", "operator-approved raw Ed25519 workload public key in hex")
+	jsonOutput := flags.Bool("json", false, "emit the initialized Origin as JSON")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -138,6 +139,11 @@ func initDataAuthor(ctx context.Context, args []string, out io.Writer, environme
 	node, err := backup.InitializeAuthorGraphStore(ctx, *target, budgets, path, identity, receipt)
 	if err != nil {
 		return err
+	}
+	if *jsonOutput {
+		return json.NewEncoder(out).Encode(struct {
+			Origin string `json:"origin"`
+		}{Origin: hex.EncodeToString(node[:])})
 	}
 	_, err = fmt.Fprintf(out, "Initialized D4-enrolled Graph with new Origin %x. Author custody is unenrolled until verified selection.\n", node)
 	return err

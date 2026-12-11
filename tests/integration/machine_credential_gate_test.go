@@ -88,7 +88,6 @@ func TestMachineCredentialConfiguredAppGate(t *testing.T) {
 	machineCredentialGateEnrollment(t, input, nodes, signer, publicPEM, operator)
 	t.Log("normal CLI enrolled the exact offline public key into all three signed serving identities")
 
-	checkPublisher, stopPublisher := securityProvisioningPublisher(t, serving, filepath.Join(operator, "publisher.json"), filepath.Join(operator, "state.json"), "init")
 	if err := releasePrivate(); err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +101,8 @@ func TestMachineCredentialConfiguredAppGate(t *testing.T) {
 	}
 	transport := &http.Client{Transport: authIngressRoundTripper{h2cClient().Transport}, Timeout: 10 * time.Second}
 	var members []member
+	var graphs []string
+	var environments [][]string
 	for i, node := range nodes {
 		address := strings.TrimPrefix(public[i], "https://")
 		_, port, err := net.SplitHostPort(address)
@@ -111,13 +112,17 @@ func TestMachineCredentialConfiguredAppGate(t *testing.T) {
 		graph := filepath.Join(root, fmt.Sprintf("graph-%d", i+1))
 		env := append(encode(securityProvisioningNodeInput(input, node["name"])),
 			"LANTERN_DATA_DIR="+graph, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=",
-			"LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
-		command(env, cli, "init-graph-store", "--target", graph)
-		command(env, serving, "init-security")
+			"LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0", securityProvisioningAuthorCustodyEnv(t))
 		origin := "http://" + address
+		graphs, environments = append(graphs, graph), append(environments, env)
 		members = append(members, member{env: env, origin: origin, control: graphv1connect.NewLanternSecurityServiceClient(transport, origin),
 			data: graphv1connect.NewLanternServiceClient(transport, origin)})
 	}
+	checkPublisher, stopPublisher := securityProvisioningPublisher(t, serving, filepath.Join(operator, "publisher.json"), filepath.Join(operator, "state.json"), "init")
+	for _, env := range environments {
+		command(env, serving, "init-security")
+	}
+	securityProvisioningGraphAuthors(t, serving, operator, graphs, environments)
 	if err := releasePublic(); err != nil {
 		t.Fatal(err)
 	}

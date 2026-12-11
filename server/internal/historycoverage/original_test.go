@@ -3,6 +3,7 @@ package historycoverage
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -234,5 +236,47 @@ func TestOriginalForMutationUsesTypedDeadline(t *testing.T) {
 				t.Fatalf("typed deadline = %+v, %v", o, err)
 			}
 		})
+	}
+}
+
+func TestAcceptedEdgeCreateHasRetainedOriginalProof(t *testing.T) {
+	f := makeCoverageFixture(t)
+	verified, err := Verify(f.sign(t, f.certificate), f.trust, f.now, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	author := f.certificate.Authors[1]
+	origin := author.Binding.Origin
+	item := &pb.EdgeCreateEffectItem{Original: &pb.Edge{Tail: "data:tail", Head: "data:head", Weight: 1},
+		Outcome: pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE}
+	mutation := &pb.Mutation{Seq: author.FirstSeq, Origin: origin[:], Hlc: &pb.HLCTimestamp{NodeId: origin[:], WallNs: f.now.UnixNano()},
+		Op: &pb.MutationOp{Op: &pb.MutationOp_EdgeCreateEffect{EdgeCreateEffect: &pb.EdgeCreateEffect{Items: []*pb.EdgeCreateEffectItem{item}}}}}
+	statement := func() Original {
+		t.Helper()
+		body, err := (proto.MarshalOptions{Deterministic: true}).Marshal(mutation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		original, err := OriginalForMutation(mutation, sha256.Sum256(body))
+		if err != nil || original.Kind != OriginalMutation || !original.Deadline.IsZero() {
+			t.Fatalf("accepted Create did not form a non-Delete Original: %+v, %v", original, err)
+		}
+		return original
+	}
+	original := statement()
+	proof, err := verified.SignOriginal(f.keys[author.Binding.Member], original, verified.ActiveCohort(), f.now, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verified.VerifyRetainedOriginal(original, proof); err != nil {
+		t.Fatal(err)
+	}
+	item.Outcome = pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_EDGE_EXISTS
+	if err := verified.VerifyRetainedOriginal(statement(), proof); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("proof accepted a different local Create outcome: %v", err)
+	}
+	mutation.TombstoneExpiration = timestamppb.New(verified.Deadline())
+	if _, err := OriginalForMutation(mutation, original.Digest); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Create accepted a Delete deadline: %v", err)
 	}
 }

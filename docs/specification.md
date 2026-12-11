@@ -32,6 +32,8 @@ Lantern certifies the application cut from exact storage evidence and its own ch
 
 Implement application-specific behavior in Lantern using published generic Tarp primitives. Keep application guards in the Lantern adapter, including checks made immediately before selection. Pass the resulting generic batch to Tarp. Keep Tarp usable without Lantern types, policy callbacks, workload constants or release dependencies. Audit the adapter inputs, dependency direction and normal production entry points. Exercise matching physical commits with distinct application authority, and a verified physical reopen that lacks the required Lantern cut evidence, to verify that the application owns the final admission decision.
 
+For a staged batch, Lantern coalesces edits by their final key and resolves redundant deletes against the same pinned predecessor used for admission. The native input can replay the resulting opaque edits without consulting Graph state, publication policy or time. The plan keeps only bounded planning state and preserves the effective byte and entry checks. A refused plan leaves the predecessor selected.
+
 For native Backup, Lantern acquires a read pin and prepares the native image from the same committed user sequence. Lantern reads its witness from the pin and drives the engine copy as a separate generic operation. Lantern publishes a catalog point only after verifying that the copied image and the witness refer to the paired sequence. A copied image alone grants no Backup catalog or restore authority.
 
 ## Transfer boundaries and version cutover
@@ -57,6 +59,8 @@ The Lean model checks the stated abstract rules and transitions. Go implementati
 - `Lantern.Composition.released_page_binds_selected_generation` ties fresh read release and its budget to the exact published generation and revision.
 - `Lantern.Composition.opening_cannot_admit_fresh_public_read` checks the readiness boundary while physical state is opening.
 - `Lantern.Storage.same_opaque_operations_produce_same_storage_observations` checks the storage interface's independence from application state.
+- `Lantern.Storage.sealed_writes_preserve_exact_pinned_effect` and `Lantern.Storage.sealed_writes_restaging_matches_same_cut` verify the logical effects of omitting redundant final deletes and the exact edit sequence on restaging with the same key presence.
+- `Lantern.Storage.staged_count_prefix_is_bounded` and `Lantern.Storage.staged_count_prefix_keeps_every_admissible_edit` bound the entries needed to identify the first count refusal and keep every admissible edit.
 - `Lantern.Storage.maintenance_preserves_application_input` derives preservation through any sequence of engine checkpoints and compactions from the engine's key/value preservation contract.
 - `Lantern.Storage.same_committed_cut_can_release_differently`, `Lantern.Storage.selected_write_requires_exact_lantern_evidence` and `Lantern.Storage.lantern_policy_preserves_physical_step` check application admission on a selected opaque storage result.
 - `Lantern.Storage.physical_commit_cannot_grant_application_authority` and `Lantern.Storage.physical_image_cannot_certify_application_reopen` require Lantern's certification before release or restored readiness.

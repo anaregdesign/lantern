@@ -165,7 +165,8 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 			public := securityProvisioningAddress(t)
 			_, port, _ := net.SplitHostPort(public)
 			metrics := securityProvisioningAddress(t)
-			env = append(env, "LANTERN_DATA_DIR="+filepath.Join(t.TempDir(), "graph"), "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR="+metrics, "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
+			graph := filepath.Join(t.TempDir(), "graph")
+			env = append(env, "LANTERN_DATA_DIR="+graph, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR="+metrics, "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
 			before := securityProvisioningSnapshot(t, root)
 			if _, err := securityProvisioningCommand(t, binary, env); err == nil {
 				t.Fatal("ordinary startup initialized missing native state")
@@ -180,6 +181,8 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 			if _, err := securityProvisioningCommand(t, binary, env, "init-security"); err == nil || !reflect.DeepEqual(initialized, securityProvisioningSnapshot(t, root)) {
 				t.Fatal("repeated initialization replaced retained native state")
 			}
+			env = append(env, securityProvisioningAuthorCustodyEnv(t))
+			securityProvisioningGraphAuthors(t, binary, filepath.Join(root, "operator"), []string{graph}, [][]string{env})
 			issuer.server = &httptest.Server{URL: "http://" + public}
 			stop := securityProvisioningStart(t, binary, env, issuer.server.URL)
 			assertReady := func() {
@@ -275,6 +278,7 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 				if _, err := control.GetCurrentPrincipal(t.Context(), securityWireRequest(issuer.token(t, "admin", nil), &pb.GetCurrentPrincipalRequest{})); err != nil {
 					t.Fatal("clean restart lost provisioned identity", err)
 				}
+				securityProvisioningSingletonCreateState(t, graphv1connect.NewLanternServiceClient(httpClient, issuer.server.URL), issuer.token(t, "admin", nil))
 			}
 			stop()
 			config := securityProvisioningLoad(t, input, "node-1")
@@ -360,8 +364,10 @@ func securityProvisioningSuppliedLifecycle(t *testing.T, binary string) {
 	}
 	address := securityProvisioningAddress(t)
 	_, port, _ := net.SplitHostPort(address)
-	operational := []string{"LANTERN_DATA_DIR=" + filepath.Join(t.TempDir(), "graph"), "LANTERN_PORT=" + port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0"}
+	graph := filepath.Join(t.TempDir(), "graph")
+	operational := []string{"LANTERN_DATA_DIR=" + graph, "LANTERN_PORT=" + port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0", securityProvisioningAuthorCustodyEnv(t)}
 	env = append(env, operational...)
+	securityProvisioningGraphAuthors(t, binary, filepath.Join(root, "operator"), []string{graph}, [][]string{env})
 	origin := "http://" + address
 	adminIssuer.server = &httptest.Server{URL: origin}
 	addedIssuer.server = adminIssuer.server
@@ -580,6 +586,11 @@ func securityProvisioningSingletonCreate(t *testing.T, data graphv1connect.Lante
 	if err != nil || !reflect.DeepEqual(result.Msg.GetOutcomes(), want) {
 		t.Fatal("generated singleton changed existing-endpoint Create outcomes", err)
 	}
+	securityProvisioningSingletonCreateState(t, data, token)
+}
+
+func securityProvisioningSingletonCreateState(t *testing.T, data graphv1connect.LanternServiceClient, token string) {
+	t.Helper()
 	edge, err := data.GetEdge(t.Context(), securityWireRequest(token, &pb.GetEdgeRequest{Tail: "singleton:tail", Head: "singleton:head"}))
 	if err != nil || edge.Msg.GetEdge().GetWeight() != 2 {
 		t.Fatal("generated singleton Create overwrote an existing edge", err)
@@ -611,26 +622,27 @@ func securityProvisioningFixedCohort(t *testing.T, binary string) {
 		t.Log(securityProvisioningDiagnostic(input))
 		t.Fatalf("fixed cohort provisioning failed: %v\n%s", err, output)
 	}
-	publisherConfig, publisherState := filepath.Join(operator, "publisher.json"), filepath.Join(operator, "state.json")
-	checkPublisher, stopPublisher := securityProvisioningPublisher(t, binary, publisherConfig, publisherState, "init")
 	var environments [][]string
-	var origins []string
+	var origins, graphs []string
 	for i := 1; i <= 3; i++ {
 		ref, _ := json.Marshal(securityProvisioningNodeInput(input, fmt.Sprintf("node-%d", i)))
 		env := securityProvisioningEnvironment(string(ref))
 		address := securityProvisioningAddress(t)
 		_, port, _ := net.SplitHostPort(address)
 		graphDir := filepath.Join(t.TempDir(), "graph")
-		env = append(env, "LANTERN_DATA_DIR="+graphDir, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
-		if output, err := securityProvisioningCommand(t, binary, env, "init-graph-store", "--target", graphDir); err != nil {
-			t.Fatalf("fixed cohort Graph initialization failed: %v\n%s", err, output)
-		}
+		env = append(env, "LANTERN_DATA_DIR="+graphDir, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0", securityProvisioningAuthorCustodyEnv(t))
+		environments = append(environments, env)
+		origins = append(origins, "http://"+address)
+		graphs = append(graphs, graphDir)
+	}
+	publisherConfig, publisherState := filepath.Join(operator, "publisher.json"), filepath.Join(operator, "state.json")
+	checkPublisher, stopPublisher := securityProvisioningPublisher(t, binary, publisherConfig, publisherState, "init")
+	for _, env := range environments {
 		if output, err := securityProvisioningCommand(t, binary, env, "init-security"); err != nil {
 			t.Fatalf("fixed cohort initialization failed: %v\n%s", err, output)
 		}
-		environments = append(environments, env)
-		origins = append(origins, "http://"+address)
 	}
+	securityProvisioningGraphAuthors(t, binary, operator, graphs, environments)
 	startGroup := func() []func() {
 		var waits, stops []func()
 		for i, env := range environments {
@@ -746,6 +758,108 @@ func securityProvisioningFixedCohort(t *testing.T, binary string) {
 		stop()
 	}
 	stopPublisher()
+}
+
+func securityProvisioningAuthorCustodyEnv(t *testing.T) string {
+	t.Helper()
+	return "LANTERN_DATA_AUTHOR_CUSTODY_FILE=" + filepath.Join(securityProvisioningDirectory(t), "author.json")
+}
+
+// Use the operator workflow with the existing provisioned OIDC roster. These
+// fixtures use the compile-time UTC source for explicit stopped activation.
+func securityProvisioningGraphAuthors(t *testing.T, binary, operator string, graphs []string, environments [][]string) {
+	t.Helper()
+	type author struct {
+		Member string `json:"member_id"`
+		Origin string `json:"origin"`
+		Key    string `json:"public_key"`
+	}
+	var plan struct {
+		Domain  string    `json:"domain_sha256"`
+		Donor   string    `json:"donor_member_id"`
+		Format  string    `json:"format"`
+		Starts  time.Time `json:"starts"`
+		Ends    time.Time `json:"ends"`
+		Authors []author  `json:"authors"`
+	}
+	command := func(env []string, operation string, args ...string) []byte {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, binary, append([]string{"data-author", operation}, args...)...)
+		cmd.Env = env
+		out, err := cmd.Output()
+		if err != nil {
+			var exited *exec.ExitError
+			if errors.As(err, &exited) {
+				t.Fatalf("data-author %s: %v\n%s", operation, err, exited.Stderr)
+			}
+			t.Fatalf("data-author %s: %v", operation, err)
+		}
+		return out
+	}
+	var roster []byte
+	for i, env := range environments {
+		cfg, err := provider.NewConfig(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := provider.NewPeerPlaneConfig(cfg)
+		enrollment, err := provider.ReadDataAuthorEnrollment(peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		material, err := os.ReadFile(peer.Identity.ManifestFile)
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(material)) != enrollment.RosterSHA256 {
+			t.Fatal("the signed data roster changed during enrollment", err)
+		}
+		if i == 0 {
+			roster = material
+			var signed struct {
+				Payload struct {
+					IssuedAt  time.Time `json:"issued_at"`
+					ExpiresAt time.Time `json:"expires_at"`
+				} `json:"payload"`
+			}
+			if err := json.Unmarshal(roster, &signed); err != nil {
+				t.Fatal(err)
+			}
+			plan.Domain, plan.Donor, plan.Format = enrollment.DomainSHA256, enrollment.MemberID, "graph-only"
+			plan.Starts, plan.Ends = signed.Payload.IssuedAt, signed.Payload.ExpiresAt
+		} else if !bytes.Equal(material, roster) || enrollment.DomainSHA256 != plan.Domain {
+			t.Fatal("fixed cohort members disagree on the initial signed data roster")
+		}
+		var initialized struct {
+			Origin string `json:"origin"`
+		}
+		output := command(env, "init", "--target", graphs[i], "--domain-sha256", enrollment.DomainSHA256,
+			"--member-id", enrollment.MemberID, "--public-key", enrollment.PublicKey, "--json")
+		if err := json.Unmarshal(output, &initialized); err != nil || initialized.Origin == "" {
+			t.Fatal("stopped initialization did not return its new Origin", err)
+		}
+		plan.Authors = append(plan.Authors, author{Member: enrollment.MemberID, Origin: initialized.Origin, Key: enrollment.PublicKey})
+	}
+	write := func(name string, data []byte) string {
+		t.Helper()
+		path := filepath.Join(operator, name)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planFile, rosterFile := write("data-author-plan.json", raw), write("data-author-roster.json", roster)
+	proposal := command(environments[0], "propose-genesis", "--target", graphs[0], "--plan", planFile, "--roster", rosterFile)
+	proposalFile := write("data-author-proposal.bin", proposal)
+	certificate := command(securityProvisioningEnvironment(""), "sign-genesis", "--plan", planFile, "--roster", rosterFile,
+		"--proposal", proposalFile, "--operator-key-file", filepath.Join(operator, "data-signing-key.pem"))
+	certificateFile := write("data-author-certificate.bin", certificate)
+	for i, env := range environments {
+		command(env, "activate-genesis", "--target", graphs[i], "--certificate", certificateFile, "--roster", rosterFile)
+	}
 }
 
 func securityProvisioningPublisher(t *testing.T, binary, config, state, mode string) (func(), func()) {

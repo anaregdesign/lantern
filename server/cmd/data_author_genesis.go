@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"io"
@@ -15,6 +16,7 @@ func proposeDataAuthorGenesis(ctx context.Context, args []string, out io.Writer,
 	target := flags.String("target", "", "newly enrolled stopped donor Graph directory")
 	plan := flags.String("plan", "", "absolute path to the independently reviewed genesis plan JSON")
 	roster := flags.String("roster", "", "absolute path to the operator-signed workload roster")
+	textOutput := flags.Bool("base64", false, "emit the donor proposal as one base64 line")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -36,6 +38,9 @@ func proposeDataAuthorGenesis(ctx context.Context, args []string, out io.Writer,
 	raw, err := provider.ProposeDataAuthorGenesis(ctx, db, owner, provider.NewPeerPlaneConfig(cfg), *plan, *roster)
 	if err != nil {
 		return err
+	}
+	if *textOutput {
+		return writeAuthorArtifact(out, []byte(base64.StdEncoding.EncodeToString(raw)+"\n"))
 	}
 	return writeAuthorArtifact(out, raw)
 }

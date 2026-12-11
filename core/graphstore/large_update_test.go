@@ -62,6 +62,113 @@ func TestStagedInputMeasuresEncodedBytesAndFiles(t *testing.T) {
 	}
 }
 
+func TestStagedRowsReplayDeleteDecisionsWithoutThePreimage(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const groups = stagedDeleteBlockSize + 512
+	key := func(gen uint64, i uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 1), i)
+	}
+	stored := []byte("stored")
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w Writer) error {
+		for i := range uint32(groups) {
+			w.Put(key(gen, 3*i), stored)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	plan := newRowUpdate(ctx, view.Generation, db.planDir, &db.rowRunFiles)
+	defer func() {
+		if err := plan.sorter.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for i := range uint32(groups) {
+		plan.Delete(key(view.Generation, 3*i))
+		absent := key(view.Generation, 3*i+1)
+		plan.Put(absent, stored)
+		plan.Delete(absent)
+		plan.Put(key(view.Generation, 3*i+2), stored)
+	}
+	if err := errors.Join(plan.err, plan.sorter.Seal()); err != nil {
+		t.Fatal(err)
+	}
+	if !plan.sorter.Spilled() {
+		t.Fatal("fixture did not spill the sorted run")
+	}
+	manifestEdit := tarp.StagedMutation{Key: []byte(manifestKey), Value: db.head.encode()}
+	source := plan.sorter.Rows()
+	prepared := prepareStagedRows(ctx, view.Snapshot, source, manifestEdit, db.segmentTarget)
+	if prepared.terminal != nil || prepared.rows != 3*groups || prepared.deleteCount != groups || len(prepared.deletes) != 2 {
+		t.Fatalf("unexpected bounded Delete plan: %d rows, %d retained Deletes, %d blocks, %v",
+			prepared.rows, prepared.deleteCount, len(prepared.deletes), prepared.terminal)
+	}
+	if err := view.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		count := 0
+		for got, err := range prepared.mutations(source, manifestEdit) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := manifestEdit
+			if count > 0 {
+				group := uint32((count - 1) / 2)
+				if count%2 == 1 {
+					want = tarp.StagedMutation{Key: key(view.Generation, 3*group), Delete: true}
+				} else {
+					want = tarp.StagedMutation{Key: key(view.Generation, 3*group+2), Value: stored}
+				}
+			}
+			if !bytes.Equal(got.Key, want.Key) || !bytes.Equal(got.Value, want.Value) || got.Delete != want.Delete {
+				t.Fatalf("staged record %d = %+v, want %+v", count, got, want)
+			}
+			count++
+		}
+		if count != 1+2*groups {
+			t.Fatalf("staged stream had %d records", count)
+		}
+	}
+}
+
+func TestStagedRowsReplaysTheExactPrefixBeforeRefusal(t *testing.T) {
+	ctx := t.Context()
+	manifestEdit := tarp.StagedMutation{Key: []byte(manifestKey), Value: []byte("manifest")}
+	key := "S-row"
+	failure := errors.New("staged sorter read failed")
+	source := func(yield func(rowrun.Edit, error) bool) {
+		if yield(rowrun.Edit{Key: key}, nil) {
+			yield(rowrun.Edit{}, failure)
+		}
+	}
+	prepared := prepareStagedRows(ctx, nil, source, manifestEdit, 1024)
+	var got []string
+	for row, err := range prepared.mutations(source, manifestEdit) {
+		if err != nil {
+			if err != failure {
+				t.Fatal(err)
+			}
+			got = append(got, "failure")
+			continue
+		}
+		got = append(got, string(row.Key))
+	}
+	if !slices.Equal(got, []string{manifestKey, key, "failure"}) {
+		t.Fatalf("staged error replayed with another prefix: %v", got)
+	}
+}
+
 func TestStagedInputRefusesOversizedPlan(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -93,6 +200,27 @@ func TestStagedInputRefusesOversizedPlan(t *testing.T) {
 			}
 			if classifyStagedSourceCopyLimit(err, false) != err {
 				t.Fatal("a selector with no copied survivors was allowed to promote")
+			}
+
+			// Staged preparation must stop at the first refused input even
+			// if the sealed run continues, then replay that same limit.
+			source := func(yield func(rowrun.Edit, error) bool) {
+				for i := range test.n + 1 {
+					key := binary.BigEndian.AppendUint32([]byte{'S'}, uint32(i))
+					if !yield(rowrun.Edit{Key: string(key), Value: test.row.Value}, nil) {
+						return
+					}
+				}
+			}
+			manifestEdit := tarp.StagedMutation{Key: []byte(manifestKey), Value: []byte("manifest")}
+			prepared := prepareStagedRows(t.Context(), nil, source, manifestEdit, 2<<20)
+			if !errors.As(prepared.terminal, &limit) || limit.Kind != test.kind || prepared.rows >= uint64(test.n+1) {
+				t.Fatalf("preparation did not bound the replay prefix: %d rows, %v", prepared.rows, prepared.terminal)
+			}
+			_, err = measureStagedInput(prepared.mutations(source, manifestEdit), 2<<20)
+			if !errors.As(err, &op) || op.Phase != "input" || op.Outcome != tarp.NotApplied ||
+				!errors.As(err, &limit) || limit.Kind != test.kind || !canReplaceStagedLimit(err) {
+				t.Fatalf("prepared prefix changed the staged limit outcome: %v", err)
 			}
 		})
 	}

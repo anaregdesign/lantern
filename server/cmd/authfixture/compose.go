@@ -80,6 +80,8 @@ func exportComposeFixture(result *fixture, dir string) error {
 			// never host configuration material or part of its read-only mount.
 			if env["LANTERN_AUTH_MODE"] != "oidc" {
 				env["LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR"] = composeGraphSnapshotSpoolDirectory
+				env["LANTERN_AUTH_MODE"] = "off"
+				setComposeDataAuthorEnvironment(env)
 			}
 		} else {
 			delete(env, "LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR")

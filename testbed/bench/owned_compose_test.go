@@ -653,11 +653,12 @@ func TestOwnedComposeInitializesOnlyFreshMatchingVolumes(t *testing.T) {
 		name  string
 		spool bool
 		count int
-	}{{name: "receipt-six", count: 6}, {name: "graph-nine", spool: true, count: 9}} {
+	}{{name: "receipt-six", count: 6}, {name: "graph-twelve", spool: true, count: 12}} {
 		t.Run(profile.name, func(t *testing.T) {
 			failures := []string{"none", "local-driver-empty-options", "null-driver-options", "root-user", "existing-project", "name-collision", "foreign-config", "external-volume", "unknown-volume", "unknown-mounted-volume", "foreign-driver", "malformed-driver", "bind-driver-options", "nonempty-driver-options", "array-driver-options", "string-driver-options", "bool-driver-options", "foreign-container", "wrong-user", "wrong-image", "running-container", "foreign-volume", "shared-volume", "missing-volume", "readonly-volume", "unexpected-volume", "swapped-target-volumes", "swapped-service-volumes", "nonempty-volume", "failed-final-volume-listing", "newline-only-entry"}
 			if profile.spool {
 				failures = append(failures, "partial-spool", "missing-spool", "duplicate-spool", "wrong-spool-target", "spool-bind", "spool-copy-enabled", "external-spool", "shared-spool", "runtime-spool-missing", "runtime-spool-target", "runtime-spool-bind", "runtime-spool-readonly", "runtime-spool-swapped")
+				failures = append(failures, "partial-custody", "shared-custody", "runtime-custody-readonly")
 			}
 			for _, failure := range failures {
 				t.Run(failure, func(t *testing.T) {
@@ -704,6 +705,14 @@ func TestOwnedComposeInitializesOnlyFreshMatchingVolumes(t *testing.T) {
 								mounts = append(mounts, mount)
 							}
 							declared[spool] = map[string]any{"name": spool}
+							custody := fmt.Sprintf("author-custody-%d", i)
+							declared[custody] = map[string]any{"name": custody}
+							if failure != "partial-custody" || i != 2 {
+								if failure == "shared-custody" && i == 2 {
+									custody = "author-custody-0"
+								}
+								mounts = append(mounts, map[string]any{"type": "volume", "source": custody, "target": "/var/lib/lantern-author", "volume": map[string]any{"nocopy": true}})
+							}
 						}
 						services[fmt.Sprintf("lantern-%d", i)] = map[string]any{"user": "501:20", "volumes": mounts}
 					}
@@ -768,17 +777,6 @@ failure="$2"
 owner=501:20
 if [[ "$failure" == root-user ]]; then owner=0:0; fi
 run_owned_compose_initializer() {
- if [[ "$4" == compose-graph-initializer ]]; then
-  [[ "$TEST_SPOOL" == true && "$1" == "$COMPOSE_PROJECT_NAME" && "$2" == "$TEST_IMAGE" && "$3" == 501:20 &&
-     "$5" =~ ^lantern-[012]-graph-init$ && "$6" == 300 && "$7" == validate_owned_compose_graph_initializer ]] || return 90
-  local service="$5" index
-  index="${service:8:1}"
-  shift 7
-  [[ "$*" == "--network=none --read-only --cap-drop=ALL --pids-limit=64 --mount type=volume,source=state-$index,target=/state,volume-nocopy --entrypoint /app/lantern $TEST_IMAGE init-graph-store --target /state/graph" ]] || return 90
-  [[ "$(grep -c '^chown 501:20 ' "$TEST_CHANGES")" == "$TEST_COUNT" ]] || return 90
-  printf 'graph-init state-%s\n' "$index" >> "$TEST_CHANGES"
-  return
- fi
  [[ "$1" == "$COMPOSE_PROJECT_NAME" && "$2" == "$TEST_IMAGE" && "$3" == 0:0 && "$4" == compose-volume-initializer && "$5" == volume-init && "$6" == 300 && "$7" == validate_owned_compose_volume_initializer ]] || return 90
  shift 7
  docker run --rm --pull=never --user 0:0 "$@"
@@ -821,9 +819,12 @@ docker() {
    if [[ "$failure" == runtime-spool-readonly ]]; then spool_rw=false; fi
   fi
   if [[ "$failure" == runtime-spool-swapped && "$index" -lt 2 ]]; then spool="snapshot-spool-$((1-index))"; fi
-  jq -nc --arg project "$project" --arg user "$user" --arg image "$image" --arg status "$status" --arg service "lantern-$index" --arg state "$state" --arg backup "$backup" --arg spool "$spool" --arg spool_target "$spool_target" --arg spool_type "$spool_type" --argjson with_spool "$TEST_SPOOL" --argjson spool_rw "$spool_rw" --argjson spool_missing "$spool_missing" --argjson missing "$missing" --argjson readonly "$readonly" --argjson extra "$extra" '
+  local custody_rw=true
+  if [[ "$failure" == runtime-custody-readonly && "$index" == 2 ]]; then custody_rw=false; fi
+  jq -nc --arg project "$project" --arg user "$user" --arg image "$image" --arg status "$status" --arg service "lantern-$index" --arg state "$state" --arg backup "$backup" --arg spool "$spool" --arg spool_target "$spool_target" --arg spool_type "$spool_type" --arg custody "author-custody-$index" --argjson custody_rw "$custody_rw" --argjson with_spool "$TEST_SPOOL" --argjson spool_rw "$spool_rw" --argjson spool_missing "$spool_missing" --argjson missing "$missing" --argjson readonly "$readonly" --argjson extra "$extra" '
    {Config:{Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":$service},User:$user},Image:$image,State:{Status:$status},
     Mounts:([{Type:"volume",Destination:"/state",Name:$state,RW:($readonly|not)}]+(if $missing then [] else [{Type:"volume",Destination:"/data",Name:$backup,RW:true}] end)+
+      (if $with_spool then [{Type:"volume",Destination:"/var/lib/lantern-author",Name:$custody,RW:$custody_rw}] else [] end)+
       (if $with_spool and ($spool_missing|not) then [{Type:$spool_type,Destination:$spool_target,Name:$spool,RW:$spool_rw}] else [] end)+
       (if $extra then [{Type:"volume",Destination:"/unexpected",Name:"unrequested",RW:true}] else [] end))}'
   return
@@ -896,7 +897,7 @@ fi
 					}
 					if !success {
 						switch failure {
-						case "existing-project", "root-user", "name-collision", "foreign-config", "external-volume", "unknown-volume", "unknown-mounted-volume", "foreign-driver", "malformed-driver", "bind-driver-options", "nonempty-driver-options", "array-driver-options", "string-driver-options", "bool-driver-options", "partial-spool", "missing-spool", "duplicate-spool", "wrong-spool-target", "spool-bind", "spool-copy-enabled", "external-spool", "shared-spool":
+						case "existing-project", "root-user", "name-collision", "foreign-config", "external-volume", "unknown-volume", "unknown-mounted-volume", "foreign-driver", "malformed-driver", "bind-driver-options", "nonempty-driver-options", "array-driver-options", "string-driver-options", "bool-driver-options", "partial-spool", "missing-spool", "duplicate-spool", "wrong-spool-target", "spool-bind", "spool-copy-enabled", "external-spool", "shared-spool", "partial-custody", "shared-custody":
 							if _, err := os.Stat(created); !os.IsNotExist(err) {
 								t.Fatal("unsafe existing project or root identity reached Compose create", err)
 							}
@@ -930,11 +931,100 @@ fi
 					if err != nil || strings.Count(string(raw), "chown 0:0 ") != profile.count || strings.Count(string(raw), "chown 501:20 ") != profile.count || strings.Count(string(raw), "chmod 700 ") != profile.count {
 						t.Fatalf("incomplete scoped volume preparation: %v %s", err, raw)
 					}
-					if profile.spool && !strings.HasSuffix(string(raw), "graph-init state-0\ngraph-init state-1\ngraph-init state-2\n") ||
-						!profile.spool && strings.Contains(string(raw), "graph-init") {
-						t.Fatal("Graph initialization did not match profile and volume ownership", string(raw))
-					}
 				})
+			}
+		})
+	}
+}
+
+func TestOwnedComposeAuthorRequestsUseOnlyStoppedNode(t *testing.T) {
+	helper, err := filepath.Abs("owned_compose.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const script = `set -euo pipefail
+source "$1"
+export COMPOSE_PROJECT_NAME=author-fixture
+home="$2"
+material="$home/trust/lantern-0"
+mkdir -p "$material"
+image=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+owner=501:20
+author_compose_files=(-f fixture.yml)
+config="$(jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg owner "$owner" --arg root "$home" '
+ [range(3) | tostring as $i | {key:("lantern-"+$i),value:{user:$owner,
+   volumes:(([["/data","backup-"],["/state","state-"],["/var/lib/lantern-author","author-"],["/var/lib/lantern-snapshot-spool","spool-"]] |
+   map({type:"volume",target:.[0],source:(.[1]+$i),volume:{nocopy:true}})) +
+   [{type:"bind",target:"/run/lantern-config",source:($root+"/trust/lantern-"+$i),read_only:true}])}}] as $nodes |
+ {name:$project,services:($nodes|from_entries),
+  volumes:([$nodes[].value.volumes[] | select(.type=="volume") | {key:.source,value:{name:.source}}]|from_entries)}')"
+docker() {
+ case "$1 $2" in
+  "compose -f")
+   if [[ "$4" == config ]]; then printf '%s\n' "$config"; else printf '%064d\n' 1; fi
+   ;;
+  "volume inspect") printf '%s\n' "$COMPOSE_PROJECT_NAME";;
+  "inspect --format")
+   jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg image "$image" --arg owner "$owner" --arg material "$material" --arg case "$CASE" '
+    {Config:{User:$owner,Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":"lantern-0"},Env:[
+      "LANTERN_AUTH_MODE=off","LANTERN_DATA_DIR=/state/graph","LANTERN_DATA_AUTHOR_CUSTODY_FILE=/var/lib/lantern-author/custody.json",
+      "LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=/run/lantern-config/data-author-genesis-certificate.bin",
+      "LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE=/run/lantern-config/data-author-genesis-roster.json"]},
+    Image:$image,State:{Status:(if $case=="app-running" then "running" else "created" end),Running:($case=="app-running")},
+    Mounts:[{Type:"bind",Source:$material,Destination:"/run/lantern-config",RW:($case=="writable-config")},
+      {Type:"volume",Name:"state-0",Destination:"/state",RW:true},
+      {Type:"volume",Name:(if $case=="foreign-custody" then "author-1" else "author-0" end),Destination:"/var/lib/lantern-author",RW:true},
+      {Type:"volume",Name:"spool-0",Destination:"/var/lib/lantern-snapshot-spool",RW:true}]}'
+   ;;
+  *) return 1;;
+ esac
+}
+run_owned_compose_initializer() {
+ local validator="$7"
+ [[ "$1" == "$COMPOSE_PROJECT_NAME" && "$2" == "$image" && "$3" == "$owner" &&
+    "$4" == compose-author-preparer && "$5" == lantern-0-author-"$operation" &&
+    "$6" == 300 && "$validator" == validate_owned_compose_author_preparer ]] || return 3
+ shift 7
+ [[ "$*" == *"--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=64"* &&
+    "$*" == *"--mount type=bind,source=$material,target=/run/lantern-config,readonly"* &&
+    "$*" == *"--mount type=volume,source=spool-0,target=/var/lib/lantern-snapshot-spool,readonly,volume-nocopy"* ]]
+ if [[ "$operation" == enrollment ]]; then
+  [[ "$*" != *"target=/state"* && "$*" != *"target=/var/lib/lantern-author"* ]]
+ else
+  [[ "$*" == *"source=state-0,target=/state,volume-nocopy"* &&
+     "$*" == *"source=author-0,target=/var/lib/lantern-author,volume-nocopy"* ]]
+ fi
+ initialized="$(jq -nc --argjson original "$original" --argjson code "$author_command" --argjson mounts "$author_mounts" --arg case "$CASE" '
+ {Config:{Entrypoint:["/app/lantern"],Cmd:$code,Env:$original.Config.Env},
+  HostConfig:{NetworkMode:"none",ReadonlyRootfs:true,CapDrop:["ALL"],PidsLimit:64,SecurityOpt:["no-new-privileges:true"],
+    LogConfig:{Type:"json-file",Config:{"max-size":"1m","max-file":"1"}}},
+  Mounts:[$mounts[] | {Type:.Kind,Name,Source:.Name,Destination,RW:(.RW or ($case=="writer-spool" and .Name=="spool-0"))}]}')"
+ "$validator" || return 1
+ echo admitted
+}
+member=lantern-0
+case "$CASE" in
+ enrollment) cmd=(data-author enrollment);;
+ init) cmd=(data-author init --target /state/graph --domain-sha256 "$(printf "%064d" 1)" --member-id "$(printf "%032d" 2)" --public-key "$(printf "%064d" 3)" --json);;
+ *) cmd=(data-author propose-genesis --target /state/graph --plan /run/lantern-config/data-author-genesis-plan.json --roster /run/lantern-config/data-author-genesis-roster.json --base64);;
+esac
+if [[ "$CASE" == missing-base64 ]]; then unset 'cmd[8]'; fi
+if [[ "$CASE" == foreign-donor ]]; then member=lantern-1; fi
+run_owned_compose_author_request "$home/trust" "$COMPOSE_PROJECT_NAME" "$image" "$owner" "$member" "${cmd[@]}"
+`
+	for _, tc := range []struct {
+		name string
+		pass bool
+	}{
+		{"enrollment", true}, {"init", true}, {"propose", true}, {"missing-base64", false}, {"foreign-donor", false},
+		{"app-running", false}, {"writable-config", false}, {"foreign-custody", false}, {"writer-spool", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := exec.CommandContext(t.Context(), "bash", "-c", script, "author-fixture", helper, t.TempDir())
+			command.Env = append(os.Environ(), "CASE="+tc.name)
+			output, err := command.CombinedOutput()
+			if (err == nil) != tc.pass || (strings.TrimSpace(string(output)) == "admitted") != tc.pass {
+				t.Fatalf("owned author command: %v\n%s", err, output)
 			}
 		})
 	}

@@ -1176,6 +1176,8 @@ func TestReceiptBenchTLSPeerPreflightFailsClosed(t *testing.T) {
 		{name: "receipt with unexpected graph spool", wantErr: "unexpectedly mounts a graph Snapshot spool"},
 		{name: "graph spool verified before and after load", graph: true},
 		{name: "graph missing overlay", graph: true, wantErr: "wrong graph/receipt volume set"},
+		{name: "graph replaced custody mount", graph: true, wantErr: "mismatched author custody mount"},
+		{name: "graph changed signed roster", graph: true, wantErr: "cannot verify the pinned graph genesis artifacts", postFailure: true},
 		{name: "graph missing spool mount", graph: true, wantErr: "mismatched graph Snapshot spool mount"},
 		{name: "graph wrong spool name", graph: true, wantErr: "mismatched graph Snapshot spool mount"},
 		{name: "graph bind spool", graph: true, wantErr: "mismatched graph Snapshot spool mount"},
@@ -1204,10 +1206,16 @@ func TestReceiptBenchTLSPeerPreflightFailsClosed(t *testing.T) {
 				if tc.graph {
 					environment["LANTERN_AUTH_MODE"] = "off"
 					environment["LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR"] = "/var/lib/lantern-snapshot-spool"
+					environment["LANTERN_DATA_AUTHOR_CUSTODY_FILE"] = "/var/lib/lantern-author/custody.json"
+					environment["LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE"] = "/run/lantern-config/data-author-genesis-certificate.bin"
+					environment["LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE"] = "/run/lantern-config/data-author-genesis-roster.json"
 					if tc.name != "graph missing overlay" {
 						name := fmt.Sprintf("snapshot-spool-%d", index)
 						mounts = append(mounts, map[string]any{"type": "volume", "source": name, "target": "/var/lib/lantern-snapshot-spool", "volume": map[string]any{"nocopy": true}})
 						volumes[name] = map[string]any{"name": name}
+						custody := fmt.Sprintf("author-custody-%d", index)
+						mounts = append(mounts, map[string]any{"type": "volume", "source": custody, "target": "/var/lib/lantern-author", "volume": map[string]any{"nocopy": true}})
+						volumes[custody] = map[string]any{"name": custody}
 					}
 				}
 				nodes = append(nodes, map[string]any{"name": fmt.Sprintf("node-%d", index), "environment": environment})
@@ -1249,6 +1257,10 @@ docker() {
   return
  fi
  if [[ "$1" == exec ]]; then
+  if [[ "$3" == /bin/sh && "${@: -1}" == /var/lib/lantern-author ]]; then
+   printf '%s\n' "$runtime_owner:700" "$runtime_owner:600"
+   return
+  fi
   [[ "$3" == /bin/sh && "${@: -1}" == /var/lib/lantern-snapshot-spool ]] || return 87
   local metadata="$runtime_owner:700"
   if [[ "$2" == container-lantern-1 ]]; then
@@ -1273,6 +1285,8 @@ docker() {
   if [[ "$CASE" == "foreign declared time source" && "$index" == 1 ]]; then time_source="$PEER_TLS_DIR/lantern-0/ntp.conf"; fi
   if [[ "$CASE" == "changed declared time source" && "$index" == 1 && "$postflight" == 1 ]]; then time_rw=true; fi
   local spool_name="snapshot-spool-$index" spool_type=volume spool_rw=true with_spool="$TEST_GRAPH"
+  local custody_name="author-custody-$index"
+  if [[ "$CASE" == "graph replaced custody mount" && "$index" == 1 ]]; then custody_name=author-custody-0; fi
   if [[ "$CASE" == "receipt with unexpected graph spool" ]]; then with_spool=true; fi
   if [[ "$index" == 1 ]]; then
    if [[ "$CASE" == "graph missing spool mount" ]]; then with_spool=false; fi
@@ -1281,9 +1295,11 @@ docker() {
    if [[ "$CASE" == "graph read-only spool" ]]; then spool_rw=false; fi
   fi
   jq -nc --arg source "$source" --argjson rw "$rw" --arg time_source "$time_source" --argjson time_rw "$time_rw" \
-    --arg spool_name "$spool_name" --arg spool_type "$spool_type" --argjson spool_rw "$spool_rw" --argjson with_spool "$with_spool" '
+    --arg spool_name "$spool_name" --arg spool_type "$spool_type" --argjson spool_rw "$spool_rw" --argjson with_spool "$with_spool" \
+    --arg custody_name "$custody_name" --argjson graph "$TEST_GRAPH" '
     [{Type:"bind",Destination:"/run/lantern-config",RW:$rw,Source:$source}] +
     (if $time_source=="" then [] else [{Type:"bind",Destination:"/etc/ntp.conf",RW:$time_rw,Source:$time_source}] end) +
+    (if $graph then [{Type:"volume",Destination:"/var/lib/lantern-author",Name:$custody_name,RW:true}] else [] end) +
     (if $with_spool then [{Type:$spool_type,Destination:"/var/lib/lantern-snapshot-spool",Name:$spool_name,RW:$spool_rw}] else [] end)'
   ;;
  '{{json .Config.Env}}')
@@ -1294,7 +1310,10 @@ docker() {
   if [[ "$CASE" == "changed RPC send cap" && "$index" == 1 && "$postflight" == 1 ]]; then send=16777216; fi
   jq -nc --arg identity "$identity" --arg legacy "$legacy" --argjson graph "$TEST_GRAPH" --arg recv "$recv" --arg send "$send" '
     ["LANTERN_AUTH_MODE="+(if $graph then "off" else "oidc" end),"LANTERN_PEER_WORKLOAD_ID="+$identity] +
-    (if $graph then ["LANTERN_METRICS_ADDR=:9090","LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=/var/lib/lantern-snapshot-spool"]
+    (if $graph then ["LANTERN_METRICS_ADDR=:9090","LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=/var/lib/lantern-snapshot-spool",
+          "LANTERN_DATA_AUTHOR_CUSTODY_FILE=/var/lib/lantern-author/custody.json",
+          "LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=/run/lantern-config/data-author-genesis-certificate.bin",
+          "LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE=/run/lantern-config/data-author-genesis-roster.json"]
      else ["LANTERN_MAX_SEND_MSG_BYTES="+$send] +
           (if $recv == "" then [] else ["LANTERN_MAX_RECV_MSG_BYTES="+$recv] end) end) +
     (if $legacy=="" then [] else [$legacy] end)'
@@ -1311,9 +1330,17 @@ go() {
 }
 ` + receiptTLSShellFunction(t) + `
 if [[ "$receipt_driver" == 0 ]]; then
+ for index in 0 1 2; do
+  material="$PEER_TLS_DIR/lantern-$index"
+  mkdir "$material"
+  printf 'synthetic certificate\n' > "$material/data-author-genesis-certificate.bin"
+  printf 'synthetic roster\n' > "$material/data-author-genesis-roster.json"
+ done
+ owned_compose_author_genesis "$PEER_TLS_DIR" > "$OUTDIR/native_author_genesis.json"
  verify_native_workload_settings
  printf '%s\n' "${native_spool_provenance[@]}" | jq -s . > "$OUTDIR/tls_pre.json"
  postflight=1
+ if [[ "$CASE" == "graph changed signed roster" ]]; then printf 'changed\n' > "$material/data-author-genesis-roster.json"; fi
  verify_native_workload_settings
  printf '%s\n' "${native_spool_provenance[@]}" | jq -s . > "$OUTDIR/tls_post.json"
 else

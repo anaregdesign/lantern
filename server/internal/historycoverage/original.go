@@ -72,7 +72,7 @@ func OriginalForMutation(m *pb.Mutation, digest [32]byte) (Original, error) {
 		*pb.MutationOp_AddEdge, *pb.MutationOp_AddEdges,
 		*pb.MutationOp_ReplicatedPutVertices, *pb.MutationOp_ReplicatedPutEdges,
 		*pb.MutationOp_ReplicatedReceiptVertexPut, *pb.MutationOp_ReplicatedReceiptEdgeAdd,
-		*pb.MutationOp_GraphMutation:
+		*pb.MutationOp_GraphMutation, *pb.MutationOp_EdgeCreateEffect:
 	default:
 		return Original{}, invalid("operation is outside live D4 Original coverage")
 	}

@@ -699,6 +699,29 @@ theorem accepted_d4_delete_deadline_covers_trusted_interval (active : D4Coverage
   rw [isDelete] at covers
   exact Nat.lt_of_lt_of_le before covers
 
+inductive CreateOriginalRoute where
+  | local (topology : Topology)
+  | peer
+
+/-- Successful local Create still publishes under the selected D4 author.
+The canonical Create effect carries no Delete deadline or peer admission. -/
+def canAdmitCreateOriginal (route : CreateOriginalRoute) (active : D4CoverageEpoch)
+    (selected : D4ReconciliationCut) (author : D4Author) (fence : D4AuthorFence)
+    (low high : Nat) (original : D4CoveredOriginal) : Prop :=
+  match route with
+  | .local .standalone => original.deleteDeadline = none ∧
+      canAdmitD4EpochOriginal active selected author fence low high original
+  | .local .replicated | .peer => False
+
+theorem create_original_requires_local_d4_admission (active : D4CoverageEpoch)
+    (selected : D4ReconciliationCut) (author : D4Author) (fence : D4AuthorFence)
+    (low high : Nat) (original : D4CoveredOriginal) :
+    (canAdmitCreateOriginal (.local .standalone) active selected author fence low high original ↔
+      original.deleteDeadline = none ∧ canAdmitD4EpochOriginal active selected author fence low high original) ∧
+    ¬ canAdmitCreateOriginal (.local .replicated) active selected author fence low high original ∧
+    ¬ canAdmitCreateOriginal .peer active selected author fence low high original := by
+  simp [canAdmitCreateOriginal]
+
 structure DataCohort where
   revision : Nat
   roster : Nat

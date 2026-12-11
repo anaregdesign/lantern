@@ -82,7 +82,7 @@ func main() {
 	peerPorts := flag.String("peer-ports", "", "comma-separated private loopback ports; empty disables HA")
 	mode := flag.String("mode", "oidc", "off or oidc")
 	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
-	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed OFF GraphOnly author inputs for first startup using this Server binary")
+	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed OFF GraphOnly author inputs using this Server binary or the existing Compose fixture's runner")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
@@ -116,6 +116,30 @@ func main() {
 		})
 		if !valid || writePrivateInput(*privateInput, os.Stdin) != nil {
 			fmt.Fprintln(os.Stderr, "authfixture: private_input_failed")
+			os.Exit(1)
+		}
+		return
+	}
+	if *compose && *prepareAuthors != "" {
+		valid := flag.NArg() == 0 && *directory != "" && filepath.IsAbs(*prepareAuthors) &&
+			*readyTimeout >= time.Second && *readyTimeout <= 5*time.Minute
+		flag.Visit(func(value *flag.Flag) {
+			switch value.Name {
+			case "compose", "directory", "prepare-data-author-startup", "ready-timeout":
+			default:
+				valid = false
+			}
+		})
+		if !valid {
+			fmt.Fprintln(os.Stderr, "authfixture: Compose author preparation requires an existing directory, absolute runner and optional bounded timeout")
+			os.Exit(1)
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		bounded, stop := context.WithTimeout(ctx, *readyTimeout)
+		defer stop()
+		if err := prepareComposeDataAuthors(bounded, *directory, *prepareAuthors); err != nil {
+			fmt.Fprintln(os.Stderr, "authfixture: Compose author preparation:", err)
 			os.Exit(1)
 		}
 		return

@@ -317,20 +317,27 @@ project absent, the driver creates its containers and validates every distinct
 state/backup volume against its project labels. Receipt cohorts retain exactly
 six such volumes. Their receipt overlay sets `nocopy: true` on each state/backup
 mount so native clone creation preserves the initializer's selected UID/GID
-instead of copying the image user's directory metadata. Graph-only cohorts additionally select
-[`compose.graph-snapshot.yml`](compose.graph-snapshot.yml), with three new
-per-node named staging volumes at `/var/lib/lantern-snapshot-spool`, for exactly
-nine owned volumes. Their `nocopy: true` prevents the image user's private
-directory from being copied into the host-UID fixture. One network-free
-initializer changes only those new empty volume directories to the selected
-UID/GID and mode 0700. Unexpected existing contents or identity/label drift
-refuses setup and retains the project for review. After this check the driver
-runs `init-graph-store` once per new GraphOnly
-state volume with the same serving image and runtime UID/GID, without a
-network or access to the cohort's private keys. The runtime user, dedicated
-staging mounts and private directory metadata are checked before/after traffic
-and recorded with image provenance. The released image's non-root default and
-all production file, time, quorum, durability and authorization checks remain.
+instead of copying the image user's directory metadata. OFF GraphOnly cohorts
+select [`compose.graph-snapshot.yml`](compose.graph-snapshot.yml). Each node adds
+a named Snapshot spool at `/var/lib/lantern-snapshot-spool` and a separate
+Author custody volume at `/var/lib/lantern-author`, for exactly twelve owned
+volumes. The network-free ownership initializer prepares the empty directories
+for the selected UID/GID and mode 0700. Unexpected contents or ownership drift
+refuses setup and retains the named project for review.
+
+The stopped D4 preparation runs enrollment, Graph initialization and the
+donor proposal in the same immutable image as serving. Each command sees only
+its node's configuration and required volumes. The Snapshot spool mount is
+read-only during preparation. The fixture signs the genesis on the host with
+the operator key and publishes the same certificate and immutable roster to
+the three read-only configuration mounts before renewal starts. First App
+startup verifies and selects the genesis using the workload time owner used
+for serving. There is no separate time acquisition during GraphOnly
+preparation. The benchmark retains the certificate and roster digests in
+`native_author_genesis.json` and checks those digests and the private custody
+mounts before and after traffic. Ordinary renewal keeps the same workload roster
+current. It does not extend the finite signed author interval. This fixture
+qualifies the fixed OFF GraphOnly topology within that interval.
 
 Run the eight scenarios and four receipt pairs on one recorded ARM or x86
 host. The local driver holds the benchmark lock and permits ordinary use of

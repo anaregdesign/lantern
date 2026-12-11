@@ -228,6 +228,12 @@ signed Originals and Origin evidence before settling an intent or signing a
 fence. A committed Tarp effect with unsettled author custody keeps publication
 fenced until resolution.
 
+An enrolled standalone Author signs the exact canonical local `CreateEdge` or
+`CreateEdges` effect and its request-index-aligned outcomes as an ordinary D4
+Original without a Delete deadline. The same certificate, trusted time and
+custody checks apply before acknowledging it. Replicated serving and incoming
+peer mutations refuse the Create effect before applying it.
+
 A portable successor certificate binds the deployment domain, predecessor and
 current history epochs, cohort, exact donor generation and revision, counted Origin
 digest, canonical Snapshot digest and coverage interval. Verify the authority
@@ -467,6 +473,7 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.restoring_graph_image_preserves_d4_author_fence` and `Lantern.HA.reopening_d4_author_requires_selected_successor` check the independent custody and successor cut requirements.
 - `Lantern.HA.absent_d4_checkpoint_refuses_enrolled_open`, `Lantern.HA.frozen_d4_checkpoint_refuses_enrolled_open` and `Lantern.HA.enrolled_d4_open_requires_matching_checkpoint` verify the bound startup checks.
 - `Lantern.HA.lost_authority_refuses_d4_selection_after_intent` and `Lantern.HA.unsettled_d4_author_intent_cannot_acknowledge` verify the final selection and acknowledgment checks.
+- `Lantern.HA.create_original_requires_local_d4_admission` verifies that standalone Create uses ordinary D4 Original admission without a Delete deadline and refuses replicated and peer Create routes.
 - `Lantern.HA.d4_prepared_selector_cannot_substitute_rebuilt_rows`, `Lantern.HA.d4_prepared_predecessor_stays_fenced` and `Lantern.HA.d4_exact_native_selector_still_requires_current_proof` check both sides of interrupted native selection.
 - `Lantern.HA.d4_first_authority_rejects_substituted_predecessor_or_reused_identity` and `Lantern.HA.d4_first_authority_requires_sequence_one_and_absent_donor_origin` check independently pinned predecessor authority and fresh Origin admission.
 - `Lantern.HA.d4_genesis_refuses_existing_history` and `Lantern.HA.d4_genesis_retry_requires_same_selected_certificate` check the empty-history activation and interrupted-retry boundary.

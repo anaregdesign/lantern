@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ func TestDataAuthorInitCreatesOnlyMarkedPendingGraph(t *testing.T) {
 	seed[0] = 9
 	public := ed25519.NewKeyFromSeed(seed[:]).Public().(ed25519.PublicKey)
 	domain, member := [32]byte{1}, [16]byte{2}
-	args := []string{"init", "--target", target, "--domain-sha256", hex.EncodeToString(domain[:]),
+	args := []string{"init", "--json", "--target", target, "--domain-sha256", hex.EncodeToString(domain[:]),
 		"--member-id", hex.EncodeToString(member[:]), "--public-key", hex.EncodeToString(public)}
 	environment := []string{envconfig.DataAuthorCustodyFile.Key() + "=" + custodyFile}
 	ctx := t.Context()
@@ -34,6 +35,12 @@ func TestDataAuthorInitCreatesOnlyMarkedPendingGraph(t *testing.T) {
 	if err := dataAuthor(ctx, args, &out, environment); err != nil {
 		t.Fatal(err)
 	}
+	var initialized struct {
+		Origin string `json:"origin"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &initialized); err != nil {
+		t.Fatal("invalid initialized Origin JSON", err)
+	}
 	if err := dataAuthor(ctx, args, &out, environment); err == nil {
 		t.Fatal("created over an existing enrolled Graph")
 	}
@@ -42,6 +49,9 @@ func TestDataAuthorInitCreatesOnlyMarkedPendingGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := authorcustody.Identity{Domain: domain, Member: member, Origin: db.NodeID(), Key: [32]byte(public)}
+	if want := hex.EncodeToString(identity.Origin[:]); initialized.Origin != want {
+		t.Fatalf("initialized Origin = %q, want %q", initialized.Origin, want)
+	}
 	marker, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, db)
 	if err != nil || marker != identity.Digest() {
 		t.Fatalf("expected exact native marker, got %x/%v", marker, err)

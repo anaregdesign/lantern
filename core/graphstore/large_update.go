@@ -421,43 +421,129 @@ func (db *DB) commitRows(next manifest, batch *tarp.WriteBatch, graphBytes uint6
 // change, so already pinned views and generation-scoped consumers still work.
 func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next manifest, plan *rowUpdate) error {
 	db.interruptKeyOrder()
-	var graphBytes uint64
-	encodeManifest := tarp.StagedMutation{Key: []byte(manifestKey), Value: next.encode()}
-	mutations := func(yield func(tarp.StagedMutation, error) bool) {
-		graphBytes = 0
+	manifestEdit := tarp.StagedMutation{Key: []byte(manifestKey), Value: next.encode()}
+	rows := plan.sorter.Rows()
+	prepared := prepareStagedRows(ctx, snap, rows, manifestEdit, db.segmentTarget)
+	var check func() error
+	if plan.check != nil {
+		check = func() error { return db.checkRowCommit(snap, plan.check) }
+	}
+	if err := db.applyStagedChecked(ctx, prepared.mutations(rows, manifestEdit), check); err != nil {
+		return err
+	}
+	db.setCommittedHead(next)
+	db.graphInput += prepared.graphBytes
+	return nil
+}
+
+const stagedDeleteBlockSize = 1024
+
+// stagedRows keeps only the ordinals of surviving Deletes in the already
+// sealed run. Missing keys can vastly outnumber the staged entry limit.
+// At most MaxStagedApplyEntries plus one Delete is needed to replay the
+// first hard input refusal. No row body or additional run is retained here.
+type stagedRows struct {
+	deletes     []*[stagedDeleteBlockSize]uint64
+	deleteCount int
+	rows        uint64
+	graphBytes  uint64
+	terminal    error
+}
+
+func prepareStagedRows(ctx context.Context, snap *tarp.Snapshot, source iter.Seq2[rowrun.Edit, error],
+	manifestEdit tarp.StagedMutation, segmentTarget uint64,
+) stagedRows {
+	var prepared stagedRows
+	var shape stagedShape
+	manifestPending := true
+	for row, err := range source {
+		if err != nil {
+			prepared.terminal = err
+			break
+		}
+		if row.Deleted {
+			present, err := rowExists(ctx, snap, row.Key)
+			if err != nil {
+				prepared.terminal = err
+				break
+			}
+			if !present {
+				prepared.rows++
+				continue
+			}
+			index := prepared.deleteCount % stagedDeleteBlockSize
+			if index == 0 {
+				prepared.deletes = append(prepared.deletes, new([stagedDeleteBlockSize]uint64))
+			}
+			prepared.deletes[len(prepared.deletes)-1][index] = prepared.rows
+			prepared.deleteCount++
+		}
+		prepared.rows++
+		if manifestPending && manifestKey < row.Key {
+			if err := shape.add(manifestEdit, segmentTarget); err != nil {
+				prepared.terminal = err
+				break
+			}
+			manifestPending = false
+		}
+		if row.Key[0] == 'G' {
+			prepared.graphBytes += uint64(len(row.Key)) + uint64(len(row.Value)) + stagedInputRecordHeaderBytes
+		}
+		if err := shape.add(tarp.StagedMutation{Key: []byte(row.Key), Value: row.Value, Delete: row.Deleted}, segmentTarget); err != nil {
+			prepared.terminal = err
+			break
+		}
+	}
+	return prepared
+}
+
+// mutations replays the prepared prefix, including the first over-limit
+// record if present. The existing input consumers still report their own
+// earlier capacity or space refusal. A terminal read error belongs at the
+// same point in the stream as it did during preparation.
+func (p stagedRows) mutations(source iter.Seq2[rowrun.Edit, error], manifestEdit tarp.StagedMutation) iter.Seq2[tarp.StagedMutation, error] {
+	return func(yield func(tarp.StagedMutation, error) bool) {
+		var position uint64
+		var deletion int
 		manifestPending := true
-		for row, err := range plan.effectiveRows(ctx, snap) {
+		for row, err := range source {
+			if position == p.rows {
+				break
+			}
 			if err != nil {
 				yield(tarp.StagedMutation{}, err)
 				return
 			}
+			ordinal := position
+			position++
+			if row.Deleted {
+				if deletion == p.deleteCount || p.deletes[deletion/stagedDeleteBlockSize][deletion%stagedDeleteBlockSize] != ordinal {
+					continue
+				}
+				deletion++
+			}
 			if manifestPending && manifestKey < row.Key {
-				if !yield(encodeManifest, nil) {
+				if !yield(manifestEdit, nil) {
 					return
 				}
 				manifestPending = false
-			}
-			if row.Key[0] == 'G' {
-				graphBytes += uint64(len(row.Key)) + uint64(len(row.Value)) + 48
 			}
 			if !yield(tarp.StagedMutation{Key: []byte(row.Key), Value: row.Value, Delete: row.Deleted}, nil) {
 				return
 			}
 		}
+		if position != p.rows || deletion != p.deleteCount {
+			yield(tarp.StagedMutation{}, errors.New("graphstore: staged row plan changed before replay"))
+			return
+		}
+		if p.terminal != nil {
+			yield(tarp.StagedMutation{}, p.terminal)
+			return
+		}
 		if manifestPending {
-			yield(encodeManifest, nil)
+			yield(manifestEdit, nil)
 		}
 	}
-	var check func() error
-	if plan.check != nil {
-		check = func() error { return db.checkRowCommit(snap, plan.check) }
-	}
-	if err := db.applyStagedChecked(ctx, mutations, check); err != nil {
-		return err
-	}
-	db.setCommittedHead(next)
-	db.graphInput += graphBytes
-	return nil
 }
 
 const (

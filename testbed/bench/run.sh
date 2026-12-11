@@ -530,9 +530,9 @@ write_compose_time_source "$PEER_TLS_DIR" || die "cannot prepare declared read-o
 if [[ "$receipt_driver" == "1" ]]; then
   export LANTERN_BENCH_AUTH_TOKEN="$(jq -er '.[0]' "$PEER_TLS_DIR/tokens.json")"
   [[ "$LANTERN_BENCH_AUTH_TOKEN" =~ ^lnt_m1_[A-Za-z0-9_-]{43}$ ]] || die "invalid native machine Role credential"
+  "$AUTHFIXTURE" -compose -renew -renew-every 2m -directory "$PEER_TLS_DIR" > "$NATIVE_WORK_DIR/renewal.log" 2>&1 &
+  MEMBERSHIP_PID=$!
 fi
-"$AUTHFIXTURE" -compose -renew -renew-every 2m -directory "$PEER_TLS_DIR" > "$NATIVE_WORK_DIR/renewal.log" 2>&1 &
-MEMBERSHIP_PID=$!
 
 # A receipt run pins one content-addressed image before Compose starts, then
 # proves all three running project services used exactly that image and source
@@ -649,12 +649,18 @@ verify_receipt_peer_tls() {
 # Native provenance applies to OFF cohorts as well; public mode never disables
 # private peer authentication. Compare generated material without publishing it.
 verify_native_workload_settings() {
-  local service container mounts env actual_user configuration layout expected_count spool volume label metadata index=0 seen="|"
+  local service container mounts env actual_user configuration layout expected_count spool volume label metadata custody genesis index=0 seen="|"
   kill -0 "$MEMBERSHIP_PID" 2>/dev/null || die "owned membership renewal exited"
   configuration="$(docker compose "${COMPOSE_FILES[@]}" config --format json)" || die "cannot inspect native volume configuration"
   layout="$(owned_compose_volume_layout "$COMPOSE_PROJECT_NAME" "$runtime_owner" <<<"$configuration")" ||
     die "native workload has an incomplete or unknown owned volume set"
-  if [[ "$receipt_driver" == "0" ]]; then expected_count=9; else expected_count=6; fi
+  if [[ "$receipt_driver" == "0" ]]; then
+    expected_count=12
+    genesis="$(owned_compose_author_genesis "$PEER_TLS_DIR")" || die "cannot verify the pinned graph genesis artifacts"
+    [[ "$genesis" == "$(cat "$OUTDIR/native_author_genesis.json")" ]] || die "pinned graph genesis artifacts changed"
+  else
+    expected_count=6
+  fi
   [[ "$(jq -er '.count' <<<"$layout")" == "$expected_count" ]] || die "native workload has the wrong graph/receipt volume set"
   native_spool_provenance=()
   for service in lantern-0 lantern-1 lantern-2; do
@@ -671,6 +677,20 @@ verify_native_workload_settings() {
           (.RW == false) and (.Source | endswith($source)))] | length == 1
       ' <<<"$mounts" >/dev/null || die "$service has no pinned, read-only declared time source"
     if [[ "$receipt_driver" == "0" ]]; then
+      custody="$(jq -er --arg service "$service" '
+        .services[] | select(.service==$service).mounts[] | select(.target=="/var/lib/lantern-author").volume
+      ' <<<"$layout")" || die "$service has no declared author custody volume"
+      jq -e --arg volume "$custody" '
+        [.[] | select(.Destination=="/var/lib/lantern-author")] |
+        length==1 and all(.[]; .Type=="volume" and .Name==$volume and .RW==true)
+      ' <<<"$mounts" >/dev/null || die "$service has a mismatched author custody mount"
+      label="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$custody")" || die "cannot inspect author custody ownership"
+      [[ "$label" == "$COMPOSE_PROJECT_NAME" ]] || die "$service has foreign author custody"
+      metadata="$(docker exec "$container" /bin/sh -c '
+        test ! -L "$1" && test -d "$1" && test ! -L "$1/custody.json" && test -f "$1/custody.json" &&
+        stat -c "%u:%g:%a" "$1" "$1/custody.json"
+      ' fixture /var/lib/lantern-author)" || die "cannot inspect author custody UID/GID/mode for $service"
+      [[ "$metadata" == "$runtime_owner:700"$'\n'"$runtime_owner:600" ]] || die "$service has author custody with the wrong UID/GID/mode"
       spool=/var/lib/lantern-snapshot-spool
       volume="$(jq -er --arg service "$service" --arg target "$spool" '
         .services[] | select(.service==$service) | .mounts[] | select(.target==$target) | .volume
@@ -724,7 +744,7 @@ if [[ "${SKIP_UP:-0}" != "1" ]]; then
   owned_configuration="$(docker compose "${COMPOSE_FILES[@]}" config --format json)" || die "cannot inspect fresh native volume configuration"
   owned_layout="$(owned_compose_volume_layout "$COMPOSE_PROJECT_NAME" "$runtime_owner" <<<"$owned_configuration")" ||
     die "fresh native volume layout is incomplete or unknown"
-  if [[ "$receipt_driver" == "0" ]]; then owned_count=9; else owned_count=6; fi
+  if [[ "$receipt_driver" == "0" ]]; then owned_count=12; else owned_count=6; fi
   [[ "$(jq -er '.count' <<<"$owned_layout")" == "$owned_count" ]] || die "fresh native graph/receipt volume layout does not match the selected mode"
   COMPOSE_STARTED=1
   receipt_keep_up="${KEEP_UP:-0}"
@@ -764,6 +784,18 @@ if [[ "${SKIP_UP:-0}" != "1" ]]; then
       docker compose "${COMPOSE_FILES[@]}" up -d --no-recreate --wait lantern-0 lantern-1 lantern-2
     fi
   else
+    author_runner="$(write_owned_compose_author_launcher "$NATIVE_WORK_DIR" "$PEER_TLS_DIR" "$COMPOSE_PROJECT_NAME" \
+      "$receipt_image_id" "$runtime_owner" "$HERE/owned_compose.sh" "${COMPOSE_FILES[@]}")" ||
+      die "cannot prepare the owned graph author command runner"
+    if ! "$AUTHFIXTURE" -compose -directory "$PEER_TLS_DIR" -prepare-data-author-startup "$author_runner" -ready-timeout 5m \
+      > "$NATIVE_WORK_DIR/author-preparation.log" 2>&1; then
+      die "graph author initialization failed; no serving started; named project and private inputs retained for review"
+    fi
+    graph_genesis="$(owned_compose_author_genesis "$PEER_TLS_DIR")" || die "cannot verify the prepared graph genesis artifacts"
+    (umask 077; set -o noclobber; printf '%s\n' "$graph_genesis" > "$OUTDIR/native_author_genesis.json") ||
+      die "cannot retain the prepared graph genesis digests"
+    "$AUTHFIXTURE" -compose -renew -renew-every 2m -directory "$PEER_TLS_DIR" > "$NATIVE_WORK_DIR/renewal.log" 2>&1 &
+    MEMBERSHIP_PID=$!
     KEEP_UP="$receipt_keep_up"
     docker compose "${COMPOSE_FILES[@]}" --profile off-diagnostics up -d --no-recreate --wait
   fi
