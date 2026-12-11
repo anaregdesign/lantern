@@ -17,7 +17,7 @@ func s2cRecordTestOwner(t *testing.T, f *s2cTestFixture, limit uint64) *s2cParti
 		bounds := f.trust.bounds
 		bounds.PayloadBytes = limit
 		var err error
-		c.Trust, err = newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, bounds})
+		c.Trust, err = newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: bounds})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -50,13 +50,14 @@ func (p CurrentProfile) Binding() string {
 // signer, arbitrary clock, decoded H constructor, journal handle or ready bool.
 // Only the production constructor attaches an owned current origin to it.
 type CurrentAuthority struct {
-	manifest     string // Canonical input retained from custody-revalidated provisioning.
-	origin       *authorityOriginOwner
-	observations currentPublicObservations
-	custody      *currentCustody
-	closeOnce    sync.Once
-	closeErr     error
-	closeOrderly bool
+	manifest       string // Canonical input retained from custody-revalidated provisioning.
+	origin         *authorityOriginOwner
+	observations   currentPublicObservations
+	custody        *currentCustody
+	machineControl *machineSocket
+	closeOnce      sync.Once
+	closeErr       error
+	closeOrderly   bool
 }
 
 type currentPublicAdmission struct {

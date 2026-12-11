@@ -15,17 +15,18 @@ import (
 // supplied private authority JSON. Neither peer responses nor mutable runtime
 // state supply them. Current startup intent is provided separately each time.
 type currentGenesisDocument struct {
-	Version        uint32
-	Domain, Cohort [32]byte
-	Generation     [16]byte
-	Fences         [32]byte
-	Image          Image
-	Execution      S1ExecutionConfig
-	Roots          s2CapsuleRoots
-	Members        []s2cMember
-	Origins        []s2cOriginDescriptor
-	Bounds         s2cBounds
-	TimeProfile    [32]byte
+	Version         uint32
+	Domain, Cohort  [32]byte
+	Generation      [16]byte
+	Fences          [32]byte
+	Image           Image
+	Execution       S1ExecutionConfig
+	Roots           s2CapsuleRoots
+	Members         []s2cMember
+	Origins         []s2cOriginDescriptor
+	Bounds          s2cBounds
+	TimeProfile     [32]byte
+	MachineOperator [32]byte `json:",omitzero"`
 }
 
 type currentParticipantDocument struct {
@@ -43,15 +44,16 @@ type currentParticipantDocument struct {
 // CurrentProvisioning owns detached original validation inputs. It contains no
 // opened journal or signer, injected time source or assertion of readiness.
 type CurrentProvisioning struct {
-	config      s3aConfig
-	floors      string
-	listen      string
-	localListen string // Current invocation only; never rewrites historical custody binding.
-	profile     CurrentProfile
-	jsonSource  []byte
-	binding     [32]byte
-	paths       []string
-	manifest    string
+	config        s3aConfig
+	floors        string
+	listen        string
+	machineSocket string
+	localListen   string // Current invocation only; never rewrites historical custody binding.
+	profile       CurrentProfile
+	jsonSource    []byte
+	binding       [32]byte
+	paths         []string
+	manifest      string
 }
 
 func (p *CurrentProvisioning) Profile() CurrentProfile {
@@ -99,11 +101,23 @@ func OpenCurrentAuthority(ctx context.Context, p *CurrentProvisioning, mode, bro
 			return nil, errS3AConfig
 		}
 	}
+	var machineControl *machineSocket
+	var transferred bool
+	if mode == "resume" && p.machineSocket != "" {
+		machineControl, err = bindMachineSocket(p.machineSocket)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !transferred {
+				err = errors.Join(err, machineControl.close())
+			}
+		}()
+	}
 	p, custody, floors, err := openCurrentCustody(p, mode)
 	if err != nil {
 		return nil, err
 	}
-	transferred := false
 	defer func() {
 		if !transferred {
 			err = errors.Join(err, custody.close())
@@ -131,8 +145,11 @@ func OpenCurrentAuthority(ctx context.Context, p *CurrentProvisioning, mode, bro
 		o.network.workers.Add(1)
 		go o.configuredLoop()
 	}
+	if machineControl != nil {
+		machineControl.start(o.network.ctx, o)
+	}
 	transferred = true
-	return &CurrentAuthority{origin: o, custody: custody, manifest: p.manifest}, nil
+	return &CurrentAuthority{origin: o, custody: custody, manifest: p.manifest, machineControl: machineControl}, nil
 }
 
 // ReloadMembership rereads only the fixed private manifest input. Readiness and

@@ -21,6 +21,11 @@ func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, 
 		return time.Time{}, err
 	}
 	now := time.Now()
+	if source.retirement != nil && source.retirement.section.GetCount() != 0 {
+		if err := target.MergeRetiredD4(ctx, source.retiredD4(ctx)); err != nil {
+			return time.Time{}, err
+		}
+	}
 	return now, stageNativeReceiptRows(ctx, source, rows, target, now, allowImplicitEndpoints)
 }
 
@@ -39,12 +44,16 @@ func stageNativeReceiptRows(ctx context.Context, source *sealedReceiptGraph, row
 	gen := target.ID()
 	writeFloor := func(key graphstore.FloorKey[string], stamp *pb.HLCTimestamp, deadline *timestamppb.Timestamp) error {
 		expiration := prototime.Expiration(deadline)
-		if !cache.IsLiveAt(expiration, now) {
-			return nil
-		}
 		ts, ok := archiveHLC(stamp)
 		if !ok {
 			return wholeStateArchiveError("invalid staged graph floor")
+		}
+		if !cache.IsLiveAt(expiration, now) {
+			cell, err := rows.D4RetirementCell(key, ts)
+			if err != nil {
+				return err
+			}
+			return batch.MergeRetiredD4(cell)
 		}
 		return rows.PutFloor(batch, gen, key, graphstore.Floor{HLC: ts, Expiration: expiration})
 	}

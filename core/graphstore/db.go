@@ -29,7 +29,7 @@ var (
 )
 
 const manifestKey = "H"
-const manifestFormat = "LGS6"
+const manifestFormat = "LGS7"
 const manifestSize = 4 + len(hlc.NodeID{}) + 4*8
 
 const maxRecordBytes = tarpstorage.GraphMaxRecordBytes

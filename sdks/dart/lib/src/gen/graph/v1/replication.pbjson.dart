@@ -1409,6 +1409,36 @@ final $typed_data.Uint8List snapshotOriginChunkDescriptor = $convert.base64Decod
     'ChNTbmFwc2hvdE9yaWdpbkNodW5rEhQKBXN0YXJ0GAEgASgEUgVzdGFydBISCgRyb3dzGAIgAS'
     'gMUgRyb3dz');
 
+@$core.Deprecated('Use snapshotRetiredD4SectionDescriptor instead')
+const SnapshotRetiredD4Section$json = {
+  '1': 'SnapshotRetiredD4Section',
+  '2': [
+    {'1': 'count', '3': 1, '4': 1, '5': 4, '10': 'count'},
+    {'1': 'sha256', '3': 2, '4': 1, '5': 12, '10': 'sha256'},
+  ],
+};
+
+/// Descriptor for `SnapshotRetiredD4Section`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List snapshotRetiredD4SectionDescriptor =
+    $convert.base64Decode(
+        'ChhTbmFwc2hvdFJldGlyZWRENFNlY3Rpb24SFAoFY291bnQYASABKARSBWNvdW50EhYKBnNoYT'
+        'I1NhgCIAEoDFIGc2hhMjU2');
+
+@$core.Deprecated('Use snapshotRetiredD4ChunkDescriptor instead')
+const SnapshotRetiredD4Chunk$json = {
+  '1': 'SnapshotRetiredD4Chunk',
+  '2': [
+    {'1': 'start', '3': 1, '4': 1, '5': 4, '10': 'start'},
+    {'1': 'rows', '3': 2, '4': 1, '5': 12, '10': 'rows'},
+  ],
+};
+
+/// Descriptor for `SnapshotRetiredD4Chunk`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List snapshotRetiredD4ChunkDescriptor =
+    $convert.base64Decode(
+        'ChZTbmFwc2hvdFJldGlyZWRENENodW5rEhQKBXN0YXJ0GAEgASgEUgVzdGFydBISCgRyb3dzGA'
+        'IgASgMUgRyb3dz');
+
 @$core.Deprecated('Use snapshotHeaderDescriptor instead')
 const SnapshotHeader$json = {
   '1': 'SnapshotHeader',
@@ -1455,6 +1485,14 @@ const SnapshotHeader$json = {
       '6': '.graph.v1.SnapshotOriginSection',
       '10': 'graphOriginSection'
     },
+    {
+      '1': 'retired_d4_section',
+      '3': 7,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.SnapshotRetiredD4Section',
+      '10': 'retiredD4Section'
+    },
   ],
   '3': [SnapshotHeader_CutoffSeqPerOriginEntry$json],
 };
@@ -1479,8 +1517,10 @@ final $typed_data.Uint8List snapshotHeaderDescriptor = $convert.base64Decode(
     'JhcGgudjEuU25hcHNob3RGb3JtYXRSBmZvcm1hdBJMChByZWNlaXB0X21ldGFkYXRhGAUgASgL'
     'MiEuZ3JhcGgudjEuU25hcHNob3RSZWNlaXB0TWV0YWRhdGFSD3JlY2VpcHRNZXRhZGF0YRJRCh'
     'RncmFwaF9vcmlnaW5fc2VjdGlvbhgGIAEoCzIfLmdyYXBoLnYxLlNuYXBzaG90T3JpZ2luU2Vj'
-    'dGlvblISZ3JhcGhPcmlnaW5TZWN0aW9uGkUKF0N1dG9mZlNlcVBlck9yaWdpbkVudHJ5EhAKA2'
-    'tleRgBIAEoCVIDa2V5EhQKBXZhbHVlGAIgASgEUgV2YWx1ZToCOAE=');
+    'dGlvblISZ3JhcGhPcmlnaW5TZWN0aW9uElAKEnJldGlyZWRfZDRfc2VjdGlvbhgHIAEoCzIiLm'
+    'dyYXBoLnYxLlNuYXBzaG90UmV0aXJlZEQ0U2VjdGlvblIQcmV0aXJlZEQ0U2VjdGlvbhpFChdD'
+    'dXRvZmZTZXFQZXJPcmlnaW5FbnRyeRIQCgNrZXkYASABKAlSA2tleRIUCgV2YWx1ZRgCIAEoBF'
+    'IFdmFsdWU6AjgB');
 
 @$core.Deprecated('Use snapshotFooterDescriptor instead')
 const SnapshotFooter$json = {
@@ -2034,6 +2074,15 @@ const SnapshotResponse$json = {
       '9': 0,
       '10': 'originChunk'
     },
+    {
+      '1': 'retired_d4_chunk',
+      '3': 12,
+      '4': 1,
+      '5': 11,
+      '6': '.graph.v1.SnapshotRetiredD4Chunk',
+      '9': 0,
+      '10': 'retiredD4Chunk'
+    },
   ],
   '8': [
     {'1': 'entry'},
@@ -2056,7 +2105,8 @@ final $typed_data.Uint8List snapshotResponseDescriptor = $convert.base64Decode(
     '0KG2VkZ2VfY29udHJpYnV0aW9uX3RvbWJzdG9uZRgKIAEoCzIrLmdyYXBoLnYxLlNuYXBzaG90'
     'RWRnZUNvbnRyaWJ1dGlvblRvbWJzdG9uZUgAUhllZGdlQ29udHJpYnV0aW9uVG9tYnN0b25lEk'
     'IKDG9yaWdpbl9jaHVuaxgLIAEoCzIdLmdyYXBoLnYxLlNuYXBzaG90T3JpZ2luQ2h1bmtIAFIL'
-    'b3JpZ2luQ2h1bmtCBwoFZW50cnk=');
+    'b3JpZ2luQ2h1bmsSTAoQcmV0aXJlZF9kNF9jaHVuaxgMIAEoCzIgLmdyYXBoLnYxLlNuYXBzaG'
+    '90UmV0aXJlZEQ0Q2h1bmtIAFIOcmV0aXJlZEQ0Q2h1bmtCBwoFZW50cnk=');
 
 @$core.Deprecated('Use peerStatusRequestDescriptor instead')
 const PeerStatusRequest$json = {
@@ -2401,6 +2451,7 @@ const $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
   '.graph.v1.ReceiptPolicy': $0.ReceiptPolicy$json,
   '.graph.v1.OriginState': OriginState$json,
   '.graph.v1.SnapshotOriginSection': SnapshotOriginSection$json,
+  '.graph.v1.SnapshotRetiredD4Section': SnapshotRetiredD4Section$json,
   '.graph.v1.SnapshotVertex': SnapshotVertex$json,
   '.graph.v1.SnapshotEdge': SnapshotEdge$json,
   '.graph.v1.SnapshotEdgeContribution': SnapshotEdgeContribution$json,
@@ -2416,6 +2467,7 @@ const $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
   '.graph.v1.SnapshotEdgeContributionTombstone':
       SnapshotEdgeContributionTombstone$json,
   '.graph.v1.SnapshotOriginChunk': SnapshotOriginChunk$json,
+  '.graph.v1.SnapshotRetiredD4Chunk': SnapshotRetiredD4Chunk$json,
   '.graph.v1.PeerStatusRequest': PeerStatusRequest$json,
   '.graph.v1.PeerStatusResponse': PeerStatusResponse$json,
   '.graph.v1.NativeResumeLimits': NativeResumeLimits$json,

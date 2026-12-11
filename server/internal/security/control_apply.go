@@ -76,9 +76,13 @@ type S1Handoff struct {
 	serial        uint64
 	authorization *s1VerifiedAuthorization
 	configured    *authorityConfiguredAuthorization
+	machine       *authorityMachineAuthorization
 }
 
 func (h *S1Handoff) digest() [32]byte {
+	if h != nil && h.machine != nil {
+		return h.machineDigest()
+	}
 	if h != nil && h.configured != nil {
 		return h.configuredDigest()
 	}
@@ -100,6 +104,9 @@ func (h *S1Handoff) digest() [32]byte {
 }
 
 func (h *S1Handoff) valid(scope SemanticCut) bool {
+	if h != nil && h.machine != nil {
+		return h.validMachine(scope)
+	}
 	if h != nil && h.configured != nil {
 		return h.validConfigured(scope)
 	}
@@ -289,6 +296,9 @@ func evaluateS1Candidate(s *S1ApplyState, h *S1Handoff, commit CommitRef, previo
 	}
 	if h.configured != nil {
 		return evaluateConfiguredCandidate(s, &advanced, h, previous)
+	}
+	if h.machine != nil {
+		return evaluateMachineCredentialCandidate(s, &advanced, h)
 	}
 	if original, known := s.ledger[h.id]; known {
 		if original.operation != h.operation {

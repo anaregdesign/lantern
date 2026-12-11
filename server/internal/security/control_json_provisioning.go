@@ -176,7 +176,7 @@ func currentJSONGenesisForTime(g currentGenesisDocument, description string) (*s
 	if err != nil {
 		return nil, nil, errS3AConfig
 	}
-	trust, err := newS2CTrust(s2cBootstrap{&s2TrustedGenesis{state, g.Roots}, g.Members, g.Origins, g.Bounds})
+	trust, err := newS2CTrust(s2cBootstrap{Genesis: &s2TrustedGenesis{state, g.Roots}, Members: g.Members, Origins: g.Origins, Bounds: g.Bounds, MachineOperator: g.MachineOperator})
 	if err != nil {
 		return nil, nil, errS3AConfig
 	}
@@ -245,7 +245,7 @@ func currentJSONConfig(d currentJSONProvisioningDocument, manifestRaw []byte) (s
 // paths on the provisioning host. Only runtime loading checks local paths.
 func currentJSONConfigForTime(d currentJSONProvisioningDocument, manifestRaw []byte, description string, localPaths bool) (s3aConfig, CurrentProfile, error) {
 	trust, state, err := currentJSONGenesisForTime(d.Genesis, description)
-	if err != nil || len(d.Membership.PublicKey) != ed25519.PublicKeySize {
+	if err != nil || len(d.Membership.PublicKey) != ed25519.PublicKeySize || bytes.Equal(d.Genesis.MachineOperator[:], d.Membership.PublicKey) {
 		return s3aConfig{}, CurrentProfile{}, errS3AConfig
 	}
 	p, m := d.Participant, d.Membership
@@ -373,6 +373,12 @@ func (p *CurrentProvisioning) reload() (*CurrentProvisioning, error) {
 	}
 	if p.localListen != "" {
 		verified, err = verified.WithLocalListen(p.localListen)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if p.machineSocket != "" {
+		verified, err = verified.WithMachineOperatorSocket(p.machineSocket)
 		if err != nil {
 			return nil, err
 		}

@@ -61,9 +61,11 @@ func archiveV4GraphDescriptor(current protoreflect.MessageDescriptor) (protorefl
 				return field.GetNumber() == 7 && field.GetName() == "source_part" ||
 					field.GetNumber() == 8 && field.GetName() == "last_source_part"
 			case "SnapshotHeader":
-				return field.GetNumber() == 6 && field.GetName() == "graph_origin_section"
+				return field.GetNumber() == 6 && field.GetName() == "graph_origin_section" ||
+					field.GetNumber() == 7 && field.GetName() == "retired_d4_section"
 			case "SnapshotResponse":
-				return field.GetNumber() == 11 && field.GetName() == "origin_chunk"
+				return field.GetNumber() == 11 && field.GetName() == "origin_chunk" ||
+					field.GetNumber() == 12 && field.GetName() == "retired_d4_chunk"
 			case "SnapshotReceiptMetadata":
 				return field.GetNumber() == 5 && field.GetName() == "origin_section"
 			default:

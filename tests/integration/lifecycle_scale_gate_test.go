@@ -1,0 +1,419 @@
+package integration_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"runtime/metrics"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/storage/tarp"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/backup"
+	"github.com/anaregdesign/lantern/server/provider"
+	"github.com/anaregdesign/lantern/server/service"
+	"github.com/anaregdesign/tarp"
+	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	managedScaleChild = "managed-receipt-scale-child"
+	managedScaleLow   = 16
+	managedScaleHigh  = 1024
+	managedScaleBatch = 16
+	managedScaleKey   = "managed-scale/"
+)
+
+var managedScaleGraphBudgets = tarpstorage.Budgets{BTreeMemoryBytes: 4 << 20, ValueCacheBytes: 40 << 20}
+
+func configureManagedScaleBudgets(cfg *provider.Config) {
+	cfg.Cache.TarpBudgets = managedScaleGraphBudgets
+	cfg.Cache.StorageVolumeBudgetBytes = 128 << 20
+	cfg.Search.TarpBudgets = tarpstorage.Budgets{BTreeMemoryBytes: 4 << 20, ValueCacheBytes: 8 << 20}
+}
+
+func managedScaleSnapshotLimits() backup.ReceiptSnapshotCollectorLimits {
+	const graphFrames, activeReceipts, retiredReceipts = 2048, 32, 32
+	return backup.ReceiptSnapshotCollectorLimits{
+		MaxFrameBytes: 1 << 20, MaxFrames: 2 + activeReceipts + retiredReceipts + graphFrames, MaxTransportBytes: 16 << 20,
+		MaxCanonicalSpoolBytes: 16 << 20, MaxGraphFrames: graphFrames,
+		MaxActiveReceipts: activeReceipts, MaxRetiredEpochs: 32, MaxRetiredReceipts: retiredReceipts, MaxOrigins: 16,
+	}
+}
+
+// TestManagedReceiptLifecycleScale_RealConnectWire varies the settled Graph
+// and its derived Search corpus. The donor and pinned predecessor both grow
+// while Origin, Receipt, and retained Relay counts stay fixed. Each lifecycle
+// phase starts a new process and verifies the selected witness.
+func TestManagedReceiptLifecycleScale_RealConnectWire(t *testing.T) {
+	if n := len(os.Args); n >= 5 && os.Args[n-4] == managedScaleChild {
+		phase, dir := os.Args[n-3], os.Args[n-2]
+		count, err := strconv.Atoi(os.Args[n-1])
+		if err != nil || count != managedScaleLow && count != managedScaleHigh || !filepath.IsAbs(dir) {
+			t.Fatal("invalid managed scale invocation")
+		}
+		switch phase {
+		case "install":
+			installManagedReceiptSelection(t, dir, count)
+		case "reclaim":
+			reclaimManagedScalePredecessor(t, dir, count)
+		case "restart":
+			restartManagedReceiptSelection(t, dir, "target")
+		case "backup":
+			backupManagedScaleSelection(t, dir, count)
+		case "restore":
+			restoreManagedScaleSelection(t, dir, count)
+		case "verify-restore":
+			restartManagedReceiptSelection(t, dir, "restored")
+		default:
+			t.Fatalf("invalid lifecycle phase %q", phase)
+		}
+		return
+	}
+	if os.Getenv("LANTERN_TEST_LIFECYCLE_SCALE") != "1" {
+		t.Skip("set LANTERN_TEST_LIFECYCLE_SCALE=1 for separate-process measurements")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, count := range []int{managedScaleLow, managedScaleHigh} {
+		t.Run(fmt.Sprintf("graph-%d", count), func(t *testing.T) {
+			dir := t.TempDir()
+			for _, phase := range []string{"install", "reclaim", "restart", "backup", "restore", "verify-restore"} {
+				cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestManagedReceiptLifecycleScale_RealConnectWire$",
+					"-test.v", "-test.timeout=3m", "--", managedScaleChild, phase, dir, strconv.Itoa(count))
+				cmd.Env = append(os.Environ(), "GOMAXPROCS=2", "GOMEMLIMIT=160MiB", "GOGC=100")
+				output, err := cmd.CombinedOutput()
+				if phase == "install" {
+					var exit *exec.ExitError
+					if !errors.As(err, &exit) || exit.ExitCode() != managedReceiptExit {
+						t.Fatalf("installer did not stop at selection: %v\n%s", err, output)
+					}
+				} else if err != nil {
+					t.Fatalf("%s: %v\n%s", phase, err, output)
+				}
+				t.Logf("%s PID %d:\n%s", phase, cmd.ProcessState.Pid(), output)
+			}
+		})
+	}
+}
+
+func managedScaleVertexKey(index int) string { return fmt.Sprintf("%s%06d", managedScaleKey, index) }
+
+func seedManagedScaleGraph(t *testing.T, ctx context.Context, source receiptProtocolWireServer, count int) {
+	t.Helper()
+	for start := 0; start < managedScaleHigh; start += managedScaleBatch {
+		req := &pb.PutVerticesRequest{Vertices: make([]*pb.Vertex, managedScaleBatch)}
+		for i := range req.Vertices {
+			index := (start + i) % count
+			req.Vertices[i] = &pb.Vertex{Key: managedScaleVertexKey(index), Value: &pb.Vertex_Int64{Int64: int64(index + 1)}}
+		}
+		response, err := source.raw.PutVertices(ctx, connect.NewRequest(req))
+		if err != nil || len(response.Msg.GetOutcomes()) != managedScaleBatch {
+			t.Fatalf("seed Graph batch %d: %v", start, err)
+		}
+		for _, outcome := range response.Msg.GetOutcomes() {
+			if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("seed Graph batch %d: %v", start, outcome)
+			}
+		}
+	}
+}
+
+func verifyManagedScaleVertices(ctx context.Context, rows *graphstore.Rows[string, []byte], view *graphstore.ReadView, count int) error {
+	lower, upper := tarp.PrefixRange([]byte("data:" + managedScaleKey))
+	index := 0
+	for key, err := range rows.VertexKeysRange(ctx, view.Rows(), string(lower), string(upper), nil, false) {
+		if err != nil {
+			return err
+		}
+		if index >= count || key != "data:"+managedScaleVertexKey(index) {
+			return fmt.Errorf("generation %d unexpected scale key %q at %d", view.Generation, key, index)
+		}
+		row, found, err := rows.GetVertex(view.Snapshot, view.Generation, key)
+		if err != nil || !found || len(row.Value) < 2 || row.Value[0] != 1 {
+			return fmt.Errorf("generation %d invalid stored scale row %d: %w", view.Generation, index, err)
+		}
+		var vertex pb.Vertex
+		if err := proto.Unmarshal(row.Value[1:], &vertex); err != nil || vertex.GetKey() != key || vertex.GetInt64() != int64(index+1) {
+			return fmt.Errorf("generation %d changed scale row %d: %w", view.Generation, index, err)
+		}
+		index++
+	}
+	if index != count {
+		return fmt.Errorf("generation %d has %d scale rows, want %d", view.Generation, index, count)
+	}
+	return nil
+}
+
+func readManagedScaleJSON(t *testing.T, path string, target any) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, target); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readManagedScaleSelection(t *testing.T, dir string, count int) managedReceiptSelection {
+	t.Helper()
+	var selected managedReceiptSelection
+	readManagedScaleJSON(t, filepath.Join(dir, "selection.json"), &selected)
+	if selected.ScaledRows != count || selected.PinnedGeneration == 0 ||
+		selected.Witness.Generation <= selected.PinnedGeneration || selected.SelectedRowsDigest == ([32]byte{}) {
+		t.Fatal("invalid selected Graph oracle")
+	}
+	return selected
+}
+
+func managedScaleRowsDigest(t *testing.T, db *graphstore.DB, count int) [32]byte {
+	t.Helper()
+	ctx := t.Context()
+	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var digest [32]byte
+	if err := db.WithReadView(func(view *graphstore.ReadView) error {
+		if err := verifyManagedScaleVertices(ctx, rows, view, count); err != nil {
+			return err
+		}
+		var err error
+		digest, err = graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return digest
+}
+
+func reclaimManagedScalePredecessor(t *testing.T, dir string, count int) {
+	t.Helper()
+	selected := readManagedScaleSelection(t, dir, count)
+	db, err := graphstore.OpenExistingWithBudgets(t.Context(), filepath.Join(dir, "target"), selected.Witness.NodeID, managedScaleGraphBudgets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	before := db.StorageObservation()
+	if before.GraphSnapshotGenerationReservations != 1 || before.GraphReadViews != 0 ||
+		managedScaleRowsDigest(t, db, count) != selected.SelectedRowsDigest {
+		t.Fatal("post-crash open lost the selected cut or its predecessor reservation")
+	}
+	finish := startManagedScalePhase("reclaim-predecessor", count)
+	err = db.Reclaim(t.Context())
+	finish()
+	after := db.StorageObservation()
+	if err != nil || after.GraphSnapshotGenerationReservations != 0 || after.GraphReadViews != 0 ||
+		managedScaleRowsDigest(t, db, count) != selected.SelectedRowsDigest {
+		t.Fatalf("reclaim did not drain the predecessor while preserving the selected image: %v", err)
+	}
+}
+
+type managedScaleBackupWitness struct {
+	Point       string
+	Digest      [32]byte
+	Rows        [32]byte
+	Application service.TarpBackupWitness
+}
+
+func backupManagedScaleSelection(t *testing.T, dir string, count int) {
+	t.Helper()
+	selected := readManagedScaleSelection(t, dir, count)
+	cfg, _ := managedReceiptConfig(t, filepath.Join(dir, "target"), selected.Witness.NodeID, provider.ReceiptModeRestart)
+	configureManagedScaleBudgets(cfg)
+	rt, cleanup, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	primary, replication := rt.Executor().WithTombstoneTTL(cfg.Replication.TombstoneTTL), rt.Replication()
+	certified, err := provider.NewRuntimeCertified(rt, primary, replication, provider.NetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backup.Dir = filepath.Join(dir, "archive")
+	cfg.Backup.InstanceID = "managed-scale"
+	cfg.Backup.NamespaceFormat = rt.DataNamespaceFormat()
+	cfg.Backup.Retain = 1
+	backupper, err := provider.NewBackupper(cfg.Backup, cfg.Receipts, rt, primary, certified, prometheus.NewRegistry(), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := startManagedScalePhase("physical-backup", count)
+	stats, err := backupper.BackupNow(t.Context())
+	finish()
+	if err != nil || stats.PointID == 0 || stats.RetentionError != nil {
+		t.Fatalf("physical Backup did not publish one witnessed point: %+v, %v", stats, err)
+	}
+	entries, err := os.ReadDir(cfg.Backup.Dir)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("unexpected Backup catalog: %v, %v", entries, err)
+	}
+	point := entries[0].Name()
+	raw, err := os.ReadFile(filepath.Join(cfg.Backup.Dir, point, "cut.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cut struct {
+		ID          uint64
+		Rows        [32]byte
+		Application service.TarpBackupWitness
+	}
+	if err := json.Unmarshal(raw, &cut); err != nil || cut.ID != stats.PointID || cut.Rows != managedScaleRowsDigest(t, rt.GraphStore(), count) {
+		t.Fatalf("published Backup differs from source rows: %v", err)
+	}
+	application := cut.Application
+	if application.ReceiptHighWaterMillis < selected.Witness.ReceiptHighWaterMillis {
+		t.Fatal("Backup regressed the selected Receipt clock floor")
+	}
+	application.ReceiptHighWaterMillis = selected.Witness.ReceiptHighWaterMillis
+	if application != selected.Witness {
+		t.Fatal("Backup changed the selected application witness")
+	}
+	witness := managedScaleBackupWitness{Point: point, Digest: sha256.Sum256(raw), Rows: cut.Rows, Application: cut.Application}
+	data, err := json.Marshal(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := createPrivateTestFile(filepath.Join(dir, "backup-oracle.json"), data); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("physical backup bytes=%d point=%d generation=%d", stats.Bytes, stats.PointID, witness.Application.Generation)
+}
+
+func restoreManagedScaleSelection(t *testing.T, dir string, count int) {
+	t.Helper()
+	selected := readManagedScaleSelection(t, dir, count)
+	var witness managedScaleBackupWitness
+	readManagedScaleJSON(t, filepath.Join(dir, "backup-oracle.json"), &witness)
+	if filepath.Base(witness.Point) != witness.Point || witness.Application.NodeID != selected.Witness.NodeID {
+		t.Fatal("invalid witnessed Backup point")
+	}
+	target := filepath.Join(dir, "restored")
+	finish := startManagedScalePhase("physical-restore", count)
+	err := backup.RestoreGraphStoreWithBudgets(t.Context(), filepath.Join(dir, "archive", witness.Point), target, "managed-scale",
+		witness.Application.NodeID, witness.Digest, managedScaleGraphBudgets)
+	finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.OpenExistingWithBudgets(t.Context(), target, witness.Application.NodeID, managedScaleGraphBudgets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if managedScaleRowsDigest(t, db, count) != witness.Rows {
+		t.Fatal("restore selected different durable rows")
+	}
+}
+
+type managedScaleMemory struct {
+	HeapObjects uint64
+	RSS         uint64
+	CgroupAnon  uint64
+	CgroupFile  uint64
+}
+
+func managedScaleReadMemory() managedScaleMemory {
+	measure := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(measure)
+	result := managedScaleMemory{HeapObjects: measure[0].Value.Uint64()}
+	raw, _ := os.ReadFile("/proc/self/status")
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "VmRSS:" {
+			value, _ := strconv.ParseUint(fields[1], 10, 64)
+			result.RSS = value * 1024
+			break
+		}
+	}
+	cgroup, _ := os.ReadFile("/proc/self/cgroup")
+	if string(cgroup) != "0::/\n" {
+		return result
+	}
+	stat, _ := os.ReadFile("/sys/fs/cgroup/memory.stat")
+	for line := range strings.SplitSeq(string(stat), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		switch fields[0] {
+		case "anon":
+			result.CgroupAnon, _ = strconv.ParseUint(fields[1], 10, 64)
+		case "file":
+			result.CgroupFile, _ = strconv.ParseUint(fields[1], 10, 64)
+		}
+	}
+	return result
+}
+
+func startManagedScalePhase(phase string, count int) func() {
+	runtime.GC()
+	type sample struct {
+		Phase                   string
+		PID, GraphRows, Samples int
+		Duration                time.Duration
+		Initial, Peak, PostGC   managedScaleMemory
+	}
+	initial := managedScaleReadMemory()
+	stop, done := make(chan struct{}), make(chan sample, 1)
+	started := time.Now()
+	go func() {
+		report := sample{Phase: phase, PID: os.Getpid(), GraphRows: count, Samples: 1, Initial: initial, Peak: initial}
+		timer := time.NewTicker(2 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			stopped := false
+			select {
+			case <-timer.C:
+			case <-stop:
+				stopped = true
+			}
+			curr := managedScaleReadMemory()
+			report.Peak.HeapObjects = max(report.Peak.HeapObjects, curr.HeapObjects)
+			report.Peak.RSS = max(report.Peak.RSS, curr.RSS)
+			report.Peak.CgroupAnon = max(report.Peak.CgroupAnon, curr.CgroupAnon)
+			report.Peak.CgroupFile = max(report.Peak.CgroupFile, curr.CgroupFile)
+			report.Samples++
+			if stopped {
+				done <- report
+				return
+			}
+		}
+	}()
+	finished := false
+	return func() {
+		if finished {
+			return
+		}
+		finished = true
+		elapsed := time.Since(started)
+		close(stop)
+		report := <-done
+		report.Duration = elapsed
+		runtime.GC()
+		report.PostGC = managedScaleReadMemory()
+		data, err := json.Marshal(report)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Fprintf(os.Stderr, "LIFECYCLE_SCALE %s\n", data)
+	}
+}

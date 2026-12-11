@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
@@ -1288,6 +1289,8 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 	rawRows = snapshotorigin.AppendRow(rawRows, rows[1])
 	digest := sha256.Sum256(rawRows)
 	metadata.OriginSection = &pb.SnapshotOriginSection{Count: uint64(len(rows)), Sha256: digest[:]}
+	emptyRetirement := sha256.Sum256(nil)
+	header.RetiredD4Section = &pb.SnapshotRetiredD4Section{Sha256: emptyRetirement[:]}
 	chunk := func(start uint64, raw []byte) *pb.SnapshotResponse {
 		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_OriginChunk{
 			OriginChunk: &pb.SnapshotOriginChunk{Start: start, Rows: raw},
@@ -1434,6 +1437,50 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 				strings.HasPrefix(file.Name(), ".lantern-receipt-snapshot-") {
 				t.Fatalf("native installation leaked scratch: %q", file.Name())
 			}
+		}
+	})
+
+	t.Run("selects verified retirement with the graph", func(t *testing.T) {
+		ctx := t.Context()
+		cell := graphstore.RetiredD4Cell{Family: graphstore.VertexTombstone, Bucket: 7, HLC: stamp}
+		raw, err := cell.AppendBinary(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames := cloneReceiptSnapshotCollectorFrames(valid)
+		sum := sha256.Sum256(raw)
+		frames[0].GetHeader().RetiredD4Section = &pb.SnapshotRetiredD4Section{Count: 1, Sha256: sum[:]}
+		frames = slices.Insert(frames, 3, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_RetiredD4Chunk{
+			RetiredD4Chunk: &pb.SnapshotRetiredD4Chunk{Rows: raw},
+		}})
+		installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+		db := runtime.GraphStore()
+		before := db.CommittedRevision()
+		corrupt := cloneReceiptSnapshotCollectorFrames(frames)
+		corrupt[0].GetHeader().RetiredD4Section.Sha256[0] ^= 1
+		if _, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: corrupt, current: -1}); err == nil {
+			t.Fatal("selected a Receipt Snapshot with an invalid retired D4 digest")
+		}
+		if db.CommittedRevision() != before {
+			t.Fatal("rejected retirement advanced the selected cut")
+		}
+		if _, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			var got []graphstore.RetiredD4Cell
+			for row, err := range view.Rows().RetiredD4Cells(ctx) {
+				if err != nil {
+					return err
+				}
+				got = append(got, row)
+			}
+			if view.Revision == before || !slices.Equal(got, []graphstore.RetiredD4Cell{cell}) {
+				t.Fatalf("retirement did not select with the new Receipt Graph: %v", got)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 

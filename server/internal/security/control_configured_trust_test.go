@@ -51,7 +51,7 @@ func configuredTestEnroll(t *testing.T, f *s2cTestFixture) {
 		t.Fatal(err)
 	}
 	f.genesis = &s2TrustedGenesis{state: state, roots: f.genesis.roots}
-	f.trust, err = newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()})
+	f.trust, err = newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -64,28 +64,35 @@ func authorityCredentialEvidence(h authorityHistoricalHeader) [32]byte {
 }
 
 func verifyAuthorityConsumeTime(h authorityHistoricalHeader, t *s2cTrust, operation OperationIdentity, origin s2cOriginDescriptor) bool {
+	return verifiedAuthorityConsumeTime(h, t, operation, origin) != nil
+}
+
+func verifiedAuthorityConsumeTime(h authorityHistoricalHeader, t *s2cTrust, operation OperationIdentity, origin s2cOriginDescriptor) *authorityRenewalCertificate {
 	s := h.Time
 	p := authorityOperationalTimePremises()
 	if s.Profile != sha256.Sum256([]byte(authorityTimeProfileDescription)) || s.HostBoot == [32]byte{} || s.Process == [16]byte{} || s.SourceSequence == 0 ||
 		!p.contains(authorityTimeRange{s.UTCLow, s.UTCHigh}) {
-		return false
+		return nil
 	}
 	_, upper := s.utcTimes()
 	if h.ConsumeUpper != upper || !s2cCanonicalTime(h.ConsumeUpper, false) {
-		return false
+		return nil
 	}
 	start := authorityTimeStamp{boot: s.HostBoot, process: s.Process, nanos: s.StartCounter}
 	end := authorityTimeStamp{boot: s.HostBoot, process: s.Process, nanos: s.Counter}
 	elapsed, err := p.elapsed(start, end)
 	if err != nil || elapsed.high >= authorityRenewalLifetime {
-		return false
+		return nil
 	}
 	certificate, err := parseAuthorityRenewalCertificate(h.Renewal, t, h.Workloads)
 	if err != nil {
-		return false
+		return nil
 	}
 	r := certificate.request.statement
-	return r.Receiver == origin.Member && r.Boot == s.Process && r.TimeProfile == s.Profile && r.Cut == operation.reviewed
+	if r.Receiver != origin.Member || r.Boot != s.Process || r.TimeProfile != s.Profile || r.Cut != operation.reviewed {
+		return nil
+	}
+	return &certificate
 }
 
 func authorityHistoricalBody(h authorityHistoricalHeader, operation []byte, bounds s2cBounds) ([]byte, error) {
@@ -156,7 +163,7 @@ func verifyAuthorityHistoricalH(t *s2cTrust, encoded []byte) (*s2cHistoricalH, e
 		return nil, errS2CHistorical
 	}
 	a := &s1VerifiedAuthorization{h.Authentication, h.Lineage, h.CredentialEvidence, h.PurposeEvidence, h.PurposeBinding, h.ConsumeUpper, h.CredentialDeadline, h.PurposeDeadline, h.Credential.Registration}
-	handoff := &S1Handoff{h.ID, operation, h.OriginDigest, h.Serial, a, nil}
+	handoff := &S1Handoff{h.ID, operation, h.OriginDigest, h.Serial, a, nil, nil}
 	if !handoff.valid(t.genesis.state.projection.cut) || handoff.digest() != h.Value {
 		return nil, errS2CHistorical
 	}

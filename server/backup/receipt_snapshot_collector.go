@@ -19,12 +19,14 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
+	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
 )
 
 var errReceiptSnapshotCollect = errors.New("backup: invalid receipt Snapshot stream")
@@ -272,7 +274,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	}
 
 	received := sha256.New()
-	var receiptWriter receiptSpoolSectionWriter
+	var receiptWriter, retirementWriter receiptSpoolSectionWriter
 	floorWriters := make(map[graphstore.FloorKind]*receiptSpoolSectionWriter)
 	var retainsDangling, hasSourceParts bool
 	var (
@@ -307,7 +309,8 @@ func (c *ReceiptSnapshotCollector) collect(
 		if len(raw) == 0 || uint64(len(raw)) > c.config.Limits.MaxFrameBytes {
 			return nil, receiptSnapshotCollectError("frame exceeds byte limit")
 		}
-		if frame.GetOriginChunk() == nil && frameCount-state.originFrames == c.config.Limits.MaxFrames {
+		if frame.GetOriginChunk() == nil && frame.GetRetiredD4Chunk() == nil &&
+			frameCount-state.originFrames-state.retirementFrames == c.config.Limits.MaxFrames {
 			return nil, receiptSnapshotCollectError("frame count exceeds limit")
 		}
 		if uint64(len(raw)) > c.config.Limits.MaxTransportBytes-transportSize {
@@ -344,6 +347,9 @@ func (c *ReceiptSnapshotCollector) collect(
 		received.Write(raw)
 		if nativeInstall && frame.GetReceipt() != nil {
 			receiptWriter.add(canonicalSpoolSize, size[:], raw)
+		}
+		if frame.GetRetiredD4Chunk() != nil {
+			retirementWriter.add(canonicalSpoolSize, size[:], raw)
 		}
 		if kind := receiptSpoolFloorKind(frame); kind != 0 {
 			w := floorWriters[kind]
@@ -389,7 +395,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	}
 	var digest [sha256.Size]byte
 	received.Sum(digest[:0])
-	bodyStart := 1 + state.originFrames + state.activeReceipts + state.retiredReceipts
+	bodyStart := 1 + state.originFrames + state.retirementFrames + state.activeReceipts + state.retiredReceipts
 	// Replays verify this exact admitted frame count, including the separately
 	// metered Origin frames. Raw offsets still refer to the whole wire spool.
 	spoolLimits := c.config.Limits
@@ -402,6 +408,12 @@ func (c *ReceiptSnapshotCollector) collect(
 		retainsDangling: retainsDangling,
 		hasSourceParts:  hasSourceParts,
 		vertices:        vertexIndex,
+	}
+	if state.retirementVerifier != nil {
+		header := envelope[0].GetHeader()
+		sealed.retirement = &sealedReceiptRetirement{
+			section: header.GetRetiredD4Section(), cutoff: state.retirementCutoff, spool: retirementWriter.seal(),
+		}
 	}
 	for kind, writer := range floorWriters {
 		sealed.floors[kind] = writer.seal()
@@ -547,19 +559,23 @@ func receiptSnapshotFrameBytes(
 }
 
 type receiptSnapshotCollectState struct {
-	sawHeader       bool
-	sawFooter       bool
-	graphStarted    bool
-	activeEpoch     mutationreceipt.Epoch
-	activeReceipts  uint64
-	retiredReceipts uint64
-	originSpool     *snapshotorigin.Spool
-	originScratch   uint64
-	originFrames    uint64
-	originRowsLeft  uint64
-	graphFrames     uint64
-	previousReceipt mutationreceipt.ID
-	havePreviousRow bool
+	sawHeader          bool
+	sawFooter          bool
+	graphStarted       bool
+	activeEpoch        mutationreceipt.Epoch
+	activeReceipts     uint64
+	retiredReceipts    uint64
+	originSpool        *snapshotorigin.Spool
+	originScratch      uint64
+	originFrames       uint64
+	originRowsLeft     uint64
+	retirementVerifier *snapshotretirement.Verifier
+	retirementCutoff   hlc.Timestamp
+	retirementFrames   uint64
+	retirementComplete bool
+	graphFrames        uint64
+	previousReceipt    mutationreceipt.ID
+	havePreviousRow    bool
 
 	remainingRetiredPolicies  []*pb.ReceiptPolicy
 	materializedRetiredEpochs map[mutationreceipt.Epoch]struct{}
@@ -604,10 +620,19 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 		if metadata == nil || metadata.GetActivePolicy() == nil {
 			return receiptSnapshotCollectError("receipt metadata is missing")
 		}
+		if (metadata.GetOriginSection() != nil) != (header.GetRetiredD4Section() != nil) {
+			return receiptSnapshotCollectError("retired D4 section must accompany counted Origins")
+		}
 		if section := metadata.GetOriginSection(); section != nil {
 			if err := c.openReceiptSnapshotOrigins(ctx, header, section, nativeInstall, spoolRemaining, canonical, state); err != nil {
 				return err
 			}
+			cutoff, _ := archiveHLC(header.GetCutoffHlc())
+			verifier, err := snapshotretirement.NewVerifier(header.GetRetiredD4Section(), cutoff)
+			if err != nil {
+				return receiptSnapshotCollectError("%v", err)
+			}
+			state.retirementVerifier, state.retirementCutoff = verifier, cutoff
 		} else if uint64(len(metadata.GetOriginCutoffs())) > c.config.Limits.MaxOrigins {
 			return receiptSnapshotCollectError("origin count exceeds limit")
 		}
@@ -669,6 +694,22 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 	}
 	if state.originRowsLeft != 0 {
 		return receiptSnapshotCollectError("body or footer before complete Origin section")
+	}
+	if chunk := frame.GetRetiredD4Chunk(); chunk != nil {
+		if state.retirementVerifier == nil || state.retirementComplete {
+			return receiptSnapshotCollectError("retired D4 chunk outside its counted section")
+		}
+		if err := state.retirementVerifier.Append(chunk, nil); err != nil {
+			return receiptSnapshotCollectError("%v", err)
+		}
+		state.retirementFrames++
+		return nil
+	}
+	if state.retirementVerifier != nil && !state.retirementComplete {
+		if err := state.retirementVerifier.Finish(); err != nil {
+			return receiptSnapshotCollectError("%v", err)
+		}
+		state.retirementComplete = true
 	}
 	if frame.GetFooter() != nil {
 		state.sawFooter = true

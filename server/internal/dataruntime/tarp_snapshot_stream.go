@@ -208,6 +208,17 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 		}
 		footer.OriginCount = header.GraphOriginSection.GetCount()
 	}
+	var retiredD4 *snapshotRetiredD4
+	if originSection != nil {
+		retiredD4, err = collectSnapshotRetiredD4(ctx, rows, view, sampledAt)
+		if err != nil {
+			return err
+		}
+		header.RetiredD4Section, err = retiredD4.describe(ctx, hlcFromProto(header.CutoffHlc))
+		if err != nil {
+			return err
+		}
+	}
 	reader := snapshotgraph.NewNative(rows, view, sampledAt, format, s.namespaceFormat, maxFrame, bounds)
 	var receiptFrameErr error
 	var receiptHeaderBytes int
@@ -251,6 +262,11 @@ func (s *Replication) streamTarpSnapshot(ctx context.Context, format pb.Snapshot
 	}
 	if originSection != nil {
 		if err := originSection.send(ctx, maxFrame, send); err != nil {
+			return err
+		}
+	}
+	if header.GetRetiredD4Section().GetCount() != 0 {
+		if err := retiredD4.send(ctx, maxFrame, send); err != nil {
 			return err
 		}
 	}

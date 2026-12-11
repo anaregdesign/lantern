@@ -77,7 +77,7 @@ func TestS2CKeyValidation(t *testing.T) {
 	}
 	f = s2cTestCluster(t, 3)
 	f.origins[0].PublicKey = identity
-	if _, err := newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()}); err == nil {
+	if _, err := newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()}); err == nil {
 		t.Fatal("weak origin bootstrap")
 	}
 }

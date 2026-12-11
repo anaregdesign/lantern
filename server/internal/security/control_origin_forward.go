@@ -93,7 +93,7 @@ func (o *authorityOriginOwner) carryOriginal(ctx context.Context, raw []byte) (a
 	if err != nil {
 		return authorityOriginResult{}, err
 	}
-	if h.handoff.configured != nil {
+	if h.handoff.isExactPrefixOperator() {
 		return authorityOriginResult{}, ErrPermissionDenied
 	}
 	if original := k.replayState.ledger[h.handoff.id]; original != nil {

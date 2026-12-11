@@ -1471,6 +1471,24 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	if err := replayed.WriteStorageGeneration(ctx, rows, reference); err != nil {
 		t.Fatal(err)
 	}
+	// The detached fixture's Graph replay checks visible row mapping. The
+	// native storage contract also retains the exact expired D4 it omits.
+	elapsedStamp, ok := archiveHLC(stamp)
+	if !ok {
+		t.Fatal("invalid elapsed D4 stamp")
+	}
+	elapsedCell, err := rows.D4RetirementCell(
+		graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "data:elapsed"},
+		elapsedStamp,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reference.MergeRetiredD4(ctx, func(yield func(graphstore.RetiredD4Cell, error) bool) {
+		yield(elapsedCell, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	want := receiptSnapshotTestPhysicalRows(t, reference)
 	capture, err := candidate.takeGraphSource(ctx)
 	if err != nil {

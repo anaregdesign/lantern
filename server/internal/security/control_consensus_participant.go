@@ -160,7 +160,7 @@ func s2cNewParticipant(c s2cParticipantConfig) (*s2cParticipant, error) {
 	}
 	// Reconstruct a detached immutable trust copy rather than retaining a caller's
 	// package-private pointer. There is no mutable runtime trust setter.
-	t, e := newS2CTrust(s2cBootstrap{c.Trust.genesis, c.Trust.members, c.Trust.origins, c.Trust.bounds})
+	t, e := newS2CTrust(s2cBootstrap{Genesis: c.Trust.genesis, Members: c.Trust.members, Origins: c.Trust.origins, Bounds: c.Trust.bounds, MachineOperator: c.Trust.machineOperator})
 	if e != nil {
 		return nil, e
 	}

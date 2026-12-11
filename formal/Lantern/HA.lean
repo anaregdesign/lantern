@@ -354,6 +354,22 @@ theorem local_d4_retired_stamp_survives_collision (current retired collision rep
   Nat.not_lt_of_ge (Nat.le_trans historical
     (Nat.le_trans (Nat.le_max_right current retired) (Nat.le_max_left (max current retired) collision)))
 
+def selectD4Transfer (predecessor donor normalized : Nat) (verified selected : Bool) : Nat :=
+  if verified && selected then max predecessor (max donor normalized) else predecessor
+
+theorem incomplete_d4_transfer_keeps_predecessor (predecessor donor normalized : Nat)
+    (selected : Bool) :
+    selectD4Transfer predecessor donor normalized false selected = predecessor := by
+  simp [selectD4Transfer]
+
+theorem selected_d4_transfer_preserves_known_retirement (predecessor donor normalized : Nat) :
+    predecessor ≤ selectD4Transfer predecessor donor normalized true true ∧
+    donor ≤ selectD4Transfer predecessor donor normalized true true ∧
+    normalized ≤ selectD4Transfer predecessor donor normalized true true := by
+  simp only [selectD4Transfer, Bool.and_self, ite_true]
+  exact ⟨Nat.le_max_left .., Nat.le_trans (Nat.le_max_left ..) (Nat.le_max_right ..),
+    Nat.le_trans (Nat.le_max_right ..) (Nat.le_max_right ..)⟩
+
 /-- Local retirement evidence can reject an ordered replay. The separate
 coverage witness still proves admission for the selected cross-publisher cut. -/
 def canReplayAfterLocalD4Filter (coverage : HistoryCoverage) (selected : HistoryCut)

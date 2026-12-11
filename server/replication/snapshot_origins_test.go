@@ -34,6 +34,8 @@ func graphSnapshotOriginTestFrames() []*pb.SnapshotResponse {
 	raw = append(raw, second...)
 	digest := sha256.Sum256(raw)
 	header.GraphOriginSection = &pb.SnapshotOriginSection{Count: 2, Sha256: digest[:]}
+	emptyRetirement := sha256.Sum256(nil)
+	header.RetiredD4Section = &pb.SnapshotRetiredD4Section{Sha256: emptyRetirement[:]}
 	frames[len(frames)-1].GetFooter().OriginCount = 2
 	chunk := func(start uint64, rows []byte) *pb.SnapshotResponse {
 		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_OriginChunk{
@@ -175,7 +177,7 @@ func TestGraphSnapshotCountedOriginRefusesBeforeLiveAdmission(t *testing.T) {
 		"unnegotiated descriptor", "missing descriptor", "inline cutoffs", "bad header clock",
 		"moved chunk", "late chunk", "offset gap", "duplicate row", "empty chunk",
 		"partial row", "short section", "digest drift", "footer count drift", "declared size",
-		"unknown C2 Origin", "final transport error",
+		"unknown C2 Origin", "missing retirement section", "invalid retirement digest", "final transport error",
 	} {
 		t.Run(name, func(t *testing.T) {
 			frames := graphSnapshotOriginTestFrames()
@@ -188,6 +190,10 @@ func TestGraphSnapshotCountedOriginRefusesBeforeLiveAdmission(t *testing.T) {
 				negotiated = false
 			case "missing descriptor":
 				header.GraphOriginSection = nil
+			case "missing retirement section":
+				header.RetiredD4Section = nil
+			case "invalid retirement digest":
+				header.RetiredD4Section.Sha256[0] ^= 1
 			case "inline cutoffs":
 				header.CutoffSeqPerOrigin = map[string]uint64{"01000000000000000000000000000000": 7}
 			case "bad header clock":

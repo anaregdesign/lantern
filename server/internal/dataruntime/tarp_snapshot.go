@@ -322,6 +322,12 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 }
 
 func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, initial *initialTarpGraphSnapshot) (*preparedTarpGraphSnapshot, error) {
+	if err := target.InheritRetiredD4(ctx); err != nil {
+		return nil, err
+	}
+	if err := preserveSnapshotPredecessorD4(ctx, target); err != nil {
+		return nil, err
+	}
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
 	}
@@ -977,6 +983,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			target.Abort()
 		}
 	}()
+	if err := target.InheritRetiredD4(ctx); err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
 	rows, err := graphstorage.Rows()
 	if err != nil {
 		return nil, err
@@ -1038,6 +1047,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		}
 	}
 	projection.candidate = graph
+	if err := preserveSnapshotPredecessorD4(ctx, target); err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
 	receiptSeal, err := stageTarpActiveReceipts(ctx, target, activePolicy, &cut,
 		receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource))

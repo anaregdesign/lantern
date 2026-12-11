@@ -208,7 +208,7 @@ func (admission *DiskAdmission) ValidateWithWorkspace(ctx context.Context, now t
 }
 
 func (idx *DiskIndex) capacityWorkspace(retained uint64, reserve func(uint64) error, sources ...DiskDocumentSource) (*diskDocumentWorkspace, int64) {
-	limit := min(diskMaintenanceWorkspaceLimit(idx.config.limits.MaxDocumentBytes, 0), uint64(math.MaxInt64))
+	limit := min(diskMaintenanceWorkspaceLimit(idx.config.limits.MaxDocumentBytes, 0, tarp.MaxWriteBatchEntries), uint64(math.MaxInt64))
 	limit += min(retained, math.MaxInt64-limit)
 	for _, source := range sources {
 		limit += min(source.MaxWorkspaceBytes, math.MaxInt64-limit)

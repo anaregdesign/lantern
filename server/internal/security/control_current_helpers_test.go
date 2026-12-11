@@ -112,6 +112,11 @@ func authorityTestCompositeConfiguredMembers(t *testing.T, count, originCount in
 // Existing fixtures retain their blocked automatic renewal lifecycle.
 func authorityTestCompositeConfiguredMembersWithRenewal(t *testing.T, count, originCount int, image *Image, desired *ConfiguredTrust, nonproposingObserver bool, beforeRenewal func(uint32, context.Context)) (*s3aTestNetwork, map[uint32]*authorityOriginOwner, map[uint32]*atomic.Uint64) {
 	t.Helper()
+	return authorityTestCompositeWithOperator(t, count, originCount, image, desired, nonproposingObserver, beforeRenewal, [32]byte{})
+}
+
+func authorityTestCompositeWithOperator(t *testing.T, count, originCount int, image *Image, desired *ConfiguredTrust, nonproposingObserver bool, beforeRenewal func(uint32, context.Context), operator [32]byte) (*s3aTestNetwork, map[uint32]*authorityOriginOwner, map[uint32]*atomic.Uint64) {
+	t.Helper()
 	n := s3aTestClusterMembers(t, count, nil)
 	f := s2cTestCluster(t, count)
 	if image != nil {
@@ -124,6 +129,13 @@ func authorityTestCompositeConfiguredMembersWithRenewal(t *testing.T, count, ori
 			f.members[len(f.members)-1].Proposer = false
 		}
 		configuredTestEnroll(t, f)
+	}
+	if operator != ([32]byte{}) {
+		var err error
+		f.trust, err = newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: f.trust.bounds, MachineOperator: operator})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	n.f = f
 	n.manifest.Profile.ProtocolScope = f.trust.scope
@@ -246,7 +258,7 @@ func authorityTestFixtureState(t *testing.T, f *s2cTestFixture) (*s2cTestFixture
 		d.Namespace = uint64(d.ID) + f.genesis.state.retiredThrough + 1
 	}
 	var err error
-	f.trust, err = newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()})
+	f.trust, err = newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +323,7 @@ func authorityTestSealHeader(t *testing.T, f *s2cTestFixture, key ed25519.Privat
 		h.PurposeBinding = s1PurposeBinding(h.ID, op)
 	}
 	a := &s1VerifiedAuthorization{h.Authentication, h.Lineage, h.CredentialEvidence, h.PurposeEvidence, h.PurposeBinding, h.ConsumeUpper, h.CredentialDeadline, h.PurposeDeadline, h.Credential.Registration}
-	h.Value = (&S1Handoff{h.ID, op, h.OriginDigest, h.Serial, a, nil}).digest()
+	h.Value = (&S1Handoff{h.ID, op, h.OriginDigest, h.Serial, a, nil, nil}).digest()
 	body, err := authorityHistoricalBody(h, op.Encode(), f.trust.bounds)
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,7 @@ import (
 )
 
 const securityProvisioningHelp = `Usage: lantern provision-security --operator-directory DIRECTORY [--valid-for 720h]
+       [--machine-operator-public-key PEM_FILE]
 
 Read the required operator intent from LANTERN_SECURITY_CONFIG_JSON with
 LANTERN_AUTH_MODE=oidc. Generate and validate immutable trust for the explicit
@@ -23,6 +24,7 @@ This command does not acquire native time, initialize state or start listeners.
 
 --operator-directory DIRECTORY  Separate new operator signing-custody directory
 --valid-for DURATION            Finite operator maintenance window (default 720h)
+--machine-operator-public-key FILE  Enroll the dedicated offline machine signer
 
 Keep operator signing custody outside every serving runtime. Start its generated
 membershippublisher configuration and run init-security on each actual target once.
@@ -38,6 +40,7 @@ func parseSecurityProvisioning(args []string) (provider.SecurityProvisionOptions
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&options.OperatorDirectory, "operator-directory", "", "new absolute operator custody directory")
 	flags.DurationVar(&options.ValidFor, "valid-for", 30*24*time.Hour, "finite operator maintenance window")
+	flags.StringVar(&options.MachineOperatorPublicKey, "machine-operator-public-key", "", "offline machine signer public key in SPKI PEM")
 	err := flags.Parse(args)
 	if errors.Is(err, flag.ErrHelp) {
 		return options, true, nil
@@ -74,6 +77,7 @@ Commands:
   provision-security  Generate fixed-topology identity material from operator intent
   init-security       Initialize one new node on its actual target platform
   renew-security      Prepare certificate and next-window maintenance candidates
+  machine-credential  Review, sign and apply a named machine credential change
   init-graph-store    Create an empty node-owned graph with a new random Origin
   compact-graph-store Repack a stopped node's graph data in key order
   restore-graph-store Restore a verified private recovery point into a new directory

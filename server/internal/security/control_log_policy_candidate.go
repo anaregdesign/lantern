@@ -8,7 +8,7 @@ import (
 const logPolicyCandidateMagic = "lantern/security/log-policy/candidate\x00\x01"
 
 func hasLogPolicyChange(h *S1Handoff) bool {
-	if h == nil || h.configured != nil {
+	if h == nil || h.isExactPrefixOperator() {
 		return false
 	}
 	command, err := h.operation.command()

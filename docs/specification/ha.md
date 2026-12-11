@@ -199,6 +199,13 @@ Verify the section's digest, count and order before durable selection. This
 section preserves evidence about known Deletes. Only the all-author cut can
 establish coverage of Deletes absent from the donor's history.
 
+Both managed Snapshot profiles require a counted Origin section followed by
+the retired D4 section. A descriptor also binds an empty retirement section.
+The receiver verifies fixed-width cells in strict family and bucket order
+and stages them with the hidden generation. Generation selection publishes
+Graph and the merged retirement cells together. Incomplete or damaged
+sections preserve the predecessor and its retirement evidence.
+
 ## Implementation and qualification
 
 | Owner | Implementation direction and evidence |
@@ -235,10 +242,10 @@ leaves the Original unapplied and does not authorize Snapshot fallback.
 
 This local check covers retirements performed by the expiry owner. A miss
 establishes only the local result. The current Snapshot uses workload TLS
-under the operator-signed membership manifest, a counted Origin digest and
-receiver-local canonical spool checksums. The portable signed history
-certificate, its all-author fence and transfer of the retirement section
-remain to be implemented for GraphOnly and Receipt.
+under the operator-signed membership manifest, counted Origin and retirement
+digests, and receiver-local canonical spool checksums. The portable signed
+history certificate and its all-author fence remain to be implemented for
+GraphOnly and Receipt.
 
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
@@ -260,6 +267,7 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.lww_replicas_select_same_original`, `Lantern.HA.mixed_history_converges_at_same_cut` and `Lantern.HA.elapsed_delete_can_allow_old_source` verify convergence and the D4 retention limit.
 - `Lantern.HA.unproved_d4_coverage_cannot_admit_history`, `Lantern.HA.unselected_reconciliation_cannot_admit_history` and `Lantern.HA.elapsed_coverage_cannot_admit_history` check historical admission.
 - `Lantern.HA.local_d4_retired_stamp_survives_collision` checks conservative local retirement. `Lantern.HA.missing_cross_publisher_d4_coverage_cannot_admit_history` keeps the separate selected coverage obligation. New native peer Apply regression tests exercise local expiry and genuine Receipt Originals.
+- `Lantern.HA.incomplete_d4_transfer_keeps_predecessor` and `Lantern.HA.selected_d4_transfer_preserves_known_retirement` verify the retirement union at generation selection.
 - `Lantern.HA.missing_predecessor_author_refuses_reconciliation` and `Lantern.HA.selected_d4_fences_have_bounded_count` verify the all-author requirement and resource bound. `Lantern.HA.admitted_d4_epoch_binds_exact_graph_origin`, `Lantern.HA.expired_or_stale_d4_epoch_refuses_original` and `Lantern.HA.accepted_d4_delete_deadline_covers_trusted_interval` verify the selected epoch's admission and retention bounds. `Lantern.HA.reconciled_d4_replay_keeps_predecessor_and_current_origin` composes the selected certificate with Original admission.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.

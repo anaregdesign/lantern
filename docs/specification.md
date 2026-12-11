@@ -21,6 +21,16 @@ Lantern stores typed values under ordered string keys and relates them with dire
 
 Core owns logical graph rules, bounded plans and reusable primitives. Storage adapters own encoding, physical transactions, versioned read pins and cleanup. The Server data runtime owns admission, visibility, final publication and recovery. Service and private peer transport translate their wire contracts at the boundary. SDKs consume the public wire contract through client-facing APIs. Dependency direction follows the owner of the decision. A naming or package change earns completion when it removes an overlapping production responsibility.
 
+## Storage engine boundary
+
+Tarp is a general-purpose storage engine. Its contract is byte keys and opaque byte values, ordered access and bounded read pins, atomic batches, durability and physical recovery, storage-level caching and compaction, capacity errors, and native storage images. Tarp may enforce its storage format and engine invariants. Its API and on-disk engine format carry no Lantern application operations or business rules.
+
+Lantern owns the row schema, namespaces, serialization and format versions, the interpretation of stored data, and every decision that produces or consumes an engine operation. This includes Graph and Source semantics, TTL and causal expiration, Search and ranking, authorization and identity, Receipt and Original outcomes, Origin/Relay and replication, generation selection and lifecycle policy, and recovery or disclosure authority. Lantern computes expired rows and retention eligibility from its own trusted inputs. Tarp executes the resulting physical writes and may reclaim physical space under its generic engine rules. The same boundary applies during startup, transfer, maintenance and recovery.
+
+Lantern certifies the application cut from exact storage evidence and its own checks before serving it. A Tarp commit, snapshot, native image or cache hit carries only the storage evidence of that operation. It supplies no authority to serve an application result, restore an identity or advance an Origin. Physical cache admission and eviction belong to Tarp. Decoding, derived cache admission, validity, release and cross-workflow budgets belong to Lantern. Apply the same total memory budget when comparing the two cache layers.
+
+Implement application-specific behavior in Lantern using published generic Tarp primitives. Keep Tarp usable without Lantern types, policy callbacks, workload constants or release dependencies. Audit the adapter inputs, dependency direction and normal production entry points. Exercise matching physical commits with distinct application authority, and a verified physical reopen that lacks the required Lantern cut evidence, to verify that the application owns the final admission decision.
+
 ## Transfer boundaries and version cutover
 
 Public `BackupSnapshot` exports one authorized, pinned logical graph view with its time and scope. Values admissible at public ingress can be imported with ordinary authorized graph operations. A folded Edge export can contain a nonfinite weight. Public Put and Add refuse that input. Export grants no authority over durable node identity, membership, Relay/Origin proof, Receipt epochs or generation selection. Private Snapshot transfer uses current authenticated membership, verified identity and content, and a certified same-responder tail. Local physical restore uses the operator's verified image and the bound application witness. Restore or install keeps its destination unselected until it verifies the complete candidate.
@@ -43,3 +53,5 @@ The Lean model checks the stated abstract rules and transitions. Go implementati
 - `Lantern.Contract.rejected_selection_preserves_cut` proves a rejected candidate cannot change the selected cut.
 - `Lantern.Composition.released_page_binds_selected_generation` ties fresh read release and its budget to the exact published generation and revision.
 - `Lantern.Composition.opening_cannot_admit_fresh_public_read` checks the readiness boundary while physical state is opening.
+- `Lantern.Storage.same_opaque_operations_produce_same_storage_observations` checks the storage interface's independence from application state.
+- `Lantern.Storage.physical_commit_cannot_grant_application_authority` and `Lantern.Storage.physical_image_cannot_certify_application_reopen` require Lantern's certification before release or restored readiness.

@@ -298,9 +298,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 	}
 	stagedAttempted = true
 	err = db.commitStagedRows(ctx, snap, next, &plan)
-	// A replacement rewrites generation keys. Keep a retirement cell and
-	// its primary removal in the same active-generation transaction.
-	if !limits.finitePage && !plan.hasRetiredD4Edits && retirement.ledger.generation == 0 && canReplaceStagedLimit(err) {
+	if !limits.finitePage && retirement.ledger.generation == 0 && canReplaceStagedLimit(err) {
 		if plan.byteLease != nil && plan.byteLease.Volume != nil {
 			// Full-generation copy has a different publication footprint.
 			return errors.Join(ErrRowRunScratchBudget, err)
@@ -677,8 +675,7 @@ func (b *boundedUpdate) fits(k, v []byte) bool {
 }
 
 func rowSize(gen uint64, k, v []byte) (uint64, error) {
-	if !(isRetiredD4Cell(k) && len(v) == rowcodec.HLCSize) &&
-		(len(k) < 10 || (k[0] != 'G' && k[0] != 'S') || binary.BigEndian.Uint64(k[1:9]) != gen) {
+	if len(k) < 10 || (k[0] != 'G' && k[0] != 'S') || binary.BigEndian.Uint64(k[1:9]) != gen {
 		return 0, errors.New("graphstore: update outside the active generation")
 	}
 	cost := uint64(len(k)) + uint64(len(v)) + 48
@@ -698,7 +695,6 @@ type rowUpdate struct {
 	generation        uint64
 	deadlineRevisions [len(tombstoneDeadlineIndexes)]uint64
 	edgeCensus        EdgeFloorCensus
-	hasRetiredD4Edits bool
 	err               error
 }
 
@@ -912,7 +908,11 @@ func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate
 		}
 		key := bytes.Clone(oldKey)
 		binary.BigEndian.PutUint64(key[1:9], id)
-		chunk.Put(key, value)
+		if isRetiredD4Family(key) {
+			chunk.putRetiredD4(key, value)
+		} else {
+			chunk.Put(key, value)
+		}
 		return chunk.Err()
 	}
 	readEdit, stop := iter.Pull2(p.sorter.Rows())

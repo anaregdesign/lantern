@@ -682,7 +682,7 @@ func TestS3ADeliveryLowIDPartitionPreservesHealthyAndSelfOpportunity(t *testing.
 	bounds.ProofBytes = 4 << 10
 	bounds.PayloadBytes = 32 << 10
 	var err error
-	n.f.trust, err = newS2CTrust(s2cBootstrap{n.f.genesis, n.f.members, n.f.origins, bounds})
+	n.f.trust, err = newS2CTrust(s2cBootstrap{Genesis: n.f.genesis, Members: n.f.members, Origins: n.f.origins, Bounds: bounds})
 	if err != nil {
 		t.Fatal(err)
 	}

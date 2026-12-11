@@ -459,6 +459,9 @@ func runMain() error {
 	if len(os.Args) > 1 && os.Args[1] == "provision-security" {
 		return provisionSecurity(ctx, os.Args[2:], os.Stdout)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "machine-credential" {
+		return machineCredential(ctx, os.Args[2:], os.Stdout)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "renew-security" {
 		return renewSecurity(ctx, os.Args[2:], os.Stdout)
 	}

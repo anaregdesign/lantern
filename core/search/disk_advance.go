@@ -38,7 +38,7 @@ func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source D
 		documents, _ := changes.withWorkspace(nil, nil)
 		return idx.AdvanceDiskBase(ctx, source, documents, budget)
 	}
-	documents, reserve := changes.withWorkspace(nil, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes, 0))
+	documents, reserve := changes.withWorkspace(nil, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes, 0, tarp.MaxWriteBatchEntries))
 	current, err := idx.advanceDiskBase(ctx, source, documents, budget, reserve)
 	if errors.Is(err, ErrPreparationScratch) {
 		return nil, errors.Join(ErrBudgetExceeded, err)

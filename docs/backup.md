@@ -32,7 +32,7 @@ fields. The codec verifies that the Vertex key and expiration agree with
 the header. An implicit endpoint has an empty application payload. Public
 backup and private Snapshot construct its wire Vertex from the header.
 
-Lantern graph format `LGS6` stores each Edge contribution and expiration in a
+Lantern graph format `LGS7` stores each Edge contribution and expiration in a
 Source row selected by the Edge header's Source incarnation. The header
 also retains the causal reset HLC and local Add ordinal. The native
 `lantern-graph-store-2` image includes the outstanding Source retirement ledger

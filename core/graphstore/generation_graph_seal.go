@@ -49,6 +49,9 @@ func (r *Rows[K, V]) sealStagedGraph(ctx context.Context, target *Generation, at
 func (g *Generation) PublishAndPinSealedGraph(
 	ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error,
 ) (view *ReadView, selected bool, err error) {
+	if err := g.InheritRetiredD4(ctx); err != nil {
+		return nil, false, err
+	}
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()

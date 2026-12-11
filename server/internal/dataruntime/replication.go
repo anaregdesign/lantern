@@ -669,6 +669,9 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 		s.namespaceFormat == "" || s.runtime.GraphStore() == nil || !reserveTail) {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("reserved native namespaced GraphOnly Snapshot required for an Origin section"))
 	}
+	if s.runtime != nil && s.runtime.managedGraph && !receiptOrigins && !graphOrigins {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("managed Snapshot requires counted Origin and retired D4 sections"))
+	}
 	streamTarp := func() error {
 		var reserve func(uint64, <-chan struct{}) error
 		if reserveTail {

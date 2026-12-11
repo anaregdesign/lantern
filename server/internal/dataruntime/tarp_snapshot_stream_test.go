@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -17,6 +19,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -663,4 +666,108 @@ func TestNativeSnapshotRequestCreditIsSingleUseAndTransportOwned(t *testing.T) {
 	if err := replication.Snapshot(latest, request, &replicationSnapshotRecorder{}); err != nil {
 		t.Fatalf("new credit could not be claimed: %v", err)
 	}
+}
+
+func TestNativeGraphSnapshotStreamsRetiredAndNormalizedD4(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, path := t.Context(), t.TempDir()
+		donor := openSparseTarpGraphOnlyTestRuntime(t, path, 1, keyspace.Version)
+		primary := donor.Executor().WithTombstoneTTL(time.Minute)
+		rows, err := diskRows()
+		if err != nil {
+			t.Fatal(err)
+		}
+		retiredKey := graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: keyspace.DataPrefix + "removed"}
+		elapsedKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeTombstone, Tail: keyspace.DataPrefix + "tail", Head: keyspace.DataPrefix + "head"}
+		checkFloor := func(key graphstore.FloorKey[string], wantStored, wantRetired bool) hlc.Timestamp {
+			t.Helper()
+			var stamp hlc.Timestamp
+			if err := donor.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				cut := view.Rows()
+				floor, stored, err := rows.RetainedD4(ctx, cut, key)
+				if err != nil {
+					return err
+				}
+				retired, recorded, err := rows.RetiredD4(ctx, cut, key)
+				if err != nil {
+					return err
+				}
+				if stored != wantStored || recorded != wantRetired {
+					t.Fatalf("donor D4 %+v = stored %t and retired %t, want %t/%t", key, stored, recorded, wantStored, wantRetired)
+				}
+				if wantStored {
+					stamp = floor.HLC
+				} else {
+					stamp = retired
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return stamp
+		}
+		if _, err := primary.Public().DeleteVertex(ctx, &pb.DeleteVertexRequest{Key: "removed"}); err != nil {
+			t.Fatal(err)
+		}
+		originalVertexStamp := checkFloor(retiredKey, true, false)
+		time.Sleep(2 * time.Minute)
+		if err := donor.Close(); err != nil {
+			t.Fatal(err)
+		}
+		donor = openSparseTarpGraphOnlyTestRuntime(t, path, 1, keyspace.Version)
+		primary = donor.Executor().WithTombstoneTTL(time.Minute)
+		if stamp := checkFloor(retiredKey, false, true); stamp != originalVertexStamp {
+			t.Fatalf("physical retirement changed exact stamp: %v, want %v", stamp, originalVertexStamp)
+		}
+		if _, err := primary.Public().DeleteEdge(ctx, &pb.DeleteEdgeRequest{Tail: "tail", Head: "head"}); err != nil {
+			t.Fatal(err)
+		}
+		edgeStamp := checkFloor(elapsedKey, true, false)
+		if !originalVertexStamp.Less(edgeStamp) {
+			t.Fatal("fixture did not produce distinct, ordered Original HLCs")
+		}
+		time.Sleep(2 * time.Minute)
+		if _, err := primary.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "live"}}); err != nil {
+			t.Fatal(err)
+		}
+		auth := newSnapshotTailAdmissionFixture(t, 1)
+		admitted, _ := auth.context(t, 0, 5*time.Second)
+		tail := make(http.Header)
+		recorder := &replicationSnapshotRecorder{}
+		if err := donor.Replication().Snapshot(WithReplicationTailMetadata(admitted, []string{"reserve"}, tail), &pb.SnapshotRequest{
+			RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, NamespaceFormat: keyspace.Version, GraphOriginSection: true,
+		}, recorder); err != nil {
+			t.Fatal(err)
+		}
+		frames := recorder.frames
+		if len(frames) != 5 || tail.Get(SnapshotTailHeader) == "" {
+			t.Fatalf("want header, Origin, D4, Vertex and footer on a reserved tail, got %v", frames)
+		}
+		header, origin, retirement, vertex, footer := frames[0].GetHeader(), frames[1].GetOriginChunk(),
+			frames[2].GetRetiredD4Chunk(), frames[3].GetVertex(), frames[4].GetFooter()
+		if header.GetGraphOriginSection().GetCount() != 1 || header.GetCutoffLocalSeq() != 3 || origin.GetStart() != 0 || origin == nil ||
+			!bytes.Equal(origin.GetRows(), snapshotorigin.AppendGraphRow(nil, donor.NodeID(), 3)) || vertex.GetVertex().GetKey() != keyspace.DataPrefix+"live" ||
+			footer.GetVertexCount() != 1 || footer.GetOriginCount() != 1 || footer.GetVertexTombstoneCount() != 0 || footer.GetEdgeTombstoneCount() != 0 {
+			t.Fatalf("Snapshot Graph or Origin cuts differ from actual published state: %v", frames)
+		}
+		var expected []byte
+		for i, key := range []graphstore.FloorKey[string]{retiredKey, elapsedKey} {
+			cell, err := rows.D4RetirementCell(key, []hlc.Timestamp{originalVertexStamp, edgeStamp}[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected, err = cell.AppendBinary(expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		digest := sha256.Sum256(expected)
+		if section := header.GetRetiredD4Section(); section.GetCount() != 2 || !bytes.Equal(section.GetSha256(), digest[:]) ||
+			retirement == nil || retirement.GetStart() != 0 || !bytes.Equal(retirement.GetRows(), expected) {
+			t.Fatalf("D4 Snapshot section differs from exact family order and HLCs: %v/%v", section, retirement)
+		}
+		if stamp := checkFloor(elapsedKey, true, false); stamp != edgeStamp {
+			t.Fatalf("Snapshot normalization changed the selected donor D4: %v", stamp)
+		}
+	})
 }

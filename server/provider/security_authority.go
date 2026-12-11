@@ -89,6 +89,12 @@ func loadSecurityProvisioning(config SecurityConfig) (*security.CurrentProvision
 	if err != nil {
 		return nil, err
 	}
+	if node.MachineOperatorSocket != "" {
+		p, err = p.WithMachineOperatorSocket(node.MachineOperatorSocket)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return p.WithConfiguredTrust(config.configuredTrust)
 }
 

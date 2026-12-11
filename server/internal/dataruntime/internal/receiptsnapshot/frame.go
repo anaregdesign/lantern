@@ -103,6 +103,8 @@ func validReceiptSnapshotFrameOneofs(frame *pb.SnapshotResponse) bool {
 		return entry.Receipt != nil
 	case *pb.SnapshotResponse_OriginChunk:
 		return entry.OriginChunk != nil
+	case *pb.SnapshotResponse_RetiredD4Chunk:
+		return entry.RetiredD4Chunk != nil
 	case *pb.SnapshotResponse_VertexCausalBarrier:
 		return entry.VertexCausalBarrier != nil
 	case *pb.SnapshotResponse_EdgeCausalBarrier:

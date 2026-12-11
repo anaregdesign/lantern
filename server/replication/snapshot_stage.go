@@ -127,6 +127,9 @@ func (i *graphOnlySnapshotInstaller) Install(ctx context.Context, stream Snapsho
 			return SnapshotInstallResult{}, snapshotProtocolError("initial graph target declined after beginning replay")
 		}
 	}
+	if capture.Header.GetRetiredD4Section().GetCount() != 0 {
+		return SnapshotInstallResult{}, snapshotProtocolError("retired D4 evidence requires an atomic hidden GraphOnly Snapshot")
+	}
 	diagnostic.enter("live_begin")
 	if capture.Graph.edgesOnlyFloors() {
 		ctx = context.WithValue(ctx, snapshotEdgeFloorsOnlyKey{}, true)
@@ -194,6 +197,7 @@ type graphSnapshotStage struct {
 	diagnostic    *snapshotInstallDiagnostic
 	scratch       *snapshotScratch
 	origins       *GraphSnapshotOriginSource
+	retirement    *graphSnapshotRetirement
 	allowOrigins  bool
 }
 
@@ -224,6 +228,14 @@ func (s *graphSnapshotStage) Receive() bool {
 			return false
 		}
 		chunk, err := s.admitGraphOrigins(frame)
+		if err != nil {
+			s.failure = err
+			return false
+		}
+		if chunk {
+			continue
+		}
+		chunk, err = s.admitRetiredD4(frame)
 		if err != nil {
 			s.failure = err
 			return false

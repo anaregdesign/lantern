@@ -91,7 +91,7 @@ exceed any of these internal bounds:
 - Two re-preparation retries, one admitted local mixed call without a waiter
   queue, a one-second pre-WAL budget and 25 ms of exclusive pre-WAL planning.
 
-On Receipt-enabled LGS6 storage, an untouched Vertex can be larger than the
+On Receipt-enabled LGS7 storage, an untouched Vertex can be larger than the
 mixed scratch budget. Endpoint and causal checks use the fixed-size canonical
 Vertex header and verify that its attachment key exists on the same Tarp cut.
 The writer rechecks the captured header and causal floors for the affected keys.

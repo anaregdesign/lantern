@@ -454,7 +454,7 @@ func TestCurrentProvisioningExportPublicFixture(t *testing.T) {
 		return raw
 	}
 	g := f.genesis.state
-	genesis := currentGenesisDocument{CurrentPublicVersion, g.projection.cut.Domain, g.projection.cut.Cohort, g.projection.cut.Generation, g.projection.cut.Fences, g.projection.Image(), g.configuration, f.genesis.roots, f.members, f.origins, f.trust.bounds, sha256.Sum256([]byte(description))}
+	genesis := currentGenesisDocument{CurrentPublicVersion, g.projection.cut.Domain, g.projection.cut.Cohort, g.projection.cut.Generation, g.projection.cut.Fences, g.projection.Image(), g.configuration, f.genesis.roots, f.members, f.origins, f.trust.bounds, sha256.Sum256([]byte(description)), f.trust.machineOperator}
 	var queryNodes []map[string]any
 	stateRoot := filepath.Join(dir, "state")
 	if err := os.Mkdir(stateRoot, 0700); err != nil {

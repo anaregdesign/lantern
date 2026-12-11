@@ -9,6 +9,7 @@ import Lantern.Implementation
 import Lantern.Query
 import Lantern.Security
 import Lantern.Service
+import Lantern.Storage
 
 open Lean Elab Command System
 

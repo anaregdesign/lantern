@@ -41,11 +41,13 @@ var (
 type Generation struct {
 	db                                      *DB
 	id, baseRevision                        uint64
-	graphSeal                               generationGraphSeal // guarded by db.mu
-	graphNormalizedAt                       *time.Time          // guarded by db.mu; immutable once set
-	sourceCensusReady, sourceCensusBuilding bool                // guarded by db.mu
-	frozenService                           serviceFamilySet    // guarded by db.mu
-	verifiedService                         serviceFamilySet    // guarded by db.mu
+	graphSeal                               generationGraphSeal  // guarded by db.mu
+	graphNormalizedAt                       *time.Time           // guarded by db.mu; immutable once set
+	sourceCensusReady, sourceCensusBuilding bool                 // guarded by db.mu
+	frozenService                           serviceFamilySet     // guarded by db.mu
+	verifiedService                         serviceFamilySet     // guarded by db.mu
+	retiredD4Inherited                      bool                 // guarded by db.mu
+	retiredD4Import                         retiredD4ImportState // guarded by db.mu
 }
 
 // ID returns the physical generation assigned to this image.
@@ -56,7 +58,7 @@ func (g *Generation) Database() *DB { return g.db }
 
 // ServicePrefix returns the ordered prefix for the caller's private service
 // records. Append a family byte and its key components before storing.
-// Families 251 through 255 are reserved for GraphStore.
+// Family 249 and families 251 through 255 are reserved for GraphStore.
 func ServicePrefix(generation uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{'S'}, generation)
 }
@@ -191,6 +193,7 @@ type generationWriter struct {
 	sources      bool
 	sourceCensus bool
 	service      serviceFamilySet
+	retiredD4    map[uint32]RetiredD4Cell
 }
 
 // Keep a generation chunk bounded independently of Tarp's physical segment target.
@@ -231,11 +234,17 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
+	if w.err == nil {
+		w.err = rejectDirectRetiredD4Edit(key)
+	}
 	if w.accepts(key, value) {
 		w.batch.Put(key, value)
 	}
 }
 func (w *generationWriter) Delete(key []byte) {
+	if w.err == nil {
+		w.err = rejectDirectRetiredD4Edit(key)
+	}
 	if w.accepts(key, nil) {
 		w.batch.Delete(key)
 	}
@@ -274,11 +283,11 @@ func (g *Generation) ApplyContext(ctx context.Context, prepare func(uint64, Writ
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return g.applyWriterLocked(&writer)
+	return g.applyWriterLocked(ctx, &writer)
 }
 
 // The caller holds db.mu and owns this generation.
-func (g *Generation) applyWriterLocked(writer *generationWriter) error {
+func (g *Generation) applyWriterLocked(ctx context.Context, writer *generationWriter) error {
 	if g.graphSeal != generationGraphOpen && writer.graph {
 		return ErrGenerationGraphSealed
 	}
@@ -287,6 +296,12 @@ func (g *Generation) applyWriterLocked(writer *generationWriter) error {
 	}
 	if writer.sources && g.sourceCensusBuilding != writer.sourceCensus {
 		return ErrGenerationGraphUnverified
+	}
+	if err := g.mergeRetiredD4Locked(ctx, writer); err != nil {
+		return err
+	}
+	if writer.batch.Len() == 0 {
+		return nil
 	}
 	if err := g.db.apply(&writer.batch); err != nil {
 		return err
@@ -301,6 +316,9 @@ func (g *Generation) applyWriterLocked(writer *generationWriter) error {
 // gate, then atomically switches the head. Supply validation for application
 // evidence such as the origin vector, footer, cut, and local admission.
 func (g *Generation) Publish(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
+	if err := g.InheritRetiredD4(ctx); err != nil {
+		return err
+	}
 	if err := g.buildSourceCensus(ctx); err != nil {
 		return err
 	}
@@ -325,6 +343,9 @@ func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
 func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
 ) (TombstoneWitnesses, error) {
+	if err := g.InheritRetiredD4(ctx); err != nil {
+		return TombstoneWitnesses{}, err
+	}
 	if err := g.buildSourceCensus(ctx); err != nil {
 		return TombstoneWitnesses{}, err
 	}
@@ -414,7 +435,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if g.graphSeal == generationGraphFrozen || !g.sourceCensusReady {
 		return ErrGenerationGraphUnverified
 	}
-	if g.frozenService != g.verifiedService {
+	if !g.retiredD4Inherited || g.retiredD4Import != retiredD4ImportIdle || g.frozenService != g.verifiedService {
 		return ErrGenerationServiceUnverified
 	}
 	if err := ctx.Err(); err != nil {

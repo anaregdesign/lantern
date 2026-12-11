@@ -9,11 +9,15 @@ to ordered row lookups, scans, and edits.
 - The row codec defines the physical key, timestamp, expiration, and ordered
   Source fields. The typed row APIs supply the logical keys and values.
   [Row codec](internal/rowcodec/)
-- An `LGS6` Vertex header owns expiration, HLC and the size and SHA-256 of its
+- An `LGS7` Vertex header owns expiration, HLC and the size and SHA-256 of its
   separate application payload. Both rows share a transaction and key
   identity. A checked header lookup proves the attached key exists on the
   same cut. Full reads and staged or startup recovery also hash the attachment
   and validate its application codec.
+- One reserved service family holds bounded D4 retirement cells for the
+  selected generation. Native Snapshot installers write and merge cells on
+  the hidden generation before the Graph, Origin and application selector.
+  Each D4 family has 65,536 buckets. The native open path requires `LGS7`.
 - Oversized atomic updates consume rewindable, coalesced row runs.
   GraphStore holds the write gate through staging and publication and
   owns the outcome of each commit. [Row runs](internal/rowrun/)

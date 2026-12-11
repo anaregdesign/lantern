@@ -128,7 +128,7 @@ func (s *VertexGraphSnapshot[S, T]) EdgeTombstone(marker SnapshotEdgeTombstone[S
 	edge := graphstore.EdgeKey[S]{Tail: marker.Tail, Head: marker.Head}
 	s.lastEdgeD4 = EdgeKey[S](edge)
 	if !s.now.Before(marker.Expiration) {
-		return s.latch(s.ctx.Err())
+		return s.retireD4(graphstore.FloorKey[S]{Kind: graphstore.EdgeTombstone, Tail: edge.Tail, Head: edge.Head}, marker.HLC)
 	}
 	if err := s.flushWirePreimage(); err != nil {
 		return s.latch(err)
@@ -189,7 +189,9 @@ func (s *VertexGraphSnapshot[S, T]) EdgeContributionTombstone(marker SnapshotEdg
 	}
 	s.lastSourceD4 = marker.EdgeContributionKey
 	if !s.now.Before(marker.Expiration) {
-		return s.latch(s.ctx.Err())
+		return s.retireD4(graphstore.FloorKey[S]{
+			Kind: graphstore.ContributionTombstone, Tail: marker.Tail, Head: marker.Head, ContribID: marker.ContribID,
+		}, marker.HLC)
 	}
 	err := s.target.Inspect(s.ctx, func(_, staged graphstore.GenerationRows) error {
 		recovery := s.rows.Recovery(staged)

@@ -166,6 +166,7 @@ type sealedReceiptGraph struct {
 	limits          ReceiptSnapshotCollectorLimits
 	full            receiptSpoolSection
 	receipts        receiptSpoolSection
+	retirement      *sealedReceiptRetirement
 	floors          map[graphstore.FloorKind]receiptSpoolSection
 	retainsDangling bool
 	hasSourceParts  bool

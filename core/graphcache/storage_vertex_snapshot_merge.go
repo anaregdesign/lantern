@@ -365,6 +365,11 @@ func (s *VertexGraphSnapshot[S, T]) Seed(live *GraphCache[S, T]) (err error) {
 		if !live {
 			// An elapsed high stamp still affects tombstone replacement.
 			// Preserve that witness until replay has finished.
+			if vertexD4 || edgeD4 || sourceD4 {
+				if err := s.retireD4(entry.Key, entry.Floor.HLC); err != nil {
+					return err
+				}
+			}
 			s.elapsedVertexD4 = s.elapsedVertexD4 || vertexD4
 			s.elapsedEdgeD4 = s.elapsedEdgeD4 || edgeD4
 			s.elapsedSourceD4 = s.elapsedSourceD4 || sourceD4
@@ -476,7 +481,7 @@ func (s *VertexGraphSnapshot[S, T]) VertexTombstone(marker SnapshotVertexTombsto
 	}
 	s.lastTombstone = marker.Key
 	if !s.now.Before(marker.Expiration) {
-		return s.latch(s.ctx.Err())
+		return s.retireD4(graphstore.FloorKey[S]{Kind: graphstore.VertexTombstone, Key: marker.Key}, marker.HLC)
 	}
 	return s.apply(SnapshotVertex[S, T]{
 		Key: marker.Key, HLC: marker.HLC, Expiration: marker.Expiration,
@@ -657,6 +662,9 @@ func (s *VertexGraphSnapshot[S, T]) sweepElapsedTombstones(kind graphstore.Floor
 				return err
 			}
 			if !s.now.Before(entry.Floor.Expiration) {
+				if err := s.retireD4(entry.Key, entry.Floor.HLC); err != nil {
+					return err
+				}
 				s.batch.Check(s.rows.DeleteFloor(s.batch, s.batch.ID(), entry.Key))
 				if err := s.batch.Err(); err != nil {
 					return err
@@ -665,4 +673,12 @@ func (s *VertexGraphSnapshot[S, T]) sweepElapsedTombstones(kind graphstore.Floor
 		}
 		return nil
 	})
+}
+
+func (s *VertexGraphSnapshot[S, T]) retireD4(key graphstore.FloorKey[S], stamp hlc.Timestamp) error {
+	cell, err := s.rows.D4RetirementCell(key, stamp)
+	if err != nil {
+		return s.latch(err)
+	}
+	return s.latch(s.batch.MergeRetiredD4(cell))
 }

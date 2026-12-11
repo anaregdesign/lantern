@@ -30,6 +30,7 @@ type ProvisioningOptions struct {
 	Now, End, CleanupBy time.Time
 	Image               Image
 	Nodes               []ProvisioningNode
+	MachineOperator     [ed25519.PublicKeySize]byte
 }
 
 // ProvisioningNode describes fixed endpoints and private runtime locations.
@@ -103,7 +104,7 @@ func GenerateProvisioning(options ProvisioningOptions) (*ProvisioningBundle, err
 	}
 	defer clear(dataKey)
 	g := currentGenesisDocument{Version: CurrentPublicVersion, Image: options.Image,
-		Execution: provisioningExecution(), Bounds: provisioningBounds(), TimeProfile: sha256.Sum256([]byte(description))}
+		Execution: provisioningExecution(), Bounds: provisioningBounds(), TimeProfile: sha256.Sum256([]byte(description)), MachineOperator: options.MachineOperator}
 	var lineage peerauth.ControlLineage
 	if !provisioningRandom(g.Domain[:], g.Cohort[:], g.Generation[:], g.Fences[:], g.Roots.Genesis[:], lineage.Deployment[:], lineage.Instance[:]) {
 		return nil, ErrProvisioning

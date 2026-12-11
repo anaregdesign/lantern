@@ -301,12 +301,13 @@ func (o *CurrentAuthority) finish(orderly bool) error {
 		if o.origin == nil {
 			return
 		}
+		machineErr := o.machineControl.close()
 		floors, err := o.origin.network.finish(orderly)
-		o.closeErr = err
 		if orderly && err == nil && o.custody != nil {
-			o.closeErr = o.custody.complete(floors)
+			err = o.custody.complete(floors)
 		}
-		o.closeOrderly = orderly && o.closeErr == nil
+		o.closeOrderly = orderly && err == nil
+		o.closeErr = errors.Join(err, machineErr)
 	})
 	if failure != nil {
 		panic(failure)

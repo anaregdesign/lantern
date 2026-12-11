@@ -237,7 +237,7 @@ func TestS3ATransportRealCertificateRejectionsAndForeignReplay(t *testing.T) {
 	}
 	origins := append([]s2cOriginDescriptor(nil), n.f.origins...)
 	origins[0].Incarnation[0]++
-	foreign, err := newS2CTrust(s2cBootstrap{n.f.genesis, n.f.members, origins, n.f.trust.bounds})
+	foreign, err := newS2CTrust(s2cBootstrap{Genesis: n.f.genesis, Members: n.f.members, Origins: origins, Bounds: n.f.trust.bounds})
 	if err != nil {
 		t.Fatal(err)
 	}

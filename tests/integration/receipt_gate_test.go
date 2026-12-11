@@ -1366,11 +1366,14 @@ const (
 )
 
 type managedReceiptSelection struct {
-	Witness  service.TarpBackupWitness
-	Expires  time.Time
-	Origin   *pb.OriginState
-	IDs      [][]byte
-	Original [][]byte
+	Witness            service.TarpBackupWitness
+	Expires            time.Time
+	Origin             *pb.OriginState
+	IDs                [][]byte
+	Original           [][]byte
+	ScaledRows         int
+	PinnedGeneration   uint64
+	SelectedRowsDigest [32]byte
 }
 
 func TestManagedReceiptSnapshotProcessRecovery_RealConnectWire(t *testing.T) {
@@ -1378,9 +1381,9 @@ func TestManagedReceiptSnapshotProcessRecovery_RealConnectWire(t *testing.T) {
 		phase, dir := os.Args[n-2], os.Args[n-1]
 		switch phase {
 		case "install":
-			installManagedReceiptSelection(t, dir)
+			installManagedReceiptSelection(t, dir, 0)
 		case "restart":
-			restartManagedReceiptSelection(t, dir)
+			restartManagedReceiptSelection(t, dir, "target")
 		default:
 			t.Fatalf("unexpected managed Receipt phase %q", phase)
 		}
@@ -1430,8 +1433,12 @@ func managedReceiptConfig(t *testing.T, path string, id hlc.NodeID, mode provide
 	return cfg, wire
 }
 
-func installManagedReceiptSelection(t *testing.T, dir string) {
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+func installManagedReceiptSelection(t *testing.T, dir string, scaledRows int) {
+	timeout := 25 * time.Second
+	if scaledRows != 0 {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	var configs [2]service.ReceiptDatabaseConfig
 	observed, timeOwner := time.Now().Add(2*time.Second), new(byte)
@@ -1446,6 +1453,9 @@ func installManagedReceiptSelection(t *testing.T, dir string) {
 				path = filepath.Join(dir, "target")
 			}
 			cfg, wire := managedReceiptConfig(t, path, id, provider.ReceiptModeFresh)
+			if scaledRows != 0 {
+				configureManagedScaleBudgets(cfg)
+			}
 			configs[i] = wire
 			runtime, _, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
 			if err != nil {
@@ -1461,7 +1471,13 @@ func installManagedReceiptSelection(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	installer := newDurableReceiptSnapshotInstallerWithTarget(t, configs[1], f.primary[1])
+	var installer *backup.ReceiptSnapshotInstaller
+	if scaledRows == 0 {
+		installer = newDurableReceiptSnapshotInstallerWithTarget(t, configs[1], f.primary[1])
+	} else {
+		installer = newDurableReceiptSnapshotInstallerWithTargetLimits(t, configs[1], f.primary[1], managedScaleSnapshotLimits())
+		seedManagedScaleGraph(t, ctx, source, scaledRows)
+	}
 	peer := graphv1connect.NewLanternReplicationServiceClient(f.runtimes[1].HTTPClient(), f.servers[0].URL,
 		connect.WithReadMaxBytes(1<<20))
 	// The initial cut and refusal cases exercise signed reception independently
@@ -1569,7 +1585,7 @@ func installManagedReceiptSelection(t *testing.T, dir string) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	selection := managedReceiptSelection{Expires: expiry, IDs: [][]byte{priorID, lastID}}
+	selection := managedReceiptSelection{Expires: expiry, IDs: [][]byte{priorID, lastID}, ScaledRows: scaledRows, PinnedGeneration: prior.Generation}
 	origins, err := source.runtime.Replication().PeerStatus(ctx, &pb.PeerStatusRequest{NamespaceFormat: source.config.NamespaceFormat})
 	if err != nil || len(origins.GetOrigins()) != 1 {
 		t.Fatalf("donor Origin = %v, %v", origins, err)
@@ -1586,9 +1602,13 @@ func installManagedReceiptSelection(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var finishScaleSample func()
 	f.primary[1].WithLogger(slog.New(receiptSelectedRebuildObserver{
 		Handler: slog.NewTextHandler(os.Stderr, nil),
 		selected: func() {
+			if finishScaleSample != nil {
+				finishScaleSample()
+			}
 			// This callback runs after the durable selector but before the
 			// checked Graph rebuild and installer acknowledgement.
 			if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
@@ -1605,6 +1625,18 @@ func installManagedReceiptSelection(t *testing.T, dir string) {
 				v, found, err := rows.GetVertex(view.Snapshot, view.Generation, "data:managed/expiry")
 				if err != nil || !found || !v.Expiration.Equal(expiry) {
 					return fmt.Errorf("selected physical expiry = %v, found %t, %v", v.Expiration, found, err)
+				}
+				if scaledRows != 0 {
+					if err := verifyManagedScaleVertices(ctx, rows, prior, scaledRows); err != nil {
+						return err
+					}
+					if err := verifyManagedScaleVertices(ctx, rows, view, scaledRows); err != nil {
+						return err
+					}
+					selection.SelectedRowsDigest, err = graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+					if err != nil {
+						return err
+					}
 				}
 				selection.Witness = w
 				return nil
@@ -1623,10 +1655,17 @@ func installManagedReceiptSelection(t *testing.T, dir string) {
 			os.Exit(managedReceiptExit)
 		},
 	}))
-	t.Fatalf("installer returned without the required post-selection exit: %v", installWithTail())
+	if scaledRows != 0 {
+		finishScaleSample = startManagedScalePhase("signed-snapshot-through-selection", scaledRows)
+	}
+	err = installWithTail()
+	if finishScaleSample != nil {
+		finishScaleSample()
+	}
+	t.Fatalf("installer returned without the required post-selection exit: %v", err)
 }
 
-func restartManagedReceiptSelection(t *testing.T, dir string) {
+func restartManagedReceiptSelection(t *testing.T, dir, targetName string) {
 	var before managedReceiptSelection
 	raw, err := os.ReadFile(filepath.Join(dir, "selection.json"))
 	if err != nil {
@@ -1639,8 +1678,14 @@ func restartManagedReceiptSelection(t *testing.T, dir string) {
 	// The subprocess uses real HTTP sockets and the ordinary provider clock.
 	time.Sleep(time.Until(before.Expires.Add(time.Millisecond)))
 	start := time.Now()
-	cfg, wire := managedReceiptConfig(t, filepath.Join(dir, "target"), before.Witness.NodeID, provider.ReceiptModeRestart)
+	cfg, wire := managedReceiptConfig(t, filepath.Join(dir, targetName), before.Witness.NodeID, provider.ReceiptModeRestart)
+	finishScaleSample := func() {}
+	if before.ScaledRows != 0 {
+		configureManagedScaleBudgets(cfg)
+		finishScaleSample = startManagedScalePhase("provider-reopen-"+targetName, before.ScaledRows)
+	}
 	runtime, cleanup, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	finishScaleSample()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1664,6 +1709,9 @@ func restartManagedReceiptSelection(t *testing.T, dir string) {
 		_, found, err := rows.GetVertex(view.Snapshot, view.Generation, "data:managed/expiry")
 		if found || err != nil {
 			return fmt.Errorf("startup did not physically expire the selected Vertex: found=%t, %v", found, err)
+		}
+		if before.ScaledRows != 0 {
+			return verifyManagedScaleVertices(t.Context(), rows, view, before.ScaledRows)
 		}
 		return nil
 	}); err != nil {

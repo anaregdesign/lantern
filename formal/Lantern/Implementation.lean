@@ -3,7 +3,7 @@ import Std
 namespace Lantern.Implementation
 
 inductive Requirement where
-  | deploymentAuthority | dependencyOwnership | transferFormats | removedProductionPaths
+  | deploymentAuthority | dependencyOwnership | storageEngineOwnership | transferFormats | removedProductionPaths
   | graphValues | vertexMutation | edgeSources | edgeDisclosure | batchMutation
   | readAuthorization | pointScanCount | degreeTraversal | search
   | logicalExport | watchStatus | admission | evictionTransparency
@@ -16,7 +16,7 @@ inductive Requirement where
   deriving BEq, DecidableEq, Repr
 
 def requirements : List Requirement :=
-  [.deploymentAuthority, .dependencyOwnership, .transferFormats, .removedProductionPaths,
+  [.deploymentAuthority, .dependencyOwnership, .storageEngineOwnership, .transferFormats, .removedProductionPaths,
    .graphValues, .vertexMutation, .edgeSources, .edgeDisclosure, .batchMutation,
    .readAuthorization, .pointScanCount, .degreeTraversal, .search, .logicalExport,
    .watchStatus, .admission, .evictionTransparency, .publication, .receiptContinuity,
@@ -35,6 +35,7 @@ theorem requirements_are_exhaustive (requirement : Requirement) :
 def Requirement.section : Requirement → String × String
   | .deploymentAuthority => ("docs/specification.md", "Profile and authority")
   | .dependencyOwnership => ("docs/specification.md", "Logical behavior and lifetime")
+  | .storageEngineOwnership => ("docs/specification.md", "Storage engine boundary")
   | .transferFormats | .removedProductionPaths =>
     ("docs/specification.md", "Transfer boundaries and version cutover")
   | .fixedBudgetQualification | .cacheComparison =>
@@ -89,7 +90,7 @@ inductive EvidenceKind where
     belongs to its actual kind. Kernel ENOSPC and a new process must be observed
     for a physical-capacity claim. Lean source proofs do not issue these records. -/
 def Requirement.evidence : Requirement → List EvidenceKind
-  | .dependencyOwnership | .removedProductionPaths | .deploymentAuthority | .transferFormats
+  | .dependencyOwnership | .storageEngineOwnership | .removedProductionPaths | .deploymentAuthority | .transferFormats
   | .graphValues | .edgeDisclosure | .readAuthorization | .pointScanCount | .degreeTraversal
   | .logicalExport | .watchStatus => [.sourceAudit, .realWire]
   | .vertexMutation | .edgeSources | .batchMutation | .search | .publication
@@ -146,7 +147,7 @@ def plan : List Package :=
    ⟨.resourceAdmission, [.admission, .evictionTransparency, .fixedBudgetQualification,
      .serviceAdmission, .servicePerformance],
      [.storageLifecycle]⟩,
-   ⟨.productionCutover, [.dependencyOwnership, .removedProductionPaths, .haQualification,
+   ⟨.productionCutover, [.dependencyOwnership, .storageEngineOwnership, .removedProductionPaths, .haQualification,
      .securityQualification, .serviceQualification], [.resourceAdmission]⟩,
    ⟨.cacheComparison, [.cacheComparison], [.productionCutover]⟩]
 

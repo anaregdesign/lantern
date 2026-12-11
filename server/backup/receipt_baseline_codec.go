@@ -99,6 +99,9 @@ func (ReceiptBaselineCodec) DigestCombinedReceiptBaseline(
 	h.Sum(digest[:0])
 	h.Write(digest[:])
 	h.Sum(digest[:0])
+	if graph, ok := archive.graphSource.(*sealedReceiptGraph); ok && graph.retirement != nil {
+		digest = graph.retirement.bindDigest(digest)
+	}
 	if err := ctx.Err(); err != nil {
 		return [32]byte{}, 0, err
 	}

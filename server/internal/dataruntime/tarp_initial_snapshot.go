@@ -349,6 +349,11 @@ func (s *Executor) InstallInitialGraphSnapshot(ctx context.Context, source *repl
 			_ = finish(false)
 		}
 	}()
+	if header.GetRetiredD4Section().GetCount() != 0 {
+		if err := initial.target.MergeRetiredD4(ctx, source.RetiredD4(ctx)); err != nil {
+			return false, nil, err
+		}
+	}
 	if err := initial.replay(source, s.runtime.graph); err != nil {
 		return false, nil, err
 	}
