@@ -66,9 +66,9 @@ func (o *Owner) FinishRecovery(epoch Epoch, observed Cut) error {
 	return o.completeRecoveryLocked(state, observed)
 }
 
-// AbortRecovery clears an exact live reservation only when the native
-// selector definitely did not start. An old image cannot establish that
-// after a crash or uncertain selection.
+// AbortRecovery clears an exact live reservation when its caller has proof the
+// reserved selector definitely did not commit. Reopen alone cannot establish
+// that proof from the old image.
 func (o *Owner) AbortRecovery(epoch Epoch, observed Cut) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()

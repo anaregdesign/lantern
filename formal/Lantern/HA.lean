@@ -649,6 +649,25 @@ theorem d4_exact_native_selector_still_requires_current_proof (plan : D4Prepared
     ¬ mayActivateD4Selection plan plan.successor plan.certificate false := by
   simp [mayActivateD4Selection]
 
+inductive D4NativeOutcome where
+  | unapplied
+  | committed
+  | uncertain
+
+def maySettleD4Refusal (plan : D4PreparedSelection) (selected : D4NativeSelectionPoint)
+    (ownsAttempt : Bool) (outcome : D4NativeOutcome) : Prop :=
+  ownsAttempt = true ∧ outcome = .unapplied ∧ selected = plan.predecessor
+
+theorem d4_live_refusal_settles_exact_predecessor (plan : D4PreparedSelection)
+    (selected : D4NativeSelectionPoint) (outcome : D4NativeOutcome) :
+    maySettleD4Refusal plan selected true outcome ↔ outcome = .unapplied ∧ selected = plan.predecessor := by
+  simp [maySettleD4Refusal]
+
+theorem d4_reopened_predecessor_cannot_settle_refusal (plan : D4PreparedSelection)
+    (outcome : D4NativeOutcome) :
+    ¬ maySettleD4Refusal plan plan.predecessor false outcome := by
+  simp [maySettleD4Refusal]
+
 structure D4PredecessorPin where
   domain : Nat
   epoch : Nat

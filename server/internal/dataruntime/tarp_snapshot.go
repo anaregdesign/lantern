@@ -765,10 +765,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 			return nil
 		})
-		err := selectedRebuild.publish(ctx, projection.target, d4, validate, beforeSelect)
-		if err == nil {
-			return s.finishAuthorSnapshot(ctx)
-		}
+		err := s.settleAuthorSnapshot(ctx, selectedRebuild.publish(ctx, projection.target, d4, validate, beforeSelect))
 		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) ||
 			errors.Is(err, graphstore.ErrGenerationServiceUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -1389,10 +1386,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 			}
 			return nil
 		})
-		err := rebuild.publish(ctx, projection.target, d4, validate, beforeSelect)
-		if err == nil {
-			return s.finishAuthorSnapshot(ctx)
-		}
+		err := s.settleAuthorSnapshot(ctx, rebuild.publish(ctx, projection.target, d4, validate, beforeSelect))
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return &mutationlog.DefiniteWALAbort{Cause: errReceiptBaselineInstallDrift}
 		}

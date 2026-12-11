@@ -51,17 +51,19 @@ import (
 const enrolledGraphSendLimit = 1 << 20
 
 type enrolledGraphPeer struct {
-	listener               *httptest.Server
-	member                 peerauth.Member
-	identity               authorcustody.Identity
-	key                    ed25519.PrivateKey
-	workload               tls.Certificate
-	store                  *peerauth.Store
-	db                     *graphstore.DB
-	custody                *authorcustody.Owner
-	runtime                *dataruntime.ServingRuntime
-	client                 *http.Client
-	graphPath, custodyPath string
+	listener                       *httptest.Server
+	member                         peerauth.Member
+	identity                       authorcustody.Identity
+	key                            ed25519.PrivateKey
+	workload                       tls.Certificate
+	store                          *peerauth.Store
+	db                             *graphstore.DB
+	custody                        *authorcustody.Owner
+	runtime                        *dataruntime.ServingRuntime
+	client                         *http.Client
+	graphPath, custodyPath         string
+	storeOptions                   peerauth.StoreOptions
+	beforeAuthorSnapshotSettlement func(context.Context, authorcustody.State) error
 }
 
 func TestEnrolledGraphOriginalSurvivesSignedLiveApplyAndReconnect(t *testing.T) {
@@ -693,6 +695,18 @@ func startEnrolledGraphCohort(t *testing.T, ctx context.Context, receipt *mutati
 
 func startEnrolledGraphCohortWithReceiverPath(t *testing.T, ctx context.Context, receipt *mutationreceipt.Config, receiverGraphPath string) (author, receiver *enrolledGraphPeer, coverage *historycoverage.Verified) {
 	t.Helper()
+	return startEnrolledGraphCohortConfigured(t, ctx, receipt, enrolledGraphFixtureOptions{ReceiverGraphPath: receiverGraphPath})
+}
+
+type enrolledGraphFixtureOptions struct {
+	Directory                      string
+	ReceiverGraphPath              string
+	ReceiverCustodyPath            string
+	BeforeAuthorSnapshotSettlement func(context.Context, authorcustody.State) error
+}
+
+func startEnrolledGraphCohortConfigured(t *testing.T, ctx context.Context, receipt *mutationreceipt.Config, options enrolledGraphFixtureOptions) (author, receiver *enrolledGraphPeer, coverage *historycoverage.Verified) {
+	t.Helper()
 	now := time.Now().UTC()
 	caPublic, caPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -717,7 +731,10 @@ func startEnrolledGraphCohortWithReceiverPath(t *testing.T, ctx context.Context,
 	domain := peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: sha256.Sum256(caDER)}
 	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain,
 		IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(5 * time.Minute)}
-	dir := t.TempDir()
+	dir := options.Directory
+	if dir == "" {
+		dir = t.TempDir()
+	}
 	var peers [2]*enrolledGraphPeer
 	for i := range peers {
 		peer := &enrolledGraphPeer{listener: httptest.NewUnstartedServer(nil)}
@@ -742,8 +759,14 @@ func startEnrolledGraphCohortWithReceiverPath(t *testing.T, ctx context.Context,
 		})
 		peer.graphPath = filepath.Join(dir, fmt.Sprintf("graph-%d", i))
 		peer.custodyPath = filepath.Join(dir, fmt.Sprintf("author-%d", i))
-		if i == 1 && receiverGraphPath != "" {
-			peer.graphPath = receiverGraphPath
+		if i == 1 {
+			if options.ReceiverGraphPath != "" {
+				peer.graphPath = options.ReceiverGraphPath
+			}
+			if options.ReceiverCustodyPath != "" {
+				peer.custodyPath = options.ReceiverCustodyPath
+			}
+			peer.beforeAuthorSnapshotSettlement = options.BeforeAuthorSnapshotSettlement
 		}
 		peer.db, err = graphstore.Open(ctx, peer.graphPath, hlc.NodeID{})
 		if err != nil {
@@ -811,10 +834,11 @@ func startEnrolledGraphCohortWithReceiverPath(t *testing.T, ctx context.Context,
 		t.Fatal(err)
 	}
 	for i, peer := range peers {
-		peer.store, err = peerauth.CreateStore(peerauth.StoreOptions{
+		peer.storeOptions = peerauth.StoreOptions{
 			Path: filepath.Join(dir, fmt.Sprintf("lease-%d", i)), Key: operator, Domain: domain,
 			Self: peer.member, Now: time.Now, SelfCertificates: []peerauth.CertificateWindow{{Start: ca.NotBefore, End: ca.NotAfter}},
-		}, roster)
+		}
+		peer.store, err = peerauth.CreateStore(peer.storeOptions, roster)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -894,6 +918,17 @@ func (p *enrolledGraphPeer) openRuntimeAt(t *testing.T, ctx context.Context, ver
 	author := &dataruntime.AuthorCustodyRuntime{
 		Owner: p.custody, Coverage: verified,
 		Authorize: func(ctx context.Context, epoch authorcustody.Epoch) error {
+			if p.beforeAuthorSnapshotSettlement != nil {
+				state, err := p.custody.State()
+				if err != nil {
+					return err
+				}
+				if state.Phase == authorcustody.Recovering {
+					if err := p.beforeAuthorSnapshotSettlement(ctx, state); err != nil {
+						return err
+					}
+				}
+			}
 			_, _, _, err := check(ctx, epoch)
 			return err
 		},

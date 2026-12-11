@@ -15,6 +15,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/tarp"
 )
 
 // MaxReceiptStatusBatchSize is the handler-private ceiling for status
@@ -300,6 +301,8 @@ func receiptLookupError(err error) error {
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, mutationreceipt.ErrHighWaterRetryable):
 		return connect.NewError(connect.CodeResourceExhausted, err)
+	case errors.Is(err, tarp.ErrUnhealthy):
+		return graphReadError(err)
 	default:
 		return connect.NewError(connect.CodeInternal, err)
 	}

@@ -23,6 +23,7 @@ type liveSnapshotSelection struct {
 	donor     historycoverage.LiveSnapshotCut
 	record    []byte
 	at        time.Time
+	before    authorcustody.Cut
 	candidate authorcustody.Cut
 }
 
@@ -131,7 +132,7 @@ func (s *Executor) authorSnapshotSelector(ctx context.Context, validate func(uin
 			// selector has not run. Only this process can prove the refusal.
 			return &mutationlog.DefiniteWALAbort{Cause: errors.Join(err, live.author.Owner.AbortRecovery(live.epoch, prior))}
 		}
-		live.candidate = candidate
+		live.before, live.candidate = prior, candidate
 		return nil
 	}
 	return read, reserve
@@ -145,13 +146,26 @@ func (live *liveSnapshotSelection) check(ctx context.Context) error {
 	return live.author.Authorize(ctx, live.epoch)
 }
 
-// finishAuthorSnapshot runs only after the native selector acknowledges its
-// exact candidate. An unsettled journal fences further work until exact reopen.
-func (s *Executor) finishAuthorSnapshot(ctx context.Context) error {
-	if live := s.liveAuthorSnapshotSelection(ctx); live != nil {
+// settleAuthorSnapshot consumes the outcome of the exact selector reserved by
+// this live attempt. A cold owner can settle only the witnessed postimage.
+func (s *Executor) settleAuthorSnapshot(ctx context.Context, selectionErr error) error {
+	live := s.liveAuthorSnapshotSelection(ctx)
+	if live == nil {
+		return selectionErr
+	}
+	if selectionErr == nil {
 		if err := live.author.Owner.FinishRecovery(live.epoch, live.candidate); err != nil {
 			return &mutationlog.CommittedWALInterruption{Cause: err}
 		}
+		return nil
 	}
-	return nil
+	if exact, ok := selectionErr.(*tarp.OpError); ok && live.before.Generation != 0 &&
+		exact.Operation == "apply" && exact.Outcome == tarp.NotApplied &&
+		!errors.Is(exact, tarp.ErrUnhealthy) && !errors.Is(exact, tarp.ErrCommitUncertain) {
+		if err := live.author.Owner.AbortRecovery(live.epoch, live.before); err != nil {
+			return errors.Join(selectionErr, err)
+		}
+		return &mutationlog.DefiniteWALAbort{Cause: selectionErr}
+	}
+	return selectionErr
 }

@@ -314,9 +314,13 @@ certificate unchanged and bind the exact native predecessor and hidden
 candidate to an independently durable selection record before publishing the
 candidate. A Receipt baseline preserves the Receipt deployment epoch and the
 exact retained Originals while rotating its local endpoint generation. Settle
-custody only from the exact committed selector evidence. After interruption,
-an unchanged active cut remains the predecessor. A selected candidate may be
-settled using its exact witnessed cut and current qualified authority.
+custody to the candidate only from exact committed selector evidence. The live
+owner may settle custody to the exact predecessor when its reserved selector
+returns a definite storage refusal. An unhealthy storage owner keeps reads
+fenced until a verified reopen. If an interrupted attempt still owns an
+unsettled reservation, the predecessor image supplies no proof of definite
+refusal and remains fenced. A selected candidate may be settled after restart
+using its exact witnessed cut and current qualified authority.
 
 The selected all-author certificate establishes the basis for this continuation.
 The prefix certified by the live donor includes only its selected Origin
@@ -494,6 +498,7 @@ configured time source.
 - `Lantern.HA.lost_authority_refuses_d4_selection_after_intent` and `Lantern.HA.unsettled_d4_author_intent_cannot_acknowledge` verify the final selection and acknowledgment checks.
 - `Lantern.HA.create_original_requires_local_d4_admission` verifies that standalone Create uses ordinary D4 Original admission without a Delete deadline and refuses replicated and peer Create routes.
 - `Lantern.HA.d4_prepared_selector_cannot_substitute_rebuilt_rows`, `Lantern.HA.d4_prepared_predecessor_stays_fenced` and `Lantern.HA.d4_exact_native_selector_still_requires_current_proof` check both sides of interrupted native selection.
+- `Lantern.HA.d4_live_refusal_settles_exact_predecessor` and `Lantern.HA.d4_reopened_predecessor_cannot_settle_refusal` distinguish the live owner's definite outcome from an unresolved reservation on reopen.
 - `Lantern.HA.d4_first_authority_rejects_substituted_predecessor_or_reused_identity` and `Lantern.HA.d4_first_authority_requires_sequence_one_and_absent_donor_origin` check independently pinned predecessor authority and fresh Origin admission.
 - `Lantern.HA.d4_genesis_refuses_existing_history` and `Lantern.HA.d4_genesis_retry_requires_same_selected_certificate` check the empty-history activation and interrupted-retry boundary.
 - `Lantern.HA.admitted_relay_binds_issuer_independently_of_hop` and `Lantern.HA.relay_reprojection_preserves_signed_original` distinguish the author from the authenticated relay and check unchanged signed evidence across replica projections.
