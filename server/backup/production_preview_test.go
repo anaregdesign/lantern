@@ -46,10 +46,23 @@ func TestRetentionPreviewBoundsPrivatePointCensus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		pointMembers, err := os.ReadDir(point)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Inject directory order with cut.json before image so the one-byte
+		// shortfall occurs within the image even on unordered filesystems.
+		if len(pointMembers) != 2 || pointMembers[0].Name() != cutFile ||
+			pointMembers[1].Name() != nativeImage {
+			t.Fatalf("unexpected recovery point members: %v", pointMembers)
+		}
 		extraRead := errors.New("read past the image batch that exceeds the byte allowance")
 		batch := &receiptBackupStaticReadDir{entries: members, readErr: extraRead}
 		open := b.fs.openDir
 		b.fs.openDir = func(path string) (receiptBackupReadDir, error) {
+			if path == point {
+				return &receiptBackupStaticReadDir{entries: pointMembers}, nil
+			}
 			if path == image {
 				return batch, nil
 			}
