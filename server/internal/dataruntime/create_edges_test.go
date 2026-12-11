@@ -15,8 +15,8 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
-	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -160,7 +160,7 @@ func TestCreateEdgesWaitsForDiskSearchCutBeforeStaging(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}

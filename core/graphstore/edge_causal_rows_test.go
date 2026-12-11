@@ -99,9 +99,8 @@ func TestEdgeCausalRecordsJoinAllFamiliesOnOneCut(t *testing.T) {
 			if err := db.raw.Put(key, invalid); err != nil {
 				t.Fatal(err)
 			}
-			restore := corruptDATAValue(t, dir, invalid)
 			if err := db.WithReadView(func(view *ReadView) error { return check(t, view, want) }); !errors.Is(err, ErrInvalidRow) {
-				t.Fatalf("wrong-width causal row returned %v, want invalid row before DATA", err)
+				t.Fatalf("wrong-width causal row returned %v, want invalid row", err)
 			}
 			if family.name == "D3" {
 				if err := db.WithReadView(func(view *ReadView) error {
@@ -112,13 +111,12 @@ func TestEdgeCausalRecordsJoinAllFamiliesOnOneCut(t *testing.T) {
 					}
 					return nil
 				}); !errors.Is(err, ErrInvalidRow) {
-					t.Errorf("wrong-width barrier stream returned %v, want invalid row before DATA", err)
+					t.Errorf("wrong-width barrier stream returned %v, want invalid row", err)
 				}
 			}
 			if err := check(t, old, want); err != nil {
 				t.Fatal(err)
 			}
-			restore()
 			if err := db.raw.Put(key, valid); err != nil {
 				t.Fatal(err)
 			}

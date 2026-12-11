@@ -15,7 +15,7 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-func TestTarpRelayManifestAdmitsIndexedWidth(t *testing.T) {
+func TestTarpRelayManifestRejectsWrongWidth(t *testing.T) {
 	ctx := t.Context()
 	rt, s := openTarpTestRuntime(t, t.TempDir(), 16)
 	if _, err := s.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "selected"}}); err != nil {
@@ -64,14 +64,14 @@ func TestTarpRelayManifestAdmitsIndexedWidth(t *testing.T) {
 		if _, err := s.publishedOriginsOn(view).manifest(ctx); connect.CodeOf(err) != connect.CodeDataLoss {
 			t.Errorf("malformed %d-byte Origin cut: %v", len(malformed), err)
 		}
-		if got := cacheReads() - start; got != 0 {
+		if got := cacheReads() - start; got != 2 {
 			t.Errorf("relay and Origin borrowers performed %d value reads for a %d-byte manifest", got, len(malformed))
 		}
 		start = cacheReads()
 		if _, err := rt.tarp.inspectSnapshotGraph(ctx, target, false, nil, nil); !errors.Is(err, errInvalidTarpRelayManifestWidth) {
 			t.Errorf("Snapshot inspection of malformed %d-byte manifest: %v", len(malformed), err)
 		}
-		if got := cacheReads() - start; got != 1 { // ReadView reads the GraphStore manifest, not the relay manifest.
+		if got := cacheReads() - start; got != 2 { // The GraphStore and Relay manifests are each read once.
 			t.Errorf("Snapshot inspection performed %d value reads for a %d-byte relay manifest", got, len(malformed))
 		}
 		target.Abort()

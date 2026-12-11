@@ -160,7 +160,7 @@ func (in tarpDiskSearchInput) admittedBuildDocuments(ctx context.Context, reserv
 
 // build consumes the captured Graph view. Selection can use the copied source
 // witness to check a fresh writer cut.
-func (in tarpDiskSearchInput) build(ctx context.Context, db *tarp.DB, base uint64, analyzer search.Analyzer, opts ...search.IndexOption) error {
+func (in tarpDiskSearchInput) build(ctx context.Context, db *tarpstorage.SearchDB, base uint64, analyzer search.Analyzer, opts ...search.IndexOption) error {
 	if in.view == nil {
 		return errTarpSearchCut
 	}
@@ -609,7 +609,7 @@ func (reader *tarpDiskSearchReader) publishBase(ctx context.Context, publish fun
 // advance returns the published reference, or a zero reference if the base
 // is already current. If only the derived commit succeeds, the worker keeps
 // the exact retry selection. It reclaims the journal after Graph publication.
-func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphstore.DB, derived *tarp.DB, id uint64, analyzer search.Analyzer, scorer search.Scorer, budget search.Budget, opts ...search.IndexOption) (tarpSearchBaseRef, *tarpSearchAdvanceSelection, error) {
+func (reader *tarpDiskSearchReader) advance(ctx context.Context, graph *graphstore.DB, derived *tarpstorage.SearchDB, id uint64, analyzer search.Analyzer, scorer search.Scorer, budget search.Budget, opts ...search.IndexOption) (tarpSearchBaseRef, *tarpSearchAdvanceSelection, error) {
 	var published tarpSearchBaseRef
 	var retry *tarpSearchAdvanceSelection
 	err := reader.publishBase(ctx, func() error {

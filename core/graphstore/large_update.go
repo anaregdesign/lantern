@@ -11,7 +11,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowrun"
@@ -419,34 +418,7 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 			yield(encodeManifest, nil)
 		}
 	}
-	var err error
-	if plan.byteLease != nil && plan.byteLease.Volume != nil {
-		// The sealed plan and pinned writer preimage are replayable.
-		// Size this exact stream without preparing the mutation again.
-		maxInputBytes, sizeErr := stagedInputBytes(mutations)
-		if sizeErr != nil {
-			return sizeErr
-		}
-		acquireInput := func(ctx context.Context, file syscall.RawConn, bytes uint64) (func(), error) {
-			lease, err := plan.byteLease.Volume.ReserveConnection(ctx, file, bytes, 1)
-			if err != nil {
-				if errors.Is(err, scratch.ErrVolumeBudget) {
-					err = errors.Join(ErrRowRunScratchBudget, err)
-				}
-				return nil, err
-			}
-			return lease.Release, nil
-		}
-		err = db.raw.ApplyStagedWithLeases(ctx, mutations, tarp.StagedApplyLeases{
-			MaxInputBytes: maxInputBytes,
-			AcquireInput:  acquireInput,
-			AcquireData:   db.stagedDataLease,
-		})
-	} else {
-		err = db.raw.ApplyStaged(ctx, mutations)
-	}
-	err = db.observeWrite(err)
-	if err != nil {
+	if err := db.applyStaged(ctx, mutations); err != nil {
 		return err
 	}
 	db.setCommittedHead(next)
@@ -454,32 +426,54 @@ func (db *DB) commitStagedRows(ctx context.Context, snap *tarp.Snapshot, next ma
 	return nil
 }
 
-const stagedInputRecordHeaderBytes = 48 // Tarp's encoded DATA record header.
+const (
+	stagedInputRecordHeaderBytes = 48 // Tarp's encoded DATA record header.
+	stagedSegmentHeaderBytes     = 64
+)
 
-func stagedInputBytes(mutations iter.Seq2[tarp.StagedMutation, error]) (uint64, error) {
-	var total uint64
-	var position int
-	for mutation, err := range mutations {
-		if err != nil {
-			return 0, err
+type stagedShape struct {
+	bytes, segments, tail uint64
+	count                 int
+}
+
+func (s *stagedShape) add(row tarp.StagedMutation, target uint64) error {
+	if s.count == tarp.MaxStagedApplyEntries {
+		return &tarp.BatchLimitError{
+			Kind: tarp.BatchInputCountLimit, Index: -1, Actual: uint64(s.count + 1), Limit: tarp.MaxStagedApplyEntries,
 		}
-		if position == tarp.MaxStagedApplyEntries {
-			return 0, &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{
-				Kind: tarp.BatchInputCountLimit, Index: -1, Actual: uint64(position + 1), Limit: tarp.MaxStagedApplyEntries,
-			}}
-		}
-		total += stagedInputRecordHeaderBytes + uint64(len(mutation.Key))
-		if !mutation.Delete {
-			total += uint64(len(mutation.Value))
-		}
-		if total > tarp.MaxStagedApplyBytes {
-			return 0, &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{
-				Kind: tarp.BatchRecordBytesLimit, Index: position, Actual: total, Limit: tarp.MaxStagedApplyBytes,
-			}}
-		}
-		position++
 	}
-	return total, nil
+	width := stagedInputRecordHeaderBytes + uint64(len(row.Key))
+	if !row.Delete {
+		width += uint64(len(row.Value))
+	}
+	if width > tarp.MaxStagedApplyBytes-s.bytes {
+		return &tarp.BatchLimitError{
+			Kind: tarp.BatchRecordBytesLimit, Index: s.count, Actual: s.bytes + width, Limit: tarp.MaxStagedApplyBytes,
+		}
+	}
+	// Packing every record gives an upper bound: skipping absent Deletes
+	// can only improve the packing of the remaining ordered records.
+	if s.segments == 0 || s.tail+width > target {
+		s.segments++
+		s.tail = stagedSegmentHeaderBytes
+	}
+	s.tail += width
+	s.bytes += width
+	s.count++
+	return nil
+}
+
+func measureStagedInput(mutations iter.Seq2[tarp.StagedMutation, error], target uint64) (stagedShape, error) {
+	var shape stagedShape
+	for row, err := range mutations {
+		if err != nil {
+			return stagedShape{}, err
+		}
+		if err := shape.add(row, target); err != nil {
+			return stagedShape{}, &tarp.OpError{Operation: "apply staged", Phase: "input", Outcome: tarp.NotApplied, Err: err}
+		}
+	}
+	return shape, nil
 }
 
 func canReplaceStagedLimit(err error) bool {
@@ -495,7 +489,7 @@ func canReplaceStagedLimit(err error) bool {
 }
 
 // Candidate promotion can remove copied Source rows from a finalized stream.
-// A smaller input lease, an individual entry and other late errors need their
+// A workspace refusal, an individual entry and other late errors need their
 // own handling. A combined error means cleanup did not prove a clean retry.
 func classifyStagedSourceCopyLimit(err error, copiesSurvivors bool) error {
 	if !copiesSurvivors || !canReplaceStagedLimit(err) {

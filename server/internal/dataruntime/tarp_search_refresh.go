@@ -10,7 +10,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/search"
-	"github.com/anaregdesign/lantern/core/storage/tarp"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/tarp"
@@ -20,7 +20,7 @@ import (
 // runtime. Only this worker advances, builds, or retires bases.
 type tarpSearchRefresh struct {
 	relay          *tarpRelay
-	derived        atomic.Pointer[tarp.DB] // worker-owned, shared with storage observations
+	derived        atomic.Pointer[tarpstorage.SearchDB] // worker-owned, shared with storage observations
 	config         tarpSearchStartup
 	directory      string
 	storageOptions tarp.Options
@@ -70,7 +70,7 @@ func (r *ServingRuntime) StartDiskSearchWithBudgets(ctx context.Context, directo
 	}
 	const startupAttempt = 2 * time.Second
 	startupCtx, cancel := context.WithTimeout(ctx, startupAttempt)
-	derived, err := tarp.OpenContext(startupCtx, directory, storageOptions)
+	derived, err := tarpstorage.OpenSearch(startupCtx, directory, storageOptions)
 	var id uint64
 	if err == nil {
 		id, err = r.tarp.openDiskSearch(startupCtx, derived, config)
@@ -99,7 +99,7 @@ func (r *ServingRuntime) StartDiskSearchWithBudgets(ctx context.Context, directo
 // startOwnedDiskSearch takes ownership of derived only on success. Call before
 // admitting requests. The startup context bounds startup, not the worker's
 // lifetime. Close cancels and joins it before closing Graph.
-func (r *ServingRuntime) startOwnedDiskSearch(ctx context.Context, derived *tarp.DB, config tarpSearchStartup, interval, attempt time.Duration) error {
+func (r *ServingRuntime) startOwnedDiskSearch(ctx context.Context, derived *tarpstorage.SearchDB, config tarpSearchStartup, interval, attempt time.Duration) error {
 	if r == nil || r.tarp == nil || r.tarp.searchRefresh != nil || r.closed.Load() || interval <= 0 || attempt <= 0 {
 		return errTarpSearchCut
 	}
@@ -112,7 +112,7 @@ func (r *ServingRuntime) startOwnedDiskSearch(ctx context.Context, derived *tarp
 	return nil
 }
 
-func (r *ServingRuntime) startSearchWorker(derived *tarp.DB, config tarpSearchStartup, id uint64, directory string, storageOptions tarp.Options, interval, attempt time.Duration) {
+func (r *ServingRuntime) startSearchWorker(derived *tarpstorage.SearchDB, config tarpSearchStartup, id uint64, directory string, storageOptions tarp.Options, interval, attempt time.Duration) {
 	workerCtx, cancel := context.WithCancel(context.Background())
 	worker := &tarpSearchRefresh{
 		relay: r.tarp, config: config, active: id,
@@ -209,7 +209,7 @@ func (w *tarpSearchRefresh) refreshWithin(ctx, rebuildCtx context.Context) error
 	derived := w.derived.Load()
 	if derived == nil {
 		var err error
-		derived, err = tarp.OpenContext(rebuildCtx, w.directory, w.storageOptions)
+		derived, err = tarpstorage.OpenSearch(rebuildCtx, w.directory, w.storageOptions)
 		if err != nil {
 			return err
 		}

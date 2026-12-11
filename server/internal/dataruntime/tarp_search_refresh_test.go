@@ -18,7 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
-	"github.com/anaregdesign/lantern/core/storage/tarp"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
@@ -53,7 +53,7 @@ func TestTarpSearchAdvanceDeadlineAfterDerivedCommit(t *testing.T) {
 	dir := t.TempDir()
 	cfg := durableRuntimeTestConfig("")
 	runtime, executor := openTarpReceiptTestRuntime(t, filepath.Join(dir, "graph"), cfg, true)
-	derived, err := tarp.OpenContext(ctx, filepath.Join(dir, "search"), searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(ctx, filepath.Join(dir, "search"), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,7 @@ func checkTarpSearchGracefulClose(t *testing.T, committed bool) {
 		return project(keyName, v)
 	}
 	put("docs:alpha", "original")
-	derived, err := tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(ctx, indexDir, searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func checkTarpSearchGracefulClose(t *testing.T, committed bool) {
 
 	reopened, public := openTarpTestRuntime(t, graphDir, 16)
 	public.WithSearchLimits(SearchLimits{Enabled: true})
-	after, err := tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
+	after, err := tarpstorage.OpenSearch(ctx, indexDir, searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestOwnedTarpSearchRefreshRebuildsAfterNativeGeneration(t *testing.T) {
 		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
 		maxChangeBytes: 1 << 20, maxChangeKeys: 64,
 	}
-	derived, err := tarp.Open(indexDir, tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), indexDir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +481,7 @@ func TestOwnedTarpSearchRefreshRebuildsAfterNativeGeneration(t *testing.T) {
 		t.Fatal("Graph runtime closed before joining the Search worker")
 	}
 	// The derived Tarp LOCK was released by the runtime, not by the test.
-	reopened, err := tarp.OpenExisting(ctx, indexDir, tarp.Options{})
+	reopened, err := tarpstorage.OpenExistingSearch(ctx, indexDir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func TestOwnedTarpSearchRefreshRebuildsAfterNativeGeneration(t *testing.T) {
 	// An empty replacement sidecar models loss of derived files. Graph's
 	// certified cut remains intact even though it names a missing base.
 	runtime, executor = openTarpTestRuntime(t, graphDir, 16)
-	replacement, err := tarp.Open(filepath.Join(dir, "replacement-search"), tarp.Options{})
+	replacement, err := tarpstorage.OpenSearch(context.Background(), filepath.Join(dir, "replacement-search"), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -528,7 +528,7 @@ func TestTarpSearchRebuildReleasesGraphPinBeforeSelectorAdmission(t *testing.T) 
 	defer cancel()
 	dir := t.TempDir()
 	runtime, executor := openTarpTestRuntime(t, filepath.Join(dir, "graph"), 16)
-	derived, err := tarp.OpenContext(ctx, filepath.Join(dir, "search"), searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(ctx, filepath.Join(dir, "search"), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +664,7 @@ func TestTarpSearchRefreshResolvesPendingSelectorBeforeRetirement(t *testing.T) 
 	runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
 	executor, graph := runtime.Executor(), runtime.GraphStore()
 	executor.WithSearchLimits(SearchLimits{Enabled: true})
-	derived, err := tarp.OpenContext(ctx, t.TempDir(), tarp.Options{
+	derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{
 		IndexMode: tarp.IndexBTree, OpenValidation: tarp.Indexed,
 		MaxRecordBytes: 2 << 10, TargetSegmentBytes: 4 << 10,
 	})
@@ -880,7 +880,7 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
 		maxChangeBytes: 1 << 20, maxChangeKeys: 1,
 	}
-	derived, err := tarp.Open(indexDir, tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), indexDir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -906,7 +906,7 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 	}
 
 	runtime, executor := openTarpTestRuntime(t, graphDir, 16)
-	derived, err = tarp.Open(indexDir, tarp.Options{})
+	derived, err = tarpstorage.OpenSearch(context.Background(), indexDir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -938,7 +938,7 @@ func TestOwnedTarpSearchRefreshRecoversBoundedLagAndRetiresCrashArtifacts(t *tes
 func TestTarpSearchRefreshAdvancesSelectedBaseDuringStartupCleanup(t *testing.T) {
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1020,17 +1020,17 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 		analyzer:       search.NewAnalyzer(nil, search.WhitespaceTokenizer{}, nil),
 		maxChangeBytes: 1 << 20, maxChangeKeys: 1,
 	}
-	open := func() (*ServingRuntime, *tarp.DB) {
+	open := func() (*ServingRuntime, *tarpstorage.SearchDB) {
 		t.Helper()
 		runtime, _ := openTarpTestRuntime(t, graphDir, 16)
-		derived, err := tarp.Open(indexDir, storage)
+		derived, err := tarpstorage.OpenSearch(context.Background(), indexDir, storage)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = derived.Close() })
 		return runtime, derived
 	}
-	close := func(runtime *ServingRuntime, derived *tarp.DB) {
+	close := func(runtime *ServingRuntime, derived *tarpstorage.SearchDB) {
 		t.Helper()
 		if err := errors.Join(runtime.Close(), derived.Close()); err != nil {
 			t.Fatal(err)
@@ -1085,7 +1085,7 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 	put(runtime, []string{"docs:one", "docs:two"}, "after")
 	close(runtime, derived)
 
-	reopen := func() (*ServingRuntime, *tarp.DB, *tarpSearchRefresh) {
+	reopen := func() (*ServingRuntime, *tarpstorage.SearchDB, *tarpSearchRefresh) {
 		t.Helper()
 		runtime, derived := open()
 		startup := config
@@ -1101,7 +1101,7 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 		worker.derived.Store(derived)
 		return runtime, derived, worker
 	}
-	checkDebt := func(db *tarp.DB, wantBase uint64) {
+	checkDebt := func(db *tarpstorage.SearchDB, wantBase uint64) {
 		t.Helper()
 		counter, err := db.GetContext(ctx, []byte(diskSearchBaseCounter))
 		if err != nil || len(counter) != 8 || binary.BigEndian.Uint64(counter) != abandoned[1] {
@@ -1175,7 +1175,7 @@ func TestTarpSearchRefreshRetiresRestartDebtBeforeReservingReplacement(t *testin
 func TestTarpSearchFallbackRebuildRecapturesOnlyTheSelectedCut(t *testing.T) {
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1226,7 +1226,7 @@ func TestTarpSearchFallbackRebuildRecapturesOnlyTheSelectedCut(t *testing.T) {
 func TestTarpSearchDerivedReadFaultRebuildsOnlyTheSelectedBase(t *testing.T) {
 	ctx := t.Context()
 	runtime, _ := openTarpTestRuntime(t, t.TempDir(), 16)
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1355,10 +1355,10 @@ func TestSearchTarpBudgetAppliesToInitialAndDeferredOpen(t *testing.T) {
 				tarpstorage.Budgets{ValueCacheBytes: 1}); !errors.Is(err, tarp.ErrInvalidOptions) {
 				t.Fatalf("invalid startup budget = %v", err)
 			}
-			var blocker *tarp.DB
+			var blocker *tarpstorage.SearchDB
 			if mode == "deferred" {
 				var err error
-				blocker, err = tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
+				blocker, err = tarpstorage.OpenSearch(ctx, indexDir, searchStorageOptions(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1395,7 +1395,7 @@ func TestTarpSearchJournalDrainsWhileSidecarCannotOpen(t *testing.T) {
 	dir := t.TempDir()
 	runtime, executor := openTarpTestRuntime(t, filepath.Join(dir, "graph"), 16)
 	indexDir := filepath.Join(dir, "index")
-	blocker, err := tarp.OpenContext(ctx, indexDir, searchStorageOptions(t))
+	blocker, err := tarpstorage.OpenSearch(ctx, indexDir, searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1485,7 +1485,7 @@ func TestTarpSearchJournalDrainsWhileSidecarCannotOpen(t *testing.T) {
 	}
 
 	archive := filepath.Join(dir, "backup")
-	if _, err := runtime.GraphStore().Backup(ctx, archive, func(gen, _ uint64, snap *tarp.Snapshot) error {
+	if _, err := runtime.GraphStore().Backup(ctx, archive, nil, func(gen, _ uint64, snap *tarp.Snapshot) error {
 		cut, err := readTarpSearchCut(ctx, snap, gen)
 		if err != nil {
 			return err

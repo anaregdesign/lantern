@@ -75,7 +75,7 @@ func (r *Rows[K, V]) IncomingEdges(ctx context.Context, snap *tarp.Snapshot, gen
 }
 
 // IncomingEdgesWithReadAdmission visits the same pairs as IncomingEdges.
-// It passes the full encoded incoming key width to admit before reconstruction.
+// It passes the full encoded incoming key width to admit before decoding.
 func (r *Rows[K, V]) IncomingEdgesWithReadAdmission(
 	ctx context.Context, snap *tarp.Snapshot, gen uint64, head K, admit func(int) error,
 ) iter.Seq2[EdgeKey[K], error] {

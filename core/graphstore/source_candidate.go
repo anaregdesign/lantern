@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -235,7 +236,7 @@ func (s *sourceCandidateScope) appendPage(ctx context.Context, selected EdgeSour
 		return err
 	}
 	first := s.debt.pairs == 0
-	previous, err := snap.GetContextWithAdmission(ctx, record.Key, retirementRecordAdmission)
+	previous, err := tarpstorage.GraphRecords.Read(ctx, snap, record.Key, retirementRecordAdmission)
 	if first {
 		if err == nil {
 			return fmt.Errorf("%w: Source candidate scope staged twice", ErrInvalidManifest)

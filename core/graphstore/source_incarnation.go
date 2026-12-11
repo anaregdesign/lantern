@@ -10,6 +10,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -49,7 +50,7 @@ func (r *Rows[K, V]) GetSelectedSource(ctx context.Context, view *ReadView, key 
 	if err != nil {
 		return Source{}, false, err
 	}
-	value, err := view.Snapshot.GetContextWithAdmission(ctx, primary, func(n int64) error {
+	value, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, primary, func(n int64) error {
 		if n != sourceSize {
 			return fmt.Errorf("%w: invalid scoped Source size", ErrInvalidRow)
 		}
@@ -246,7 +247,7 @@ func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger s
 		// Source scope prefixes are disjoint. An inclusive continuation at
 		// a skipped scope's upper bound is never inside a preceding scope.
 		if progress == nil || !progress.resumeAfterScope {
-			for key, err := range snap.KeysRangeWithAdmission(ctx, append(prefix, 0), start, admit, tarp.WithReverse()) {
+			for key, err := range tarpstorage.GraphRecords.Keys(ctx, snap, append(prefix, 0), start, admit, tarp.WithReverse()) {
 				if err != nil {
 					yield(scanBounds{}, err)
 					return
@@ -257,7 +258,7 @@ func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger s
 				break
 			}
 		}
-		for key, err := range snap.KeysRangeWithAdmission(ctx, start, upper, admit) {
+		for key, err := range tarpstorage.GraphRecords.Keys(ctx, snap, start, upper, admit) {
 			if err != nil {
 				yield(scanBounds{}, err)
 				return
@@ -273,7 +274,7 @@ func sourcesOutsideRetirement(ctx context.Context, snap *tarp.Snapshot, ledger s
 }
 
 func checkRetiredSourceScope(ctx context.Context, snap *tarp.Snapshot, generation uint64, key []byte, progress *sourceRangeProgress) error {
-	value, err := snap.GetContextWithAdmission(ctx, key, retirementRecordAdmission)
+	value, err := tarpstorage.GraphRecords.Read(ctx, snap, key, retirementRecordAdmission)
 	if err != nil {
 		return err
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/receiptdeadline"
 	"github.com/anaregdesign/tarp"
 )
@@ -143,7 +144,7 @@ func (r *tarpRelay) pruneExpiredReceiptTurn(ctx context.Context, runtime *receip
 				more = true
 				break
 			}
-			raw, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+			raw, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
 				// The first expired row may exceed the soft page budget.
 				if len(effects) > 0 && width > int64(tarpReceiptPruneBytes-bytesRead) {
 					return errTarpReceiptPrunePageFull

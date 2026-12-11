@@ -101,11 +101,12 @@ func TestEdgeSourceIncarnationBindsActualWriterSelection(t *testing.T) {
 func TestEdgeSourceIncarnationUsesSameCutForBothWriterPrepares(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	raw, err := tarp.Open(dir, tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10})
+	options := tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options, true)
 	if err != nil {
 		_ = raw.Close()
 		t.Fatal(err)

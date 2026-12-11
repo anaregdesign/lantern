@@ -12,6 +12,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -86,7 +87,7 @@ func (i tombstoneDeadlineIndex) checkProjectedWidth(width int64) error {
 func (i tombstoneDeadlineIndex) scanDeadlines(ctx context.Context, snap *tarp.Snapshot, gen uint64) iter.Seq2[tarp.Entry, error] {
 	prefix := deadlineRowPrefix(gen, i.family)
 	lower, upper := tarp.PrefixRange(prefix)
-	keys := snap.KeysRangeWithAdmission(ctx, append(lower, 0), upper, func(width int) error {
+	keys := tarpstorage.GraphRecords.Keys(ctx, snap, append(lower, 0), upper, func(width int) error {
 		if width <= len(prefix)+vertexDeadlineTimeBytes || width > maxRecordBytes {
 			return fmt.Errorf("%w: invalid %s tombstone deadline key width", ErrInvalidRow, i.name())
 		}
@@ -122,7 +123,7 @@ func (i tombstoneDeadlineIndex) oldestWithScratch(ctx context.Context, snap *tar
 		}
 		key := deadlineRowPrefix(scratch, byte(i.kind))
 		key = append(key, primary.Key[len(key):]...)
-		if _, err := snap.GetContextWithAdmission(ctx, key, checkReplayFloorWidth); errors.Is(err, tarp.ErrNotFound) {
+		if _, err := tarpstorage.GraphRecords.Read(ctx, snap, key, checkReplayFloorWidth); errors.Is(err, tarp.ErrNotFound) {
 			oldest = deadline
 			break
 		} else if err != nil {
@@ -143,7 +144,7 @@ func (i tombstoneDeadlineIndex) revisionKey(gen uint64) []byte {
 
 func (i tombstoneDeadlineIndex) revision(ctx context.Context, snap *tarp.Snapshot, gen uint64) (uint64, error) {
 	key := deadlineRowPrefix(gen, i.family)
-	value, err := snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+	value, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
 		if width != int64(len(i.marker)) {
 			return ErrInvalidRow
 		}
@@ -157,7 +158,7 @@ func (i tombstoneDeadlineIndex) revision(ctx context.Context, snap *tarp.Snapsho
 	case err != nil:
 		return 0, err
 	}
-	value, err = snap.GetContextWithAdmission(ctx, i.revisionKey(gen), func(width int64) error {
+	value, err = tarpstorage.GraphRecords.Read(ctx, snap, i.revisionKey(gen), func(width int64) error {
 		if width != 8 {
 			return ErrInvalidRow
 		}
@@ -220,7 +221,7 @@ func (i tombstoneDeadlineIndex) checkIdentity(key []byte) error {
 
 func (i tombstoneDeadlineIndex) readPinnedPrimary(ctx context.Context, snap *tarp.Snapshot, gen uint64, projected tarp.Entry) (tarp.Entry, time.Time, error) {
 	return i.readPrimary(ctx, func(ctx context.Context, key []byte) ([]byte, error) {
-		return snap.GetContextWithAdmission(ctx, key, checkFloorWidth)
+		return tarpstorage.GraphRecords.Read(ctx, snap, key, checkFloorWidth)
 	}, gen, projected)
 }
 
@@ -276,7 +277,7 @@ func (i tombstoneDeadlineIndex) discover(ctx context.Context, snap *tarp.Snapsho
 	readPrimary := func(ctx context.Context, key []byte) ([]byte, error) {
 		return page.readValue(ctx, snap, key, byte(i.kind))
 	}
-	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+	for key, err := range tarpstorage.GraphRecords.Keys(ctx, snap, lower, upper, func(width int) error {
 		// The primary key coexists with the projected key and has only the
 		// deadline field removed.
 		return page.admit(int64(width) + int64(max(0, width-vertexDeadlineTimeBytes)))
@@ -284,7 +285,7 @@ func (i tombstoneDeadlineIndex) discover(ctx context.Context, snap *tarp.Snapsho
 		if err != nil {
 			return expiryDiscoveryError(ctx, err)
 		}
-		value, err := snap.GetDataWithAdmission(ctx, key, i.checkProjectedWidth)
+		value, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, i.checkProjectedWidth)
 		if err != nil {
 			return err
 		}
@@ -313,7 +314,7 @@ func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot,
 		// unpublished generation must either finish its build or have no
 		// projection rows before it becomes the selected generation.
 		if hidden {
-			_, err := snap.GetContextWithAdmission(ctx, i.revisionKey(gen), rowcodec.RequireValueWidth(8, "tombstone revision"))
+			_, err := tarpstorage.GraphRecords.Read(ctx, snap, i.revisionKey(gen), rowcodec.RequireValueWidth(8, "tombstone revision"))
 			if !errors.Is(err, tarp.ErrNotFound) {
 				if err != nil && !errors.Is(err, ErrInvalidRow) {
 					return err
@@ -321,7 +322,7 @@ func (i tombstoneDeadlineIndex) verify(ctx context.Context, snap *tarp.Snapshot,
 				return fmt.Errorf("%w: %s tombstone revision without a deadline marker", ErrInvalidRow, i.name())
 			}
 			if i.kind == EdgeTombstone {
-				_, err := snap.GetContextWithAdmission(ctx, edgeFloorCensusKey(gen), rowcodec.RequireValueWidth(edgeFloorCensusBytes, "Edge floor census"))
+				_, err := tarpstorage.GraphRecords.Read(ctx, snap, edgeFloorCensusKey(gen), rowcodec.RequireValueWidth(edgeFloorCensusBytes, "Edge floor census"))
 				if !errors.Is(err, tarp.ErrNotFound) {
 					if err != nil && !errors.Is(err, ErrInvalidRow) {
 						return err

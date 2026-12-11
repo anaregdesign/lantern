@@ -93,9 +93,6 @@ func TestEdgeRecoverySummariesRejectsDivergentProjection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if defect == "nonempty locator" {
-				defer corruptDATAValue(t, dir, invalidLocator)()
-			}
 			view, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
@@ -139,7 +136,6 @@ func TestEdgeRecoveryRejectsUnscopedHeaderInNewManifest(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	defer corruptDATAValue(t, dir, logical)()
 	if err := db.WithReadView(func(view *ReadView) error {
 		for entry, err := range rows.EdgeRecoverySummaries(ctx, view.Snapshot, view.Generation, time.Time{}) {
 			if !errors.Is(err, ErrInvalidRow) {

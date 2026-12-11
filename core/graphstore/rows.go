@@ -12,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -184,7 +185,7 @@ func (r *Rows[K, V]) GetVertexBytesWithReadCharge(ctx context.Context, snap *tar
 		}
 		return Vertex[[]byte]{}, false, chargeErr
 	}
-	data, err := snap.GetContextWithAdmission(ctx, key, func(size int64) error {
+	data, err := tarpstorage.GraphRecords.Read(ctx, snap, key, func(size int64) error {
 		if size < rowcodec.MetadataSize || uint64(size-rowcodec.MetadataSize) != header.PayloadBytes {
 			return fmt.Errorf("%w: Vertex attachment size differs from its header", ErrInvalidRow)
 		}
@@ -267,7 +268,7 @@ func (r *Rows[K, V]) VerifyNoEdgeRows(ctx context.Context, snap *tarp.Snapshot, 
 		{primary, checkEdgeValueWidth},
 		{incoming, rowcodec.RequireValueWidth(0, "incoming Edge row")},
 	} {
-		if _, err := snap.GetContextWithAdmission(ctx, row.key, row.checkWidth); err == nil {
+		if _, err := tarpstorage.GraphRecords.Read(ctx, snap, row.key, row.checkWidth); err == nil {
 			return fmt.Errorf("%w: Edge bucket is not absent", ErrInvalidRow)
 		} else if !errors.Is(err, tarp.ErrNotFound) {
 			return err

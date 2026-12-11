@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"slices"
-	"syscall"
 
 	"github.com/anaregdesign/tarp"
 )
@@ -187,25 +186,7 @@ func (db *DB) stageSourceRetirementPage(ctx context.Context, next manifest, edit
 			}
 		}
 	}
-	var leases tarp.StagedApplyLeases
-	if volume := db.volumeBudget.Load(); volume != nil {
-		size, err := stagedInputBytes(stream)
-		if err != nil {
-			return err
-		}
-		leases = tarp.StagedApplyLeases{
-			MaxInputBytes: size,
-			AcquireInput: func(ctx context.Context, file syscall.RawConn, encoded uint64) (func(), error) {
-				lease, err := volume.ReserveConnection(ctx, file, encoded, 1)
-				if err != nil {
-					return nil, err
-				}
-				return lease.Release, nil
-			},
-			AcquireData: db.stagedDataLease,
-		}
-	}
-	if err := db.observeWrite(db.raw.ApplyStagedWithLeases(ctx, stream, leases)); err != nil {
+	if err := db.applyStaged(ctx, stream); err != nil {
 		return err
 	}
 	db.setCommittedHead(next)

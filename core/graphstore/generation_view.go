@@ -12,6 +12,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -143,9 +144,9 @@ func (v GenerationRows) ServiceRecord(family byte) ([]byte, error) {
 	return v.snapshot.Get(append(ServicePrefix(v.generation), family))
 }
 
-// ServiceRecordWithAdmission checks the indexed width before reading DATA from this cut.
-func (v GenerationRows) ServiceRecordWithAdmission(ctx context.Context, family byte, admit func(int64) error) ([]byte, error) {
-	return v.snapshot.GetContextWithAdmission(ctx, append(ServicePrefix(v.generation), family), admit)
+// ReadServiceRecord checks the exact encoded width before returning a service record from this cut.
+func (v GenerationRows) ReadServiceRecord(ctx context.Context, family byte, admit func(int64) error) ([]byte, error) {
+	return tarpstorage.GraphRecords.Read(ctx, v.snapshot, append(ServicePrefix(v.generation), family), admit)
 }
 
 // EmptyGraph proves this cut has no graph state to merge. Only the normal

@@ -217,28 +217,28 @@ func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
 		reads uint64
 		probe func(*ReadView) error
 	}{
-		{"D3 point", physical(barrier), 0, func(v *ReadView) error {
+		{"D3 point", physical(barrier), 1, func(v *ReadView) error {
 			_, _, err := rows.GetFloor(v.Snapshot, v.Generation, barrier)
 			return err
 		}},
-		{"Vertex D4 point", physical(vertex), 2, func(v *ReadView) error {
+		{"Vertex D4 point", physical(vertex), 3, func(v *ReadView) error {
 			_, _, err := rows.CertifiedVertexTombstone(ctx, v.Rows(), vertex.Key)
 			return err
 		}},
-		{"Edge D4 point", physical(edge), 0, func(v *ReadView) error {
+		{"Edge D4 point", physical(edge), 1, func(v *ReadView) error {
 			_, err := rows.ReadEdgeCausalFloors(ctx, v.Rows(), EdgeKey[string]{Tail: edge.Tail, Head: edge.Head})
 			return err
 		}},
-		{"Contribution D4 point", physical(contribution), 0, func(v *ReadView) error {
+		{"Contribution D4 point", physical(contribution), 1, func(v *ReadView) error {
 			_, err := rows.CertifiedContributionTombstone(ctx, v.Rows(), contribution)
 			return err
 		}},
-		{"exact deadline companion", deadline, 3, func(v *ReadView) error {
+		{"exact deadline companion", deadline, 4, func(v *ReadView) error {
 			_, _, err := rows.CertifiedVertexTombstone(ctx, v.Rows(), vertex.Key)
 			return err
 		}},
-		{"oldest deadline primary", physical(vertex), 2, oldest},
-		{"writer preimage", physical(vertex), 0, func(v *ReadView) error {
+		{"oldest deadline primary", physical(vertex), 3, oldest},
+		{"writer preimage", physical(vertex), 1, func(v *ReadView) error {
 			var edits tarp.WriteBatch
 			_, _, err := index.stage(ctx, v.Snapshot, v.Generation, &edits, physical(vertex), nil, true)
 			if err != nil && edits.Len() != 0 {
@@ -281,13 +281,9 @@ func TestTombstoneDeadlineProbesAdmitValueWidths(t *testing.T) {
 		if err := db.raw.Put(deadline, invalid); err != nil {
 			t.Fatal(err)
 		}
-		// A scan that reads the invalid value before checking width sees
-		// the Tarp checksum failure, not the GraphStore shape error.
-		restore := corruptDATAValue(t, dir, invalid)
 		if err := db.WithReadView(oldest); !errors.Is(err, ErrInvalidRow) {
-			t.Fatalf("wrong-width deadline reached DATA: %v", err)
+			t.Fatalf("wrong-width deadline did not fail as an invalid row: %v", err)
 		}
-		restore()
 		if err := oldest(old); err != nil {
 			t.Fatalf("old pin lost its minimum: %v", err)
 		}

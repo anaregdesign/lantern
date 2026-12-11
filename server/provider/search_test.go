@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/search"
 	"github.com/anaregdesign/lantern/core/search/relevance"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	v1 "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -258,7 +260,7 @@ func TestVertexSearchWorkspaceKeepsBoundedJSONRank(t *testing.T) {
 	text := strings.Replace(empty, `""`, `"`+strings.Repeat(".", limit-len(empty)-len(key)-1)+`"`, 1)
 	doc := vertexSearchDocument(key, &v1.Vertex{Value: &v1.Vertex_String_{String_: text}})
 	source := search.DiskSource{Store: "node", Corpus: "search", Fingerprint: "workspace", Epoch: 1, Watermark: time.Unix(1000, 0).UTC()}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -43,11 +43,12 @@ func TestRowRunChargeRejectsArithmeticOverflow(t *testing.T) {
 func TestRowRunLeaseCoversDeadlineAndTopologyCoalescence(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 256 << 10, TargetSegmentBytes: 1 << 20})
+	options := tarp.Options{MaxRecordBytes: 256 << 10, TargetSegmentBytes: 1 << 20}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,11 +136,12 @@ func TestRowRunLeaseCoversDeadlineAndTopologyCoalescence(t *testing.T) {
 func TestRowRunLeaseRejectsGrowthOnSecondPrepare(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 400})
+	options := tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 400}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,11 +175,12 @@ func TestRowRunLeaseRejectsGrowthOnSecondPrepare(t *testing.T) {
 
 func TestRowRunLeaseSerializesConcurrentPlans(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
-	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 4 << 10, TargetSegmentBytes: 64 << 10})
+	options := tarp.Options{MaxRecordBytes: 4 << 10, TargetSegmentBytes: 64 << 10}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,11 +245,12 @@ func TestRowRunLeaseSerializesConcurrentPlans(t *testing.T) {
 func TestRowRunVolumeLeaseRefusesBeforeGraphPublication(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 256 << 10, TargetSegmentBytes: 1 << 20})
+	options := tarp.Options{MaxRecordBytes: 256 << 10, TargetSegmentBytes: 1 << 20}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options, true)
 	if err != nil {
 		_ = raw.Close()
 		t.Fatal(err)
@@ -292,41 +296,23 @@ func TestRowRunVolumeLeaseRefusesBeforeGraphPublication(t *testing.T) {
 	}
 	snapshotLease.Release()
 
-	// Leave room for all sorted runs, but insufficient room for the
-	// overlapping Tarp input spool of the same sealed mutation.
-	stagingLease, err := owner.Reserve(ctx, other, 7<<20, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(stagingLease.Release)
-	allocated := db.head.allocated
-	_, err = db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20)
-	var inputFailure *tarp.OpError
-	if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied ||
-		!errors.As(outcome.Err, &inputFailure) || inputFailure.Phase != "input" ||
-		db.CommittedRevision() != before || db.head.allocated != allocated {
-		t.Fatalf("staged input refusal = %v at revision %d, generation allocation %d", err, db.CommittedRevision(), db.head.allocated)
-	}
-	if got := db.StorageObservation(); got.GraphRowRunOpenFiles != 0 || got.GraphRowRunPeakEncodedBytes == 0 {
-		t.Fatalf("staged input did not overlap the sort runs or leaked a run: %+v", got)
-	}
-	stagingLease.Release()
-
-	// The sort and input spool fit. The additional candidate DATA does not.
+	// The sort and one copy fit, but the input and candidate DATA must
+	// be admitted together before calling the native writer.
 	dataLease, err := owner.Reserve(ctx, other, 3<<20, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(dataLease.Release)
+	allocated, commits := db.head.allocated, raw.Stats().WriteCommits
 	_, err = db.UpdateRowsWithScratchBudget(ctx, prepare, nil, TombstoneWitnesses{}, 10<<20)
-	var dataFailure *tarp.OpError
+	var workspaceFailure *tarp.OpError
 	if !errors.Is(err, scratch.ErrVolumeBudget) || !errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied ||
-		!errors.As(outcome.Err, &dataFailure) || dataFailure.Phase != "data-admission" ||
+		!errors.As(outcome.Err, &workspaceFailure) || workspaceFailure.Phase != "workspace" || raw.Stats().WriteCommits != commits ||
 		db.CommittedRevision() != before || db.head.allocated != allocated || db.available() != nil {
 		t.Fatalf("candidate DATA refusal = %v at revision %d, generation allocation %d", err, db.CommittedRevision(), db.head.allocated)
 	}
-	if got := db.StorageObservation(); got.GraphRowRunOpenFiles != 0 {
-		t.Fatalf("DATA refusal leaked sort runs: %+v", got)
+	if got := db.StorageObservation(); got.GraphRowRunOpenFiles != 0 || got.GraphRowRunPeakEncodedBytes == 0 {
+		t.Fatalf("workspace refusal did not overlap the sort runs or leaked a run: %+v", got)
 	}
 	dataLease.Release()
 
@@ -338,6 +324,50 @@ func TestRowRunVolumeLeaseRefusesBeforeGraphPublication(t *testing.T) {
 		t.Fatalf("committed mutation did not release sort capacity: %v", err)
 	}
 	reacquired.Release()
+}
+
+func TestStagedWorkspaceReleasedAfterCancellingInput(t *testing.T) {
+	db, err := Open(t.Context(), t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	owner := scratch.NewVolumeBudget(1 << 20)
+	if err := db.SetVolumeBudget(owner); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	prefix := ServicePrefix(db.head.active)
+	first, second := append(bytes.Clone(prefix), 100), append(bytes.Clone(prefix), 101)
+	passes := 0
+	stream := func(yield func(tarp.StagedMutation, error) bool) {
+		passes++
+		if !yield(tarp.StagedMutation{Key: first, Value: []byte("first")}, nil) {
+			return
+		}
+		if passes == 2 {
+			if owner.Observe().AccountedBytes == 0 {
+				t.Error("engine began staging without the workspace charge")
+			}
+			cancel()
+		}
+		yield(tarp.StagedMutation{Key: second, Value: []byte("second")}, nil)
+	}
+
+	prior := db.raw.Stats().WriteCommits
+	db.mu.Lock()
+	err = db.applyStaged(ctx, stream)
+	db.mu.Unlock()
+	var outcome *tarp.OpError
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &outcome) || outcome.Outcome != tarp.NotApplied ||
+		db.raw.Stats().WriteCommits != prior || db.available() != nil || owner.Observe().AccountedBytes != 0 {
+		t.Fatalf("cancelled staged input changed the cut or retained workspace: %v, %+v", err, owner.Observe())
+	}
+	if _, err := db.raw.Get(first); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("cancelled staged input selected a partial row: %v", err)
+	}
 }
 
 func TestStagedDataVolumeCustodyRequiresSameAuthenticatedReopen(t *testing.T) {
@@ -362,26 +392,15 @@ func testStagedDataVolumeCustodyReopen(t *testing.T, open func(context.Context, 
 	if err := db.SetVolumeBudget(owner); err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.Open(path)
+	finish, err := db.reserveStaged(ctx, 4096, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = file.Close() })
-	connection, err := file.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	finish, err := db.stagedDataLease(ctx, connection, 4096, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	finish(false)
+	finish(errors.Join(&tarp.OpError{Operation: "apply staged", Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrNoSpace},
+		errors.New("candidate cleanup failed")))
 	reserved := owner.Observe().AccountedBytes
 	if reserved == 0 || !errors.Is(db.available(), tarp.ErrUnhealthy) {
 		t.Fatalf("DATA recovery omitted custody or writer fence: %d, %v", reserved, db.available())
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

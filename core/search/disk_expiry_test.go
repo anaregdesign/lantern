@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"math"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -30,7 +32,7 @@ func TestDiskExpiryUpdatesStatsAndVocabularyAtQueryCut(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +112,7 @@ func TestDiskExpiryOverlayAdmitsNestedInputs(t *testing.T) {
 		{Key: "live", Document: Text("a b")},
 		{Key: "replace", Document: Text("a d b"), Version: version, Expiration: cutoff},
 	}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,12 +139,12 @@ func TestDiskExpiryOverlayAdmitsNestedInputs(t *testing.T) {
 	})
 	docKey := func(id uint64) []byte { return diskKey(1, diskDocIDRow, id) }
 	deadlineKey := diskKey(1, diskDeadlineRow, cutoff, uint64(1))
-	doc, err := prior.GetDataWithAdmission(ctx, docKey(1), func(int64) error { return nil })
+	doc, err := tarpstorage.SearchRecords.Verify(ctx, prior, docKey(1), func(int64) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	forwardKey := diskKey(1, diskForwardRow, uint64(1), uint8(ClassWord), "a")
-	forward, err := prior.GetDataWithAdmission(ctx, forwardKey, func(int64) error { return nil })
+	forward, err := tarpstorage.SearchRecords.Verify(ctx, prior, forwardKey, func(int64) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}

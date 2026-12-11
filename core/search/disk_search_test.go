@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -51,7 +52,7 @@ func TestDiskSearchMatchesReopenedRAMOracle(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	db, err := tarp.Open(dir, tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), dir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,7 @@ func TestDiskSearchMatchesReopenedRAMOracle(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = tarp.Open(dir, tarp.Options{})
+	db, err = tarpstorage.OpenSearch(context.Background(), dir, tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +144,7 @@ func TestDiskSearchMatchesReopenedRAMOracle(t *testing.T) {
 
 func TestDiskSearchWorkspaceRefusesBeforeRanking(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +202,7 @@ func TestDiskSearchWorkspaceRefusesBeforeRanking(t *testing.T) {
 
 func TestDiskSearchWorkspaceRetiresTokenBackingBeforePositions(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +268,7 @@ func TestDiskSearchMissingAndMalformedPosting(t *testing.T) {
 	ctx := t.Context()
 	for _, malformed := range []bool{false, true} {
 		t.Run(fmt.Sprint(malformed), func(t *testing.T) {
-			db, err := tarp.Open(t.TempDir(), tarp.Options{})
+			db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -312,7 +313,7 @@ func TestDiskSearchPrefixPreservesValidationAndWork(t *testing.T) {
 		{Key: "visible:\x01", Document: Text("lantern lantern engine")},
 	}
 	changes := []DiskDocument{{Key: prefix + "/overlay", Document: Text("lantern engine")}}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +403,7 @@ func diskTestDocuments(docs []DiskDocument) iter.Seq2[DiskDocument, error] {
 
 func TestDiskSearchPositionWorkspaceFollowsAuthorizedCandidateAndExistingLimit(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,7 +492,7 @@ func TestDiskSearchPositionWorkspaceFollowsAuthorizedCandidateAndExistingLimit(t
 
 func TestDiskSearchWorkspaceComposesLiveBlocksAndOverlay(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +644,7 @@ func TestDiskSearchProximityWorkspaceAccountsHeldPositionsAndPriorField(t *testi
 
 func TestDiskSearchRankWorkspaceRefusesOnlyOwnedAdmittedKeys(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +693,7 @@ func TestDiskSearchRankWorkspaceRefusesOnlyOwnedAdmittedKeys(t *testing.T) {
 
 func TestDiskSearchWorkspaceAdmitsStoredCandidateBeforeDecode(t *testing.T) {
 	ctx := t.Context()
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

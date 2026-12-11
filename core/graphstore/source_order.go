@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graph"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -297,7 +298,7 @@ func (r *Rows[K, V]) SourceAbsentAtOrder(ctx context.Context, snap *tarp.Snapsho
 	if err != nil {
 		return false, err
 	}
-	if _, err := snap.GetContextWithAdmission(ctx, primary, checkSourceValueWidth); !errors.Is(err, tarp.ErrNotFound) {
+	if _, err := tarpstorage.GraphRecords.Read(ctx, snap, primary, checkSourceValueWidth); !errors.Is(err, tarp.ErrNotFound) {
 		return false, err
 	}
 	present, err := rowcodec.ReadEmpty(ctx, snap, order, "Source order row")
@@ -429,7 +430,7 @@ func (r *Rows[K, V]) HasLocalEdgeSources(ctx context.Context, snap *tarp.Snapsho
 	bounds := prefixBounds(append(prefix, rowcodec.LocalSource))
 	keys := snap.KeysRange(ctx, bounds.lower, bounds.upper)
 	if admit != nil {
-		keys = snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, admit)
+		keys = tarpstorage.GraphRecords.Keys(ctx, snap, bounds.lower, bounds.upper, admit)
 	}
 	for _, err := range keys {
 		return err == nil, err
@@ -503,7 +504,7 @@ func (r *Rows[K, V]) checkEdgeSourceRetirementCoverage(ctx context.Context, snap
 			return err
 		}
 		bounds := prefixBounds(prefix)
-		for _, err := range snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
+		for _, err := range tarpstorage.GraphRecords.Keys(ctx, snap, bounds.lower, bounds.upper, func(width int) error {
 			if count == ordered {
 				return fmt.Errorf("%w: Source missing from retirement order", ErrInvalidRow)
 			}
@@ -651,7 +652,7 @@ func (f *edgeSourceFold) scanRange(ctx context.Context, snap *tarp.Snapshot, pre
 			limit = min(limit, sourceRetirementProofLimit(proofBytes))
 		}
 	}
-	keys := snap.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(keyBytes int) error {
+	keys := tarpstorage.GraphRecords.Keys(ctx, snap, bounds.lower, bounds.upper, func(keyBytes int) error {
 		if bounded && scan.seen >= limit {
 			return errExpiryPageFull
 		}

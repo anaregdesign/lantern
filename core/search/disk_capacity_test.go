@@ -1,12 +1,14 @@
 package search
 
 import (
+	"context"
 	"errors"
 	"iter"
 	"strings"
 	"testing"
 	"time"
 
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -26,7 +28,7 @@ func TestDiskAdmissionUsesExactFinalLiveCapacity(t *testing.T) {
 	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
 	limits := SearchAnalysisLimits{MaxDocumentBytes: 40, MaxLiveTerms: 3, MaxLivePostings: 4, MaxPositionEntries: 5}
 	opts := []IndexOption{WithPositions(), WithAnalysisLimits(limits)}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +104,7 @@ func TestDiskAdmissionRejectsMalformedOverriddenInput(t *testing.T) {
 	ctx := t.Context()
 	source := diskTestSource()
 	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +128,7 @@ func TestPinnedDiskAdmissionKeepsItsCutAcrossDerivedAdvance(t *testing.T) {
 	source := diskTestSource()
 	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
 	opts := []IndexOption{WithAnalysisLimits(SearchAnalysisLimits{MaxLiveTerms: 1})}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +168,7 @@ func TestPinnedDiskAdmissionWorkspaceJoinsAndReleasesBothSources(t *testing.T) {
 	source := diskTestSource()
 	analyzer := NewScriptAwareAnalyzer()
 	opts := []IndexOption{WithPositions(), WithAnalysisLimits(SearchAnalysisLimits{MaxLiveTerms: 20})}
-	db, err := tarp.Open(t.TempDir(), tarp.Options{})
+	db, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

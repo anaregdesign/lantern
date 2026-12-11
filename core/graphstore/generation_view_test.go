@@ -227,7 +227,7 @@ func TestGenerationRowsEqualGraph(t *testing.T) {
 	assertEqual(false)
 }
 
-func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
+func TestGenerationRowsRejectWrongWidthGraphRecords(t *testing.T) {
 	visit := func(ctx context.Context, active, staged GenerationRows) error {
 		_, err := staged.VisitRecordsComparingGraph(ctx, active, func(tarp.Entry) {})
 		return err
@@ -346,11 +346,9 @@ func TestGenerationRowsAdmitGraphRecordsBeforeDATA(t *testing.T) {
 				t.Fatal(err)
 			}
 			revision := db.CommittedRevision()
-			restore := corruptDATAValue(t, db.Directory(), malformed)
 			err = target.Inspect(ctx, func(active, staged GenerationRows) error { return tc.read(ctx, active, staged) })
-			restore()
 			if !errors.Is(err, ErrInvalidRow) {
-				t.Fatalf("noncanonical width reached DATA instead of refusing: %v", err)
+				t.Fatalf("noncanonical width did not fail as an invalid row: %v", err)
 			}
 			if db.CommittedRevision() != revision {
 				t.Fatal("refused read changed the selected revision")

@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -238,7 +239,7 @@ func (o *EdgeFloorReplayOverlay[K, V]) scratchFloor(ctx context.Context, view *R
 	if err != nil {
 		return Floor{}, err
 	}
-	row, err := view.Snapshot.GetContextWithAdmission(ctx, key, checkReplayFloorWidth)
+	row, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, key, checkReplayFloorWidth)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return selected, nil
 	}
@@ -333,7 +334,7 @@ func (o *EdgeFloorReplayOverlay[K, V]) putFloor(ctx context.Context, snap *tarp.
 	}
 	if kind == EdgeTombstone {
 		index := tombstoneDeadlineIndexes[edgeDeadlineIndex]
-		previous, err := snap.GetContextWithAdmission(ctx, key, checkReplayFloorWidth)
+		previous, err := tarpstorage.GraphRecords.Read(ctx, snap, key, checkReplayFloorWidth)
 		if err != nil && !errors.Is(err, tarp.ErrNotFound) {
 			return err
 		}

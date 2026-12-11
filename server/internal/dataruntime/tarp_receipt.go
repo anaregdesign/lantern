@@ -119,7 +119,7 @@ func readTarpReceiptCutContext(ctx context.Context, snap *tarp.Snapshot, gen uin
 // The transport reserves the maximum primary-row workspace before lookup.
 // Admission here verifies the physical shape; it never grows client credit.
 func readTarpReceiptValue(ctx context.Context, snap *tarp.Snapshot, key []byte, maxWidth int) ([]byte, error) {
-	return snap.GetContextWithAdmission(ctx, key, func(width int64) error {
+	return tarpstorage.GraphRecords.Read(ctx, snap, key, func(width int64) error {
 		if width < 0 || width > int64(maxWidth) {
 			return graphstore.ErrInvalidRow
 		}

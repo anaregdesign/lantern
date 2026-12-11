@@ -13,6 +13,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -133,7 +134,7 @@ func testDiscoverExpiryChunkVertexBudget(t *testing.T, deadline time.Time) {
 		if err != nil {
 			return err
 		}
-		secondValue, err = snap.GetDataWithAdmission(ctx, secondKey, checkVertexHeaderSize)
+		secondValue, err = tarpstorage.GraphRecords.Verify(ctx, snap, secondKey, checkVertexHeaderSize)
 		if err != nil {
 			return err
 		}
@@ -263,7 +264,7 @@ func TestDiscoverEdgeExpiryAdmitsSelectedSourceScope(t *testing.T) {
 			if _, found, err := rows.GetEdge(snap, gen, second); err != nil || found {
 				t.Fatalf("retired Source blocked expiry of the selected Edge: %t, %v", found, err)
 			}
-			_, err := snap.GetDataWithAdmission(ctx, retired, checkSourceValueWidth)
+			_, err := tarpstorage.GraphRecords.Verify(ctx, snap, retired, checkSourceValueWidth)
 			return err
 		})
 	}); err != nil {
@@ -544,11 +545,12 @@ func TestReclaimCertifiedSourceExpirySelectsExactPair(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
-			raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 2 << 20, TargetSegmentBytes: 3 << 20})
+			options := tarp.Options{MaxRecordBytes: 2 << 20, TargetSegmentBytes: 3 << 20}
+			raw, err := tarp.Open(dir, options)
 			if err != nil {
 				t.Fatal(err)
 			}
-			db, err := openDB(ctx, raw, dir, node, 0, true)
+			db, err := openDB(ctx, raw, dir, node, options, true)
 			if err != nil {
 				_ = raw.Close()
 				t.Fatal(err)
@@ -641,7 +643,7 @@ func TestReclaimCertifiedSourceExpirySelectsExactPair(t *testing.T) {
 					t.Fatalf("expiry of a detached Source published an effect: %d effects, %v", len(effects.Sources), err)
 				}
 				if err := db.WithReadView(func(view *ReadView) error {
-					raw, err := view.Snapshot.GetContextWithAdmission(ctx, plan.rows[0].Key, checkSourceValueWidth)
+					raw, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, plan.rows[0].Key, checkSourceValueWidth)
 					if err != nil || !bytes.Equal(raw, plan.rows[0].Value) {
 						t.Fatalf("detached primary changed: %v", err)
 					}
@@ -752,11 +754,12 @@ func TestReclaimCertifiedSourceExpirySelectsExactPair(t *testing.T) {
 func TestReclaimExpiredChunkSharesStagedVolumeAfterPriorProgress(t *testing.T) {
 	ctx, directory := t.Context(), t.TempDir()
 	node := hlc.NodeID{1}
-	raw, err := tarp.Open(directory, tarp.Options{MaxRecordBytes: 2 << 20, TargetSegmentBytes: 3 << 20})
+	options := tarp.Options{MaxRecordBytes: 2 << 20, TargetSegmentBytes: 3 << 20}
+	raw, err := tarp.Open(directory, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, directory, node, 0, true)
+	db, err := openDB(ctx, raw, directory, node, options, true)
 	if err != nil {
 		_ = raw.Close()
 		t.Fatal(err)
@@ -869,8 +872,7 @@ func TestReclaimExpiredChunkSharesStagedVolumeAfterPriorProgress(t *testing.T) {
 		// One wide Vertex yields three wide edits. Their overlapping sort
 		// runs need about 9 MiB, and input and DATA need about 4.5 MiB each.
 		{phase: "scratch"},
-		{phase: "input", available: 13 << 20},
-		{phase: "data-admission", available: 17 << 20},
+		{phase: "workspace", available: 17 << 20},
 	} {
 		t.Run(trial.phase, func(t *testing.T) {
 			pressure := hold(trial.available)
@@ -906,7 +908,7 @@ func TestReclaimExpiredChunkSharesStagedVolumeAfterPriorProgress(t *testing.T) {
 	}
 	verifyCut(false, at)
 	if run, volume := db.StorageObservation(), budget.Observe(); run.GraphRowRunPeakEncodedBytes == 0 ||
-		run.GraphRowRunOpenFiles != 0 || run.GraphRowRunEncodedBytes != 0 || volume.AccountedBytes != 0 || volume.Refusals != 3 {
+		run.GraphRowRunOpenFiles != 0 || run.GraphRowRunEncodedBytes != 0 || volume.AccountedBytes != 0 || volume.Refusals != 2 {
 		t.Fatalf("retry failed to spill or release its reservations: run=%+v volume=%+v", run, volume)
 	}
 }

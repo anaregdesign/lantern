@@ -36,7 +36,7 @@ func TestStagedLimitFallbackRequiresDefiniteCapacityFailure(t *testing.T) {
 	}
 }
 
-func TestStagedInputBytesCountsOnlyEncodedRecords(t *testing.T) {
+func TestStagedInputMeasuresEncodedBytesAndFiles(t *testing.T) {
 	mutations := func(yield func(tarp.StagedMutation, error) bool) {
 		if !yield(tarp.StagedMutation{Key: []byte("write"), Value: []byte("value")}, nil) {
 			return
@@ -44,18 +44,25 @@ func TestStagedInputBytesCountsOnlyEncodedRecords(t *testing.T) {
 		yield(tarp.StagedMutation{Key: []byte("delete"), Value: []byte("ignored"), Delete: true}, nil)
 	}
 	const want = 2*48 + len("write") + len("value") + len("delete")
-	if got, err := stagedInputBytes(mutations); err != nil || got != uint64(want) {
-		t.Fatalf("encoded staged bytes = %d, %v; want %d", got, err, want)
+	for _, tc := range []struct {
+		target, segments uint64
+	}{
+		{stagedSegmentHeaderBytes + uint64(want), 1},
+		{stagedSegmentHeaderBytes + uint64(want) - 1, 2},
+	} {
+		if got, err := measureStagedInput(mutations, tc.target); err != nil || got.bytes != uint64(want) || got.segments != tc.segments {
+			t.Fatalf("encoded staged shape = %+v, %v; want %d bytes in %d segments", got, err, want, tc.segments)
+		}
 	}
 	sourceFailure := errors.New("staged row plan failed on rewind")
-	if got, err := stagedInputBytes(func(yield func(tarp.StagedMutation, error) bool) {
+	if got, err := measureStagedInput(func(yield func(tarp.StagedMutation, error) bool) {
 		yield(tarp.StagedMutation{}, sourceFailure)
-	}); got != 0 || err != sourceFailure {
-		t.Fatalf("sizing a broken plan = %d, %v", got, err)
+	}, 1024); got != (stagedShape{}) || err != sourceFailure {
+		t.Fatalf("sizing a broken plan = %+v, %v", got, err)
 	}
 }
 
-func TestStagedInputBytesRefusesOversizedLease(t *testing.T) {
+func TestStagedInputRefusesOversizedPlan(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		row  tarp.StagedMutation
@@ -73,12 +80,12 @@ func TestStagedInputBytesRefusesOversizedLease(t *testing.T) {
 					}
 				}
 			}
-			got, err := stagedInputBytes(stream)
+			got, err := measureStagedInput(stream, 2<<20)
 			var op *tarp.OpError
 			var limit *tarp.BatchLimitError
-			if got != 0 || !errors.As(err, &op) || op.Outcome != tarp.NotApplied || op.Phase != "input" ||
+			if got != (stagedShape{}) || !errors.As(err, &op) || op.Outcome != tarp.NotApplied || op.Phase != "input" ||
 				!errors.As(err, &limit) || limit.Kind != test.kind {
-				t.Fatalf("oversized input lease returned %d bytes, %v", got, err)
+				t.Fatalf("oversized input returned %+v, %v", got, err)
 			}
 			tagged := classifyStagedSourceCopyLimit(err, true)
 			if !errors.Is(tagged, ErrSourceRetirementStagedLimit) || !errors.Is(tagged, err) {
@@ -98,7 +105,7 @@ func TestStagedSourceCopyLimitRejectsInexactOrLateFailures(t *testing.T) {
 		&tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{Kind: tarp.BatchRecordBytesLimit, Limit: 1024, Actual: 1025}},
 		&tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: &tarp.BatchLimitError{Kind: tarp.BatchEntrySizeLimit}},
 		&tarp.OpError{Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrTooLarge},
-		&tarp.OpError{Phase: "data-admission", Outcome: tarp.NotApplied, Err: ErrRowRunScratchBudget},
+		&tarp.OpError{Phase: "workspace", Outcome: tarp.NotApplied, Err: ErrRowRunScratchBudget},
 		&tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: errors.Join(count, tarp.ErrUnhealthy)},
 		&tarp.OpError{Phase: "input", Outcome: tarp.Unknown, Err: count},
 		&tarp.OpError{Phase: "input", Outcome: tarp.Committed, Err: count},
@@ -247,11 +254,12 @@ func TestUpdateRowsSegmentBoundary(t *testing.T) {
 			node := hlc.NodeID{1}
 			// Two 10-byte keys with 63/64-byte values and the application
 			// head fit this segment exactly.
-			raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 400})
+			options := tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 400}
+			raw, err := tarp.Open(dir, options)
 			if err != nil {
 				t.Fatal(err)
 			}
-			db, err := openDB(t.Context(), raw, dir, node, 0, true)
+			db, err := openDB(t.Context(), raw, dir, node, options, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -317,11 +325,12 @@ func TestUpdateRowsCoalescesAbsentDeletesBeforeGenerationCopy(t *testing.T) {
 	ctx := t.Context()
 	node := hlc.NodeID{1}
 	dir := t.TempDir()
-	raw, err := tarp.Open(dir, tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 400})
+	options := tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 400}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(t.Context(), raw, dir, node, 0, true)
+	db, err := openDB(t.Context(), raw, dir, node, options, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -695,11 +704,12 @@ func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {
 func TestSourceRetirementIntentRejectsDifferentDescriptorOnRepeat(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
-	raw, err := tarp.Open(dir, tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10})
+	options := tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, 0, true)
+	db, err := openDB(ctx, raw, dir, hlc.NodeID{1}, options, true)
 	if err != nil {
 		_ = raw.Close()
 		t.Fatal(err)
@@ -727,11 +737,12 @@ func TestSourceRetirementIntentRejectsDifferentDescriptorOnRepeat(t *testing.T) 
 
 func TestSourceRetirementWriterAppendsOnOneCut(t *testing.T) {
 	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
-	raw, err := tarp.Open(dir, tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10})
+	options := tarp.Options{TargetSegmentBytes: 1 << 20, MaxRecordBytes: 256 << 10}
+	raw, err := tarp.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDB(ctx, raw, dir, node, 0, true)
+	db, err := openDB(ctx, raw, dir, node, options, true)
 	if err != nil {
 		_ = raw.Close()
 		t.Fatal(err)

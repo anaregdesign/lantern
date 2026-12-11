@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/query"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
@@ -46,7 +47,7 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
 	graph := runtime.GraphStore()
-	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +219,7 @@ func TestTarpDiskSearchAdvanceWorkspaceRefusalPreservesSelectedCut(t *testing.T)
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
 	graph := runtime.GraphStore()
-	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +370,7 @@ func TestTarpDiskSearchWaitsForRefreshOutsideGraphPublication(t *testing.T) {
 				}
 			}
 			put("current")
-			derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+			derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -474,7 +475,7 @@ func TestTarpDiskSearchPairsWithPinnedGraphSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	index, err := tarp.Open(t.TempDir(), tarp.Options{})
+	index, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +578,7 @@ func TestTarpDiskSearchCaptureUsesCommittedChangesAndAdmittedKeys(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	index, err := tarp.Open(t.TempDir(), tarp.Options{})
+	index, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -756,7 +757,7 @@ func TestTarpDiskSearchRanksOnceOnCommittedGraphPin(t *testing.T) {
 			}}); err != nil {
 				t.Fatal(err)
 			}
-			derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+			derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -905,7 +906,7 @@ func TestTarpDiskSearchWorkspaceSettlesFirstPageAndKeepsOldCursor(t *testing.T) 
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1018,7 +1019,7 @@ func TestTarpDiskSearchCheckpointWorkspaceKeepsVerifiedSuffix(t *testing.T) {
 		}
 	}
 	put("original")
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1115,7 +1116,7 @@ func TestTarpDiskSearchChangedPreparationSharesCheckpointWorkspace(t *testing.T)
 	ctx := t.Context()
 	runtime, executor := openTarpTestRuntime(t, t.TempDir(), 16)
 	executor.WithSearchLimits(SearchLimits{Enabled: true, PositionsEnabled: true})
-	derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+	derived, err := tarpstorage.OpenSearch(context.Background(), t.TempDir(), tarp.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

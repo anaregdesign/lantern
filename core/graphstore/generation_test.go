@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -334,17 +335,17 @@ func TestGenerationReclaimAdmitsWideKeyBeforeReconstruction(t *testing.T) {
 		t.Fatal(err)
 	}
 	var batch tarp.WriteBatch
-	var offered, materialized int
-	probe := func(ctx context.Context, lower, upper []byte, admit func(int) error, opts ...tarp.ScanOption) iter.Seq2[[]byte, error] {
+	var offered, accepted int
+	probe := func(ctx context.Context, lower, upper []byte, admit func(int) error) iter.Seq2[[]byte, error] {
 		return func(yield func([]byte, error) bool) {
-			for key, err := range snapshot.KeysRangeWithAdmission(ctx, lower, upper, func(width int) error {
+			for key, err := range tarpstorage.GraphRecords.Keys(ctx, snapshot, lower, upper, func(width int) error {
 				if width == len(wide) {
 					offered++
 				}
 				return admit(width)
-			}, opts...) {
+			}) {
 				if len(key) == len(wide) {
-					materialized++
+					accepted++
 				}
 				if !yield(key, err) {
 					return
@@ -356,8 +357,8 @@ func TestGenerationReclaimAdmitsWideKeyBeforeReconstruction(t *testing.T) {
 	if err := errors.Join(err, snapshot.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if complete || batch.Len() != 2 || offered != 1 || materialized != 0 {
-		t.Fatalf("first page complete=%t deletes=%d wide offered=%d materialized=%d", complete, batch.Len(), offered, materialized)
+	if complete || batch.Len() != 2 || offered != 1 || accepted != 0 {
+		t.Fatalf("first page complete=%t deletes=%d wide offered=%d accepted=%d", complete, batch.Len(), offered, accepted)
 	}
 
 	checkRow := func(label string, key []byte, want string) {
@@ -663,17 +664,15 @@ func TestGenerationMarkersAdmitValueWidths(t *testing.T) {
 			// own full verification at reopen.
 			if marker.id == db.head.active {
 				before := db.raw.Stats().ValueCache
-				_, err := openDB(ctx, db.raw, dir, node, 0, false)
+				_, err := openDB(ctx, db.raw, dir, node, tarp.Options{}, false)
 				after := db.raw.Stats().ValueCache
-				if reads := after.Hits - before.Hits + after.Misses - before.Misses; !errors.Is(err, ErrInvalidManifest) || reads != 1 {
-					t.Errorf("wrong-width selected marker returned %v after %d DATA lookups, want invalid manifest after manifest lookup only", err, reads)
+				if reads := after.Hits - before.Hits + after.Misses - before.Misses; !errors.Is(err, ErrInvalidManifest) || reads != 2 {
+					t.Errorf("wrong-width selected marker returned %v after %d DATA lookups, want invalid manifest after H and marker", err, reads)
 				}
 			} else {
-				restore := corruptDATAValue(t, dir, invalid)
-				if _, err := openDB(ctx, db.raw, dir, node, 0, false); !errors.Is(err, ErrInvalidManifest) {
-					t.Fatalf("wrong-width managed marker returned %v, want invalid manifest before DATA", err)
+				if _, err := openDB(ctx, db.raw, dir, node, tarp.Options{}, false); !errors.Is(err, ErrInvalidManifest) {
+					t.Fatalf("wrong-width managed marker returned %v, want invalid manifest", err)
 				}
-				restore()
 			}
 			checkReservation(t, old)
 			if err := db.raw.Put(key, valid); err != nil {

@@ -186,9 +186,9 @@ func TestSourceAbsentAtOrderAdmitsFixedValues(t *testing.T) {
 		want uint64
 		fix  func() error
 	}{
-		{"Edge owner", header, 0, func() error { return db.raw.Put(header, valid) }},
-		{"Source primary", primary, 1, func() error { return db.raw.Delete(primary) }},
-		{"Source order", order, 1, func() error { return db.raw.Delete(order) }},
+		{"Edge owner", header, 1, func() error { return db.raw.Put(header, valid) }},
+		{"Source primary", primary, 2, func() error { return db.raw.Delete(primary) }},
+		{"Source order", order, 2, func() error { return db.raw.Delete(order) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := db.raw.Put(tc.key, make([]byte, 64<<10)); err != nil {

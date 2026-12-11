@@ -9,6 +9,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/requestbudget"
@@ -375,7 +376,7 @@ func TestGetServerStatusWaitsForSearchOutsideGraphPublication(t *testing.T) {
 				}
 			}
 			put("first")
-			derived, err := tarp.Open(t.TempDir(), tarp.Options{})
+			derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -477,7 +478,7 @@ func TestGetServerStatusReturnsSearchWorkspaceWithoutPoisoningSelectedBase(t *te
 		}
 	}
 	put("base", []byte("base"))
-	derived, err := tarp.Open(t.TempDir(), searchStorageOptions(t))
+	derived, err := tarpstorage.OpenSearch(ctx, t.TempDir(), searchStorageOptions(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
 	"github.com/anaregdesign/lantern/core/graphstore/internal/topology"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -47,7 +48,7 @@ func scanOptions(reverse bool) []tarp.ScanOption {
 const graphImageFamilyOffset = 1 + 8
 
 // scanGraphImageRows keeps physical key order for image digests and validates
-// indexed widths before loading DATA. A scan that includes Vertices must cover
+// physical rows before yielding them. A scan that includes Vertices must cover
 // their complete family so its ordered header proof uses the same cut.
 func scanGraphImageRows(ctx context.Context, snap *tarp.Snapshot, gen uint64, keys iter.Seq2[[]byte, error],
 	includeVertices bool, checkEdgeWidth func(int64) error,
@@ -99,7 +100,7 @@ func scanGraphImageRows(ctx context.Context, snap *tarp.Snapshot, gen uint64, ke
 			if key[graphImageFamilyOffset] == rowcodec.VertexFamily {
 				value, err = readAttachment(key)
 			} else {
-				value, err = snap.GetDataWithAdmission(ctx, key, func(width int64) error {
+				value, err = tarpstorage.GraphRecords.Verify(ctx, snap, key, func(width int64) error {
 					return checkGraphImageWidth(key, width, checkEdgeWidth)
 				})
 			}
@@ -166,7 +167,7 @@ func scanGraphImageServices(ctx context.Context, snap *tarp.Snapshot, gen uint64
 				return
 			}
 		}
-		keys := snap.KeysRangeWithAdmission(ctx, controls, upper, func(width int) error {
+		keys := tarpstorage.GraphRecords.Keys(ctx, snap, controls, upper, func(width int) error {
 			if width != len(controls) {
 				return fmt.Errorf("%w: malformed Graph service control key", ErrInvalidRow)
 			}
@@ -181,7 +182,7 @@ func scanGraphImageServices(ctx context.Context, snap *tarp.Snapshot, gen uint64
 			if key[len(lower)] == edgeFloorCensusFamily {
 				width, label = edgeFloorCensusBytes, "Edge floor census"
 			}
-			value, err := snap.GetDataWithAdmission(ctx, key, rowcodec.RequireValueWidth(width, label))
+			value, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, rowcodec.RequireValueWidth(width, label))
 			if err != nil {
 				yield(tarp.Entry{}, err)
 				return
@@ -282,7 +283,7 @@ func (r *Rows[K, V]) edgeScanBounds(gen uint64, tailPrefix string, after *EdgeKe
 }
 
 // EdgeHeadersAfterWithReadAdmission reserves the next encoded Edge key and
-// maximum header width before reconstructing the key on the pinned cut.
+// maximum header width before fetching the header on the pinned cut.
 func (r *Rows[K, V]) EdgeHeadersAfterWithReadAdmission(ctx context.Context, cut GenerationRows, after *EdgeKey[K],
 	admit func(int) error,
 ) iter.Seq2[EdgeEntry[K], error] {
@@ -296,7 +297,7 @@ func (r *Rows[K, V]) EdgeHeadersAfterWithReadAdmission(ctx context.Context, cut 
 			yield(EdgeEntry[K]{}, err)
 			return
 		}
-		keys := cut.snapshot.KeysRangeWithAdmission(ctx, bounds.lower, bounds.upper, func(width int) error {
+		keys := tarpstorage.GraphRecords.Keys(ctx, cut.snapshot, bounds.lower, bounds.upper, func(width int) error {
 			return admit(width + scopedEdgeValueBytes)
 		})
 		r.yieldEdges(rowcodec.ScanSized(ctx, cut.snapshot, keys, checkEdgeValueWidth), yield)

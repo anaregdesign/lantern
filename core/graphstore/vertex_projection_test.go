@@ -371,7 +371,7 @@ func TestVerifiedVertexBytesChecksExpiryWatermark(t *testing.T) {
 	}
 }
 
-func TestVerifiedVertexBytesMatchingAdmitsSelectedPairsBeforeDATA(t *testing.T) {
+func TestVerifiedVertexBytesMatchingRejectsWrongWidthAndCorruptPairs(t *testing.T) {
 	for _, tc := range []struct {
 		name, widthError string
 		family           byte
@@ -447,11 +447,9 @@ func TestVerifiedVertexBytesMatchingAdmitsSelectedPairsBeforeDATA(t *testing.T) 
 				}
 				return count, nil
 			}
-			restore := corruptDATAValue(t, dir, malformed)
 			count, refused := verify()
-			restore()
 			if count != 0 || !errors.Is(refused, ErrInvalidRow) || !strings.Contains(refused.Error(), tc.widthError) {
-				t.Fatalf("malformed selected row reached DATA: count=%d err=%v", count, refused)
+				t.Fatalf("malformed selected row was not rejected: count=%d err=%v", count, refused)
 			}
 
 			putSelected()
@@ -461,7 +459,7 @@ func TestVerifiedVertexBytesMatchingAdmitsSelectedPairsBeforeDATA(t *testing.T) 
 			if got, found, err := rows.GetVertex(prior, gen, key); err != nil || !found || got != original {
 				t.Fatalf("selected retry changed the prior pin: found=%t err=%v", found, err)
 			}
-			restore = corruptDATAValue(t, dir, discardedValue)
+			restore := corruptDATAValue(t, dir, discardedValue)
 			count, err = verify()
 			restore()
 			if count != 1 || !errors.Is(err, tarp.ErrCorrupt) {
@@ -548,7 +546,7 @@ func TestVerifiedVertexBytesAdmitsGraphControlWidths(t *testing.T) {
 				value []byte
 				reads uint64
 			}{
-				{make([]byte, 64<<10), tc.readsBefore},
+				{make([]byte, 64<<10), tc.readsBefore + 1},
 				{tc.invalidContent, tc.readsBefore + 1},
 			} {
 				if err := db.Put(tc.key, bad.value); err != nil {

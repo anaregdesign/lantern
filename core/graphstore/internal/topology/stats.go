@@ -9,6 +9,7 @@ import (
 	"math"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -64,7 +65,7 @@ func ReadDegree(snap *tarp.Snapshot, physical []byte) (Degree, error) {
 // VerifyDegree checks the matched row against its ordered Edge census on DATA,
 // rather than relying on the point-read cache.
 func VerifyDegree(ctx context.Context, snap *tarp.Snapshot, physical []byte, want Degree) error {
-	value, err := snap.GetDataWithAdmission(ctx, physical, rowcodec.RequireValueWidth(CountsSize, "topology degree"))
+	value, err := tarpstorage.GraphRecords.Verify(ctx, snap, physical, rowcodec.RequireValueWidth(CountsSize, "topology degree"))
 	if err != nil {
 		return err
 	}

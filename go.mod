@@ -11,7 +11,7 @@ require (
 	github.com/anaregdesign/lantern/pb v0.17.0
 	github.com/anaregdesign/lantern/sdks/go v0.28.0
 	github.com/anaregdesign/lantern/server v0.0.0-00010101000000-000000000000
-	github.com/anaregdesign/tarp v0.18.1-0.20261205024322-badecd6567ce
+	github.com/anaregdesign/tarp v0.23.0
 	github.com/manifoldco/promptui v0.9.0
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/prometheus/client_golang v1.25.0

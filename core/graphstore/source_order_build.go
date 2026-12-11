@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/anaregdesign/lantern/core/graphstore/internal/rowcodec"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -86,7 +87,7 @@ func (r *Rows[K, V]) buildSourceOrder(ctx context.Context, db *DB, verifyReady b
 func verifySourceOrder(ctx context.Context, snap *tarp.Snapshot, gen uint64, fromPrimary bool) error {
 	checkWidth := rowcodec.RequireValueWidth(0, "Source order key")
 	want, err := walkExpectedSourceOrder(ctx, snap, gen, fromPrimary, func(key []byte) error {
-		_, err := snap.GetDataWithAdmission(ctx, key, checkWidth)
+		_, err := tarpstorage.GraphRecords.Verify(ctx, snap, key, checkWidth)
 		if errors.Is(err, tarp.ErrNotFound) {
 			return fmt.Errorf("%w: missing Source order key", ErrInvalidRow)
 		}

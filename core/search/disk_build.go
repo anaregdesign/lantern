@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/lantern/core/search/internal/analysis"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -42,7 +43,7 @@ func mustDiskOrderedCodec[T any]() tarp.Codec[T] {
 }
 
 type diskBuildBatch struct {
-	db               *tarp.DB
+	db               *tarpstorage.SearchDB
 	batch            tarp.WriteBatch
 	sizer            tarp.WriteBatchSizer
 	bytes            int
@@ -185,7 +186,7 @@ func (b *diskBuildBatch) flush() error {
 // BuildDiskBase builds an immutable base from an admitted, ascending key
 // stream. The caller serializes builders and allocates increasing base IDs. A
 // failed build leaves an unpublished reserved base; it can never be opened.
-func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, opts ...IndexOption) error {
+func BuildDiskBase(ctx context.Context, db *tarpstorage.SearchDB, base uint64, source DiskSource, documents iter.Seq2[DiskDocument, error], analyzer Analyzer, opts ...IndexOption) error {
 	return buildDiskBase(ctx, db, base, source, StaticDiskDocuments(documents), analyzer, nil, false, opts)
 }
 
@@ -197,7 +198,7 @@ func BuildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSou
 // A nil reserve bounds the source and derived work separately. The derived
 // ceiling allows one output row alongside preparation and staged writes.
 // Custom analyzers without a workspace contract use BuildDiskBase semantics.
-func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, opts ...IndexOption) error {
+func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarpstorage.SearchDB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, opts ...IndexOption) error {
 	return buildDiskBase(ctx, db, base, source, documents, analyzer, reserve, true, opts)
 }
 
@@ -221,7 +222,7 @@ func diskMaintenanceWorkspaceLimit(maxDocumentBytes int, rowAssembly uint64) uin
 	return fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
 }
 
-func buildDiskBase(ctx context.Context, db *tarp.DB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, bounded bool, opts []IndexOption) (err error) {
+func buildDiskBase(ctx context.Context, db *tarpstorage.SearchDB, base uint64, source DiskSource, documents DiskDocumentSource, analyzer Analyzer, reserve func(uint64) error, bounded bool, opts []IndexOption) (err error) {
 	if db == nil || base == 0 || !validDiskSource(source) || documents.Read == nil || analyzer == nil {
 		return diskInvalid("missing database, source, document stream or Analyzer")
 	}
@@ -661,7 +662,7 @@ func writeDiskTerms(ctx context.Context, batch *diskBuildBatch, footer *diskFoot
 	return batch.retainScratch(0)
 }
 
-func verifyDiskBuild(ctx context.Context, db *tarp.DB, base, expected uint64, marker []byte, reserve func(uint64) error) ([32]byte, error) {
+func verifyDiskBuild(ctx context.Context, db *tarpstorage.SearchDB, base, expected uint64, marker []byte, reserve func(uint64) error) ([32]byte, error) {
 	snap, err := db.Snapshot()
 	if err != nil {
 		return [32]byte{}, err
@@ -703,7 +704,7 @@ func (idx *DiskIndex) Source() DiskSource { return idx.footer.Source }
 // NextDeadline returns the first finite expiry represented in the fixed base.
 func (idx *DiskIndex) NextDeadline() time.Time { return idx.footer.FirstDeadline }
 
-func readDiskRetiredBaseFloor(ctx context.Context, db *tarp.DB) (uint64, error) {
+func readDiskRetiredBaseFloor(ctx context.Context, db *tarpstorage.SearchDB) (uint64, error) {
 	raw, err := readDiskAllocationRow(ctx, db, diskRetiredBaseFloorKey, func(width int64) error {
 		if width != 8 {
 			return diskInvalid("malformed retired base allocation floor")
@@ -719,7 +720,7 @@ func readDiskRetiredBaseFloor(ctx context.Context, db *tarp.DB) (uint64, error) 
 	return binary.BigEndian.Uint64(raw), nil
 }
 
-func readDiskAllocationRow(ctx context.Context, db *tarp.DB, key []byte, admit func(int64) error) ([]byte, error) {
+func readDiskAllocationRow(ctx context.Context, db *tarpstorage.SearchDB, key []byte, admit func(int64) error) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -728,7 +729,7 @@ func readDiskAllocationRow(ctx context.Context, db *tarp.DB, key []byte, admit f
 		return nil, err
 	}
 	defer func() { _ = snap.Close() }()
-	return snap.GetContextWithAdmission(ctx, key, admit)
+	return tarpstorage.SearchRecords.Read(ctx, snap, key, admit)
 }
 
 func admitDiskBaseMarker(width int64) error {
@@ -745,7 +746,7 @@ func admitDiskBaseMarker(width int64) error {
 // base for new readers. A query already holding a Snapshot keeps its old view.
 // Repeating retirement after cancellation is safe. A single durable floor
 // prevents reuse of retired IDs without keeping a marker for each base.
-func RetireDiskBase(ctx context.Context, db *tarp.DB, base uint64) error {
+func RetireDiskBase(ctx context.Context, db *tarpstorage.SearchDB, base uint64) error {
 	if db == nil || base == 0 {
 		return diskInvalid("missing database or base")
 	}
@@ -820,7 +821,7 @@ func collectDiskRetirementPage(ctx context.Context, snap *tarp.Snapshot, sizer t
 		}
 		return nil
 	}
-	for key, err := range snap.KeysRangeWithAdmission(ctx, lower, upper, admit) {
+	for key, err := range tarpstorage.SearchRecords.Keys(ctx, snap, lower, upper, admit) {
 		if err == errDiskRetirementPageFull {
 			return false, nil
 		}
@@ -836,7 +837,7 @@ func collectDiskRetirementPage(ctx context.Context, snap *tarp.Snapshot, sizer t
 	return true, nil
 }
 
-func finishDiskRetirement(ctx context.Context, db *tarp.DB, retired uint64, bases ...uint64) error {
+func finishDiskRetirement(ctx context.Context, db *tarpstorage.SearchDB, retired uint64, bases ...uint64) error {
 	// Until this atomic handoff, the marker lets a new attempt find and
 	// finish the retirement. After it, the floor owns the ID reservation.
 	var finish tarp.WriteBatch
@@ -857,7 +858,7 @@ func finishDiskRetirement(ctx context.Context, db *tarp.DB, retired uint64, base
 // SweepDiskBase retires one base with remaining rows or a run of up to 64
 // marker-only bases and returns the last retired ID. The caller serializes
 // derived writers and supplies all selected and otherwise protected IDs.
-func SweepDiskBase(ctx context.Context, db *tarp.DB, base uint64, protected ...uint64) (uint64, error) {
+func SweepDiskBase(ctx context.Context, db *tarpstorage.SearchDB, base uint64, protected ...uint64) (uint64, error) {
 	if db == nil || base == 0 {
 		return 0, diskInvalid("missing database or base")
 	}
@@ -908,7 +909,7 @@ func SweepDiskBase(ctx context.Context, db *tarp.DB, base uint64, protected ...u
 // NextDiskBase seeks to the first non-retired base after the supplied ID.
 // The caller serializes derived writers and proves an ID is unselected
 // before retiring it.
-func NextDiskBase(ctx context.Context, db *tarp.DB, after uint64) (uint64, error) {
+func NextDiskBase(ctx context.Context, db *tarpstorage.SearchDB, after uint64) (uint64, error) {
 	if after == math.MaxUint64 {
 		return 0, nil
 	}
@@ -920,7 +921,7 @@ func NextDiskBase(ctx context.Context, db *tarp.DB, after uint64) (uint64, error
 	return id, err
 }
 
-func visitDiskBaseKeys(ctx context.Context, db *tarp.DB, first uint64, visit func(uint64, []byte) bool) error {
+func visitDiskBaseKeys(ctx context.Context, db *tarpstorage.SearchDB, first uint64, visit func(uint64, []byte) bool) error {
 	snap, err := db.Snapshot()
 	if err != nil {
 		return err
@@ -929,7 +930,7 @@ func visitDiskBaseKeys(ctx context.Context, db *tarp.DB, first uint64, visit fun
 	lower := diskBasePrefix(first)
 	domain := lower[:len(lower)-8]
 	_, upper := tarp.PrefixRange(domain)
-	for key, err := range snap.KeysRange(ctx, lower, upper) {
+	for key, err := range tarpstorage.SearchRecords.Keys(ctx, snap, lower, upper, nil) {
 		if err != nil {
 			return err
 		}

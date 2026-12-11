@@ -14,7 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
-	"github.com/anaregdesign/lantern/core/storage/tarp"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
 	"github.com/anaregdesign/tarp"
@@ -156,7 +156,7 @@ func (r *ServingRuntime) TarpStorageObservations() (graph, search tarpstorage.Ob
 	}
 	graph = r.tarp.db.StorageObservation()
 	if worker := r.tarp.searchRefresh; worker != nil {
-		search = tarpstorage.Observe(worker.derived.Load(), worker.storageOptions.BTreeMemoryBudgetBytes)
+		search = worker.derived.Load().Observe(worker.storageOptions.BTreeMemoryBudgetBytes)
 	}
 	return graph, search
 }
@@ -324,7 +324,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 	scanRelay := func(add func([]byte) error) error {
 		lo, hi := tarp.PrefixRange(tarpServiceKey(view.Generation, tarpRelayEntry))
 		pos := physicalFirst - 1
-		keys := view.Snapshot.KeysRangeWithAdmission(ctx, lo, hi, func(width int) error {
+		keys := tarpstorage.GraphRecords.Keys(ctx, view.Snapshot, lo, hi, func(width int) error {
 			if width != len(lo)+8 {
 				return errInvalidTarpRelayEntry
 			}
@@ -338,7 +338,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 			if pos == math.MaxUint64 || pos+1 > cut.last || binary.BigEndian.Uint64(key[len(lo):]) != pos+1 {
 				return errInvalidTarpRelayEntry
 			}
-			raw, err := view.Snapshot.GetDataWithAdmission(ctx, key, admitTarpRelayValueWidth)
+			raw, err := tarpstorage.GraphRecords.Verify(ctx, view.Snapshot, key, admitTarpRelayValueWidth)
 			if err != nil {
 				return err
 			}
@@ -509,7 +509,7 @@ func validateRetainedRelayOrigins(ctx context.Context, view *graphstore.ReadView
 		if terminal.LastSeq == 0 {
 			return nil
 		}
-		raw, err := view.Snapshot.GetContextWithAdmission(ctx, tarpOriginKey(view.Generation, terminal.Origin), admitTarpOriginPrimaryWidth)
+		raw, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, tarpOriginKey(view.Generation, terminal.Origin), admitTarpOriginPrimaryWidth)
 		if errors.Is(err, tarp.ErrNotFound) {
 			return errors.New("relay terminal origin is missing from frontier")
 		}

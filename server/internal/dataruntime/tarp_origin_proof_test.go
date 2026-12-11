@@ -216,7 +216,7 @@ func TestTarpOriginProofRejectsSubstitutedPrimaryAndInvalidFork(t *testing.T) {
 	}
 }
 
-func TestTarpOriginProofAdmitsPointBeforeReadingDATA(t *testing.T) {
+func TestTarpOriginProofRejectsMalformedPointReads(t *testing.T) {
 	for _, mode := range []string{"wide fork", "wide primary", "unproved primary"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -242,9 +242,9 @@ func TestTarpOriginProofAdmitsPointBeforeReadingDATA(t *testing.T) {
 			switch mode {
 			case "wide fork":
 				key, malformed = tarpOriginForkKey(pinned.view.Generation, cut.originProof), make([]byte, 1<<20)
-				admittedReads = 0
 			case "wide primary":
 				key, malformed = tarpOriginKey(pinned.view.Generation, local), make([]byte, 1<<20)
+				admittedReads = 2
 			case "unproved primary":
 				requested = absent
 				key, malformed = tarpOriginKey(pinned.view.Generation, absent), encodeTarpOrigin(1, hlc.Timestamp{WallNs: 5, NodeID: absent})
@@ -259,6 +259,10 @@ func TestTarpOriginProofAdmitsPointBeforeReadingDATA(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			restore := func() {}
+			if mode == "unproved primary" {
+				restore = damageOriginTestDATA(t, rt.GraphStore().Directory(), malformed)
+			}
 			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				before := rt.GraphStore().StorageObservation().Engine.ValueCache
 				_, err := readTarpOriginProof(ctx, view.Snapshot, view.Generation, cut.originProof, requested, nil)
@@ -271,6 +275,7 @@ func TestTarpOriginProofAdmitsPointBeforeReadingDATA(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			restore()
 			if err := rt.GraphStore().UpdateRows(ctx, func(_ uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 				if original == nil {
 					w.Delete(key)
@@ -294,7 +299,7 @@ func TestTarpOriginProofAdmitsPointBeforeReadingDATA(t *testing.T) {
 	}
 }
 
-func TestTarpOriginScansAdmitPrimaryBeforeDATA(t *testing.T) {
+func TestTarpOriginScansRejectInvalidPrimaryAndCorruptDATA(t *testing.T) {
 	for _, tc := range []struct {
 		name, shapeError string
 		bytes            int
@@ -341,7 +346,10 @@ func TestTarpOriginScansAdmitPrimaryBeforeDATA(t *testing.T) {
 			}
 			defer target.Abort()
 			revision := rt.GraphStore().CommittedRevision()
-			restore := damageOriginTestDATA(t, dir, malformed)
+			restore := func() {}
+			if tc.extraKey || tc.shapeError == "" {
+				restore = damageOriginTestDATA(t, dir, malformed)
+			}
 			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
 				verify := verifyTarpOriginCut(ctx, view.Snapshot, view.Generation, cut, nil)
 				if tc.shapeError == "" {

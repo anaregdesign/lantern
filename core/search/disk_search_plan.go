@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/anaregdesign/lantern/core/search/internal/analysis"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -189,9 +190,9 @@ func (q *diskQuery) readAdmittedTermValue(key []byte, verifyData bool) ([]byte, 
 		return q.admitWorkspace(uint64(cap(key)) + uint64(len(key)) + 2*uint64(width))
 	}
 	if verifyData {
-		return q.snap.GetDataWithAdmission(q.work.ctx, key, admit)
+		return tarpstorage.SearchRecords.Verify(q.work.ctx, q.snap, key, admit)
 	}
-	return q.snap.GetContextWithAdmission(q.work.ctx, key, admit)
+	return tarpstorage.SearchRecords.Read(q.work.ctx, q.snap, key, admit)
 }
 
 func (q *diskQuery) plan(tokens []Token, opts MatchOptions, phrase bool) (diskPlan, error) {
@@ -475,7 +476,7 @@ func (q *diskQuery) expansionRows(prefix []byte) iter.Seq2[tarp.Entry, error] {
 		return diskRange(q.work.ctx, q.snap, prefix)
 	}
 	lower, upper := tarp.PrefixRange(prefix)
-	keys := q.snap.KeysRangeWithAdmission(q.work.ctx, lower, upper, func(width int) error {
+	keys := tarpstorage.SearchRecords.Keys(q.work.ctx, q.snap, lower, upper, func(width int) error {
 		return q.admitWorkspace(2 * uint64(width))
 	})
 	return func(yield func(tarp.Entry, error) bool) {
