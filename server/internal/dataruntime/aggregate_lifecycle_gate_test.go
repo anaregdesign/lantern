@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -35,6 +37,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/service"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -80,13 +83,19 @@ type enrolledAggregateStoreSample struct {
 	Elapsed                    time.Duration
 	GraphRevision              uint64
 	OriginRecoveryScratchBytes uint64
-	SnapshotTail               *enrolledAggregateTailSample `json:",omitempty"`
+	SnapshotTail               *enrolledAggregateTailSample   `json:",omitempty"`
+	Exports                    *enrolledAggregateExportSample `json:",omitempty"`
 	Graph                      tarpstorage.Observation
 }
 
 type enrolledAggregateTailSample struct {
 	OccupiedSlots, ChargedEntries, ReservedEncodedBytes int
 	CapacityRefusals                                    uint64
+}
+
+type enrolledAggregateExportSample struct {
+	LogicalBackups, NativeSnapshots int
+	ReservedBytes, CapacityRefusals uint64
 }
 
 type enrolledAggregateMeasurements struct {
@@ -159,6 +168,8 @@ func (m *enrolledAggregateMeasurements) store(t *testing.T, phase, owner string,
 		sample.OriginRecoveryScratchBytes = rt.OriginRecoveryScratchBytes()
 		slots, entries, bytes, refusals := rt.Replication().SnapshotTailSample()
 		sample.SnapshotTail = &enrolledAggregateTailSample{slots, entries, bytes, refusals}
+		logical, native, reserved, capacityRefusals := rt.ExportWorkSample()
+		sample.Exports = &enrolledAggregateExportSample{logical, native, reserved, capacityRefusals}
 	}
 	m.Storage = append(m.Storage, sample)
 	return observation
@@ -601,7 +612,7 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 		t.Fatal(err)
 	}
 	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_MEASURE %s", raw)
-	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_PASS vertices=%d sourceRows=%d vertexFloors=%d activeReceipts=%d origins=%d pinnedPredecessor=true verifiedTail=true cold=true nativeArchive=true",
+	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_PASS vertices=%d sourceRows=%d vertexFloors=%d activeReceipts=%d origins=%d pinnedPredecessor=true publicHTTP2=true blockedPublicExport=true verifiedTail=true cold=true nativeArchive=true",
 		2*shape.rows, 4*shape.rows, 2*shape.rows, 2*shape.rows, shape.origins)
 }
 
@@ -620,8 +631,12 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 	var donor, receiver *enrolledGraphPeer
 	measurements.phase("donor-cold-startup", func() { donor, _ = open(1, oracle.Donor.Receipt.HighWaterMillis) })
 	measurements.store(t, "donor-cold-startup", "donor", donor.db, donor.runtime)
+	donorPublic, stopDonorPublic := startEnrolledAggregatePublic(donor)
+	defer stopDonorPublic()
 	measurements.phase("predecessor-cold-startup", func() { receiver, closeReceiver = open(0, oracle.Prior.Receipt.HighWaterMillis) })
 	measurements.store(t, "predecessor-cold-startup", "receiver-predecessor", receiver.db, receiver.runtime)
+	receiverPublic, stopReceiverPublic := startEnrolledAggregatePublic(receiver)
+	defer stopReceiverPublic()
 	if got := enrolledOriginCut(t, ctx, donor); got != oracle.Donor {
 		t.Fatalf("donor cold startup changed exact selected cut: got %+v, want %+v", got, oracle.Donor)
 	}
@@ -649,6 +664,20 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 
 	var selectedRoot, selectedFrontier [32]byte
 	measurements.phase("signed-snapshot-serving-and-pinned-predecessor", func() {
+		exportCtx, stopExport := context.WithCancel(ctx)
+		defer stopExport()
+		export, err := receiverPublic.BackupSnapshot(exportCtx, connect.NewRequest(&pb.BackupSnapshotRequest{
+			VertexPrefix: "aggregate/vertex/",
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer export.Close()
+		if !export.Receive() || export.Msg().GetVertex().GetKey() != enrolledAggregateKey("vertex", 0, 0) {
+			t.Fatal("public Backup did not open the predecessor cut", export.Err())
+		}
+		awaitEnrolledAggregateExport(t, ctx, receiver, true)
+
 		candidateReady, releaseCandidate := make(chan struct{}), make(chan struct{})
 		proceed := sync.OnceFunc(func() { close(releaseCandidate) })
 		defer proceed()
@@ -673,15 +702,17 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 		}
 		measurements.store(t, "signed-snapshot-paused", "receiver", receiver.db, receiver.runtime)
 		measurements.store(t, "signed-snapshot-paused", "donor", donor.db, donor.runtime)
+		awaitEnrolledAggregateExport(t, ctx, receiver, true)
 
 		// Serve an application lookup and a new authenticated donor Original
 		// while the receiver has both positions and the old pinned query owns
 		// its payload. This Original travels through the signed reserved tail.
-		enrolledAggregateReadProbes(t, ctx, donor, shape)
-		if _, err := donor.runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+		enrolledAggregateReadProbes(t, ctx, donorPublic, shape)
+		put, err := donorPublic.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{
 			Key: enrolledAggregateTailWrite, Value: &pb.Vertex_Int64{Int64: int64(shape.rows)},
-		}}); err != nil {
-			t.Fatal(err)
+		}}))
+		if err != nil || put.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("write signed tail through public HTTP/2: %v, %v", put, err)
 		}
 		if err := verifyEnrolledAggregatePin(ctx, old, oracle.Prior.Rows); err != nil {
 			t.Fatal(err)
@@ -699,11 +730,16 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 		case <-ctx.Done():
 			t.Fatal("aggregate Snapshot did not claim the responder's reserved tail")
 		}
-		awaitEnrolledAggregateTail(t, ctx, receiver, shape)
+		awaitEnrolledAggregateTail(t, ctx, receiverPublic, shape)
 		stop()
 		if got := measurements.store(t, "selected-with-predecessor-pinned", "receiver", receiver.db, receiver.runtime); got.GraphRetiredPinnedGenerations != 1 || got.GraphSnapshotGenerationReservations != 1 {
 			t.Fatalf("aggregate Snapshot did not retain its charged predecessor: %+v", got)
 		}
+		awaitEnrolledAggregateExport(t, ctx, receiver, true)
+		stopExport()
+		_ = export.Close()
+		awaitEnrolledAggregateExport(t, ctx, receiver, false)
+		measurements.store(t, "public-export-cancelled", "receiver", receiver.db, receiver.runtime)
 		if err := verifyEnrolledAggregatePin(ctx, old, oracle.Prior.Rows); err != nil {
 			t.Fatal(err)
 		}
@@ -739,9 +775,12 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 		selected.Receipt.Count != uint64(2*shape.rows) {
 		t.Fatalf("aggregate transfer changed local custody or exact Receipt cardinality: %+v", selected)
 	}
+	stopReceiverPublic()
 	closeReceiver()
 	measurements.phase("receiver-cold-startup", func() { receiver, _ = open(0, selected.Receipt.HighWaterMillis) })
 	measurements.store(t, "receiver-cold-startup", "receiver-reopened", receiver.db, receiver.runtime)
+	reopenedPublic, stopReopenedPublic := startEnrolledAggregatePublic(receiver)
+	defer stopReopenedPublic()
 	if got := enrolledOriginCut(t, ctx, receiver); got != selected {
 		t.Fatalf("cold startup changed the exact selected aggregate cut: %+v", got)
 	}
@@ -752,8 +791,8 @@ func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, sh
 		if got, fingerprint := enrolledAggregateFrontier(t, ctx, receiver, shape); got != selectedRoot || fingerprint != selectedFrontier {
 			t.Fatal("cold startup changed the served exact Origin frontier")
 		}
-		enrolledAggregateReadProbes(t, ctx, receiver, shape)
-		awaitEnrolledAggregateTail(t, ctx, receiver, shape)
+		enrolledAggregateReadProbes(t, ctx, reopenedPublic, shape)
+		awaitEnrolledAggregateTail(t, ctx, reopenedPublic, shape)
 	})
 	measurements.phase("same-cut-native-backup-and-restore", func() {
 		verifyEnrolledAggregateNativeArchive(t, ctx, receiver, selected, policy, issued, shape, oracle.DonorContents, measurements)
@@ -848,31 +887,66 @@ func verifyEnrolledAggregatePin(ctx context.Context, old *graphstore.ReadView, w
 	return nil
 }
 
-func enrolledAggregateReadProbes(t *testing.T, ctx context.Context, p *enrolledGraphPeer, shape enrolledAggregateShape) {
+func startEnrolledAggregatePublic(p *enrolledGraphPeer) (graphv1connect.LanternServiceClient, func()) {
+	mux := http.NewServeMux()
+	handler := service.NewLanternServiceConnectHandler(p.runtime.Executor())
+	mux.Handle(graphv1connect.NewLanternServiceHandler(handler,
+		connect.WithReadMaxBytes(enrolledGraphSendLimit), connect.WithSendMaxBytes(enrolledGraphSendLimit)))
+	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1024}
+	client := graphv1connect.NewLanternServiceClient(&http.Client{Transport: transport}, server.URL)
+	return client, sync.OnceFunc(func() {
+		transport.CloseIdleConnections()
+		server.Close()
+	})
+}
+
+func awaitEnrolledAggregateExport(t *testing.T, ctx context.Context, p *enrolledGraphPeer, holding bool) {
 	t.Helper()
-	public := p.runtime.Executor().Public()
-	count, err := public.CountVerticesByPrefix(ctx, &pb.CountVerticesByPrefixRequest{Prefix: "aggregate/vertex/"})
-	if err != nil || count.GetCount() != uint64(2*shape.rows) {
-		t.Fatalf("aggregate public Vertex count %d: %v", count.GetCount(), err)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		logical, _, reserved, _ := p.runtime.ExportWorkSample()
+		if (holding && logical == 1 && reserved > 0) || (!holding && logical == 0 && reserved == 0) {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("public Backup owner holding=%t has %d logical streams and %d reserved bytes", holding, logical, reserved)
+		}
 	}
-	floors, err := public.CountVerticesByPrefix(ctx, &pb.CountVerticesByPrefixRequest{Prefix: "aggregate/floor/"})
-	if err != nil || floors.GetCount() != 0 {
+}
+
+func enrolledAggregateReadProbes(t *testing.T, ctx context.Context, public graphv1connect.LanternServiceClient, shape enrolledAggregateShape) {
+	t.Helper()
+	count, err := public.CountVerticesByPrefix(ctx, connect.NewRequest(&pb.CountVerticesByPrefixRequest{Prefix: "aggregate/vertex/"}))
+	if err != nil || count.Msg.GetCount() != uint64(2*shape.rows) {
+		t.Fatalf("aggregate public Vertex count %v: %v", count, err)
+	}
+	floors, err := public.CountVerticesByPrefix(ctx, connect.NewRequest(&pb.CountVerticesByPrefixRequest{Prefix: "aggregate/floor/"}))
+	if err != nil || floors.Msg.GetCount() != 0 {
 		t.Fatalf("retained floors became visible Graph Vertices: %v", err)
 	}
-	edge, err := public.GetEdge(ctx, &pb.GetEdgeRequest{Tail: enrolledAggregateTail, Head: enrolledAggregateHead})
-	if err != nil || edge.GetEdge().GetWeight() != float32(10*shape.rows) {
+	edge, err := public.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{Tail: enrolledAggregateTail, Head: enrolledAggregateHead}))
+	if err != nil || edge.Msg.GetEdge().GetWeight() != float32(10*shape.rows) {
 		t.Fatalf("aggregate public Edge lost its exact Source fold: %v, %v", edge, err)
 	}
 }
 
-func awaitEnrolledAggregateTail(t *testing.T, ctx context.Context, p *enrolledGraphPeer, shape enrolledAggregateShape) {
+func awaitEnrolledAggregateTail(t *testing.T, ctx context.Context, public graphv1connect.LanternServiceClient, shape enrolledAggregateShape) {
 	t.Helper()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		tail, err := p.runtime.Executor().Public().GetVertex(ctx, &pb.GetVertexRequest{Key: enrolledAggregateTailWrite})
+		tail, err := public.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: enrolledAggregateTailWrite}))
 		if err == nil {
-			if tail.GetVertex().GetInt64() != int64(shape.rows) {
+			if tail.Msg.GetVertex().GetInt64() != int64(shape.rows) {
 				t.Fatalf("signed reserved tail changed: %v", tail)
 			}
 			return
