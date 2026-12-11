@@ -454,7 +454,7 @@ func TestStandaloneOFFCLIFreshAndRestart(t *testing.T) {
 			vertex := &pb.Vertex{Key: "standalone:exact", Value: &pb.Vertex_Bytes{Bytes: []byte{0, 17, 255}},
 				Expiration: timestamppb.New(time.Now().Add(time.Hour).Truncate(time.Millisecond))}
 
-			origin, stop := launchStandaloneOFFCLI(t, binary, settings)
+			origin, _, stop := launchStandaloneOFFCLI(t, binary, settings, 20*time.Second)
 			waitStandaloneOFFHealth(t, h2, origin)
 			data := graphv1connect.NewLanternServiceClient(h2, origin)
 			put, err := data.PutVertex(t.Context(), connect.NewRequest(&pb.PutVertexRequest{Vertex: vertex}))
@@ -487,7 +487,7 @@ func TestStandaloneOFFCLIFreshAndRestart(t *testing.T) {
 				t.Fatal("refused startup changed the committed physical cut", first, afterRefusal)
 			}
 
-			origin, stop = launchStandaloneOFFCLI(t, binary, settings)
+			origin, _, stop = launchStandaloneOFFCLI(t, binary, settings, 20*time.Second)
 			waitStandaloneOFFHealth(t, h2, origin)
 			checkStandaloneOFFWire(t, h1, h2, origin, nodeText, vertex)
 			stop()
@@ -501,9 +501,9 @@ func TestStandaloneOFFCLIFreshAndRestart(t *testing.T) {
 	}
 }
 
-func launchStandaloneOFFCLI(t *testing.T, binary string, settings map[string]string) (string, func()) {
+func launchStandaloneOFFCLI(t *testing.T, binary string, settings map[string]string, lifetime time.Duration) (string, int, func()) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), lifetime)
 	t.Cleanup(cancel)
 	var nonceBytes [32]byte
 	if _, err := rand.Read(nonceBytes[:]); err != nil {
@@ -562,7 +562,7 @@ func launchStandaloneOFFCLI(t *testing.T, binary string, settings map[string]str
 		exit := join()
 		t.Fatalf("standalone CLI did not adopt the public listener: %v, %v\n%s", err, exit, &stderr)
 	}
-	return "http://" + net.JoinHostPort("127.0.0.1", port), func() {
+	return "http://" + net.JoinHostPort("127.0.0.1", port), reserved.PID, func() {
 		t.Helper()
 		if err := join(); err != nil {
 			t.Fatalf("standalone CLI did not stop cleanly: %v\n%s", err, &stderr)

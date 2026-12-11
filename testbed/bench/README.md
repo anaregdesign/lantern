@@ -11,6 +11,20 @@ uses matched standalone OFF/OIDC verified TLS, local JWT/Role admission and
 Search/BFS/PPR/Community contracts for #1612. It does not run through the release
 sweep or qualify final performance, provider login or #1608 admission integration.
 
+The standalone GraphOnly service envelope uses the shipping OFF Server and
+the same connected-ring topology, fixed hot set, and storage budgets at 4,096
+and 32,768 Vertices. It measures exact point reads and ordered key pages with
+Search disabled. The gate prints the Server source and binary digest,
+scheduled producer windows, terminal outcomes, observed goodput and p99,
+resource samples, flow-controlled Backup overload, and intact restart probes.
+Run it on the exact reviewed source with declared CPU, memory and filesystem
+limits.
+
+```sh
+LANTERN_TEST_NATIVE_SERVICE_ENVELOPE=1 go test ./server/cmd \
+  -run '^TestStandaloneGraphOnlyServiceEnvelope$' -count=1 -v
+```
+
 > **PR CI does not run the wall-clock scenarios.** The default PR pipeline
 > runs their schema/contract tests, but not a Compose load run. On a root
 > `vX.Y.Z` tag, however, `docker-publish.yml` runs the short
