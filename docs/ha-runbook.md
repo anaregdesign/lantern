@@ -1,8 +1,7 @@
 # Lantern HA runbook
 
-> Status: **Operator-facing runbook**, paired with the design spec
-> [`docs/replication.md`](replication.md). Whenever this document
-> disagrees with the RFC, the RFC wins — file an issue.
+> This runbook applies the [High availability specification](specification/ha.md).
+> See the [replication RFC](replication.md) for protocol details.
 > Tracking issue: [#192](https://github.com/anaregdesign/lantern/issues/192).
 
 This runbook tells operators how to run a Lantern cluster in
@@ -97,13 +96,11 @@ receipt proof. `fresh` and `restart` require a persistent Tarp directory, explic
 stable nonzero NodeID and deployment epoch, and immutable positive receipt
 retention/entry/byte policy (see [env.md](env.md)). Only a fully certified
 runtime with bearer authentication advertises `GetReceiptCapability` and
-three-state status. Its supported server mutation families are optional
-receipt-bearing Vertex Put (including `if_absent`), exact Vertex Delete,
-exact Edge Delete, and Edge Add with one explicit nonzero 24-byte
-`ContribID` per item. Put Edge and prefix Delete are excluded. Online
-Go/Node/Dart opt-in receipt APIs are merged in source. Merged offline
-0.4.0 source implements receipt reconciliation, but its publication and
-final #1399 release gates remain pending.
+three-state status. Read the responder's capability before using a
+receipt-bearing operation. The current [Graph specification](specification/graph.md)
+defines the eligible operation families and their exact results. A receipt Add
+supplies one explicit nonzero 24-byte `ContribID` per item. Edge Put and prefix
+Delete have no receipt contract.
 Receipt startup verifies its stored node identity, epoch and policy. A
 receipt peer requires the receipt-preserving Snapshot format.
 
@@ -421,12 +418,15 @@ configuration, renewal, browser, diagnostics and fencing contract.
 
 ## 6. Partition behaviour & split-brain
 
-Lantern is **AP**. Both sides of a partition keep accepting reads and
-writes. See RFC §[10](replication.md#10-partition--split-brain-analysis)
-for the full analysis. The operational summary:
+Lantern acknowledges local durable writes and replicates asynchronously.
+A partitioned node can serve while its local graph, workload and applicable
+authority admit the operation. Route traffic only to ready replicas. A node
+can lose readiness from lag or Search configuration mismatch, and serving
+can stop when workload, trusted time or OIDC authority expires.
+See the [High availability specification](specification/ha.md#routing-and-partition-behavior).
 
-`SearchVertices` is also available on both sides, but it is explicitly
-local/eventual: document membership, BM25 statistics, scores, and top-k order
+`SearchVertices` uses the answering node's admitted cut. Document membership,
+BM25 statistics, scores, and top-k order
 can differ until heal. Static SDK failover may therefore change a search
 response. Route user traffic only to ready replicas and wait for lag plus
 search-config signals to converge before comparing exact results.

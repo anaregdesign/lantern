@@ -26,13 +26,14 @@ private def verificationNames (content : String) : Except String (List Name) := 
   let references := proofSection.filter (·.startsWith "- `")
   if references.isEmpty then
     throw "expected proof references in verification bullets"
-  let names ← references.mapM fun line => do
-    match line.splitOn "`" with
-    | _ :: qualified :: explanation :: _ =>
-      unless qualified.startsWith "Lantern." && !explanation.trimAscii.toString.isEmpty do
-        throw s!"invalid Lean proof reference: {line}"
-      return (qualified.splitOn ".").foldl Name.str .anonymous
-    | _ => throw s!"invalid Lean proof reference: {line}"
+  let names ← references.flatMapM fun line => do
+    let parts := (line.splitOn "`").drop 1
+    let quoted := parts.zipIdx.filterMap fun (part, index) =>
+      if index % 2 == 0 && part.startsWith "Lantern." then some part else none
+    unless parts.length % 2 == 0 && !quoted.isEmpty &&
+        !(parts.getLast?.getD "").trimAscii.toString.isEmpty do
+      throw s!"invalid Lean proof reference: {line}"
+    return quoted.map fun qualified => (qualified.splitOn ".").foldl Name.str .anonymous
   unless names.eraseDups == names do
     throw "duplicate proof reference"
   return names

@@ -18,8 +18,9 @@ each requirement to one accountable package and checks prerequisite order.
 The documentation gate checks the implementation map against the normative headings.
 A package closes on an assembled candidate only when its applicable production
 evidence and prerequisites pass on that candidate's exact source tree. The
-evidence kind distinguishes a source audit, wire behavior, interruption and
-restart, physical capacity, fixed-budget scaling, and later cache comparison.
+evidence kind distinguishes wire behavior, interruption and restart, physical
+capacity, fixed-budget scaling, signed partition recovery, configured authority,
+measured service limits and equal-budget cache comparison.
 The model consumes reviewed evidence records. It does not certify a Go binary,
 the environment or the result encoded in a linked report.
 
@@ -29,5 +30,8 @@ the environment or the result encoded in a linked report.
 | [Graph and mutations](../docs/specification/graph.md) | [Graph](Lantern/Graph.lean) |
 | [Reads and queries](../docs/specification/queries.md) | [Query](Lantern/Query.lean) |
 | [Durability and resource ownership](../docs/specification/durability.md) | [Durability](Lantern/Durability.lean) |
+| [High availability](../docs/specification/ha.md) | [HA](Lantern/HA.lean) and [Membership](Lantern/HA/Membership.lean) |
+| [Authentication and authorization](../docs/specification/security.md) | [Security](Lantern/Security.lean) |
+| [External service behavior](../docs/specification/service.md) | [Service](Lantern/Service.lean) |
 
 The [Lean specification workflow](../.github/workflows/lean-specification.yml) verifies the same commands on PRs and integrated `main`. Update the checked archive digest in that workflow whenever changing `lean-toolchain`.

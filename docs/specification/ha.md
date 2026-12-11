@@ -1,0 +1,171 @@
+# High availability
+
+## Topology and acknowledged durability
+
+Every node owns a persistent Tarp database, a stable NodeID and the sole writer
+for its local Origin. Each replica must have a private HTTPS origin that
+approved peers can reach directly. Every node owns its Graph generation,
+Relay, Origin publication, HLC and optional Receipt ledger. Do not share a
+writable database, clone an active NodeID, or use a load-balanced alias for a
+private origin. DNS resolves signed origins. It grants no membership. A
+StatefulSet with per-node volumes, explicit Compose or Nomad identities, or
+stable VM endpoints can provide this topology. Address-hidden and recycled
+instances can run standalone with a persistent volume.
+
+Public success acknowledges one locally certified commit. Data delivery is
+asynchronous. A second node may still report the prior state after client
+failover. Cross-replica read-your-write, linearizable Graph reads, synchronous
+multi-node durability and cross-partition exactly-once execution require
+stronger coordination. The qualified topology is a single site within the
+configured time and network assumptions. Read and Search use the answering
+node's cut. A continuation keeps its originating scope and process.
+
+## Workload membership and authority
+
+Private peer traffic requires a current signed workload manifest and mutual
+TLS at the exact approved origin. The signed workload record binds member ID,
+workload URI and key to that HTTPS origin. Match mode, domain, generation and
+namespace. The Graph NodeID and its Origin frontier are separate state carried
+by the authenticated transport. Keep a durable revision
+floor. Refuse older and conflicting equal revisions, mismatched identities,
+and windows that exclude any end of the trusted-time interval. A malformed
+successor grants no access. Public credentials and Roles cannot admit a
+private peer. Their contract is in [Authentication and authorization](security.md).
+
+Keep the incarnation of a member only across uninterrupted, unchanged roster
+membership. Removal withdraws admission and invalidates streams and
+reservations for that incarnation. Re-adding identical credentials creates a
+new incarnation. Check admission at protected receive, apply and send
+boundaries. Keep the old handler's charge until it drains. A renewed unchanged
+member can start a new admission. An admitted operation keeps its original
+expiry and elapsed-time cap.
+
+OIDC pairs the data membership with native authority. Control uses the fixed
+original cohort of 1–31 voters and a strict majority of distinct votes. Its
+durable promises and accepted values, exact signed ballots, highest prior
+acceptance and applied/drained proof protect policy selection and renewal.
+Observed data peers cannot shrink that cohort or certify policy. A three-voter
+cohort requires two qualified voters. An authority or time lease that cannot
+be renewed ends protected processing at its finite admission boundaries.
+Admitted peers can still deliver application effects.
+
+## Routing and partition behavior
+
+Readiness requires a verified/open serving cut, applicable workload and
+security readiness and no drain. Replicated routing also requires completed
+bootstrap, no observed lag above the configured threshold and compatible
+Search configuration. Empty discovery cannot turn a replicated deployment into
+a standalone one. Readiness controls routing. RPCs still check their own
+admission and output authority. Diagnostic Health follows its public exceptions.
+
+During a data partition, a node with local storage and all applicable
+admission can accept local operations without a data quorum. Lag or missing
+Search agreement can withdraw it from routing. OFF also withdraws workload
+admission on membership expiry. OIDC additionally needs current time and
+policy evidence. Control decisions and authority renewal need a current
+quorum. Already admitted work remains subject to its original validity
+boundaries. Opening, uncertain selection, verified repair and drain retain
+their local fencing rules.
+
+Replicas applying the same certified effects select the same total-HLC Put or
+Delete decision while the applicable causal floors are retained. Add-only
+Sources join by exact identity. An Edge Reset keeps only later Sources.
+Targeted contribution Delete keeps a per-ID D4 floor. At a common observation
+time, folding the surviving Sources in canonical (HLC, ContribID) order
+preserves the same binary32 result. A D4 floor must reach the relevant replica
+during its retention interval and still govern subsequent stale deliveries.
+If a receiver accepts unproved old history
+after a floor expires, that history can resurrect an identity. Require
+verified coverage before accepting historical work. When that proof is
+unavailable, quiesce the affected history and reconcile against a verified
+authoritative cut before reopening the historical admission. Zero lag and
+equal counts cannot substitute for causal evidence.
+
+## Peer synchronization and resource ownership
+
+Pump and anti-entropy share the certified executor and private transport.
+Scoped status returns at most the requested Origin witness and the Search
+fingerprint through the authenticated responder connection. Compare a verified donor frontier
+against the receiver's committed Origin. Replay a contiguous retained suffix,
+or use a verified Snapshot for a proved gap. EOF, timeout, canceled membership
+and successful enqueue do not establish catch-up. Re-read the committed local
+frontier and retain residual lag. At a fixed frontier, each verified next
+commit reduces the remaining distance. Reachability, retained history,
+storage headroom and fair progress are operational premises.
+
+Pin the Snapshot capture with its exact responder-local tail reservation.
+Validate the complete ordered image in a hidden generation and use the
+[durable selection contract](durability.md). A claim binds the original
+authenticated responder incarnation, private origin, capture, scope, token
+and next sequence. Recheck the original admission when binding the tail
+request and admit that request independently. A same-address replacement,
+removed member or invalid next frame cannot continue the claim. Preserve the
+selected image and earlier committed prefix if the next frame fails. Keep
+slow, canceled and unclaimed state charged through actual release. Charge
+retained and ahead-only Resume representations together while they overlap.
+
+## Node recovery and destructive loss
+
+Intact restart opens the same NodeID, epoch and selected state. Finish
+mandatory repair before serving and reuse the exact Original bytes, HLC and
+Graph effects. Certify the Graph, Origin, Relay, Receipts and Search against
+the selected cut. For a verified log gap the peer installer uses the declared
+GraphOnly or Receipt profile and its certified tail. Repair by a peer and
+replacement of the last authoritative disk have different custody.
+
+Fence the old issuer before binding its NodeID to a replacement disk.
+Require independent final sequence and HLC evidence that the recovered local
+Origin has not rolled back. If custody or the floor is unknown, use a fresh
+Origin under explicit reconciliation. An ordinary GraphOnly point, even if
+verified and usable as a data seed, cannot authorize reissuing under an
+unproved former Origin. Preserving a Receipt epoch after destructive loss requires the original
+NodeID, native verification and an independently retained witness of the
+final quiesced cut, including all acknowledged in-horizon Originals. Quiesce
+public writes and peer Apply before capturing the witness. An older scheduled
+point establishes only its own cutoff. When the final cut is unknown, keep
+the old epoch offline and use explicit new-epoch provisioning and
+reconciliation. If continuity at the original endpoint cannot be proved,
+reconcile a possibly sent ID by status only. Restore native authority and
+membership through their separate custody procedures.
+
+## Implementation and qualification
+
+| Owner | Implementation direction and evidence |
+| --- | --- |
+| Workload transport | Keep signed enrollment, expected private origin, exact admitted incarnation and finite request/response validity in [peerauth](../../server/internal/peerauth). Exercise renewal, rollback, revocation and same-origin rejoin over real mTLS. |
+| Composition and readiness | Bind the actual executor, installed Search, Pump, anti-entropy and readiness through [providers](../../server/provider). Verify routing and direct RPC admission independently during lag, drain, time/quorum loss and recovery. |
+| Synchronization | Keep live and finite recovery in [replication](../../server/replication). Verify partition, responder departure and replacement during tail claim, partial replay and lag, and the legal next frame under pressure. |
+| Durable recovery | Keep HLC, Origin, Receipt and generation selection in [dataruntime](../../server/internal/dataruntime) and the authorized [Backup owner](../../server/backup). Verify intact restart, destructive loss, pinned predecessor and physical capacity recovery in a fresh process. |
+
+The existing local commit, signed membership and native control primitives
+support this architecture with finite configured windows. HA Edge Create
+requires distributed absence arbitration and remains refused. A local
+acknowledgment cannot preserve a write after all copies are destroyed or
+establish cross-replica linearizability. For D4 recovery, persist a durable
+coverage witness tied to the selected generation, revision, Origin range
+and retention deadline, or require explicit
+verified reconciliation. Classify unknown coverage before accepting a
+historical frame. Carry the chosen verdict through the publication owner
+and re-establish it on restart. The current retained-suffix gap check alone
+does not establish causal coverage after D4 retirement. Make GraphOnly
+restore eligibility carry the independently verified final local Origin floor
+or require explicitly reconciled new-identity provisioning before writes.
+The current scheduled-point restore verifies the image but does not supply
+that final witness. Real three-node OFF and OIDC evidence
+must cover GraphOnly and Receipt applicability on the exact candidate. Record
+actual authority/clock provenance and exercise faults in the supported
+topology. The Lean model assumes certified storage reads, authentic signed
+messages and bounded trusted time. Actual storage ordering, delivery,
+network/service performance and time accuracy require runtime evidence.
+
+## Verification
+
+- `Lantern.HA.ready_requires_verified_graph_and_workload`, `Lantern.HA.healthy_replication_cannot_replace_oidc_authority`, `Lantern.HA.routing_refuses_excess_lag_or_search_mismatch` and `Lantern.HA.empty_peer_observations_do_not_prove_bootstrap` verify the readiness boundaries.
+- `Lantern.HA.Membership.peerAdmissionBindsExactWorkload`, `Lantern.HA.Membership.renewalCannotExtendOriginalAdmission` and `Lantern.HA.Membership.rejoinedWorkloadCannotReuseAdmission` verify private identity and renewal.
+- `Lantern.HA.Membership.strictMajoritiesIntersect`, `Lantern.HA.Membership.insufficientFixedVotersCannotAuthorize` and `Lantern.HA.Membership.laterPreparePreservesChosenValue` verify fixed-cohort authority constraints.
+- `Lantern.HA.missing_evidence_cannot_authorize_snapshot`, `Lantern.HA.relay_gap_requires_snapshot`, `Lantern.HA.partial_replay_retains_lag` and `Lantern.HA.contiguous_committed_replay_decreases_distance` check recovery evidence and conditional progress.
+- `Lantern.HA.replacement_at_same_origin_cannot_claim_tail` and `Lantern.HA.tail_claim_requires_exact_capture_and_is_single_use` verify handoff ownership.
+- `Lantern.HA.lww_replicas_select_same_original`, `Lantern.HA.mixed_history_converges_at_same_cut` and `Lantern.HA.elapsed_delete_can_allow_old_source` verify convergence and the D4 retention limit.
+- `Lantern.HA.unproved_d4_coverage_cannot_admit_history`, `Lantern.HA.unselected_reconciliation_cannot_admit_history` and `Lantern.HA.elapsed_coverage_cannot_admit_history` check historical admission.
+- `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
+- `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.

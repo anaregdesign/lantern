@@ -4,9 +4,9 @@
 > Tracking issue: [#175](https://github.com/anaregdesign/lantern/issues/175).
 > Implementation: issues [#176–#192](https://github.com/anaregdesign/lantern/issues?q=label%3Aha).
 
-This document is the single source of truth for Lantern's High Availability
-(HA) story. All replication-related issues implement against it; any deviation
-from the invariants below requires amending this file in the same PR.
+The [High availability specification](specification/ha.md) defines the
+normative operating contract. This RFC describes the replication algorithms,
+wire formats and historical design decisions behind it.
 
 ---
 
@@ -1551,11 +1551,13 @@ require explicit peer configuration for HA.
 
 ## 10. Partition & split-brain analysis
 
-Application data is **AP** in CAP terms. Protected public serving is bounded
-by workload/security leases and may stop during a partition. During a data partition:
+Application data uses asynchronous replica delivery with local commits. During
+a data partition:
 
-- Each side accepts both reads and writes (no quorum).
-- `SearchVertices` remains available but is local/eventual. Corpus membership,
+- A node can accept local data reads and writes while its durable state and
+  applicable workload and security admissions remain valid. Routing readiness
+  also checks bootstrap, observed lag, Search agreement and drain.
+- `SearchVertices` uses the admitted answering node's local cut. Corpus membership,
   BM25 statistics, scores, and top-k order may differ until mutation streaming
   or anti-entropy repairs the graph; clients must not interpret a partition-time
   response as a cluster-wide snapshot or compare its numeric score with another
@@ -1573,9 +1575,9 @@ by workload/security leases and may stop during a partition. During a data parti
 - Put/Delete LWW histories converge while the Delete tombstone is retained. If
   `Delete` HLC is newer, an older remote Put is dropped after heal. If the
   partition lasts **longer than `tombstone_ttl` (D4, default 1 year / 8760h)**,
-  the tombstone may GC before the other side learns about it, allowing a stale
-  value to resurrect. Operators must keep partition duration below the
-  tombstone TTL or extend D4.
+  the tombstone may be collected before the other side learns about it. Admitting
+  old history without proof can resurrect a value. Require verified causal
+  coverage or reconciliation before accepting historical work from that replica.
 - Mixed `PutEdge`/`AddEdge` and `DeleteEdge`/`AddEdge` histories converge after
   the same mutation set is delivered: the greatest reset floor wins, and only
   strictly later Add rows survive. A Delete still requires the D4 retention

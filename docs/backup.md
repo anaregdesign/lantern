@@ -168,6 +168,10 @@ newest point fails startup. With `LANTERN_BACKUP_RESTORE_REQUIRED=true`,
 startup opens only a directory with a valid Lantern manifest, including one
 just restored from a recovery point. Receipt restart requires an
 existing data directory, including one explicitly restored as described above.
+For a replicated GraphOnly node, use a scheduled point as a data seed.
+Keep the old issuer fenced and verify the final sequence and HLC before
+reusing its Origin. If that witness is unavailable, follow the explicit
+replacement procedure in the [HA contract](specification/ha.md#node-recovery-and-destructive-loss).
 
 Public `BackupSnapshot` and `lantern-cli dump` export the authorized logical
 graph. Each Server process admits up to two concurrent logical exports on its

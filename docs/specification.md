@@ -15,6 +15,9 @@ Lantern stores typed values under ordered string keys and relates them with dire
 | Keys and values, liveness and expiration, Vertex and Edge mutations, Add Sources, exact and prefix operations, mixed operations and authorization | [Graph and mutations](specification/graph.md) |
 | Exact reads, ordered scans and cursors, counts, degree, traversal, ranked Search and public change and export visibility | [Reads and queries](specification/queries.md) |
 | Publication and repair, Receipt, Origin and Relay, Search generations, resource admission, replay, signed Snapshot, private Backup and restore | [Durability and resource ownership](specification/durability.md) |
+| Replica topology, signed workload membership, readiness and partitions, convergence, replay and destructive recovery | [High availability](specification/ha.md) |
+| OFF and OIDC, credential and Principal identity, Role scopes, current authority, management and output | [Authentication and authorization](specification/security.md) |
+| Public transport, capabilities, overload and cancellation, SDK retry and measured performance | [External service behavior](specification/service.md) |
 
 Core owns logical graph rules, bounded plans and reusable primitives. Storage adapters own encoding, physical transactions, versioned read pins and cleanup. The Server data runtime owns admission, visibility, final publication and recovery. Service and private peer transport translate their wire contracts at the boundary. SDKs consume the public wire contract through client-facing APIs. Dependency direction follows the owner of the decision. A naming or package change earns completion when it removes an overlapping production responsibility.
 

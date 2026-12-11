@@ -1,0 +1,316 @@
+import Lantern.Durability
+import Lantern.Graph
+
+namespace Lantern.HA
+
+inductive Topology where
+  | standalone
+  | replicated
+  deriving DecidableEq
+
+inductive PublicMode where
+  | off
+  | oidc
+  deriving DecidableEq
+
+structure NodeEvidence where
+  selectedGraphVerified : Bool
+  draining : Bool
+  workloadCurrent : Bool
+  authorityCurrent : Bool
+  bootstrapped : Bool
+  observations : List (Nat × Bool) -- Lag in entries and identical Search fingerprint.
+
+/-- Public application admission and traffic routing have different owners.
+Replica lag removes the node from the routing table; each protected operation
+still proves its own authority independently of a routing probe. -/
+def mayAdmitData (publicMode : PublicMode) (e : NodeEvidence) : Prop :=
+  e.selectedGraphVerified = true ∧ e.workloadCurrent = true ∧
+    (publicMode = .oidc → e.authorityCurrent = true)
+
+def readyForRouting (topology : Topology) (publicMode : PublicMode)
+    (lagLimit : Nat) (e : NodeEvidence) : Prop :=
+  mayAdmitData publicMode e ∧ e.draining = false ∧
+    (topology = .replicated →
+      e.bootstrapped = true ∧ ∀ observation ∈ e.observations,
+        observation.1 ≤ lagLimit ∧ observation.2 = true)
+
+theorem ready_requires_verified_graph_and_workload (topology : Topology) (mode : PublicMode)
+    (limit : Nat) (e : NodeEvidence) (ready : readyForRouting topology mode limit e) :
+    e.selectedGraphVerified = true ∧ e.workloadCurrent = true :=
+  ⟨ready.1.1, ready.1.2.1⟩
+
+theorem draining_withdraws_routing (topology : Topology) (mode : PublicMode)
+    (limit : Nat) (e : NodeEvidence) (draining : e.draining = true) :
+    ¬ readyForRouting topology mode limit e := by
+  intro ready
+  have notDraining := ready.2.1
+  simp [draining] at notDraining
+
+theorem healthy_replication_cannot_replace_oidc_authority (e : NodeEvidence)
+    (expired : e.authorityCurrent = false) : ¬ mayAdmitData .oidc e := by
+  intro admitted
+  have current := admitted.2.2 rfl
+  simp [expired] at current
+
+theorem routing_refuses_excess_lag_or_search_mismatch (e : NodeEvidence)
+    (mode : PublicMode) (limit : Nat) (observation : Nat × Bool)
+    (observed : observation ∈ e.observations)
+    (unfit : limit < observation.1 ∨ observation.2 = false) :
+    ¬ readyForRouting .replicated mode limit e := by
+  intro ready
+  obtain ⟨within, matched⟩ := (ready.2.2 rfl).2 observation observed
+  rcases unfit with lag | mismatch
+  · omega
+  · simp [mismatch] at matched
+
+theorem empty_peer_observations_do_not_prove_bootstrap (e : NodeEvidence)
+    (mode : PublicMode) (limit : Nat) (pending : e.bootstrapped = false) :
+    ¬ readyForRouting .replicated mode limit e := by
+  intro ready
+  have bootstrapped := (ready.2.2 rfl).1
+  simp [pending] at bootstrapped
+
+structure RelayPoint where
+  frontier : Nat
+  /-- Earliest sequence in an independently verified contiguous suffix.
+  An empty suffix begins at frontier + 1. -/
+  firstRetained : Nat
+
+inductive Repair where
+  | retry
+  | current
+  | replay
+  | snapshot
+  deriving DecidableEq
+
+def chooseRepair (localFrontier : Nat) (remote : Option RelayPoint) : Repair :=
+  match remote with
+  | none => .retry
+  | some point =>
+    if point.frontier ≤ localFrontier then .current
+    else if point.firstRetained ≤ localFrontier + 1 then .replay
+    else .snapshot
+
+theorem missing_evidence_cannot_authorize_snapshot (localFrontier : Nat) :
+    chooseRepair localFrontier none = .retry := rfl
+
+theorem relay_gap_requires_snapshot (localFrontier : Nat) (remote : RelayPoint)
+    (ahead : localFrontier < remote.frontier)
+    (gap : localFrontier + 1 < remote.firstRetained) :
+    chooseRepair localFrontier (some remote) = .snapshot := by
+  simp [chooseRepair, Nat.not_le_of_gt ahead, Nat.not_le_of_gt gap]
+
+/-- EOF and transport success never enter the lag calculation. The local
+observation must follow replay and come from the committed Origin owner. -/
+def observedLag (remote : RelayPoint) (localFrontier : Nat) : Nat :=
+  remote.frontier - localFrontier
+
+theorem partial_replay_retains_lag (remote : RelayPoint) (localFrontier : Nat)
+    (remaining : localFrontier < remote.frontier) : 0 < observedLag remote localFrontier := by
+  unfold observedLag
+  omega
+
+theorem contiguous_committed_replay_decreases_distance (remote : RelayPoint)
+    (localFrontier : Nat) (remaining : localFrontier < remote.frontier) :
+    observedLag remote (Durability.advanceOrigin localFrontier (localFrontier + 1) true)
+      < observedLag remote localFrontier := by
+  simp only [Durability.advanceOrigin, and_self, ite_true, observedLag]
+  omega
+
+structure Responder where
+  incarnation : Nat
+  privateOrigin : Nat
+  deriving DecidableEq
+
+structure TailReservation where
+  responder : Responder
+  capture : Nat
+  scope : Nat
+  token : Nat
+  next : Nat
+  deriving DecidableEq
+
+inductive TailState where
+  | reserved (proof : TailReservation)
+  | attached (proof : TailReservation)
+  | drained
+  deriving DecidableEq
+
+def claimTail (state : TailState) (request : TailReservation) (memberCurrent : Bool) :
+    Option TailState :=
+  match state with
+  | .reserved proof =>
+    if request = proof ∧ memberCurrent = true then some (.attached proof) else none
+  | _ => none
+
+theorem replacement_at_same_origin_cannot_claim_tail (proof request : TailReservation)
+    (different : request.responder.incarnation ≠ proof.responder.incarnation)
+    (current : Bool) : claimTail (.reserved proof) request current = none := by
+  have mismatch : request ≠ proof := by
+    intro equal
+    exact different (congrArg (fun reservation => reservation.responder.incarnation) equal)
+  simp [claimTail, mismatch]
+
+theorem tail_claim_requires_exact_capture_and_is_single_use (proof request : TailReservation)
+    (current : Bool) (claimed : claimTail (.reserved proof) request current = some (.attached proof)) :
+    request = proof ∧ current = true ∧ claimTail (.attached proof) request current = none := by
+  have matched : request = proof ∧ current = true := by
+    simpa [claimTail] using claimed
+  exact ⟨matched.1, matched.2, rfl⟩
+
+/-- One rank represents one exact HLC and its total-order tie breaker. The
+admitted event map is single-valued because equal identities require identical
+bytes. Each replica computes a maximum over the ranks it actually holds. -/
+def latest : List Nat → Nat
+  | [] => 0
+  | stamp :: rest => max stamp (latest rest)
+
+theorem latest_le (stamps : List Nat) (bound : Nat) :
+    latest stamps ≤ bound ↔ ∀ stamp ∈ stamps, stamp ≤ bound := by
+  induction stamps with
+  | nil => simp [latest]
+  | cons head rest ih => simp [latest, Nat.max_le, ih]
+
+theorem lww_converges_after_delivery (left right : List Nat)
+    (same : ∀ stamp, stamp ∈ left ↔ stamp ∈ right) :
+    latest left = latest right := by
+  apply Nat.le_antisymm
+  · apply (latest_le left (latest right)).2
+    intro stamp member
+    exact (latest_le right (latest right)).1 (Nat.le_refl _) stamp ((same stamp).1 member)
+  · apply (latest_le right (latest left)).2
+    intro stamp member
+    exact (latest_le left (latest left)).1 (Nat.le_refl _) stamp ((same stamp).2 member)
+
+theorem lww_replicas_select_same_original {Original : Type}
+    (originalAt : Nat → Option Original) (left right : List Nat)
+    (same : ∀ stamp, stamp ∈ left ↔ stamp ∈ right) :
+    originalAt (latest left) = originalAt (latest right) :=
+  congrArg originalAt (lww_converges_after_delivery left right same)
+
+/-- Reduction of a Put/Add/Delete history to its surviving Source set, at one
+agreed wall instant. The storage adapter emits those exact Sources in total
+(HLC, ContribID) order for Graph's binary32 fold. -/
+def survives (present live : Bool) (stamp floor : Nat) : Prop :=
+  present = true ∧ live = true ∧ floor < stamp
+
+theorem mixed_history_converges_at_same_cut (left right : List Nat) (present live : Bool)
+    (stamp : Nat) (same : ∀ rank, rank ∈ left ↔ rank ∈ right) :
+    survives present live stamp (latest left) ↔ survives present live stamp (latest right) := by
+  rw [lww_converges_after_delivery left right same]
+
+def visibleDeleteFloor (now deadline stamp : Nat) : Nat :=
+  if now < deadline then stamp else 0
+
+theorem retained_delete_suppresses_older_source (now deadline deletion source : Nat)
+    (retained : now < deadline) (older : source ≤ deletion) :
+    ¬ survives true true source (visibleDeleteFloor now deadline deletion) := by
+  intro live
+  have after := live.2.2
+  simp [visibleDeleteFloor, retained] at after
+  omega
+
+theorem elapsed_delete_can_allow_old_source :
+    ¬ survives true true 2 (visibleDeleteFloor 4 5 3) ∧
+      survives true true 2 (visibleDeleteFloor 5 5 3) := by
+  simp [survives, visibleDeleteFloor]
+
+structure HistoryCut where
+  generation : Nat
+  revision : Nat
+  origin : Nat
+  deriving DecidableEq
+
+structure CoveredRange where
+  cut : HistoryCut
+  first : Nat
+  last : Nat
+  deadline : Nat
+
+inductive HistoryCoverage where
+  | unknown
+  | coveredByRetainedFloors (range : CoveredRange)
+  | verifiedReconciliation (cut : HistoryCut)
+
+/-- The adapter certifies floor coverage against a pinned cut. Reconciliation
+can grant a new basis only after that exact cut is actually selected. -/
+def canReplayHistory (coverage : HistoryCoverage) (selected : HistoryCut)
+    (seq now : Nat) : Prop :=
+  match coverage with
+  | .unknown => False
+  | .coveredByRetainedFloors range =>
+    range.cut = selected ∧ range.first ≤ seq ∧ seq ≤ range.last ∧ now < range.deadline
+  | .verifiedReconciliation cut => cut = selected
+
+theorem unproved_d4_coverage_cannot_admit_history (selected : HistoryCut) (seq now : Nat) :
+    ¬ canReplayHistory .unknown selected seq now :=
+  fun admitted => admitted
+
+theorem unselected_reconciliation_cannot_admit_history (candidate selected : HistoryCut) (seq now : Nat)
+    (unselected : candidate ≠ selected) :
+    ¬ canReplayHistory (.verifiedReconciliation candidate) selected seq now :=
+  unselected
+
+theorem elapsed_coverage_cannot_admit_history (range : CoveredRange) (selected : HistoryCut)
+    (seq now : Nat) (elapsed : range.deadline ≤ now) :
+    ¬ canReplayHistory (.coveredByRetainedFloors range) selected seq now :=
+  fun admitted => (Nat.not_lt_of_ge elapsed) admitted.2.2.2
+
+/-- A local commit changes its own observed frontier; the network schedules
+remote delivery separately. This witness rules out cross-node read-your-write
+under immediate successful failover in the async topology. -/
+theorem local_success_allows_a_stale_peer :
+    Durability.advanceOrigin 0 1 true = 1 ∧ observedLag ⟨1, 1⟩ 0 = 1 := by decide
+
+def canRetryAt (original target : Nat) (continuity : Bool) : Prop :=
+  target = original ∧ continuity = true
+
+theorem failover_to_another_endpoint_is_status_only (original target : Nat) (continuity : Bool)
+    (changed : target ≠ original) : ¬ canRetryAt original target continuity :=
+  fun allowed => changed allowed.1
+
+structure NodeReplacement where
+  oldOriginFenced : Bool
+  sameNodeID : Bool
+  backup : Durability.Backup
+
+def sameEpochRestart (r : NodeReplacement) : Prop :=
+  r.oldOriginFenced = true ∧ r.sameNodeID = true ∧ r.backup.preservesReceiptEpoch
+
+theorem stale_backup_or_live_old_origin_cannot_reactivate_epoch (r : NodeReplacement)
+    (invalid : r.oldOriginFenced = false ∨ r.backup.independentFinalCut ≠ some r.backup.image) :
+    ¬ sameEpochRestart r := by
+  intro restart
+  rcases invalid with unfenced | stale
+  · have fenced := restart.1
+    simp [unfenced] at fenced
+  · exact Durability.receiptEpochRequiresIndependentlyWitnessedCut r.backup stale restart.2.2
+
+structure OriginFloor where
+  node : Nat
+  sequence : Nat
+  clock : Nat
+
+/-- The independent witness establishes the final old issuer's floor. The
+recovered state binds the same Origin and holds a non-rewound preimage. -/
+def canRebindOrigin (oldFenced : Bool) (recovered : OriginFloor)
+    (final : Option OriginFloor) : Prop :=
+  oldFenced = true ∧ ∃ witnessed, final = some witnessed ∧
+    witnessed.node = recovered.node ∧ witnessed.sequence ≤ recovered.sequence ∧
+    witnessed.clock ≤ recovered.clock
+
+theorem missing_final_origin_witness_cannot_authorize_rebind (fenced : Bool)
+    (recovered : OriginFloor) : ¬ canRebindOrigin fenced recovered none := by
+  simp [canRebindOrigin]
+
+theorem fenced_origin_cannot_rebind_with_older_sequence (recovered final : OriginFloor)
+    (rewound : recovered.sequence < final.sequence) :
+    ¬ canRebindOrigin true recovered (some final) := by
+  intro eligibility
+  obtain ⟨witnessed, equal, _, sequence, _⟩ := eligibility.2
+  have exact := Option.some.inj equal
+  subst witnessed
+  omega
+
+end Lantern.HA

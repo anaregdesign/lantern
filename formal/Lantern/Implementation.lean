@@ -9,6 +9,9 @@ inductive Requirement where
   | logicalExport | watchStatus | admission | evictionTransparency
   | publication | receiptContinuity | orderedRelay | signedSnapshot | countedResume
   | certifiedReopen | retirement | physicalBackup | fixedBudgetQualification | cacheComparison
+  | haTopology | haMembership | haRouting | haSynchronization | haRecovery | haQualification
+  | securityProfiles | credentials | roles | currentAuthority | management | securityQualification
+  | serviceWire | serviceAdmission | serviceReadiness | clientContinuity | servicePerformance | serviceQualification
   deriving BEq, DecidableEq, Repr
 
 def requirements : List Requirement :=
@@ -17,7 +20,10 @@ def requirements : List Requirement :=
    .readAuthorization, .pointScanCount, .degreeTraversal, .search, .logicalExport,
    .watchStatus, .admission, .evictionTransparency, .publication, .receiptContinuity,
    .orderedRelay, .signedSnapshot, .countedResume, .certifiedReopen, .retirement,
-   .physicalBackup, .fixedBudgetQualification, .cacheComparison]
+   .physicalBackup, .fixedBudgetQualification, .cacheComparison,
+   .haTopology, .haMembership, .haRouting, .haSynchronization, .haRecovery, .haQualification,
+   .securityProfiles, .credentials, .roles, .currentAuthority, .management, .securityQualification,
+   .serviceWire, .serviceAdmission, .serviceReadiness, .clientContinuity, .servicePerformance, .serviceQualification]
 
 theorem requirements_are_exhaustive (requirement : Requirement) :
     requirements.contains requirement = true := by
@@ -50,10 +56,29 @@ def Requirement.section : Requirement → String × String
     ("docs/specification/durability.md", "Replication and Snapshot")
   | .certifiedReopen | .retirement | .physicalBackup =>
     ("docs/specification/durability.md", "Opening, maintenance and Backup")
+  | .haTopology => ("docs/specification/ha.md", "Topology and acknowledged durability")
+  | .haMembership => ("docs/specification/ha.md", "Workload membership and authority")
+  | .haRouting => ("docs/specification/ha.md", "Routing and partition behavior")
+  | .haSynchronization => ("docs/specification/ha.md", "Peer synchronization and resource ownership")
+  | .haRecovery => ("docs/specification/ha.md", "Node recovery and destructive loss")
+  | .haQualification => ("docs/specification/ha.md", "Implementation and qualification")
+  | .securityProfiles => ("docs/specification/security.md", "Profiles and private trust")
+  | .credentials => ("docs/specification/security.md", "Credential verification and sessions")
+  | .roles => ("docs/specification/security.md", "Roles and resource scope")
+  | .currentAuthority => ("docs/specification/security.md", "Current authority and output")
+  | .management => ("docs/specification/security.md", "Management and issuance")
+  | .securityQualification => ("docs/specification/security.md", "Security evidence")
+  | .serviceWire => ("docs/specification/service.md", "Public wire and capabilities")
+  | .serviceAdmission => ("docs/specification/service.md", "Admission, framing and cancellation")
+  | .serviceReadiness => ("docs/specification/service.md", "Readiness and drain")
+  | .clientContinuity => ("docs/specification/service.md", "Client retry and resume")
+  | .servicePerformance => ("docs/specification/service.md", "Performance and measurement")
+  | .serviceQualification => ("docs/specification/service.md", "Qualification and open evidence")
 
 inductive EvidenceKind where
   | sourceAudit | realWire | interruptionRestart | physicalCapacity | fixedBudgetScale
   | equalBudgetComparison
+  | signedPartitionRecovery | configuredAuthority | measuredServiceEnvelope
   deriving BEq, DecidableEq, Repr
 
 /-- Evidence kinds are independent. A configured-quota or fault-injection result
@@ -72,6 +97,17 @@ def Requirement.evidence : Requirement → List EvidenceKind
     [.sourceAudit, .realWire, .interruptionRestart, .physicalCapacity]
   | .fixedBudgetQualification => [.realWire, .interruptionRestart, .physicalCapacity, .fixedBudgetScale]
   | .cacheComparison => [.equalBudgetComparison]
+  | .haTopology | .securityProfiles | .credentials | .roles | .serviceWire =>
+    [.sourceAudit, .realWire]
+  | .haMembership | .haRouting | .haSynchronization =>
+    [.sourceAudit, .realWire, .signedPartitionRecovery]
+  | .haRecovery => [.sourceAudit, .realWire, .signedPartitionRecovery, .interruptionRestart, .physicalCapacity]
+  | .haQualification => [.signedPartitionRecovery, .interruptionRestart, .configuredAuthority]
+  | .currentAuthority | .management | .securityQualification =>
+    [.sourceAudit, .realWire, .configuredAuthority]
+  | .serviceAdmission => [.sourceAudit, .realWire, .fixedBudgetScale]
+  | .serviceReadiness | .clientContinuity => [.sourceAudit, .realWire, .interruptionRestart]
+  | .servicePerformance | .serviceQualification => [.fixedBudgetScale, .measuredServiceEnvelope]
 
 inductive Work where
   | profilesAndWire | graphPlans | publicationAndReceipts | publicReads
@@ -91,17 +127,21 @@ structure Package where
 /-- Dependencies organize closure on one assembled candidate. They do not
     prescribe implementation order, intermediate releases, or interim tests. -/
 def plan : List Package :=
-  [⟨.profilesAndWire, [.deploymentAuthority, .transferFormats, .graphValues], []⟩,
+  [⟨.profilesAndWire, [.deploymentAuthority, .transferFormats, .graphValues, .haTopology,
+     .securityProfiles, .credentials, .serviceWire], []⟩,
    ⟨.graphPlans, [.vertexMutation, .edgeSources, .edgeDisclosure, .batchMutation], [.profilesAndWire]⟩,
-   ⟨.publicationAndReceipts, [.publication, .receiptContinuity], [.graphPlans]⟩,
+   ⟨.publicationAndReceipts, [.publication, .receiptContinuity, .management, .clientContinuity], [.graphPlans]⟩,
    ⟨.publicReads, [.readAuthorization, .pointScanCount, .degreeTraversal, .search, .logicalExport,
-     .watchStatus], [.publicationAndReceipts]⟩,
-   ⟨.peerContinuity, [.orderedRelay, .countedResume], [.publicationAndReceipts]⟩,
-   ⟨.storageLifecycle, [.signedSnapshot, .certifiedReopen, .retirement, .physicalBackup],
+     .watchStatus, .roles, .currentAuthority], [.publicationAndReceipts]⟩,
+   ⟨.peerContinuity, [.orderedRelay, .countedResume, .haMembership, .haRouting,
+     .haSynchronization, .serviceReadiness], [.publicationAndReceipts]⟩,
+   ⟨.storageLifecycle, [.signedSnapshot, .certifiedReopen, .retirement, .physicalBackup, .haRecovery],
      [.publicReads, .peerContinuity]⟩,
-   ⟨.resourceAdmission, [.admission, .evictionTransparency, .fixedBudgetQualification],
+   ⟨.resourceAdmission, [.admission, .evictionTransparency, .fixedBudgetQualification,
+     .serviceAdmission, .servicePerformance],
      [.storageLifecycle]⟩,
-   ⟨.productionCutover, [.dependencyOwnership, .removedProductionPaths], [.resourceAdmission]⟩,
+   ⟨.productionCutover, [.dependencyOwnership, .removedProductionPaths, .haQualification,
+     .securityQualification, .serviceQualification], [.resourceAdmission]⟩,
    ⟨.cacheComparison, [.cacheComparison], [.productionCutover]⟩]
 
 def prerequisiteOrder (seen : List Work) : List Package → Bool
