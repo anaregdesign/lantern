@@ -24,6 +24,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -305,6 +306,11 @@ func readEnrolledOriginFrontier(t *testing.T, ctx context.Context, peer *enrolle
 
 func openEnrolledOriginPeer(t *testing.T, ctx context.Context, directory string, index int, proof enrolledOriginPeerEvidence, roots *x509.CertPool) *enrolledGraphPeer {
 	t.Helper()
+	return openEnrolledLifecyclePeer(t, ctx, directory, index, proof, roots, nil, time.Now())
+}
+
+func openEnrolledLifecyclePeer(t *testing.T, ctx context.Context, directory string, index int, proof enrolledOriginPeerEvidence, roots *x509.CertPool, receipt *mutationreceipt.Config, receiptStartupTime time.Time) *enrolledGraphPeer {
+	t.Helper()
 	address, err := url.Parse(proof.Member.Origin)
 	if err != nil {
 		t.Fatal(err)
@@ -357,7 +363,7 @@ func openEnrolledOriginPeer(t *testing.T, ctx context.Context, directory string,
 		t.Fatal(err)
 	}
 	p.workload = tls.Certificate{Certificate: proof.Certificate, PrivateKey: proof.Key, Leaf: leaf}
-	p.start(t, ctx, verified, roots, nil)
+	p.startAt(t, ctx, verified, roots, receipt, receiptStartupTime)
 	return p
 }
 

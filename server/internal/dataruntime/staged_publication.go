@@ -425,7 +425,8 @@ func canRetainStagedGraphWAL(disposition publicationDisposition, err error) bool
 }
 
 func stagedStorageCapacityRefusal(err error) bool {
-	return errors.Is(err, graphstore.ErrRowRunScratchBudget) || errors.Is(err, tarp.ErrNoSpace) || errors.Is(err, syscall.ENOSPC)
+	return errors.Is(err, graphstore.ErrRowRunScratchBudget) || errors.Is(err, graphstore.ErrRowUpdateCapacity) ||
+		errors.Is(err, tarp.ErrNoSpace) || errors.Is(err, syscall.ENOSPC)
 }
 
 var errMutationOriginGap = errors.New("mutation origin is not contiguous")

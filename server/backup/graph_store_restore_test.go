@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -616,7 +615,7 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 	journalFile := filepath.Join(root, "custody")
 	cfg := testConfig(t.TempDir())
 	cfg.NamespaceFormat = keyspace.Version
-	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	operator := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
 	workload := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
 	public := workload.Public().(ed25519.PublicKey)
@@ -661,20 +660,17 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 		}
 		return cut
 	}
-	genesis := readCut()
 	author, err := historycoverage.BindAuthor(manifest.Cohort(), member, node, public)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The history certificate authenticates the starting authority in this
-	// adapter test. Production selection obtains the donor cut from native
-	// Snapshot proof. The local cuts below come from actual Tarp storage.
+	genesis, err := historycoverage.EmptyGenesisCut(pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, node, [32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	certificate := historycoverage.Certificate{
 		Domain: domain.Digest(), Epoch: 1, ActiveRoster: historycoverage.RosterDigest(roster),
-		Starts: now.Add(-time.Second).UnixNano(), Ends: now.Add(time.Minute).UnixNano(), Donor: member.ID,
-		Cut: historycoverage.Cut{Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-			Generation: genesis.Generation, Revision: genesis.Revision, HLC: hlc.Timestamp{NodeID: node, WallNs: now.UnixNano()},
-			OriginDigest: [32]byte{1}, RetirementDigest: [32]byte{2}, SnapshotDigest: [32]byte{3}},
+		Starts: now.Add(-time.Second).UnixNano(), Ends: now.Add(time.Minute).UnixNano(), Donor: member.ID, Cut: genesis,
 		Authors: []historycoverage.Author{{Binding: author, FirstSeq: 1}},
 	}
 	body, err := certificate.DonorSigningMessage()
@@ -691,29 +687,41 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verified, err := historycoverage.Verify(raw, historycoverage.Trust{
-		Domain: domain, OperatorKey: operator.Public().(ed25519.PublicKey), ActiveRoster: roster, Genesis: true,
-	}, now, now)
+	selected := dataruntime.AuthorCoverageSelection{Certificate: raw, Roster: roster}
+	verified, err := dataruntime.SelectAuthorGenesis(ctx, db, owner, keyspace.Version, selected, domain,
+		operator.Public().(ed25519.PublicKey), func() (time.Time, time.Time, error) { return now, now, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := owner.BeginSelection(verified, certificate.Cut, func(lookup hlc.NodeID) (historycoverage.OriginPoint, error) {
-		if lookup != node {
-			return historycoverage.OriginPoint{}, errors.New("unknown fixture author")
-		}
-		return genesis.Origin, nil
-	}, genesis, genesis); err != nil {
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0)
+	graph.RetainDanglingEdgeHistory()
+	stage, err := dataruntime.RestoreNamespacedGraphOnlyStorage(ctx, graph, db)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := owner.FinishSelection(verified, genesis, now, now); err != nil {
+	runtime, err := dataruntime.NewTarpGraphServingRuntimeWithAuthor(ctx, graph, db, mutationlog.Options{Capacity: 16},
+		stage, keyspace.Version, &dataruntime.AuthorCustodyRuntime{
+			Owner: owner, Coverage: verified,
+			Authorize: func(_ context.Context, epoch authorcustody.Epoch) error {
+				return dataruntime.CheckAuthorCoverageEpoch(verified, identity, epoch)
+			},
+			SignOriginal: func(_ context.Context, epoch authorcustody.Epoch, original historycoverage.Original) ([]byte, error) {
+				return verified.SignOriginal(workload, original, epoch.Cohort, now, now)
+			},
+		})
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	b := &Backupper{cfg: cfg, graphStore: db, now: func() time.Time { return now }, logger: slog.Default(), fs: newReceiptBackupFS()}
+	defer runtime.Close()
+	runtime.RequireManagedGraphProjection()
+	if err := runtime.CertifyStartupInstallation(runtime.Executor(), runtime.Replication(), 0); err != nil {
+		t.Fatal(err)
+	}
+	b := NewGraphStore(runtime, cfg, nil, nil)
 	capture := func(at time.Time) (string, [32]byte) {
 		t.Helper()
 		b.now = func() time.Time { return at }
-		point, err := b.publishGraphPoint(ctx, "test", at, graphPoint{})
+		point, err := b.BackupNow(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -725,9 +733,8 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 		return path, sha256.Sum256(raw)
 	}
 	older, olderDigest := capture(now)
-	if err := db.UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer graphstore.Writer) error {
-		writer.Put(append(graphstore.ServicePrefix(gen), 0xfa), []byte("later selected service row"))
-		return nil
+	if _, err := runtime.Executor().Public().PutVertex(ctx, &pb.PutVertexRequest{
+		Vertex: &pb.Vertex{Key: "enrolled-backup", Value: &pb.Vertex_Int64{Int64: 42}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -739,7 +746,14 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 	transition := historycoverage.Transition{Domain: domain.Digest(), PreviousEpoch: state.Epoch.Number, Epoch: 2,
 		PreviousCertificate: state.Epoch.Certificate, PredecessorRoster: state.Epoch.Roster,
 		ActiveRoster: [32]byte{6}, Starts: now.UnixNano(), Ends: now.Add(time.Minute).UnixNano(), Donor: member.ID}
-	if _, err := owner.Freeze(state.Epoch, readCut(), transition, workload); err != nil {
+	frozenCut := readCut()
+	if frozenCut.Origin.LastSeq != 1 || frozenCut.Original == ([32]byte{}) {
+		t.Fatalf("backup source lost its accepted Original: %+v", frozenCut)
+	}
+	if _, err := owner.Freeze(state.Epoch, frozenCut, transition, workload); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.Close(); err != nil {
@@ -783,5 +797,8 @@ func TestRestoreEnrolledOriginRequiresExactFrozenJournal(t *testing.T) {
 	binding, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, restored)
 	if err != nil || binding != identity.Digest() {
 		t.Fatalf("restored enrollment %x, %v", binding, err)
+	}
+	if got, err := dataruntime.VerifyStoppedAuthorCut(ctx, restored, keyspace.Version, verified, nil, true); err != nil || got != frozenCut {
+		t.Fatalf("restored image differs from the exact frozen Graph and Original: %+v %v", got, err)
 	}
 }

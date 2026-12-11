@@ -59,6 +59,8 @@ Remove the dense durable Graph/Source/Receipt mirrors and whole-history transfer
 
 Hold configured memory, workspace budgets and admitted concurrency fixed. Grow Graph, Source, causal, Receipt and Origin state independently during public and peer traffic, startup, replay, Snapshot, Backup/restore and generation retirement. Prove each applicable resident owner and its peak work stay bounded. Include slow streams, stalled readers, oversized valid rows, cancellation, capacity refusal and uncertain selection. Verify exact outcomes and preserve authenticated visibility. Attribute retained and peak application heap, Tarp/runtime overhead and OS file memory separately. Compare Tarp-only and generic Lantern LRU reuse under the same total budget after functional cutover and old-path removal.
 
+Grow these state owners together under the same limits. Exercise public serving and a retained predecessor read pin during signed Snapshot installation and continuation replay, then verify cold reopen, Backup and restore of the witnessed cut. Measure overlapping ownership directly. Measurements obtained by scaling one owner at a time cover the individual paths.
+
 The Lean model checks the stated abstract rules and transitions. Go implementation conformance, actual disk write ordering and process memory measurements require runtime evidence at the corresponding production entry points. Follow the [verification guide](../formal/README.md) and the open implementation Issues.
 
 ## Verification

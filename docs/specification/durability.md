@@ -282,11 +282,13 @@ Accepted work bypasses fresh admission and reduces the capacity available to
 fresh work until its files release. Memory-only Origin frontiers and
 verification without spill carry no file reservation.
 
-An enrolled D4 ordinary write uses the native batch or bounded staged input
-on the active generation. Refuse a write that cannot fit those paths before
-application selection. Never convert a checked ordinary write limit into a
-whole-generation copy. Lantern prepares physical custody settlement for the
-exact native cut independently of Tarp. See the
+An ordinary write uses the native batch or bounded staged input on the active
+generation. Definite native staged capacity refusal leaves the selected cut
+unchanged. Refuse it as exhausted capacity unless a bounded preparation of the
+same exact effect can fit the existing active write limits. Whole-generation
+copies are reserved for explicit verified image transfer, restore and other
+documented generation lifecycles. For enrolled D4, Lantern prepares physical
+custody settlement for the exact native cut independently of Tarp. See the
 [D4 custody contract](ha.md#node-recovery-and-destructive-loss).
 
 Sweep expired and superseded rows against a fresh checked preimage using
@@ -328,6 +330,7 @@ transport, process and filesystem boundaries.
 - `Lantern.Durability.replacementChargesBothWhileBorrowed` bounds both versions during overlap.
 - `Lantern.Durability.acceptedRecoveryChargeReducesFreshVolume` checks that charged recovery workspace can prevent further fresh volume admission.
 - `Lantern.Durability.retainedHistoryDoesNotEnlargeAdmittedPage` bounds peak admitted page workspace for arbitrary-length durable histories.
+- `Lantern.Durability.active_write_limit_preserves_predecessor` and `Lantern.Durability.active_write_never_changes_generation` check definite capacity refusal and active-generation publication.
 - `Lantern.Durability.recoveryAllowanceSurvivesExecution` preserves the accepted owner's recovery allowance across any modeled execution, interruption and reopen.
 - `Lantern.Durability.publicUsesExactlySelectedCut` establishes that a public view is an entire selected cut.
 - `Lantern.Durability.definiteAbortLeavesPublishedCutUnchanged` preserves the previous selected and public cut.

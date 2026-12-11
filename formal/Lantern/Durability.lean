@@ -245,6 +245,23 @@ structure Proposal where
 def Proposal.admitted (p : Proposal) : Prop :=
   p.requiredRecovery ≤ p.retainedRecovery ∧ p.before.revision < p.after.revision
 
+/-- A successful ordinary write uses an admitted native batch or staged input
+on the selected generation. Generation transfer has its own proof. -/
+def selectActiveRows (prior candidate : Cut) (batchFits stagedFits : Bool) : Cut :=
+  if (batchFits || stagedFits) = true ∧ prior.generation = candidate.generation ∧
+      candidate.revision = prior.revision + 1 then candidate else prior
+
+theorem active_write_limit_preserves_predecessor (prior candidate : Cut) :
+    selectActiveRows prior candidate false false = prior := by
+  simp [selectActiveRows]
+
+theorem active_write_never_changes_generation (prior candidate : Cut) (batchFits stagedFits : Bool) :
+    (selectActiveRows prior candidate batchFits stagedFits).generation = prior.generation := by
+  unfold selectActiveRows
+  split
+  next admitted => exact admitted.2.1.symm
+  next => rfl
+
 inductive Phase where
   | serving (cut : Cut)
   | staged (p : Proposal)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"time"
 
@@ -63,8 +64,11 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 	}
 	db, err := open(ctx, dir, expected, cacheConfig.TarpBudgets)
 	if err != nil {
-		if replication.nativePeerPlane {
+		if replication.nativePeerPlane && errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("native peer startup requires a D4-enrolled graph at %q (use data-author init for new custody or restore-graph-store with its independently witnessed final cut): %w", dir, err)
+		}
+		if replication.nativePeerPlane {
+			return nil, fmt.Errorf("open D4-enrolled Graph at %q: %w", dir, err)
 		}
 		return nil, err
 	}

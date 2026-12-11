@@ -931,13 +931,18 @@ func (r runningPhysicalReceiptSnapshot) await(t *testing.T, ctx context.Context)
 
 func startPhysicalReceiptSnapshotPump(t *testing.T, ctx context.Context, donor, receiver *enrolledGraphPeer, policy mutationreceipt.Config, spool string) (runningPhysicalReceiptSnapshot, func()) {
 	t.Helper()
+	return startEnrolledReceiptSnapshotPump(t, ctx, donor, receiver, newEnrolledReceiptSnapshotInstaller(t, receiver, policy, spool))
+}
+
+func startEnrolledReceiptSnapshotPump(t *testing.T, ctx context.Context, donor, receiver *enrolledGraphPeer, installer boundedEnrolledSnapshotInstaller) (runningPhysicalReceiptSnapshot, func()) {
+	t.Helper()
 	transport, err := replication.NewVerifiedPeerTransportWithMutationLimit(receiver.client, func(origin string) bool {
 		return origin == donor.member.Origin
 	}, enrolledGraphSendLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	observed := &physicalSpoolInstaller{boundedEnrolledSnapshotInstaller: newEnrolledReceiptSnapshotInstaller(t, receiver, policy, spool), attempts: make(chan physicalSpoolAttempt, 1)}
+	observed := &physicalSpoolInstaller{boundedEnrolledSnapshotInstaller: installer, attempts: make(chan physicalSpoolAttempt, 1)}
 	snapshots := replication.NewPeerSnapshotReceiverWithLiveCoverage(observed, receiver.runtime.LiveSnapshotCoverage())
 	lifecycle := &enrolledGraphBootstrap{ready: make(chan struct{})}
 	pump := replication.NewPump(replication.Config{

@@ -2446,12 +2446,13 @@ type physicalReceiptOriginCut struct {
 }
 
 type physicalReceiptOriginExpected struct {
-	Workspace string
-	Phase     string
-	Cut       physicalReceiptOriginCut
-	Retained  int
-	Request   []byte
-	Original  []byte
+	Workspace   string
+	Phase       string
+	Cut         physicalReceiptOriginCut
+	Retained    int
+	Request     []byte
+	Original    []byte
+	StoppedRows []tarp.Entry
 }
 
 func openPhysicalReceiptOriginGraph(t *testing.T, cfg ReceiptDatabaseConfig, fresh bool) (*graphstore.DB, *graphcache.GraphCache[string, *pb.Vertex], TarpGraphStager) {
@@ -2540,6 +2541,25 @@ func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, _ physicalENOSPCVolume
 	expected := physicalReceiptOriginExpected{
 		Workspace: filepath.Base(workspace), Cut: observePhysicalReceiptOriginCut(t, seed.GraphStore()), Retained: seed.log.Len(),
 	}
+	operationID := request.GetReceiptContext().GetOperationIds()[0]
+	if err := seed.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		keys := [][]byte{
+			tarpServiceKey(view.Generation, tarpReceiptManifest),
+			append(tarpServiceKey(view.Generation, tarpReceiptRow), operationID...),
+			tarpServiceKey(view.Generation, tarpRelayManifest),
+			tarpOriginKey(view.Generation, cfg.NodeID),
+		}
+		for _, key := range keys {
+			value, err := view.Snapshot.Get(key)
+			if err != nil {
+				return err
+			}
+			expected.StoppedRows = append(expected.StoppedRows, tarp.Entry{Key: key, Value: value})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if expected.Request, err = proto.Marshal(request); err != nil {
 		t.Fatal(err)
 	}
@@ -2553,7 +2573,7 @@ func testPhysicalENOSPCReceiptOriginRebuild(t *testing.T, _ physicalENOSPCVolume
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, phase := range []string{"refuse", "refuse-index", "reopen"} {
+	for _, phase := range []string{"refuse-open", "refuse", "refuse-index", "reopen"} {
 		t.Run(phase, func(t *testing.T) {
 			if phase == "refuse-index" {
 				// The authoritative DATA and CURRENT stay in place. Removing
@@ -2593,7 +2613,8 @@ func testPhysicalENOSPCReceiptOriginChild(t *testing.T, volume physicalENOSPCVol
 	var expected physicalReceiptOriginExpected
 	if len(oracle) > 8<<10 || json.Unmarshal([]byte(oracle), &expected) != nil ||
 		!strings.HasPrefix(expected.Workspace, "lantern-enospc-") || filepath.Base(expected.Workspace) != expected.Workspace ||
-		(expected.Phase != "refuse" && expected.Phase != "refuse-index" && expected.Phase != "reopen") {
+		len(expected.StoppedRows) != 4 || (expected.Phase != "refuse-open" && expected.Phase != "refuse" &&
+		expected.Phase != "refuse-index" && expected.Phase != "reopen") {
 		t.Fatal("invalid physical Receipt Origin child oracle")
 	}
 	ctx, workspace := t.Context(), filepath.Join(volume.root, expected.Workspace)
@@ -2606,6 +2627,43 @@ func testPhysicalENOSPCReceiptOriginChild(t *testing.T, volume physicalENOSPCVol
 	cfg := certifiedReceiptOrdinaryAddConfig(path)
 	cfg.Now = time.UnixMilli(expected.Cut.HighWater)
 	cfg.Receipt.ClockHighWater = cfg.Now
+	if expected.Phase == "refuse-open" {
+		// Preserve the stopped store's INDEX. This boundary is the actual
+		// Tarp cold open, before Lantern can construct a serving runtime.
+		current := filepath.Join(path, "CURRENT")
+		selected, err := os.ReadFile(current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := volume.exhaust(t, workspace)
+		if err := unix.Statfs(path, &fs); err != nil || fs.Fsid != volume.fs.Fsid || fs.Bavail != 0 {
+			t.Fatalf("cold open requires zero available blocks on the verified filesystem: %d, %v", fs.Bavail, err)
+		}
+		db, err := graphstore.OpenExisting(ctx, path, cfg.NodeID)
+		if db != nil {
+			t.Cleanup(func() { _ = db.Close() })
+			t.Fatal("a cold Graph owner was returned on the exhausted filesystem")
+		}
+		failure := requirePhysicalCapacityFailure(t, err)
+		if failure.Operation != "open" || failure.Outcome != tarp.NotApplied {
+			t.Fatalf("cold native open did not report a definite refusal: %v", failure)
+		}
+		for _, row := range expected.StoppedRows {
+			got, err := tarp.InspectKey(ctx, path, row.Key)
+			if err != nil || !bytes.Equal(got, row.Value) {
+				t.Fatalf("stopped inspection changed or could not verify service row %x: %v", row.Key, err)
+			}
+		}
+		if observed, err := os.ReadFile(current); err != nil || !bytes.Equal(observed, selected) {
+			t.Fatalf("refused native open or stopped inspection changed CURRENT: %v", err)
+		}
+		release()
+		if err := unix.Statfs(path, &fs); err != nil || fs.Fsid != volume.fs.Fsid || fs.Bavail == 0 {
+			t.Fatalf("releasing the filler did not return capacity to the same volume: %d, %v", fs.Bavail, err)
+		}
+		t.Logf("cold open refused; stopped inspection matched four exact service rows and CURRENT, then released %d available blocks", fs.Bavail)
+		return
+	}
 	if expected.Phase == "refuse-index" {
 		current := filepath.Join(path, "CURRENT")
 		selected, err := os.ReadFile(current)
@@ -2673,6 +2731,10 @@ func testPhysicalENOSPCReceiptOriginChild(t *testing.T, volume physicalENOSPCVol
 		t.Fatal(err)
 	}
 	public := activatePhysicalReceiptOriginRuntime(t, ready)
+	vertex, err := public.GetVertex(ctx, &pb.GetVertexRequest{Key: request.GetVertices()[0].GetKey()})
+	if err != nil || !proto.Equal(vertex.GetVertex(), request.GetVertices()[0]) {
+		t.Fatalf("exact Original Vertex after cold reopen = %v/%v", vertex, err)
+	}
 	replay, err := public.PutVertices(ctx, &request)
 	if err != nil || !proto.Equal(replay, &original) || ready.log.Len() != expected.Retained {
 		t.Fatalf("exact if-absent original retry = %v/%v", replay, err)

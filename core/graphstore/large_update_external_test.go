@@ -1,6 +1,7 @@
 package graphstore_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -11,13 +12,13 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-func TestReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T) {
-	t.Run("existing peer first", func(t *testing.T) { testReplacementGenerationPreservesPendingEdgeAddOwners(t, true, 1) })
-	t.Run("new edge original first", func(t *testing.T) { testReplacementGenerationPreservesPendingEdgeAddOwners(t, false, 0) })
-	t.Run("new edge peer first", func(t *testing.T) { testReplacementGenerationPreservesPendingEdgeAddOwners(t, false, 1) })
+func TestInterveningRowWritePreservesPendingEdgeAddOwners(t *testing.T) {
+	t.Run("existing peer first", func(t *testing.T) { testInterveningRowWritePreservesPendingEdgeAddOwners(t, true, 1) })
+	t.Run("new edge original first", func(t *testing.T) { testInterveningRowWritePreservesPendingEdgeAddOwners(t, false, 0) })
+	t.Run("new edge peer first", func(t *testing.T) { testInterveningRowWritePreservesPendingEdgeAddOwners(t, false, 1) })
 }
 
-func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existing bool, firstOwner int) {
+func testInterveningRowWritePreservesPendingEdgeAddOwners(t *testing.T, existing bool, firstOwner int) {
 	t.Helper()
 	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
 	db, err := graphstore.Open(ctx, dir, node)
@@ -100,7 +101,7 @@ func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existi
 		owners[i] = stage.StoredEdgeAddOwner()
 		stage.Commit()
 	}
-	if err := graphstore.ReplaceRowsForOwnerTest(ctx, db); err != nil {
+	if err := writeInterveningServiceRow(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	checkSources := func(view *graphstore.ReadView, expected [2]bool) {
@@ -133,16 +134,12 @@ func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existi
 		}
 	}
 	generation, lineage, revision := old.Generation, old.Lineage(), old.Revision
-	var copiedGeneration uint64
 	check := func(store *graphstore.DB, expected [2]bool) {
 		t.Helper()
 		if err := store.WithReadView(func(view *graphstore.ReadView) error {
-			if copiedGeneration == 0 {
-				copiedGeneration = view.Generation
-			}
-			if copiedGeneration == generation || view.Generation != copiedGeneration || view.Revision <= revision ||
+			if view.Generation != generation || view.Revision <= revision ||
 				store == db && view.Lineage() != lineage {
-				t.Fatalf("unexpected copy cut %d, lineage %d, revision %d", view.Generation, view.Lineage(), view.Revision)
+				t.Fatalf("unexpected active cut %d, lineage %d, revision %d", view.Generation, view.Lineage(), view.Revision)
 			}
 			checkSources(view, expected)
 			return nil
@@ -157,7 +154,7 @@ func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existi
 		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
 			return owner.StoreRows(ctx, rows, snap, w, gen, keys)
 		}); err != nil {
-			t.Fatalf("repair Add %d after copy: %v", i, err)
+			t.Fatalf("repair Add %d after later write: %v", i, err)
 		}
 		owner.StoragePublished()
 		published[i] = true
@@ -178,8 +175,8 @@ func testReplacementGenerationPreservesPendingEdgeAddOwners(t *testing.T, existi
 	check(reopened, [2]bool{true, true})
 }
 
-func TestReplacementGenerationPreservesImplicitEdgePutEndpoints(t *testing.T) {
-	for _, name := range []string{"selected before copy", "repair after copy"} {
+func TestInterveningRowWritePreservesImplicitEdgePutEndpoints(t *testing.T) {
+	for _, name := range []string{"selected before later write", "repair after later write"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
@@ -242,7 +239,7 @@ func TestReplacementGenerationPreservesImplicitEdgePutEndpoints(t *testing.T) {
 				}, nil, expected)
 			}
 			var refusal error
-			if name == "repair after copy" {
+			if name == "repair after later write" {
 				refusal = errors.New("definitely refused Edge Put")
 			}
 			published, err := write(stage, refusal)
@@ -254,12 +251,12 @@ func TestReplacementGenerationPreservesImplicitEdgePutEndpoints(t *testing.T) {
 				retained = stage.RetainForRepair()
 				stage.Commit()
 			}
-			if err := graphstore.ReplaceRowsForOwnerTest(ctx, db); err != nil {
+			if err := writeInterveningServiceRow(ctx, db); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
-				if view.Generation == prior.Generation || view.Lineage() != prior.Lineage() {
-					t.Fatalf("physical copy kept generation or changed lineage, got %d/%d, prior %d/%d", view.Generation, view.Lineage(), prior.Generation, prior.Lineage())
+				if view.Generation != prior.Generation || view.Revision <= prior.Revision || view.Lineage() != prior.Lineage() {
+					t.Fatalf("ordinary write changed generation or lineage, got %d/%d, prior %d/%d", view.Generation, view.Lineage(), prior.Generation, prior.Lineage())
 				}
 				return nil
 			}); err != nil {
@@ -268,7 +265,7 @@ func TestReplacementGenerationPreservesImplicitEdgePutEndpoints(t *testing.T) {
 			if refusal != nil {
 				published, err = write(retained, nil)
 				if err != nil {
-					t.Fatalf("repair Edge Put after copy: %v", err)
+					t.Fatalf("repair Edge Put after later write: %v", err)
 				}
 				err = cache.StorageRetainedEdgeResetsPublished(expected.Edge, published.Edge, retained)
 			} else {
@@ -278,7 +275,7 @@ func TestReplacementGenerationPreservesImplicitEdgePutEndpoints(t *testing.T) {
 				}
 			}
 			if err != nil || cache.StorageError() != nil {
-				t.Fatalf("acknowledge Edge Put after copy: %v, storage fault %v", err, cache.StorageError())
+				t.Fatalf("acknowledge Edge Put after later write: %v, storage fault %v", err, cache.StorageError())
 			}
 			if weight, live := cache.GetWeight(key.Tail, key.Head); weight != 7 || !live {
 				t.Fatalf("selected Edge Put = %g/%t, want 7/live", weight, live)
@@ -293,4 +290,11 @@ func TestReplacementGenerationPreservesImplicitEdgePutEndpoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeInterveningServiceRow(ctx context.Context, db *graphstore.DB) error {
+	return db.UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, rows graphstore.Writer) error {
+		rows.Put(append(graphstore.ServicePrefix(gen), 0x6f), []byte("intervening write"))
+		return nil
+	})
 }

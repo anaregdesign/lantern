@@ -82,12 +82,12 @@ func TestCheckedRowsCertifyAndFenceExactCommittedTarget(t *testing.T) {
 	}
 }
 
-func TestStagedLimitFallbackRequiresDefiniteCapacityFailure(t *testing.T) {
+func TestStagedCapacityRequiresDefiniteNativeLimit(t *testing.T) {
 	limit := &tarp.BatchLimitError{Kind: tarp.BatchInputCountLimit, Actual: 2, Limit: 1}
 	rejected := &tarp.OpError{Phase: "input", Outcome: tarp.NotApplied, Err: limit}
 	segmentLimit := &tarp.OpError{Phase: "prepare", Outcome: tarp.NotApplied, Err: tarp.ErrTooLarge}
-	if !canReplaceStagedLimit(rejected) || !canReplaceStagedLimit(segmentLimit) {
-		t.Fatal("definite staged limits did not permit generation replacement")
+	if !definiteStagedRowCapacity(rejected) || !definiteStagedRowCapacity(segmentLimit) {
+		t.Fatal("definite staged limits did not classify as capacity refusal")
 	}
 	for _, err := range []error{
 		&tarp.OpError{Phase: "input", Outcome: tarp.Unknown, Err: limit},
@@ -98,9 +98,76 @@ func TestStagedLimitFallbackRequiresDefiniteCapacityFailure(t *testing.T) {
 		&tarp.OpError{Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.Join(tarp.ErrTooLarge, tarp.ErrCommitUncertain)},
 		errors.Join(rejected, errors.New("cleanup failed")),
 	} {
-		if canReplaceStagedLimit(err) {
-			t.Fatalf("fallback allowed after %v", err)
+		if definiteStagedRowCapacity(err) {
+			t.Fatalf("inexact result classified as capacity refusal: %v", err)
 		}
+	}
+}
+
+func TestOversizedActiveWriteRefusesWithoutReplacingGeneration(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	options := tarp.Options{MaxRecordBytes: 256, TargetSegmentBytes: 512}
+	raw, err := tarp.Open(dir, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openDB(ctx, raw, dir, node, options, true)
+	if err != nil {
+		t.Fatal(errors.Join(err, raw.Close()))
+	}
+	defer db.Close()
+	key := func(gen uint64, index uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(gen), 1), index)
+	}
+	put := func(value string) error {
+		return db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, rows Writer) error {
+			rows.Put(key(gen, 0), []byte(value))
+			return nil
+		})
+	}
+	if err := put("predecessor"); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	value := bytes.Repeat([]byte{0x5a}, 180)
+	err = db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, rows Writer) error {
+		rows.Put(key(gen, 0), []byte("unselected candidate"))
+		// Each of these valid rows fits an empty segment, but two cannot
+		// share one. Cross the native staged segment limit on a small disk.
+		for i := uint32(1); i <= uint32(tarp.MaxStagedApplySegments)+16; i++ {
+			rows.Put(key(gen, i), value)
+		}
+		return nil
+	})
+	var outcome *tarp.OpError
+	if !errors.Is(err, ErrRowUpdateCapacity) || !errors.As(err, &outcome) ||
+		outcome.Phase != "prepare" || outcome.Outcome != tarp.NotApplied {
+		t.Fatalf("oversized active write did not return a distinct native capacity refusal: %v", err)
+	}
+	if err := db.WithReadView(func(view *ReadView) error {
+		if view.Generation != pin.Generation || view.Revision != pin.Revision ||
+			db.StorageObservation().GraphSnapshotGenerationReservations != 0 {
+			t.Fatalf("refused write moved or allocated a generation: %d/%d", view.Generation, view.Revision)
+		}
+		if got, err := view.Snapshot.Get(key(view.Generation, 0)); err != nil || string(got) != "predecessor" {
+			t.Fatalf("refused write changed the preimage: %q %v", got, err)
+		}
+		if _, err := view.Snapshot.Get(key(view.Generation, 1)); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("refused write exposed a staged row: %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := put("smaller retry"); err != nil {
+		t.Fatalf("usable predecessor refused a smaller write: %v", err)
+	}
+	if got, err := pin.Snapshot.Get(key(pin.Generation, 0)); err != nil || string(got) != "predecessor" {
+		t.Fatalf("old pin did not retain its predecessor: %q %v", got, err)
 	}
 }
 
@@ -287,7 +354,7 @@ func TestStagedInputRefusesOversizedPlan(t *testing.T) {
 			}
 			_, err = measureStagedInput(prepared.mutations(source, manifestEdit), 2<<20)
 			if !errors.As(err, &op) || op.Phase != "input" || op.Outcome != tarp.NotApplied ||
-				!errors.As(err, &limit) || limit.Kind != test.kind || !canReplaceStagedLimit(err) {
+				!errors.As(err, &limit) || limit.Kind != test.kind || !definiteStagedRowCapacity(err) {
 				t.Fatalf("prepared prefix changed the staged limit outcome: %v", err)
 			}
 		})
@@ -517,7 +584,7 @@ func TestUpdateRowsSegmentBoundary(t *testing.T) {
 	}
 }
 
-func TestUpdateRowsCoalescesAbsentDeletesBeforeGenerationCopy(t *testing.T) {
+func TestUpdateRowsCoalescesAbsentDeletesWithinSameGeneration(t *testing.T) {
 	ctx := t.Context()
 	node := hlc.NodeID{1}
 	dir := t.TempDir()
@@ -579,7 +646,7 @@ func TestUpdateRowsCoalescesAbsentDeletesBeforeGenerationCopy(t *testing.T) {
 	}
 }
 
-func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
+func TestRowWritesPreserveLineageUntilExplicitPublication(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -611,55 +678,39 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 		}
 	}
 	checkRetired(0, 0)
-	plan := newRowUpdate(ctx, old.Generation, db.planDir, &db.rowRunFiles)
-	defer plan.sorter.Close()
-	for i := uint32(4); i <= 4096+4; i++ {
-		plan.Put(key(old.Generation, i), []byte("added"))
-	}
-	plan.Put(key(old.Generation, 1), []byte("new"))
-	plan.Delete(key(old.Generation, 3))
-	if plan.err != nil {
-		t.Fatal(plan.err)
-	}
-	if err := plan.sorter.Seal(); err != nil {
-		t.Fatal(err)
-	}
-	// Test the same copy path used after a definite ApplyStaged limit,
-	// without manufacturing a million-row input or running out of disk.
-	if err := func() error {
-		db.mu.Lock()
-		defer db.mu.Unlock()
-		next := db.head
-		if err := next.advance(); err != nil {
-			return err
+	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, rows Writer) error {
+		for i := uint32(4); i <= 4096+4; i++ {
+			rows.Put(key(gen, i), []byte("added"))
 		}
-		return db.replaceRows(ctx, old.Snapshot, &plan, next)
-	}(); err != nil {
+		rows.Put(key(gen, 1), []byte("new"))
+		rows.Delete(key(gen, 3))
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	copied, err := db.Read()
+	written, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer copied.Close()
-	if copied.Generation == old.Generation || copied.Lineage() == 0 || copied.Lineage() != old.Lineage() || copied.Revision != old.Revision+1 {
-		t.Fatalf("copy lost lineage: old (%d,%d,%d) new (%d,%d,%d)", old.Generation, old.Revision, old.Lineage(), copied.Generation, copied.Revision, copied.Lineage())
+	defer written.Close()
+	if written.Generation != old.Generation || written.Lineage() == 0 || written.Lineage() != old.Lineage() || written.Revision != old.Revision+1 {
+		t.Fatalf("write lost lineage: old (%d,%d,%d) new (%d,%d,%d)", old.Generation, old.Revision, old.Lineage(), written.Generation, written.Revision, written.Lineage())
 	}
-	checkRetired(1, 1)
+	checkRetired(0, 0)
 	if err := db.Reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.raw.Get(generationMarker(old.Generation)); err != nil {
 		t.Fatal("reclamation removed the still-pinned physical generation", err)
 	}
-	checkRetired(1, 1)
+	checkRetired(0, 0)
 	for i, want := range map[uint32]string{1: "new", 2: "carry", 4096 + 4: "added"} {
-		got, err := copied.Snapshot.Get(key(copied.Generation, i))
+		got, err := written.Snapshot.Get(key(written.Generation, i))
 		if err != nil || string(got) != want {
-			t.Fatalf("copy row %d = %q %v, want %q", i, got, err, want)
+			t.Fatalf("written row %d = %q %v, want %q", i, got, err, want)
 		}
 	}
-	if _, err := copied.Snapshot.Get(key(copied.Generation, 3)); !errors.Is(err, tarp.ErrNotFound) {
+	if _, err := written.Snapshot.Get(key(written.Generation, 3)); !errors.Is(err, tarp.ErrNotFound) {
 		t.Fatalf("deleted row survived: %v", err)
 	}
 	if got, err := old.Snapshot.Get(key(old.Generation, 1)); err != nil || string(got) != "old" {
@@ -674,9 +725,9 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	if err := target.Publish(ctx, func(uint64, uint64, *tarp.Snapshot) error { return wantReject }); !errors.Is(err, wantReject) {
 		t.Fatal(err)
 	}
-	checkRetired(1, 1)
+	checkRetired(0, 0)
 	if err := db.WithReadView(func(view *ReadView) error {
-		if view.Lineage() != copied.Lineage() {
+		if view.Lineage() != written.Lineage() {
 			t.Fatalf("rejected publication changed lineage: %d", view.Lineage())
 		}
 		return nil
@@ -686,10 +737,10 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 	if err := target.Publish(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	checkRetired(2, 2)
+	checkRetired(2, 1)
 	if err := db.WithReadView(func(view *ReadView) error {
-		if view.Lineage() != target.ID() || view.Lineage() == copied.Lineage() || copied.Lineage() != old.Lineage() {
-			t.Fatalf("explicit publication did not change lineage: old %d, copied %d, new %d", old.Lineage(), copied.Lineage(), view.Lineage())
+		if view.Lineage() != target.ID() || view.Lineage() == written.Lineage() || written.Lineage() != old.Lineage() {
+			t.Fatalf("explicit publication did not change lineage: old %d, written %d, new %d", old.Lineage(), written.Lineage(), view.Lineage())
 		}
 		return nil
 	}); err != nil {
@@ -699,13 +750,13 @@ func TestRowCopyPreservesLineageUntilExplicitPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRetired(1, 1)
-	if err := copied.Close(); err != nil {
+	if err := written.Close(); err != nil {
 		t.Fatal(err)
 	}
 	checkRetired(0, 0)
 }
 
-func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
+func TestStagedRowsPreserveLargestLegalRowAndSmallTail(t *testing.T) {
 	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
 	db, err := Open(ctx, dir, node)
 	if err != nil {
@@ -718,8 +769,8 @@ func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
 	const tail = 513
 	large := bytes.Repeat([]byte{0xa5}, maxRecordBytes-len(key(1, 0))-48)
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, writer Writer) error {
-		// Force the largest legal record through the spill path before the
-		// physical copy. The duplicate absent Delete coalesces away.
+		// Force the largest legal record through the spill path. The
+		// duplicate absent Deletes coalesce away.
 		absent := key(gen, tail+1)
 		for range tarp.MaxWriteBatchEntries {
 			writer.Delete(absent)
@@ -741,7 +792,10 @@ func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = old.Close() })
 
-	if err := ReplaceRowsForOwnerTest(ctx, db); err != nil {
+	if err := db.UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, rows Writer) error {
+		rows.Put(append(ServicePrefix(gen), 0x6f), []byte("publication witness"))
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	assertRows := func(view *ReadView) {
@@ -760,33 +814,24 @@ func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
 	var selected uint64
 	if err := db.WithReadView(func(view *ReadView) error {
 		selected = view.Generation
-		if selected == old.Generation || view.Revision != old.Revision+1 || view.Lineage() != old.Lineage() {
-			t.Fatal("replacement changed logical lineage or selected the wrong cut")
+		if selected != old.Generation || view.Revision != old.Revision+1 || view.Lineage() != old.Lineage() {
+			t.Fatal("ordinary write changed logical lineage or selected the wrong cut")
 		}
 		assertRows(view)
 		got, err := view.Rows().ServiceRecord(0x6f)
-		if err != nil || string(got) != "copy witness" {
-			t.Fatalf("copied mutation row = %q, %v", got, err)
+		if err != nil || string(got) != "publication witness" {
+			t.Fatalf("intervening service row = %q, %v", got, err)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Reclaim(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.raw.Get(generationMarker(old.Generation)); err != nil {
-		t.Fatal("old pin lost its physical generation", err)
-	}
 	assertRows(old)
+	if _, err := old.Rows().ServiceRecord(0x6f); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("old pin exposed the later service row: %v", err)
+	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if err := db.Reclaim(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.raw.Get(generationMarker(old.Generation)); !errors.Is(err, tarp.ErrNotFound) {
-		t.Fatal("old generation marker survived release and reclaim", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -805,28 +850,6 @@ func TestRowCopyPreservesLargestLegalRowAndSmallTail(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// ReplaceRowsForOwnerTest exercises the production generation copy without
-// manufacturing the engine's segment-count limit in a cross-package test.
-func ReplaceRowsForOwnerTest(ctx context.Context, db *DB) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	base, err := db.raw.Snapshot()
-	if err != nil {
-		return err
-	}
-	next := db.head
-	plan := newRowUpdate(ctx, next.active, db.planDir, &db.rowRunFiles)
-	plan.Put(append(ServicePrefix(next.active), 0x6f), []byte("copy witness"))
-	err = errors.Join(plan.err, next.advance())
-	if err == nil {
-		err = plan.sorter.Seal()
-	}
-	if err == nil {
-		err = db.replaceRows(ctx, base, &plan, next)
-	}
-	return errors.Join(err, plan.sorter.Close(), base.Close())
 }
 
 func TestCanceledSpillLeavesCommittedRowsUnchanged(t *testing.T) {

@@ -523,8 +523,8 @@ type ReadView struct {
 func (v *ReadView) Database() *DB { return v.db }
 
 // Lineage identifies the selected graph image within this database handle.
-// Row commits can change the preimage and physical generation without changing
-// lineage. Generation.Publish starts a different image.
+// Ordinary row commits retain the selected generation and lineage.
+// Generation.Publish starts a different image.
 func (v *ReadView) Lineage() uint64 { return v.lineage }
 
 // Read obtains an active read cut while generation switches and writers run.

@@ -2,6 +2,7 @@ package dataruntime
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
@@ -424,6 +425,16 @@ func SignEnrolledLifecycleOriginal(m *pb.Mutation, key ed25519.PrivateKey, cover
 	}
 	m.D4OriginalProof, err = coverage.SignOriginal(key, statement, cohort, low, high)
 	return err
+}
+
+// EnrolledLifecycleOrigin reads the exact primary point and checks it against
+// the selected Origin root on the supplied pin. Resume exposes sequences only.
+func EnrolledLifecycleOrigin(ctx context.Context, rt *ServingRuntime, view *graphstore.ReadView, id hlc.NodeID) (OriginState, error) {
+	cut, err := rt.tarp.readCut(view.Snapshot, view.Generation)
+	if err != nil {
+		return OriginState{}, err
+	}
+	return readTarpOriginProof(ctx, view.Snapshot, view.Generation, cut.originProof, id, nil)
 }
 
 func lifecycleScalePhase(name string, work func()) (result lifecycleScaleMeasurement) {

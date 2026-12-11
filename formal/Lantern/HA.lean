@@ -721,6 +721,175 @@ theorem d4_successor_requires_prepared_checkpoint (plan : D4PreparedSelection) :
       ¬ mayActivateD4Selection plan plan.successor plan.certificate true none := by
   simp [mayResumeD4Selection, mayActivateD4Selection]
 
+structure ReceiptEpochPolicy where
+  epoch : Nat
+  fingerprint : Durability.Bytes
+  deriving DecidableEq
+
+structure StoppedReceiptFence where
+  author : Nat
+  frozen : D4NativeSelectionPoint
+  profile : ReceiptEpochPolicy
+  highWater : Nat
+  deriving DecidableEq
+
+structure StoppedReceiptDonorBinding where
+  predecessorCertificate : Nat
+  successorCertificate : Nat
+  predecessor : ReceiptEpochPolicy
+  successor : ReceiptEpochPolicy
+  frozen : D4NativeSelectionPoint
+  staged : D4NativeSelectionPoint
+  member : Nat
+  fences : List StoppedReceiptFence
+  artifact : Nat
+  deriving DecidableEq
+
+structure StoppedReceiptPlan where
+  donor : StoppedReceiptDonorBinding
+  predecessor : D4NativeSelectionPoint
+  successor : D4NativeSelectionPoint
+  highWater : Nat
+  deriving DecidableEq
+
+structure StoppedReceiptOriginal where
+  original : Durability.Original
+  resource : Durability.Bytes
+  deadline : Nat
+  deriving DecidableEq
+
+structure StoppedReceiptCut where
+  native : D4NativeSelectionPoint
+  profile : ReceiptEpochPolicy
+  highWater : Nat
+  active : List StoppedReceiptOriginal
+  retired : List StoppedReceiptOriginal
+
+def StoppedReceiptCut.originals (cut : StoppedReceiptCut) : List StoppedReceiptOriginal :=
+  cut.active ++ cut.retired
+
+/-- A logical view of the ordered merge. The epoch and operation key coalesces
+equal rows, and prevents conflicting rows from occupying one retired slot. -/
+def exactRetiredReceiptProjection (highWater : Nat)
+    (retired input : List StoppedReceiptOriginal) : Prop :=
+  (retired.map (fun row => (row.original.identity.epoch, row.original.identity.operation))).Nodup ∧
+    ∀ row, row ∈ retired ↔ row ∈ input.filter (fun row => highWater < row.deadline)
+
+structure StoppedReceiptEvidence where
+  /-- Certified predecessor fences, donor and operator signatures, and full artifact. -/
+  authenticatedDonor : Option StoppedReceiptDonorBinding
+  donorFrozen : StoppedReceiptCut
+  donorStaged : StoppedReceiptCut
+  localFrozen : StoppedReceiptCut
+  localStaged : StoppedReceiptCut
+  predecessorAuthors : List Nat
+  localAuthor : Nat
+  frozen : Bool
+  pendingOriginal : Option Nat
+  currentAuthority : Bool
+  prepared : Option StoppedReceiptPlan
+  configured : ReceiptEpochPolicy
+  /-- Exact durable reservation and the allocator's issuance state before it. -/
+  reservedEpoch : Option Nat
+  previouslyIssued : Nat → Prop
+
+def StoppedReceiptEvidence.predecessorOriginals (e : StoppedReceiptEvidence) :
+    List StoppedReceiptOriginal :=
+  e.localFrozen.originals ++ e.donorFrozen.originals
+
+/-- Separate native cuts and profile bindings keep the stopped transition
+outside ordinary same-epoch Snapshot or restart admission. Receipt lists are
+logical streams rather than an in-memory representation. -/
+structure CanSelectStoppedReceiptEpoch (plan : StoppedReceiptPlan) (e : StoppedReceiptEvidence) : Prop where
+  donor : e.authenticatedDonor = some plan.donor
+  donorFrozen : e.donorFrozen.native = plan.donor.frozen
+  donorStaged : e.donorStaged.native = plan.donor.staged
+  donorPredecessor : e.donorFrozen.profile = plan.donor.predecessor
+  donorSuccessor : e.donorStaged.profile = plan.donor.successor
+  frozen : e.frozen = true
+  settled : e.pendingOriginal = none
+  authority : e.currentAuthority = true
+  localFrozen : e.localFrozen.native = plan.predecessor
+  localStaged : e.localStaged.native = plan.successor
+  advancesGeneration : plan.predecessor.generation < plan.successor.generation
+  localPredecessor : e.localFrozen.profile = plan.donor.predecessor
+  localSuccessor : e.localStaged.profile = plan.donor.successor
+  donorFence : ⟨plan.donor.member, e.donorFrozen.native, e.donorFrozen.profile,
+    e.donorFrozen.highWater⟩ ∈ plan.donor.fences
+  receiverFence : ⟨e.localAuthor, e.localFrozen.native, e.localFrozen.profile,
+    e.localFrozen.highWater⟩ ∈ plan.donor.fences
+  fenceAuthors : plan.donor.fences.map StoppedReceiptFence.author = e.predecessorAuthors
+  oneFencePerAuthor : e.predecessorAuthors.Nodup
+  allFences : ∀ fence ∈ plan.donor.fences,
+    fence.profile = plan.donor.predecessor ∧ fence.highWater ≤ plan.highWater
+  prepared : e.prepared = some plan
+  configured : e.configured = plan.donor.successor
+  reserved : e.reservedEpoch = some plan.donor.successor.epoch
+  fresh : ¬ e.previouslyIssued plan.donor.successor.epoch
+  previous : e.previouslyIssued plan.donor.predecessor.epoch
+  previousOriginal : ∀ row ∈ e.predecessorOriginals, e.previouslyIssued row.original.identity.epoch
+  donorHighWater : e.donorStaged.highWater = plan.highWater
+  receiverHighWater : e.localStaged.highWater = plan.highWater
+  donorEmptyActive : e.donorStaged.active = []
+  receiverEmptyActive : e.localStaged.active = []
+  donorRetires : exactRetiredReceiptProjection plan.highWater e.donorStaged.retired e.donorFrozen.originals
+  receiverRetires : exactRetiredReceiptProjection plan.highWater e.localStaged.retired e.predecessorOriginals
+
+theorem stopped_receipt_handoff_binds_profiles_and_conserves_original
+    (plan : StoppedReceiptPlan) (e : StoppedReceiptEvidence)
+    (selected : CanSelectStoppedReceiptEpoch plan e) (row : StoppedReceiptOriginal)
+    (previous : row ∈ e.predecessorOriginals) (live : plan.highWater < row.deadline) :
+    e.localFrozen.profile = plan.donor.predecessor ∧
+      e.localStaged.profile = plan.donor.successor ∧
+      e.localFrozen.highWater ≤ e.localStaged.highWater ∧
+      (∀ fence ∈ plan.donor.fences, fence.highWater ≤ e.localStaged.highWater) ∧
+      e.localStaged.active = [] ∧ row ∈ e.localStaged.retired ∧
+      row.original.identity.epoch ≠ plan.donor.successor.epoch := by
+  have retained := (selected.receiverRetires.2 row).2 (by simp [previous, live])
+  have distinct : row.original.identity.epoch ≠ plan.donor.successor.epoch := by
+    intro same
+    exact selected.fresh (same ▸ selected.previousOriginal row previous)
+  have clock := (selected.allFences _ selected.receiverFence).2
+  have frozenClocks (fence : StoppedReceiptFence) (included : fence ∈ plan.donor.fences) :
+      fence.highWater ≤ e.localStaged.highWater :=
+    selected.receiverHighWater.symm ▸ (selected.allFences fence included).2
+  exact ⟨selected.localPredecessor, selected.localSuccessor,
+    selected.receiverHighWater.symm ▸ clock, frozenClocks, selected.receiverEmptyActive, retained, distinct⟩
+
+theorem stopped_receipt_handoff_retires_exact_in_horizon_union
+    (plan : StoppedReceiptPlan) (e : StoppedReceiptEvidence)
+    (selected : CanSelectStoppedReceiptEpoch plan e) (row : StoppedReceiptOriginal) :
+    row ∈ e.localStaged.retired ↔ row ∈ e.predecessorOriginals ∧ e.localStaged.highWater < row.deadline := by
+  simpa [selected.receiverHighWater] using selected.receiverRetires.2 row
+
+theorem stopped_receipt_handoff_refuses_pending_or_changed_inputs
+    (plan : StoppedReceiptPlan) (e : StoppedReceiptEvidence)
+    (invalid : e.pendingOriginal ≠ none ∨ e.authenticatedDonor ≠ some plan.donor ∨
+      e.prepared ≠ some plan ∨ e.configured = plan.donor.predecessor) :
+    ¬ CanSelectStoppedReceiptEpoch plan e := by
+  intro selected
+  rcases invalid with pending | artifact | checkpoint | predecessor
+  · exact pending selected.settled
+  · exact artifact selected.donor
+  · exact checkpoint selected.prepared
+  · have sameEpoch := congrArg ReceiptEpochPolicy.epoch (predecessor.symm.trans selected.configured)
+    exact selected.fresh (sameEpoch ▸ selected.previous)
+
+def mayServeStoppedReceiptSuccessor (plan : StoppedReceiptPlan) (selected : D4NativeSelectionPoint)
+    (configured : ReceiptEpochPolicy) (settled : Option StoppedReceiptPlan) (currentProof : Bool) : Prop :=
+  selected = plan.successor ∧ configured = plan.donor.successor ∧ settled = some plan ∧ currentProof = true
+
+theorem stopped_receipt_handoff_requires_exact_settled_successor
+    (plan : StoppedReceiptPlan) (e : StoppedReceiptEvidence) (prepared : CanSelectStoppedReceiptEpoch plan e)
+    (settled : Option StoppedReceiptPlan) (currentProof : Bool) :
+    ¬ mayServeStoppedReceiptSuccessor plan plan.predecessor e.configured settled currentProof ∧
+      ¬ mayServeStoppedReceiptSuccessor plan plan.successor e.configured none currentProof := by
+  constructor
+  · intro served
+    have sameGeneration := congrArg D4NativeSelectionPoint.generation served.1
+    exact (Nat.ne_of_lt prepared.advancesGeneration) sameGeneration
+  · simp [mayServeStoppedReceiptSuccessor]
+
 inductive D4NativeOutcome where
   | unapplied
   | committed

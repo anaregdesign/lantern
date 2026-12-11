@@ -305,6 +305,59 @@ current roster and certificate interval. Lease renewal cannot replace or extend
 that response's admission. The ordinary live catch-up workflow does not initiate
 this operator-approved epoch transition.
 
+### Stopped Receipt epoch handoff
+
+A change to the Receipt deployment epoch, with or without a policy change,
+uses a stopped, enrolled `data-author` successor. A policy change also requires
+a fresh Receipt epoch. Quiesce admission, resolve every pending Original against
+the exact selected native cut, and durably fence every predecessor Author before
+preparing the donor artifact. The reviewed handoff and all predecessor fences
+bind the predecessor and successor Receipt pairs, each containing an epoch and
+policy fingerprint. Each predecessor also attests its own exact frozen native
+cut, Receipt pair and high-water. The donor
+and operator signatures bind that handoff, the verified frozen donor cut, the
+exact staged donor cut and the complete canonical artifact. The predecessor
+pair is required even when all its Receipts have expired. Validate both pairs
+independently of the D4 history epoch. The operator's durable issuance custody
+accounts for genesis and reserves a fresh epoch for each reviewed handoff. An
+abandoned reservation stays consumed. This custody survives restart and Graph
+image restore.
+
+Construct the donor Snapshot from the verified frozen Graph and Origin evidence
+and a separately verified next Receipt ledger. Its active catalog is empty.
+At one authenticated Receipt high-water, stream the exact union of every
+unexpired active and retired Original from the frozen donor and, at each
+receiver, its frozen local catalog. Compute the maximum frozen high-water from
+all verified fences and require the authenticated high-water to be at least that
+maximum. A row is unexpired when its original deadline is strictly greater than
+that high-water. Move predecessor Originals into the
+retired catalog under their original epoch and policy. Preserve operation and
+group identities, position and count, contribution identity, resource, intent,
+exact result bytes and deadline. The Receipt epoch and operation form the exact
+identity used to coalesce matching records. Conflicting rows,
+changed policy within an epoch and capacity refusal leave the predecessor
+selected. Verify postings and exact catalog coverage by bounded ordered scans
+and charged disk staging. Any staged, active and retired generations, spools,
+and mandatory recovery space share their admitted budgets. Keep Graph, Origin,
+Relay and D4 evidence subject to the existing successor checks, including the
+exact local Original witness. Drop no live Receipt to fit the successor policy.
+
+Use the stopped fence, `propose-successor`, offline `sign-successor`, and
+`install-successor` operations for this handoff. Supply predecessor configuration
+to verify the frozen state and persist the reviewed successor configuration for
+installation and restart. Before native selection, synchronize the independent
+prepared checkpoint binding the installed predecessor and hidden successor
+generation, revision, row digests, authenticated handoff, and exact successor
+configuration.
+The installer and `resume-successor` verify that checkpoint, the unchanged
+artifact identity and the configured successor Receipt pair before any selector
+write. If selection has already committed, verify the exact successor cut,
+configuration and current authority before settling custody. Start serving from
+that settled cut with a new endpoint generation. An unresolved Original,
+changed artifact, stale configuration or unverified cut leaves admission fenced.
+Live gap recovery and ordinary restart require the current Receipt pair. A
+retired or delayed predecessor ID has no execution authority under the successor.
+
 ### Live gap recovery within a selected D4 epoch
 
 For a proved Relay gap, a live donor can attest to a later native cut under
@@ -478,6 +531,16 @@ predecessor fence before hidden selection and uses the preserved native digest
 to settle interrupted custody. Qualify automated signed peer recovery with
 the same native authority and lifecycle checks on the exact candidate.
 
+Qualify the stopped Receipt handoff through an enrolled deployment with real
+predecessor operations. Exercise retained and expired Originals, changed
+policy and unchanged policy under a fresh epoch, and restart under stale and
+matching configurations. Verify exact receipt status under current authority,
+rejection of old-ID execution, and the successor's normal Receipt operations.
+Measure fixed-budget growth with a long retired catalog through staging,
+selection, cold reopen and reclaim. Interrupt before and after native selection
+and exercise physical capacity refusal with the independent checkpoint and
+exact graph and Receipt evidence intact.
+
 Real three-node OFF and OIDC evidence
 must cover GraphOnly and Receipt applicability on the exact candidate. Record
 actual authority/clock provenance and exercise faults in the supported
@@ -523,6 +586,7 @@ configured time source.
 - `Lantern.HA.create_original_requires_local_d4_admission` verifies that standalone Create uses ordinary D4 Original admission without a Delete deadline and refuses replicated and peer Create routes.
 - `Lantern.HA.d4_prepared_selector_cannot_substitute_rebuilt_rows`, `Lantern.HA.d4_prepared_predecessor_stays_fenced` and `Lantern.HA.d4_exact_native_selector_still_requires_current_proof` check both sides of interrupted native selection.
 - `Lantern.HA.d4_successor_requires_prepared_checkpoint` checks that even an exact successor needs an independently prepared custody checkpoint to resume selection or activate.
+- `Lantern.HA.stopped_receipt_handoff_binds_profiles_and_conserves_original` and `Lantern.HA.stopped_receipt_handoff_retires_exact_in_horizon_union` verify Receipt identity, monotone time and exact retention. `Lantern.HA.stopped_receipt_handoff_refuses_pending_or_changed_inputs` and `Lantern.HA.stopped_receipt_handoff_requires_exact_settled_successor` verify configuration and custody across the handoff.
 - `Lantern.HA.d4_live_refusal_settles_exact_predecessor` and `Lantern.HA.d4_reopened_predecessor_cannot_settle_refusal` distinguish the live owner's definite outcome from an unresolved reservation on reopen.
 - `Lantern.HA.d4_first_authority_rejects_substituted_predecessor_or_reused_identity` and `Lantern.HA.d4_first_authority_requires_sequence_one_and_absent_donor_origin` check independently pinned predecessor authority and fresh Origin admission.
 - `Lantern.HA.d4_genesis_refuses_existing_history` and `Lantern.HA.d4_genesis_retry_requires_same_selected_certificate` check the empty-history activation and interrupted-retry boundary.

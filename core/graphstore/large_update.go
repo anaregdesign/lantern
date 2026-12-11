@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 
@@ -21,8 +20,8 @@ import (
 
 // UpdateRows commits a graph mutation and its application records together.
 // If a single Tarp batch cannot hold the result, it stages the distinct
-// postimage across segments. prepare may be called again on the same snapshot
-// if its writes exceed a single batch.
+// edits on the active generation across native segments. prepare may be
+// called again on the same snapshot if its writes exceed a single batch.
 // It must only stage rows and return the same postimage on each invocation.
 func (db *DB) UpdateRows(ctx context.Context, prepare func(uint64, *tarp.Snapshot, Writer) error) error {
 	return db.UpdateRowsWithApplyWindow(ctx, prepare, nil)
@@ -30,7 +29,7 @@ func (db *DB) UpdateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 
 // RowApplyWindow names the unchanged active preimage just before and after an
 // ordinary Tarp Apply attempt. The callback runs under the GraphStore writer
-// lock and must not acquire that lock. An oversized fallback has no window.
+// lock and must not acquire that lock. Coalesced and staged writes have no window.
 type RowApplyWindow func(generation, revision uint64, active bool)
 
 // RowWriteCut identifies a GraphStore generation and its logical revision.
@@ -111,8 +110,7 @@ func (db *DB) UpdateRowsChecked(ctx context.Context,
 type rowUpdateLimits struct {
 	scratchBytes uint64
 	hooks        RowWriteHooks
-	// A finite page derives its lease from the checked edits and refuses a
-	// whole-generation copy if the staged writer reaches a limit.
+	// A finite page derives its lease from the checked edits.
 	finitePage bool
 }
 
@@ -281,7 +279,11 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 			result = &tarp.OpError{Operation: "update graph rows", Phase: "scratch", Outcome: tarp.NotApplied, Err: result}
 		}
 		if stagedAttempted {
+			capacity := definiteStagedRowCapacity(result)
 			result = classifyStagedSourceCopyLimit(result, retirement.copiesSurvivors)
+			if capacity {
+				result = errors.Join(ErrRowUpdateCapacity, result)
+			}
 		}
 	}()
 	if err := prepare(db.head.active, snap, &plan); err != nil {
@@ -334,15 +336,7 @@ func (db *DB) updateRows(ctx context.Context, prepare func(uint64, *tarp.Snapsho
 		return err
 	}
 	stagedAttempted = true
-	err = db.commitStagedRows(ctx, snap, next, &plan)
-	if !checked && !limits.finitePage && retirement.ledger.generation == 0 && canReplaceStagedLimit(err) {
-		if plan.byteLease != nil && plan.byteLease.Volume != nil {
-			// Full-generation copy has a different publication footprint.
-			return errors.Join(ErrRowRunScratchBudget, err)
-		}
-		return db.replaceRows(ctx, snap, &plan, next)
-	}
-	return err
+	return db.commitStagedRows(ctx, snap, next, &plan)
 }
 
 func (db *DB) rowBatchSizer() (tarp.WriteBatchSizer, error) {
@@ -641,9 +635,12 @@ func measureStagedInput(mutations iter.Seq2[tarp.StagedMutation, error], target 
 	return shape, nil
 }
 
-func canReplaceStagedLimit(err error) bool {
-	// A second publication is permitted only for a definite staged limit
-	// with successful cleanup.
+// ErrRowUpdateCapacity reports a definite bound on the encoded native staged
+// update. The selected generation and logical revision remain intact.
+var ErrRowUpdateCapacity = errors.New("graphstore: row update exceeds native staged capacity")
+
+func definiteStagedRowCapacity(err error) bool {
+	// A joined error can carry workspace cleanup uncertainty.
 	op, ok := err.(*tarp.OpError)
 	if !ok || op.Outcome != tarp.NotApplied || errors.Is(err, tarp.ErrUnhealthy) || errors.Is(err, tarp.ErrCommitUncertain) ||
 		errors.Is(err, scratch.ErrVolumeBudget) || errors.Is(err, ErrRowRunScratchBudget) {
@@ -657,7 +654,7 @@ func canReplaceStagedLimit(err error) bool {
 // A workspace refusal, an individual entry and other late errors need their
 // own handling. A combined error means cleanup did not prove a clean retry.
 func classifyStagedSourceCopyLimit(err error, copiesSurvivors bool) error {
-	if !copiesSurvivors || !canReplaceStagedLimit(err) {
+	if !copiesSurvivors || !definiteStagedRowCapacity(err) {
 		return err
 	}
 	op := err.(*tarp.OpError)
@@ -1002,148 +999,4 @@ func (p *rowUpdate) effectiveRows(ctx context.Context, snap *tarp.Snapshot) iter
 			}
 		}
 	}
-}
-
-// The caller holds the writer gate. Only the last commit changes the logical
-// revision. Interrupted copies remain unreachable and are reclaimed on reopen.
-func (db *DB) replaceRows(ctx context.Context, snap *tarp.Snapshot, p *rowUpdate, next manifest) error {
-	if db.sourceCandidate != nil {
-		return ErrSourceRetirementPending
-	}
-	var uncertified [len(tombstoneDeadlineIndexes)]tombstoneDeadlineIndex
-	for id, index := range tombstoneDeadlineIndexes {
-		ready, err := index.ready(ctx, snap, p.generation)
-		if err != nil {
-			return err
-		}
-		if !ready {
-			uncertified[id] = index
-		}
-	}
-	var filter retiredSourceFilter
-	if db.head.sourceRetirement == p.generation {
-		ledger, err := readSourceRetirementLedger(ctx, snap, db.head)
-		if err != nil {
-			return err
-		}
-		filter.ledger = ledger
-	}
-	retired := func(key []byte) (bool, error) {
-		if filter.ledger.generation == 0 || len(key) < 10 || key[0] != rowcodec.GraphDomain {
-			return false, nil
-		}
-		switch key[9] {
-		case rowcodec.SourceRetirementFamily:
-			return true, nil
-		case rowcodec.SourceFamily, rowcodec.SourceOrderFamily:
-			return filter.matchesSource(ctx, snap, key[9], key)
-		default:
-			return false, nil
-		}
-	}
-	allocation := db.head
-	if allocation.allocated == math.MaxUint64 {
-		return errors.New("graphstore: exhausted generation IDs")
-	}
-	db.interruptKeyOrder()
-	allocation.allocated++
-	id := allocation.allocated
-	var marker tarp.WriteBatch
-	marker.Put(generationMarker(id), nil)
-	if err := db.commit(allocation, &marker); err != nil {
-		return err
-	}
-	defer db.requestReclamation()
-	// replaceRows already holds the writer gate. Use the same chunk owner as
-	// Snapshot staging without reacquiring the gate or retaining a large-row arena.
-	chunk := newGenerationBatch(ctx, id, 512, 1<<20, func(writer *generationWriter) error {
-		return db.apply(&writer.batch)
-	})
-	write := func(oldKey, value []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Active startup can recover an interrupted build. A replacement
-		// generation copies only certified projection rows.
-		for _, index := range uncertified {
-			if index.family != 0 && len(oldKey) >= 10 && (oldKey[0] == rowcodec.GraphDomain && oldKey[9] == index.family ||
-				oldKey[0] == 'S' && len(oldKey) == 10 &&
-					(oldKey[9] == index.revisionFamily || index.kind == EdgeTombstone && oldKey[9] == edgeFloorCensusFamily)) {
-				return nil
-			}
-		}
-		key := bytes.Clone(oldKey)
-		binary.BigEndian.PutUint64(key[1:9], id)
-		if isRetiredD4Family(key) {
-			chunk.putRetiredD4(key, value)
-		} else {
-			chunk.Put(key, value)
-		}
-		return chunk.Err()
-	}
-	readEdit, stop := iter.Pull2(p.sorter.Rows())
-	defer stop()
-	change, changeErr, more := readEdit()
-	writeEditsBefore := func(key string) error {
-		for more {
-			if changeErr != nil {
-				return changeErr
-			}
-			if key != "" && change.Key >= key {
-				break
-			}
-			masked, err := retired([]byte(change.Key))
-			if err != nil {
-				return err
-			}
-			if masked {
-				return fmt.Errorf("%w: row replacement edits retired Source debt", ErrInvalidRow)
-			}
-			if !change.Deleted {
-				if err := write([]byte(change.Key), change.Value); err != nil {
-					return err
-				}
-			}
-			change, changeErr, more = readEdit()
-		}
-		return nil
-	}
-	for _, domain := range []byte{'G', 'S'} {
-		prefix := binary.BigEndian.AppendUint64([]byte{domain}, p.generation)
-		rows := snap.ScanPrefix(ctx, prefix)
-		if domain == rowcodec.GraphDomain && filter.ledger.generation != 0 {
-			rows = scanOutsideSourceRetirement(ctx, snap, filter.ledger, prefixBounds(prefix), func(span scanBounds) iter.Seq2[tarp.Entry, error] {
-				return snap.ScanRange(ctx, span.lower, span.upper)
-			})
-		}
-		for entry, err := range rows {
-			if err != nil {
-				return err
-			}
-			key := string(entry.Key)
-			if err := writeEditsBefore(key); err != nil {
-				return err
-			}
-			masked, err := retired(entry.Key)
-			if err != nil {
-				return err
-			}
-			if (!more || change.Key != key) && !masked {
-				if err := write(entry.Key, entry.Value); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if err := writeEditsBefore(""); err != nil {
-		return err
-	}
-	if err := chunk.Flush(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	next.active, next.allocated = id, id
-	return db.commit(next, &tarp.WriteBatch{})
 }

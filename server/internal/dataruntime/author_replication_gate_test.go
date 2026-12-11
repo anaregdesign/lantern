@@ -933,7 +933,12 @@ func enrolledGraphCertificate(t *testing.T, ca *x509.Certificate, signer ed25519
 
 func (p *enrolledGraphPeer) start(t *testing.T, ctx context.Context, verified *historycoverage.Verified, roots *x509.CertPool, receipt *mutationreceipt.Config) {
 	t.Helper()
-	p.openRuntime(t, ctx, verified, receipt)
+	p.startAt(t, ctx, verified, roots, receipt, time.Now())
+}
+
+func (p *enrolledGraphPeer) startAt(t *testing.T, ctx context.Context, verified *historycoverage.Verified, roots *x509.CertPool, receipt *mutationreceipt.Config, receiptStartupTime time.Time) {
+	t.Helper()
+	p.openRuntimeAt(t, ctx, verified, receipt, receiptStartupTime)
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(service.NewLanternReplicationServiceConnectHandler(p.runtime.Replication())))
 	if p.fixtureSeed != nil {
