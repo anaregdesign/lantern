@@ -945,16 +945,43 @@ theorem fenced_origin_cannot_rebind_with_older_sequence (recovered final : Origi
   subst witnessed
   omega
 
-structure GraphOnlyStartup where
+structure NativePeerStartup where
+  peerCount : Nat
   initializedGraphVerified : Bool
   scheduledPointAvailable : Bool
+  custodyConfigured : Bool
+  binding : Nat
+  epoch : Nat
+  checkpoint : Option (Nat × D4AuthorCustody)
+  workloadEpoch : Option Nat
+  durableOrigin : Nat
+  assertedOrigin : Option Nat
+  freshReceipt : Bool
 
-def canStartReplicatedGraphOnly (evidence : GraphOnlyStartup) : Prop :=
-  evidence.initializedGraphVerified = true
+/-- Every native listener owns the same authority contract, including one-member
+cohorts. Startup certifies an existing cut and may check an asserted Origin. -/
+def canStartNativePeer (e : NativePeerStartup) : Prop :=
+  e.initializedGraphVerified = true ∧ e.custodyConfigured = true ∧
+    canOpenD4BoundAuthor e.binding e.epoch e.checkpoint ∧ e.workloadEpoch = some e.epoch ∧
+    (∀ claimed, e.assertedOrigin = some claimed → claimed = e.durableOrigin) ∧ e.freshReceipt = false
 
-theorem replicated_graph_only_start_requires_initialized_graph (evidence : GraphOnlyStartup)
-    (unverified : evidence.initializedGraphVerified = false) :
-    ¬ canStartReplicatedGraphOnly evidence := by
-  simp [canStartReplicatedGraphOnly, unverified]
+theorem native_peer_start_requires_bound_custody (e : NativePeerStartup)
+    (refused : e.custodyConfigured = false ∨ e.checkpoint = none ∨ e.workloadEpoch ≠ some e.epoch ∨
+      ∃ other, e.assertedOrigin = some other ∧ other ≠ e.durableOrigin) :
+    ¬ canStartNativePeer e := by
+  rintro ⟨_, configured, bound, workload, origin, _⟩
+  rcases refused with missing | absent | foreign | ⟨other, asserted, different⟩
+  · simp [missing] at configured
+  · exact absent_d4_checkpoint_refuses_enrolled_open e.binding e.epoch (absent ▸ bound)
+  · exact foreign workload
+  · exact different (origin other asserted)
+
+theorem native_peer_start_refuses_fresh_receipts_and_unverified_graph (e : NativePeerStartup)
+    (refused : e.freshReceipt = true ∨ e.initializedGraphVerified = false) :
+    ¬ canStartNativePeer e := by
+  rintro ⟨verified, _, _, _, _, existing⟩
+  rcases refused with fresh | unverified
+  · simp [fresh] at existing
+  · simp [unverified] at verified
 
 end Lantern.HA

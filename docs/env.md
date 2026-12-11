@@ -78,7 +78,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_CDC_ENABLED` | string | `true` | Exact true or false. Enables public scoped WatchChanges; never enables private Subscribe on the public listener. |
 | `LANTERN_COMMIT` | string | (empty) | Overrides the commit label reported in lantern_build_info. |
 | `LANTERN_CORS_ALLOWED_ORIGINS` | string | (empty) | Comma-separated browser origins allowed by CORS (e.g. the admin SPA origin); empty disables CORS. |
-| `LANTERN_DATA_AUTHOR_CUSTODY_FILE` | string | (empty) | Absolute independent custody checkpoint for a D4-enrolled Graph. Keep it outside Graph, Search, and Backup volumes. Required for enrolled startup, explicit restore, and stopped-node author commands. |
+| `LANTERN_DATA_AUTHOR_CUSTODY_FILE` | string | (empty) | Absolute independent checkpoint for a D4-enrolled Graph. Required for every configured native data peer listener, explicit enrolled restore, and stopped-node author commands. Keep it outside Graph, Search, and Backup storage. |
 | `LANTERN_DATA_AUTHOR_SNAPSHOT_ARTIFACT_FILE` | string | (empty) | Absolute private file holding the exact operator-approved Snapshot of this donor's selected D4 successor. Set with LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR to publish over the private workload listener. |
 | `LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR` | string | (empty) | Absolute resolved pre-existing 0700 directory reserved for sealing one authored Snapshot. Use a directory dedicated to donor publication. The ordinary Snapshot staging limit also bounds the exported artifact. |
 | `LANTERN_DATA_DIR` | string | `tarp.db` | Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory. |
@@ -124,7 +124,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_MUTATION_LOG_RETAINED_BYTES` | int | `0` | Logical key and value byte cap for the selected durable relay suffix. Zero uses only the entry limit. Positive values must be at least 33 MiB. |
 | `LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER` | int | `512` | Per-subscriber outbound channel depth; a subscriber that falls further behind is gapped. |
 | `LANTERN_MUTEX_PROFILE_FRACTION` | int | `0` | runtime.SetMutexProfileFraction sampling rate (0 = disabled; has runtime cost). |
-| `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) node identity for HLC and replication. Replicated GraphOnly stores get a new Origin with init-graph-store; this value, when supplied, must match the store. Receipt-enabled nodes require an explicit matching identity. |
+| `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) Graph Origin. Native peer mode generates and binds it with data-author init. A supplied identity must match the native state. Standalone Receipt requires an explicit matching identity. |
 | `LANTERN_PEERS` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
 | `LANTERN_PEER_CA_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
 | `LANTERN_PEER_CERT_FILE` | string | (empty) | Absolute workload certificate with the approved URI SAN and pinned SPKI. Separate from public TLS identity. |
@@ -152,7 +152,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_RECEIPT_EPOCH` | string | (empty) | Nonzero 32-hex-character deployment epoch required by fresh/restart mode and immutable for restart. |
 | `LANTERN_RECEIPT_MAX_BYTES` | int | `0` | Positive retained-receipt logical-byte cap required by fresh/restart mode and immutable for restart. |
 | `LANTERN_RECEIPT_MAX_ENTRIES` | int | `0` | Positive retained-receipt entry cap required by fresh/restart mode and immutable for restart. |
-| `LANTERN_RECEIPT_MODE` | string | `graph-only` | Select graph-only (default), fresh receipt initialization or receipt restart in the node-owned Tarp database. Receipt capability and status become available after runtime, recovery, replication, Snapshot, backup and authentication certification. GetReceiptCapability reports the operations enabled at that endpoint. |
+| `LANTERN_RECEIPT_MODE` | string | `graph-only` | Select graph-only (default), standalone fresh Receipt initialization or Receipt restart. Native peer mode initializes its Receipt ledger through stopped D4 author enrollment and serves with restart. GetReceiptCapability reports the operations enabled by the certified endpoint. |
 | `LANTERN_RECEIPT_RETENTION` | duration | `0s` | Receipt retention policy required by fresh/restart mode: a millisecond-aligned Go duration from 1h through 720h, immutable for restart. |
 | `LANTERN_REFLECTION` | bool | `true` | Serve gRPC server reflection on the primary listener. |
 | `LANTERN_SCAN_DEFAULT_LIMIT` | uint32 | `1000` | Page size used when a Scan* request leaves limit unset. |

@@ -32,12 +32,14 @@ root:
 python3 deploy/compose/oidc-ha/prepare.py --directory /absolute/private/oidc-ha
 ```
 
-The helper writes placeholder JSON and one-time random node IDs plus a shared
-receipt deployment epoch. It creates mount parents `material/` and `operator/`
-but leaves final `material/identity` and `operator/custody` absent for create-only
-provisioning. It creates no keys, credentials, native state, network resources or
-containers. Retain its output; rerunning against an existing directory refuses
-to regenerate anything.
+The helper writes placeholder JSON and one shared Receipt deployment epoch.
+It creates the mount parents `material/` and `operator/` and leaves the final
+`material/identity` and `operator/custody` for create-only provisioning. The
+stopped D4 initializer later allocates each node's Graph Origin. Retain the
+helper's output. Rerunning against an existing directory refuses to regenerate
+anything. Set `LANTERN_AUTHOR_CUSTODY_ROOT` in the generated
+`compose.env` and prepare its three separately managed private directories as
+described in the [D4 genesis procedure](../author-genesis.md).
 
 Complete each `config/lantern-N/startup.json` privately. These are the **same
 complete input form** used by provision, init and every start/restart, including
@@ -105,7 +107,6 @@ LANTERN_PUBLISHER_MODE=init dc up -d --no-build membershippublisher
 dc --profile init run --rm --no-deps init-node-0
 dc --profile init run --rm --no-deps init-node-1
 dc --profile init run --rm --no-deps init-node-2
-dc stop -t 45 membershippublisher
 ```
 
 Finish native security initialization with CLEAN state before initializing the
@@ -115,14 +116,17 @@ repairs ownership on retained state or removes existing files. On an interrupted
 or failed step, retain the output and diagnose the failure. Never delete it and
 rerun automatically.
 
-Initialize each node's new [Tarp](https://github.com/anaregdesign/tarp)
-database in `/state/graph` once:
+Keep the publisher running during the [stopped D4 genesis procedure](../author-genesis.md).
+Enroll each node's new [Tarp](https://github.com/anaregdesign/tarp) database
+under `/state/graph` with the ordinary `LANTERN_RECEIPT_MODE=restart` and
+the shared Receipt epoch. Leave `LANTERN_NODE_ID` unset so the bound native
+Graph supplies the Origin. The three nodes must report the same active epoch
+before their first application start.
 
 ```sh
-dc -f oidc-ha/initialize-data.yml up -d --no-build --wait --wait-timeout 120 \
-  lantern-0 lantern-1 lantern-2
-dc stop -t 45 lantern-0 lantern-1 lantern-2 membershippublisher
-# Every ordinary start, including the first full stack start, uses restart:
+# Continue the initialized publisher in its ordinary resume mode.
+dc stop -t 45 membershippublisher
+dc up -d --no-build membershippublisher
 dc up -d --no-build --wait --wait-timeout 120
 dc ps
 ```
@@ -132,12 +136,12 @@ probe. The probe verifies `https://localhost:8443/healthz` with the supplied CA,
 requires status `200` within two seconds, and follows no redirect or proxy.
 The edge root filesystem stays read-only.
 
-Do not include `initialize-data.yml` again. Normal configuration always requires
-the existing graph database, stable node ID/epoch, original identity and native custody;
-missing/partial/mismatched state fails closed. State is durable in three distinct
-named volumes, bound to the corresponding node. Keep all three receipt env files,
-volumes, identity material and operator journal. Prometheus history uses bounded
-temporary storage in this example; it is not an application backup.
+Normal configuration requires the existing Graph database, the active D4
+checkpoint and matching Origin, the Receipt epoch and the initialized native
+security/membership state. Missing, partial or mismatched state fails closed.
+The three node state volumes and the three external author custody directories
+are separate. Keep the receipt env files, volumes, author custody, identity
+material and operator journal. Prometheus history uses bounded temporary storage.
 
 The publisher renews both control and data memberships independently of Server.
 Default finite operator windows are 30 days; short signed manifests continue to

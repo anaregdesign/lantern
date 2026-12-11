@@ -156,10 +156,19 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 		t.Fatalf("fixture build: %v\n%s", err, output)
 	}
 	material := filepath.Join(dir, "material")
-	command = exec.CommandContext(t.Context(), binary, "-directory", material, "-mode", "off", "-public-ports", strings.Join(publicPorts, ","), "-peer-ports", strings.Join(peerPorts, ","))
+	server, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command = exec.CommandContext(t.Context(), binary, "-directory", material, "-mode", "off", "-public-ports", strings.Join(publicPorts, ","),
+		"-peer-ports", strings.Join(peerPorts, ","), "-bootstrap-data-authors", server)
 	raw, err := command.Output()
 	if err != nil {
-		t.Fatalf("ephemeral OFF provisioning: %v", err)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			t.Fatalf("ephemeral OFF provisioning: %v\n%s", err, exit.Stderr)
+		}
+		t.Fatal(err)
 	}
 	var fixture struct {
 		CAFile string `json:"ca_file"`
@@ -171,12 +180,6 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	}
 	if json.Unmarshal(raw, &fixture) != nil || len(fixture.Nodes) != 3 {
 		t.Fatal("invalid ephemeral OFF fixture", err)
-	}
-	for _, node := range fixture.Nodes {
-		if err := initGraphStore(t.Context(), []string{"--target", node.Environment["LANTERN_DATA_DIR"]}, io.Discard, nil); err != nil {
-			t.Fatal(err)
-		}
-		node.Environment["LANTERN_NODE_ID"] = ""
 	}
 	for key, value := range fixture.Nodes[0].Environment {
 		t.Setenv(key, value)

@@ -325,13 +325,21 @@ docker compose --env-file /absolute/private/membership/compose.env \
 
 Select the compatible immutable `LANTERN_IMAGE`, `LANTERN_MEMBERSHIP_ROOT`
 (the example supervisor uses `/srv/lantern`) and the pre-provisioned
-`LANTERN_SERVICE_UID`/`LANTERN_SERVICE_GID`. Each `node-0`/`node-1`/`node-2` has
+`LANTERN_SERVICE_UID`/`LANTERN_SERVICE_GID`. Set
+`LANTERN_AUTHOR_CUSTODY_ROOT` to separate durable storage with private
+`lantern-0`, `lantern-1` and `lantern-2` directories owned by those IDs.
+Each `node-0`/`node-1`/`node-2` has
 `static`, `renewable` and `state` directories, plus a complete root-level
 `node-0.env`/`node-1.env`/`node-2.env` for that workload. Each `static/ntp.conf`
 contains the admitted configured time source and is separately mounted read-only
 at `/etc/ntp.conf`. The static node config points to
-`/run/lantern-renewal/control.signed` and `data.signed`, with all mutable
-checkpoints/WAL/custody under `/state`. Each node's backup directory is also
+`/run/lantern-renewal/control.signed` and `data.signed`, with membership
+checkpoints and WAL under `/state`. Each author uses its own writable
+`/var/lib/lantern-author/custody.json` outside Graph, Search and Backup storage.
+Enroll and activate the stopped authors using the
+[D4 genesis procedure](../deploy/compose/author-genesis.md) and the nodes'
+configured Graph target before first serving. Retain the author journal and
+its sidecars independently of Graph restore. Each node's backup directory is
 under its exclusive `/state/backup`. Private directories/files remain 0700/0600; align
 actual host/container ownership rather than broadening modes. Validate the
 rendered mounts: the standalone file exposes only that node's inputs and state.
@@ -352,6 +360,8 @@ is a retained-state failure, not permission to force termination.
 
 For maintenance, update the supervisor's selected immutable config only after
 the reviewed advance procedure. Do not use auto-init based on file existence.
+Membership renewal preserves the selected cohort. D4 coverage has its own
+deadline and follows the [certified successor procedure](ha-runbook.md#25-select-a-nonempty-d4-successor).
 On a full service stop, drain/join serving workers/listeners/native owners while
 the publisher is still renewing; confirm every exact CLEAN floor hash, then
 stop/join the publisher. Retain persistent volumes and sidecars. Resume serving

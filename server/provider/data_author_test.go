@@ -2,13 +2,47 @@ package provider
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 )
+
+func TestNativePeerDataAuthorProfileIncludesOIDCSingleton(t *testing.T) {
+	one, _, _ := generatedPeerIdentityFixture(t, 1)
+	for _, profile := range []PeerPlaneConfig{
+		{ListenAddress: "127.0.0.1:6381"},
+		{ListenAddress: "127.0.0.1:0", Identity: one},
+	} {
+		config := loadReplicationConfig(envconfig.NewReader(nil), profile)
+		if err := validateDataAuthorProfile(config, ReceiptModeGraphOnly, ""); !errors.Is(err, errDataAuthorUnbound) {
+			t.Fatalf("peer without custody was accepted: %v", err)
+		}
+		if err := validateDataAuthorProfile(config, ReceiptModeFresh, "/private/author/custody.json"); err == nil {
+			t.Fatal("peer mode accepted fresh serving-time Receipt initialization")
+		}
+		if err := validateDataAuthorProfile(config, ReceiptModeRestart, "/private/author/custody.json"); err != nil {
+			t.Fatal(err)
+		}
+		receipt := ReceiptConfig{Mode: ReceiptModeRestart, Epoch: mutationreceipt.Epoch{1}, Retention: time.Hour, MaxEntries: 1, MaxBytes: 1 << 20}
+		if err := validateReceiptConfig(receipt, backup.Config{}, config); err != nil {
+			t.Fatalf("enrolled Receipt could not use its durable Origin without an environment assertion: %v", err)
+		}
+		config.nodeIDExplicit = true
+		if err := validateReceiptConfig(receipt, backup.Config{}, config); err == nil {
+			t.Fatal("invalid explicit Origin assertion was ignored")
+		}
+		if err := validateReceiptConfig(receipt, backup.Config{}, ReplicationConfig{}); err == nil {
+			t.Fatal("standalone Receipt accepted an absent explicit Origin")
+		}
+	}
+}
 
 func TestDataAuthorSuccessorManifestRequiresExactConfiguredWorkload(t *testing.T) {
 	cfg, manifest, _ := generatedPeerIdentityFixture(t, 1)

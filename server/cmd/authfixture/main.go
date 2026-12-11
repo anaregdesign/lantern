@@ -81,6 +81,7 @@ func main() {
 	publicPorts := flag.String("public-ports", "", "comma-separated public loopback ports")
 	peerPorts := flag.String("peer-ports", "", "comma-separated private loopback ports; empty disables HA")
 	mode := flag.String("mode", "oidc", "off or oidc")
+	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
@@ -119,7 +120,7 @@ func main() {
 		return
 	}
 	if *restartNode != "" {
-		if *allocatedNodes != 0 || !*compose || *directory == "" || *renew || *renewEvery != 0 || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
+		if *allocatedNodes != 0 || !*compose || *directory == "" || *renew || *renewEvery != 0 || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "authfixture: restart requires only -compose -restart-node -directory")
 			os.Exit(1)
 		}
@@ -130,7 +131,7 @@ func main() {
 		return
 	}
 	if *renew {
-		if *allocatedNodes != 0 || !*compose || *directory == "" || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
+		if *allocatedNodes != 0 || !*compose || *directory == "" || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "authfixture: renewal requires only -compose -renew -directory")
 			os.Exit(1)
 		}
@@ -167,6 +168,9 @@ func main() {
 	}
 	if err == nil && len(peer) != 0 && len(peer) != len(public) {
 		err = errors.New("peer/public port count differs")
+	}
+	if err == nil && *bootstrapAuthors != "" && (*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "") {
+		err = errors.New("bootstrap-data-authors requires a generated unsupervised local fixture")
 	}
 	if err == nil && *compose {
 		if len(public) != 3 || len(peer) != 0 || *serverBinary != "" || *publicMTLS || *overridesFile != "" || flag.NArg() != 0 {
@@ -257,6 +261,15 @@ func main() {
 	if err == nil && *compose {
 		err = exportComposeFixture(&result, *directory)
 	}
+	if err == nil && *bootstrapAuthors != "" {
+		if !filepath.IsAbs(*bootstrapAuthors) || len(result.dataMembership.Members) == 0 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute {
+			err = errors.New("bootstrap-data-authors requires an absolute Server binary, signed workload roster and bounded readiness timeout")
+		} else {
+			initialization, stop := context.WithTimeout(launchCtx, *readyTimeout)
+			err = initializeFixtureNodes(initialization, &result, *bootstrapAuthors, *directory, nil)
+			stop()
+		}
+	}
 	if err == nil && *serverBinary != "" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
@@ -293,6 +306,7 @@ func main() {
 	if err = json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		os.Exit(1)
 	}
+	clear(result.dataOperator)
 }
 func ports(raw string) ([]int, error) {
 	if raw == "" {
@@ -350,11 +364,16 @@ func certificate(dir, name, identity string, ca *x509.Certificate, signer crypto
 }
 
 func certificateWithAddresses(dir, name, identity string, ca *x509.Certificate, signer crypto.Signer, addresses []net.IP, dns ...string) (string, string, [32]byte, error) {
-	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	var private crypto.Signer
+	var err error
+	if identity == "" {
+		private, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	} else {
+		_, private, err = ed25519.GenerateKey(rand.Reader)
+	}
 	if err != nil {
 		return "", "", [32]byte{}, err
 	}
-	public := &private.PublicKey
 	now := time.Now().UTC()
 	template := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), Subject: pkix.Name{CommonName: name}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), DNSNames: []string{"localhost"}, IPAddresses: addresses, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
 	template.DNSNames = append(template.DNSNames, dns...)
@@ -365,7 +384,7 @@ func certificateWithAddresses(dir, name, identity string, ca *x509.Certificate, 
 		}
 		template.URIs = []*url.URL{uri}
 	}
-	raw, err := x509.CreateCertificate(rand.Reader, template, ca, public, signer)
+	raw, err := x509.CreateCertificate(rand.Reader, template, ca, private.Public(), signer)
 	if err != nil {
 		return "", "", [32]byte{}, err
 	}

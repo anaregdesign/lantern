@@ -30,6 +30,18 @@ import (
 
 var errDataAuthorUnbound = errors.New("data author custody has no live workload authority")
 
+func validateDataAuthorProfile(replication ReplicationConfig, mode ReceiptMode, custodyFile string) error {
+	switch {
+	case replication.nativePeerPlane && custodyFile == "":
+		return fmt.Errorf("%w: %s is required with the native data peer listener", errDataAuthorUnbound, envconfig.DataAuthorCustodyFile.Key())
+	case !replication.nativePeerPlane && custodyFile != "":
+		return fmt.Errorf("%w: %s requires the native data peer listener", errDataAuthorUnbound, envconfig.DataAuthorCustodyFile.Key())
+	case replication.nativePeerPlane && mode == ReceiptModeFresh:
+		return errors.New("native peer Receipt mode requires data-author init and LANTERN_RECEIPT_MODE=restart")
+	}
+	return nil
+}
+
 // ReadDataAuthorCustodyFile shares the strict checkpoint path contract across
 // startup and stopped-node commands. An explicitly empty value is an error.
 func ReadDataAuthorCustodyFile(reader *envconfig.Reader) (string, error) {
@@ -106,7 +118,7 @@ func (a *dataAuthorStartup) signLiveSnapshot(ctx context.Context, epoch authorcu
 // peer lease used for service readiness. Certify it before acquiring any
 // public or private listener.
 func CertifyDataAuthorStartup(ctx context.Context, cfg CacheConfig, peer *PeerIdentityRuntime) error {
-	if cfg.authorCustodyFile == "" {
+	if cfg.authorCustodyFile == "" && peer == nil {
 		return nil
 	}
 	startup := cfg.authorStartup
@@ -162,7 +174,7 @@ func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig, rec
 		return nil, nil
 	}
 	if marker == ([32]byte{}) || cfg.authorCustodyFile == "" || cfg.authorStartup == nil {
-		return nil, errors.New("data author enrollment and independent custody configuration must both be present")
+		return nil, fmt.Errorf("%w: data author enrollment and independent custody configuration must both be present", errDataAuthorUnbound)
 	}
 	owner, err := authorcustody.OpenBound(cfg.authorCustodyFile, marker)
 	if err != nil {

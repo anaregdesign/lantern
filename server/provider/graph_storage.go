@@ -17,6 +17,9 @@ import (
 )
 
 func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConfig CacheConfig, search SearchConfig, replication ReplicationConfig, logOptions mutationlog.Options, backups backup.Config) (*dataruntime.ServingRuntime, error) {
+	if err := validateDataAuthorProfile(replication, receipt.Mode, cacheConfig.authorCustodyFile); err != nil {
+		return nil, err
+	}
 	if cacheConfig.DataDir == "" {
 		return nil, errors.New("LANTERN_DATA_DIR must identify a node-owned directory")
 	}
@@ -32,7 +35,7 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		expected = replication.NodeID
 	}
 	open := graphstore.OpenWithBudgets
-	if cacheConfig.authorCustodyFile != "" {
+	if replication.nativePeerPlane {
 		if err := authorcustody.CheckLocation(cacheConfig.authorCustodyFile, dir, dir+".search", backups.Dir); err != nil {
 			return nil, err
 		}
@@ -49,20 +52,19 @@ func newTarpServingRuntime(ctx context.Context, receipt ReceiptConfig, cacheConf
 		// final cut explicitly before restarting a missing node.
 		open = graphstore.OpenExistingWithBudgets
 	case ReceiptModeGraphOnly:
-		if replication.replicated || cacheConfig.authorCustodyFile != "" {
-			// A private data plane must never assign an existing Origin a
-			// new local frontier from a scheduled point or an empty disk.
-			open = graphstore.OpenExistingWithBudgets
-		} else if err := backup.RestoreGraphStoreOnStartupWithBudgets(ctx, dir, expected, backups, cacheConfig.TarpBudgets); err != nil {
-			return nil, err
-		} else if backups.RestoreRequired {
-			open = graphstore.OpenExistingWithBudgets
+		if !replication.nativePeerPlane {
+			if err := backup.RestoreGraphStoreOnStartupWithBudgets(ctx, dir, expected, backups, cacheConfig.TarpBudgets); err != nil {
+				return nil, err
+			}
+			if backups.RestoreRequired {
+				open = graphstore.OpenExistingWithBudgets
+			}
 		}
 	}
 	db, err := open(ctx, dir, expected, cacheConfig.TarpBudgets)
 	if err != nil {
-		if receipt.Mode == ReceiptModeGraphOnly && replication.replicated {
-			return nil, fmt.Errorf("replicated GraphOnly startup requires an initialized graph at %q (use init-graph-store for a new Origin or restore-graph-store with its independently witnessed final cut): %w", dir, err)
+		if replication.nativePeerPlane {
+			return nil, fmt.Errorf("native peer startup requires a D4-enrolled graph at %q (use data-author init for new custody or restore-graph-store with its independently witnessed final cut): %w", dir, err)
 		}
 		return nil, err
 	}

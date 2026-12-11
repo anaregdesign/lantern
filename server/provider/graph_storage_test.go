@@ -168,26 +168,35 @@ func TestReplicatedGraphOnlyRequiresExplicitRecovery(t *testing.T) {
 		"LANTERN_BACKUP_DIR=" + points,
 		"LANTERN_BACKUP_RESTORE_ON_START=true",
 		"LANTERN_BACKUP_RESTORE_REQUIRED=true",
+	}
+	peerEnvironment := append(append([]string(nil), environment...),
 		"LANTERN_PEER_LISTEN_ADDR=127.0.0.1:6381",
-		"LANTERN_PEER_DEPLOYMENT=" + strings.Repeat("01", 16),
+		"LANTERN_PEER_DEPLOYMENT="+strings.Repeat("01", 16),
 		"LANTERN_PEER_MEMBERSHIP_MODE=resume",
-		"LANTERN_PEER_MEMBERSHIP_FILE=" + filepath.Join(root, "peers.json"),
-		"LANTERN_PEER_MEMBERSHIP_STATE_FILE=" + filepath.Join(root, "peers.state"),
-		"LANTERN_PEER_OPERATOR_PUBLIC_KEY_FILE=" + filepath.Join(root, "operator.pub"),
+		"LANTERN_PEER_MEMBERSHIP_FILE="+filepath.Join(root, "peers.json"),
+		"LANTERN_PEER_MEMBERSHIP_STATE_FILE="+filepath.Join(root, "peers.state"),
+		"LANTERN_PEER_OPERATOR_PUBLIC_KEY_FILE="+filepath.Join(root, "operator.pub"),
 		"LANTERN_PEER_WORKLOAD_ID=spiffe://localhost/test",
-		"LANTERN_PEER_CERT_FILE=" + filepath.Join(root, "tls.crt"),
-		"LANTERN_PEER_KEY_FILE=" + filepath.Join(root, "tls.key"),
-		"LANTERN_PEER_TRUST_CA_FILE=" + filepath.Join(root, "ca.crt"),
-		"LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=" + spool,
+		"LANTERN_PEER_CERT_FILE="+filepath.Join(root, "tls.crt"),
+		"LANTERN_PEER_KEY_FILE="+filepath.Join(root, "tls.key"),
+		"LANTERN_PEER_TRUST_CA_FILE="+filepath.Join(root, "ca.crt"),
+		"LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR="+spool,
 		"LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES=134217728",
 		"LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES=33554432",
+	)
+	if _, err := NewConfig(peerEnvironment); !errors.Is(err, errDataAuthorUnbound) {
+		t.Fatalf("a native peer configuration without custody was accepted: %v", err)
+	}
+	peerConfig, err := NewConfig(append(peerEnvironment, "LANTERN_DATA_AUTHOR_CUSTODY_FILE="+filepath.Join(root, "custody")))
+	if err != nil {
+		t.Fatal(err)
 	}
 	config, err := NewConfig(environment)
 	if err != nil {
 		t.Fatal(err)
 	}
 	open := func(config *Config) (*dataruntime.ServingRuntime, func(), error) {
-		return NewServingRuntime(config.Receipts, config.Cache, config.Search, config.MutationLog, config.Replication, config.Backup, nil)
+		return NewServingRuntime(config.Receipts, NewCacheConfig(config), config.Search, config.MutationLog, config.Replication, config.Backup, nil)
 	}
 	node, err := backup.InitializeGraphStore(t.Context(), dir, config.Cache.TarpBudgets)
 	if err != nil {
@@ -237,23 +246,24 @@ func TestReplicatedGraphOnlyRequiresExplicitRecovery(t *testing.T) {
 	if err := os.Rename(dir, filepath.Join(root, "fenced")); err != nil {
 		t.Fatal(err)
 	}
-	for _, candidate := range []*Config{config, configWithNode} {
-		_, closeUnexpected, err := open(candidate)
-		if closeUnexpected != nil {
-			closeUnexpected()
-		}
-		if err == nil || !strings.Contains(err.Error(), "independently witnessed final cut") {
-			t.Fatalf("replicated startup failed to refuse a scheduled point: %v", err)
-		}
-		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("replicated startup published data: %v", err)
-		}
+	_, closeUnexpected, err := open(peerConfig)
+	if closeUnexpected != nil {
+		closeUnexpected()
+	}
+	if err == nil || !strings.Contains(err.Error(), "independently witnessed final cut") {
+		t.Fatalf("peer startup failed to refuse a scheduled point: %v", err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("peer startup published data: %v", err)
 	}
 	if err := backup.RestoreGraphStore(t.Context(), scheduled, dir, config.Backup.InstanceID, node, digest); err == nil {
 		t.Fatal("scheduled point matched the independent final witness")
 	}
 	if err := backup.RestoreGraphStore(t.Context(), final, dir, config.Backup.InstanceID, node, digest); err != nil {
 		t.Fatal(err)
+	}
+	if _, cleanup, err := open(peerConfig); !errors.Is(err, errDataAuthorUnbound) || cleanup != nil {
+		t.Fatalf("peer startup accepted a witnessed Graph without D4 enrollment: %v", err)
 	}
 	reopened, closeReopened, err := open(configWithNode)
 	if err != nil {
@@ -275,7 +285,7 @@ func TestReplicatedGraphOnlyRequiresExplicitRecovery(t *testing.T) {
 	if err != nil || replacement == node || replacement == (hlc.NodeID{}) {
 		t.Fatalf("explicit replacement gave Origin %x: %v", replacement, err)
 	}
-	_, closeUnexpected, err := open(configWithNode)
+	_, closeUnexpected, err = open(configWithNode)
 	if closeUnexpected != nil {
 		closeUnexpected()
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -26,6 +27,8 @@ func dataAuthor(ctx context.Context, args []string, out io.Writer, environment [
 		return errors.New("data-author requires a subcommand")
 	}
 	switch args[0] {
+	case "enrollment":
+		return describeDataAuthorEnrollment(args[1:], out, environment)
 	case "init":
 		return initDataAuthor(ctx, args[1:], out, environment)
 	case "propose-genesis":
@@ -47,11 +50,34 @@ func dataAuthor(ctx context.Context, args []string, out io.Writer, environment [
 	case "fence":
 		return fenceDataAuthor(ctx, args[1:], out, environment)
 	case "--help", "-h", "help":
-		_, err := fmt.Fprintln(out, "Usage: data-author {init|propose-genesis|sign-genesis|activate-genesis|status|fence|propose-successor|sign-successor|install-successor|resume-successor}")
+		_, err := fmt.Fprintln(out, "Usage: data-author {enrollment|init|propose-genesis|sign-genesis|activate-genesis|status|fence|propose-successor|sign-successor|install-successor|resume-successor}")
 		return err
 	default:
 		return errors.New("unknown data-author operation")
 	}
+}
+
+func describeDataAuthorEnrollment(args []string, out io.Writer, environment []string) error {
+	flags := flag.NewFlagSet("data-author enrollment", flag.ContinueOnError)
+	flags.SetOutput(out)
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("data-author enrollment accepts no arguments")
+	}
+	cfg, err := provider.NewConfig(environment)
+	if err != nil {
+		return err
+	}
+	enrollment, err := provider.ReadDataAuthorEnrollment(provider.NewPeerPlaneConfig(cfg))
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(enrollment)
 }
 
 func initDataAuthor(ctx context.Context, args []string, out io.Writer, environment []string) error {

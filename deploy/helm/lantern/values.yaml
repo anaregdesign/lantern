@@ -143,6 +143,15 @@ peerPlane:
   operatorKeySecret: ""       # operator.pub; public verification key only
   identitySecret: ""          # <pod-name>.crt / <pod-name>.key / ca.pem
 
+# Each native data peer uses a distinct operator-prepared claim. This class
+# must use storage independent of the runtime and Backup volumes. The chart
+# mounts the claim only on the Server and uses an exclusive ReadWriteOncePod
+# claim with the fixed /var/lib/lantern-author/custody.json file.
+authorCustody:
+  persistence:
+    storageClass: ""
+    size: 1Gi
+
 runtimeState:
   dir: /var/lib/lantern/runtime
   persistence:

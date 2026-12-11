@@ -48,10 +48,11 @@ OFF; explicit OIDC still requires original authority provisioning, qualified
 native time, current quorum admission and policy. Public CDC uses Role-scoped `WatchChanges`. Raw peer
 Subscribe/Snapshot is never mounted on this public listener.
 
-Restart reopens the node’s Tarp volume and resumes its committed relay position.
-Graph-only startup can restore a missing volume from a private point. Receipt
-restart requires the existing database or a witnessed final backup restored
-explicitly. Recover native security state through its own procedures.
+Restart reopens the node’s Tarp volume and resumes its committed Relay position.
+Standalone GraphOnly startup can restore a missing volume from a private point.
+Peer startup and Receipt restart require an existing database or a witnessed
+final Backup restored explicitly. Recover native security state through its
+own procedures.
 
 Tarp cleans segments online. Lantern schedules key-ordered compaction after
 substantial changes and a quiet interval. The operator command supports
@@ -96,9 +97,12 @@ exits; local native/Compose conformance does not qualify a production deployment
 ### 2.3 Opt-in receipts
 
 `LANTERN_RECEIPT_MODE=graph-only` is the default; it offers no durable
-receipt proof. `fresh` and `restart` require a persistent Tarp directory, explicit
-stable nonzero NodeID and deployment epoch, and immutable positive receipt
-retention/entry/byte policy (see [env.md](env.md)). Only a fully certified
+receipt proof. Receipt requires a persistent Tarp directory, deployment epoch
+and immutable positive retention, entry and byte limits. Standalone Receipt
+requires an explicit stable `LANTERN_NODE_ID` and uses `fresh` for its first
+initialization. Native peer Receipt initializes the ledger while stopped and
+serves with `restart`; it reads its Origin from the enrolled native state. A
+supplied NodeID must match that Origin. Only a fully certified
 runtime with bearer authentication advertises `GetReceiptCapability` and
 three-state status. Read the responder's capability before using a
 receipt-bearing operation. The current [Graph specification](specification/graph.md)
@@ -110,13 +114,14 @@ receipt peer requires the receipt-preserving Snapshot format.
 
 ### 2.4 Enroll an empty D4 history
 
-Use the stopped-node `data-author` commands when creating an enrolled cohort.
+Use the stopped-node `data-author` commands for every native data peer,
+including a provisioned one-member OIDC cohort.
 Set each node's absolute `LANTERN_DATA_AUTHOR_CUSTODY_FILE` on an independently
 owned persistent path outside the Graph, Search and Backup trees. Use the node's
 current signed workload configuration throughout. For Receipt, initialize with
 the shared durable `restart` configuration and qualified UTC.
 
-1. Run `data-author init --target PATH --domain-sha256 DIGEST --member-id ID --public-key KEY` on each stopped node. It gives that node a fresh Graph Origin. Run `data-author status --target PATH` to check enrollment and read the initialized Receipt policy fingerprint when applicable.
+1. Run `data-author enrollment` on each stopped workload to read the public identity from its verified roster and local certificate. Review `domain_sha256`, `member_id`, and `public_key`, then pass those values to `data-author init --target PATH --domain-sha256 DIGEST --member-id ID --public-key KEY`. It gives that node a fresh Graph Origin. Run `data-author status --target PATH` to check enrollment and read the initialized Receipt policy fingerprint when applicable.
 2. Review one JSON plan with `domain_sha256`, `donor_member_id`, `format` (`graph-only` or `receipt`), the RFC3339 `starts` and `ends` of the coverage interval, and one `authors` entry per signed roster member. Each entry carries hex `member_id`, `origin`, and raw Ed25519 `public_key`. Set `receipt_policy_sha256` for Receipt and omit it for GraphOnly.
 3. On the stopped donor, use `data-author propose-genesis --target PATH --plan PLAN --roster ROSTER` and save its binary output as a new proposal file. On the offline operator host, run `data-author sign-genesis --proposal PROPOSAL --plan PLAN --roster ROSTER --operator-key-file KEY_FILE` and save its binary output as the certificate. The operator signs the exact independently reviewed plan. Keep the operator's private key in offline custody and the donor workload key with the donor.
 4. While the certificate and workload lease admit activation, run `data-author activate-genesis --target PATH --certificate CERTIFICATE --roster ROSTER` on each stopped node using the same artifacts. After an interrupted activation retry those exact bytes. Start serving only after the matching independent checkpoint reports the active epoch.
@@ -716,10 +721,11 @@ Set the spool directory explicitly on a private volume.
 An unconfigured single-node server can start, but Snapshot installation fails
 before receiving source data.
 
-Before the first replicated GraphOnly start, run `init-graph-store --target`
-with the node's configured Graph directory. Run it as the storage owner with
-the same Graph budgets as the Server. Each initialized directory belongs to
-one Origin. Ordinary starts reopen that directory. See the
+Before the first peer-mode GraphOnly start, follow the
+[stopped enrollment procedure](#24-enroll-an-empty-d4-history) against the
+configured Graph directory. Use the storage owner's identity and the same
+Graph budgets as the Server. Ordinary starts reopen the native directory and
+its independent author checkpoint. See the
 [private recovery procedure](backup.md) for destructive loss.
 
 OIDC graph-only derives `persistence_root/<node>/snapshot-spool` and validates

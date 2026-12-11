@@ -15,7 +15,7 @@ import (
 func initGraphStore(ctx context.Context, args []string, out io.Writer, environment []string) error {
 	flags := flag.NewFlagSet("init-graph-store", flag.ContinueOnError)
 	flags.SetOutput(out)
-	target := flags.String("target", "", "new node-owned graph directory")
+	target := flags.String("target", "", "new standalone node-owned Graph directory")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -25,12 +25,13 @@ func initGraphStore(ctx context.Context, args []string, out io.Writer, environme
 	if flags.NArg() != 0 || *target == "" {
 		return errors.New("init-graph-store requires --target DIRECTORY")
 	}
-	path, err := provider.ReadDataAuthorCustodyFile(envconfig.NewReader(environment))
+	reader := envconfig.NewReader(environment)
+	path, err := provider.ReadDataAuthorCustodyFile(reader)
 	if err != nil {
 		return err
 	}
-	if path != "" {
-		return errors.New("configured data author custody requires data-author init")
+	if path != "" || envconfig.PeerListenAddr.Read(reader) != "" || envconfig.AuthMode.Read(reader) == "oidc" {
+		return errors.New("native peer Graph initialization requires data-author init")
 	}
 	budgets, err := graphCommandBudgets(environment)
 	if err != nil {

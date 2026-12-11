@@ -23,7 +23,7 @@ func TestMembershipContainerMounts(t *testing.T) {
 	// Require explicit false in our owned source overlays before accepting that
 	// representation; an absent source setting must never become a safe default.
 	for name, mounts := range map[string]int{
-		"docker-compose.membership.yml":                4,
+		"docker-compose.membership.yml":                5,
 		"docker-compose.graph-snapshot.membership.yml": 1,
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, "deploy/compose", name))
@@ -41,6 +41,7 @@ func TestMembershipContainerMounts(t *testing.T) {
 	for _, graph := range []bool{false, true} {
 		t.Run(map[bool]string{false: "membership base", true: "graph Snapshot bind"}[graph], func(t *testing.T) {
 			dir := t.TempDir()
+			authorRoot := t.TempDir()
 			var environment []byte
 			if graph {
 				// These explicit operator inputs are retained by the mount-only
@@ -71,7 +72,7 @@ func TestMembershipContainerMounts(t *testing.T) {
 					cmd.Env = append(cmd.Env, v)
 				}
 			}
-			cmd.Env = append(cmd.Env, "LANTERN_IMAGE=lantern:render-only", "LANTERN_MEMBERSHIP_ROOT="+dir, "LANTERN_SERVICE_UID=1001", "LANTERN_SERVICE_GID=1001")
+			cmd.Env = append(cmd.Env, "LANTERN_IMAGE=lantern:render-only", "LANTERN_MEMBERSHIP_ROOT="+dir, "LANTERN_AUTHOR_CUSTODY_ROOT="+authorRoot, "LANTERN_SERVICE_UID=1001", "LANTERN_SERVICE_GID=1001")
 			raw, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("render private mounts: %v: %s", err, raw)
@@ -99,22 +100,31 @@ func TestMembershipContainerMounts(t *testing.T) {
 				t.Fatal("membership operator profile must remain standalone")
 			}
 			for i := 0; i < 3; i++ {
-				node, ok := rendered.Services[fmt.Sprintf("lantern-%d", i)]
-				mounts := 4
+				name := fmt.Sprintf("lantern-%d", i)
+				node, ok := rendered.Services[name]
+				mounts := 5
 				if graph {
 					mounts++
 				}
 				if !ok || node.Image != "lantern:render-only" || node.User != "1001:1001" || node.Restart != "no" || !node.ReadOnly || len(node.Volumes) != mounts {
 					t.Fatal("unsafe supervisor/mount defaults", i)
 				}
+				const authorTarget = "/var/lib/lantern-author"
+				if node.Environment["LANTERN_DATA_AUTHOR_CUSTODY_FILE"] != authorTarget+"/custody.json" {
+					t.Fatal("data author custody is not required", name)
+				}
 				seen := map[string]bool{}
 				for _, mount := range node.Volumes {
-					parts := map[string]string{"/run/lantern-config": "static", "/run/lantern-renewal": "renewable", "/state": "state", "/etc/ntp.conf": "static/ntp.conf"}
+					parts := map[string]string{"/run/lantern-config": "static", "/run/lantern-renewal": "renewable", "/state": "state", "/etc/ntp.conf": "static/ntp.conf", authorTarget: "author"}
 					if graph {
 						parts["/var/lib/lantern-snapshot-spool"] = "snapshot-spool"
 					}
 					part := parts[mount.Target]
-					if part == "" || mount.Type != "bind" || mount.Source != filepath.Join(dir, fmt.Sprintf("node-%d", i), part) || (mount.Bind.Create != nil && *mount.Bind.Create) || mount.ReadOnly != (part == "static" || part == "renewable" || part == "static/ntp.conf") {
+					source := filepath.Join(dir, fmt.Sprintf("node-%d", i), part)
+					if mount.Target == authorTarget {
+						source = filepath.Join(authorRoot, name)
+					}
+					if part == "" || mount.Type != "bind" || mount.Source != source || (mount.Bind.Create != nil && *mount.Bind.Create) || mount.ReadOnly != (part == "static" || part == "renewable" || part == "static/ntp.conf") {
 						t.Fatal("broad, writable-input or auto-created mount", i, mount.Target)
 					}
 					seen[part] = true

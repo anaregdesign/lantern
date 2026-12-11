@@ -78,7 +78,7 @@ Commands:
   init-security       Initialize one new node on its actual target platform
   renew-security      Prepare certificate and next-window maintenance candidates
   machine-credential  Review, sign and apply a named machine credential change
-  init-graph-store    Create an empty node-owned graph with a new random Origin
+  init-graph-store    Create an empty standalone Graph with a new random Origin
   compact-graph-store Repack a stopped node's graph data in key order
   restore-graph-store Restore a verified private recovery point into a new directory
   data-author         Initialize, inspect, or freeze independent D4 author custody

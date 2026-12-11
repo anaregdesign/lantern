@@ -1416,7 +1416,7 @@ func TestHelmNativeSecurityModeMatrix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := []string{"nativeTime.configMap=workload-time", "peerPlane.enabled=true", "peerPlane.deployment=01000000000000000000000000000000", "peerPlane.workloadIDPrefix=spiffe://lantern.test/nodes", "peerPlane.membershipConfigMap=membership", "peerPlane.operatorKeySecret=operator-public", "peerPlane.identitySecret=workload-identities"}
+	peer := []string{"nativeTime.configMap=workload-time", "peerPlane.enabled=true", "peerPlane.deployment=01000000000000000000000000000000", "peerPlane.workloadIDPrefix=spiffe://lantern.test/nodes", "peerPlane.membershipConfigMap=membership", "peerPlane.operatorKeySecret=operator-public", "peerPlane.identitySecret=workload-identities", "authorCustody.persistence.storageClass=author-durable"}
 	oidc := helmOIDCValues()
 	combine := func(groups ...[]string) []string {
 		var result []string
@@ -1435,6 +1435,19 @@ func TestHelmNativeSecurityModeMatrix(t *testing.T) {
 		{"OFF HA", combine(peer, []string{"replicaCount=3"}), true, []string{"replicas: 3", "name: LANTERN_PEER_LISTEN_ADDR", "membership.state", "/run/lantern-peers/$(POD_NAME).crt", "/etc/ntp.conf", "name: workload-time"}, []string{"name: LANTERN_AUTH_MODE", "name: LANTERN_PEERS"}},
 		{"OIDC supplied configuration", oidc, true, []string{"name: LANTERN_AUTH_MODE", "value: oidc", "LANTERN_SECURITY_CONFIG_JSON", "/run/lantern-input/config.json", "exec /app/lantern", "name: runtime-state"}, []string{"LANTERN_AUTH_TOKENS", "LANTERN_SECURITY_CONFIG_FILE", "LANTERN_SECURITY_NODE_ROLE", "LANTERN_SECURITY_STORE_PATH", "init-security"}},
 		{"OIDC data replicas", combine(oidc, []string{"replicaCount=3"}), true, []string{"replicas: 3", "name: control", "port: 16380", "name: peer", "port: 6381"}, []string{"name: LANTERN_PEER_KEY_FILE", "LANTERN_PEER_CA_FILE", "LANTERN_SECURITY_NODE_ROLE"}},
+		{"OFF single private peer", peer, true, []string{"replicas: 1", "name: LANTERN_PEER_LISTEN_ADDR"}, nil},
+		{"separate claims under the same StorageClass", combine(peer, []string{"runtimeState.persistence.storageClass=author-durable"}), true, nil, nil},
+		{"OFF private peer missing custody", combine(peer, []string{"authorCustody.persistence.storageClass="}), false, []string{"native data peers require authorCustody.persistence.storageClass"}, nil},
+		{"single OIDC member missing custody", combine(oidc, []string{"authorCustody.persistence.storageClass="}), false, []string{"native data peers require authorCustody.persistence.storageClass"}, nil},
+		{"runtime mount overlaps custody", combine(peer, []string{"runtimeState.dir=/var/lib"}), false, []string{"author custody mount must be separate"}, nil},
+		{"Backup mount overlaps custody", combine(peer, []string{"backup.dir=/var/lib/lantern-author/backups"}), false, []string{"author custody mount must be separate"}, nil},
+		{"Backup volume aliases custody claim", combine(peer, []string{"backup.persistence.existingClaim=author-custody-matrix-lantern-0"}), false, []string{"cannot reuse an author custody claim"}, nil},
+		{"custom shared custody claim", combine(peer, []string{"authorCustody.persistence.existingClaim=shared"}), false, []string{"authorCustody accepts only persistence.storageClass and persistence.size"}, nil},
+		{"unsafe custody permission reset", combine(peer, []string{"podSecurityContext.fsGroupChangePolicy=Always"}), false, []string{"require fsGroupChangePolicy=OnRootMismatch"}, nil},
+		{"explicit custody environment override", combine(peer, []string{"extraEnv[0].name=LANTERN_DATA_AUTHOR_CUSTODY_FILE", "extraEnv[0].value=/wrong"}), false, []string{"chart owns LANTERN_DATA_AUTHOR_CUSTODY_FILE"}, nil},
+		{"Graph environment aliases custody storage", combine(peer, []string{"extraEnv[0].name=LANTERN_DATA_DIR", "extraEnv[0].value=/var/lib/lantern-author/graph"}), false, []string{"chart owns Graph and Backup paths"}, nil},
+		{"Backup environment aliases custody storage", combine(oidc, []string{"extraEnv[0].name=LANTERN_BACKUP_DIR", "extraEnv[0].value=/var/lib/lantern-author/backup"}), false, []string{"chart owns Graph and Backup paths"}, nil},
+		{"ignored standalone custody storage", []string{"authorCustody.persistence.storageClass=author-durable"}, false, []string{"standalone OFF must not ignore author custody storage"}, nil},
 		{"OFF Admin", []string{"admin.enabled=true"}, true, []string{"name: LANTERN_ADMIN_SERVER_UPSTREAM", "h2c://matrix-lantern:6380", "name: caddy-conf-d"}, nil},
 		{"OIDC Admin", combine(oidc, []string{"admin.enabled=true", "admin.server.upstream=https://writer.example:6380", "admin.server.caSecret=writer-ca", "admin.prometheus.upstream=http://prometheus:9090"}), true, []string{"/run/lantern-admin-trust/ca.pem", "name: LANTERN_ADMIN_PROMETHEUS_UPSTREAM"}, nil},
 		{"unsafe workload UID", combine(oidc, []string{"securityContext.runAsUser=0"}), false, nil, nil},
@@ -1508,22 +1521,27 @@ func TestHelmNativeSecurityModeMatrix(t *testing.T) {
 			if (err == nil) != test.valid {
 				t.Fatalf("valid=%v: %v\n%s", test.valid, err, output)
 			}
-			if !test.valid {
-				return
-			}
 			for _, want := range test.want {
 				if !strings.Contains(string(output), want) {
 					t.Errorf("render missing %q", want)
 				}
+			}
+			if !test.valid {
+				return
 			}
 			for _, reject := range test.reject {
 				if strings.Contains(string(output), reject) {
 					t.Errorf("render contains retired/exposed setting %q", reject)
 				}
 			}
+			nativePeers := false
+			for _, value := range test.values {
+				nativePeers = nativePeers || value == "peerPlane.enabled=true" || value == "auth.mode=oidc"
+			}
 			if strings.Contains(string(output), "value: oidc") {
 				assertHelmOIDCWorkloadBoundary(t, output)
 			}
+			assertHelmAuthorCustodyBoundary(t, output, nativePeers)
 		})
 	}
 }
@@ -1533,7 +1551,7 @@ func helmOIDCMaterialFiles() []string {
 }
 
 func helmOIDCValues() []string {
-	values := []string{"nativeTime.configMap=workload-time", "auth.mode=oidc", "auth.configSecret=oidc-config", "auth.existingSecret=security-files"}
+	values := []string{"nativeTime.configMap=workload-time", "auth.mode=oidc", "auth.configSecret=oidc-config", "auth.existingSecret=security-files", "authorCustody.persistence.storageClass=author-durable"}
 	for index, file := range helmOIDCMaterialFiles() {
 		values = append(values, fmt.Sprintf("auth.files[%d]=%s", index, file))
 	}
@@ -1552,6 +1570,105 @@ type helmSecurityContainer struct {
 	Command      []string            `yaml:"command"`
 	Args         []string            `yaml:"args"`
 	VolumeMounts []helmSecurityMount `yaml:"volumeMounts"`
+	Env          []struct {
+		Name  string `yaml:"name"`
+		Value string `yaml:"value"`
+	} `yaml:"env"`
+}
+
+func assertHelmAuthorCustodyBoundary(t *testing.T, raw []byte, required bool) {
+	t.Helper()
+	const volume = "author-custody"
+	const directory = "/var/lib/lantern-author"
+	const variable = "LANTERN_DATA_AUTHOR_CUSTODY_FILE"
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	for {
+		var resource struct {
+			Kind string `yaml:"kind"`
+			Spec struct {
+				VolumeClaimTemplates []struct {
+					Metadata struct {
+						Name string `yaml:"name"`
+					} `yaml:"metadata"`
+					Spec struct {
+						AccessModes  []string `yaml:"accessModes"`
+						StorageClass string   `yaml:"storageClassName"`
+						Resources    struct {
+							Requests map[string]string `yaml:"requests"`
+						} `yaml:"resources"`
+					} `yaml:"spec"`
+				} `yaml:"volumeClaimTemplates"`
+				Template struct {
+					Spec struct {
+						SecurityContext map[string]any          `yaml:"securityContext"`
+						InitContainers  []helmSecurityContainer `yaml:"initContainers"`
+						Containers      []helmSecurityContainer `yaml:"containers"`
+						Volumes         []struct {
+							Name string `yaml:"name"`
+						} `yaml:"volumes"`
+					} `yaml:"spec"`
+				} `yaml:"template"`
+			} `yaml:"spec"`
+		}
+		if err := decoder.Decode(&resource); err != nil {
+			t.Fatalf("missing StatefulSet for custody boundary: %v", err)
+		}
+		if resource.Kind != "StatefulSet" {
+			continue
+		}
+		pod := resource.Spec.Template.Spec
+		mounts, envs, claims := 0, 0, 0
+		for _, container := range append(pod.InitContainers, pod.Containers...) {
+			for _, mount := range container.VolumeMounts {
+				if mount.Name != volume && mount.MountPath != directory {
+					continue
+				}
+				mounts++
+				if container.Name != "lantern" || mount.Name != volume || mount.MountPath != directory || mount.SubPath != "" || mount.ReadOnly {
+					t.Fatalf("custody mount must be an isolated writable directory on the Server: %+v", mount)
+				}
+			}
+			for _, env := range container.Env {
+				if env.Name == variable {
+					envs++
+					if container.Name != "lantern" || env.Value != directory+"/custody.json" {
+						t.Fatalf("custody environment reached an unexpected process or path: %+v", env)
+					}
+				}
+			}
+			for _, arg := range append(container.Command, container.Args...) {
+				if strings.Contains(arg, "data-author") {
+					t.Fatal("serving StatefulSet must not initialize author custody")
+				}
+			}
+		}
+		for _, podVolume := range pod.Volumes {
+			if podVolume.Name == volume {
+				t.Fatal("custody must use its own per-ordinal claim")
+			}
+		}
+		for _, claim := range resource.Spec.VolumeClaimTemplates {
+			if claim.Metadata.Name != volume {
+				continue
+			}
+			claims++
+			if !reflect.DeepEqual(claim.Spec.AccessModes, []string{"ReadWriteOncePod"}) || claim.Spec.StorageClass != "author-durable" ||
+				claim.Spec.Resources.Requests["storage"] != "1Gi" {
+				t.Fatalf("wrong custody claim contract: %+v", claim.Spec)
+			}
+		}
+		want := 0
+		if required {
+			want = 1
+			if pod.SecurityContext["fsGroupChangePolicy"] != "OnRootMismatch" {
+				t.Fatal("pod must preserve prepared custody file permissions on a matching volume root")
+			}
+		}
+		if mounts != want || envs != want || claims != want {
+			t.Fatalf("custody mounts/env/claim templates = %d/%d/%d, want %d each", mounts, envs, claims, want)
+		}
+		return
+	}
 }
 
 func assertHelmOIDCWorkloadBoundary(t *testing.T, raw []byte) helmSecurityContainer {
@@ -1954,6 +2071,7 @@ func TestComposeCanonicalOFFStack(t *testing.T) {
 		t.Fatal(err)
 	}
 	directory := t.TempDir()
+	authorRoot := t.TempDir()
 	for i := range 3 {
 		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("lantern-%d.env", i)), []byte("LANTERN_NODE_ID=render-only\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -1966,6 +2084,12 @@ func TestComposeCanonicalOFFStack(t *testing.T) {
 		}
 	}
 	command.Env = append(command.Env, "LANTERN_HA_CONFIG_DIR="+directory, "LANTERN_RUN_UID=1001", "LANTERN_RUN_GID=1001", "LANTERN_COMPOSE_SOURCE="+strings.Repeat("a", 40), "LANTERN_IMAGE=lantern:render-only", "LANTERN_ADMIN_IMAGE=lantern-admin:render-only", "LANTERN_MCP_IMAGE=lantern-mcp:render-only", "LANTERN_METRICS_RELAY_IMAGE=relay:render-only", "LANTERN_PUBLISHER_IMAGE=publisher:render-only", "LANTERN_EDGE_IMAGE=edge:render-only")
+	withoutAuthor := exec.CommandContext(t.Context(), docker, command.Args[1:]...)
+	withoutAuthor.Env = command.Env
+	if output, err := withoutAuthor.CombinedOutput(); err == nil || !strings.Contains(string(output), "LANTERN_AUTHOR_CUSTODY_ROOT") {
+		t.Fatal("canonical OFF accepts unspecified author custody storage")
+	}
+	command.Env = append(command.Env, "LANTERN_AUTHOR_CUSTODY_ROOT="+authorRoot)
 	raw, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("render canonical OFF: %v: %s", err, raw)
@@ -2010,12 +2134,19 @@ func TestComposeCanonicalOFFStack(t *testing.T) {
 		if node.User != "1001:1001" || node.Environment["LANTERN_AUTH_MODE"] != "off" || node.Environment["LANTERN_PEER_LISTEN_ADDR"] != ":6381" || node.Environment["LANTERN_PEER_MEMBERSHIP_MODE"] != "resume" || node.Environment["LANTERN_METRICS_ADDR"] != "127.0.0.1:9090" {
 			t.Fatal("OFF lost native resume/private metrics", name)
 		}
-		for _, target := range []string{"/state", "/data", "/var/lib/lantern-snapshot-spool"} {
+		const authorTarget = "/var/lib/lantern-author"
+		if node.Environment["LANTERN_DATA_AUTHOR_CUSTODY_FILE"] != authorTarget+"/custody.json" {
+			t.Fatal("OFF lost required D4 author custody", name)
+		}
+		for _, target := range []string{"/state", "/data", "/var/lib/lantern-snapshot-spool", authorTarget} {
 			found := false
 			for _, mount := range node.Volumes {
 				if mount.Target == target {
 					if mount.Type != "bind" || mount.ReadOnly || mount.Bind.CreateHostPath || owners[mount.Source] != "" {
 						t.Fatal("OFF storage is missing, auto-created or shared", name, target)
+					}
+					if target == authorTarget && mount.Source != filepath.Join(authorRoot, name) {
+						t.Fatal("OFF data author custody is not independently mounted", name)
 					}
 					owners[mount.Source], found = name, true
 				}
@@ -2053,12 +2184,16 @@ func TestComposeDeclarativeOIDCHAExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	authorRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for index := range 3 {
 		dir := filepath.Join(directory, "config", fmt.Sprintf("lantern-%d", index))
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		environment := fmt.Sprintf("LANTERN_NODE_ID=%032x\nLANTERN_RECEIPT_EPOCH=%032x\n", index+1, 1)
+		environment := fmt.Sprintf("LANTERN_RECEIPT_EPOCH=%032x\n", 1)
 		if err := os.WriteFile(filepath.Join(dir, "receipt.env"), []byte(environment), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -2072,7 +2207,7 @@ func TestComposeDeclarativeOIDCHAExample(t *testing.T) {
 			command.Env = append(command.Env, entry)
 		}
 	}
-	command.Env = append(command.Env, "LANTERN_HA_PRIVATE_DIRECTORY="+directory, "LANTERN_COMPOSE_SOURCE="+strings.Repeat("a", 40), "LANTERN_IMAGE=lantern:render-only", "LANTERN_ADMIN_IMAGE=lantern-admin:render-only", "LANTERN_MCP_IMAGE=lantern-mcp:render-only", "LANTERN_METRICS_RELAY_IMAGE=relay:render-only", "LANTERN_PUBLISHER_IMAGE=publisher:render-only", "LANTERN_EDGE_IMAGE=edge:render-only")
+	command.Env = append(command.Env, "LANTERN_HA_PRIVATE_DIRECTORY="+directory, "LANTERN_AUTHOR_CUSTODY_ROOT="+authorRoot, "LANTERN_COMPOSE_SOURCE="+strings.Repeat("a", 40), "LANTERN_IMAGE=lantern:render-only", "LANTERN_ADMIN_IMAGE=lantern-admin:render-only", "LANTERN_MCP_IMAGE=lantern-mcp:render-only", "LANTERN_METRICS_RELAY_IMAGE=relay:render-only", "LANTERN_PUBLISHER_IMAGE=publisher:render-only", "LANTERN_EDGE_IMAGE=edge:render-only")
 	raw, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("render standalone OIDC HA: %v: %s", err, raw)
@@ -2137,12 +2272,16 @@ func TestComposeDeclarativeOIDCHAExample(t *testing.T) {
 		if !found || node.User != "65532:65532" || !node.ReadOnly || !reflect.DeepEqual(node.Entrypoint, []string{"/bin/sh", "/example/read-config.sh"}) || len(node.Command) != 0 || node.Environment["LANTERN_AUTH_MODE"] != "oidc" || node.Environment["LANTERN_RECEIPT_MODE"] != "restart" || node.Environment["LANTERN_DATA_DIR"] != "/state/graph" || node.Environment["LANTERN_METRICS_ADDR"] != "127.0.0.1:9090" || len(node.Ports) != 0 {
 			t.Fatal("OIDC HA ordinary process lost its input/receipt/private diagnostic boundary", name)
 		}
+		const authorTarget = "/var/lib/lantern-author"
+		if _, pinned := node.Environment["LANTERN_NODE_ID"]; pinned || node.Environment["LANTERN_DATA_AUTHOR_CUSTODY_FILE"] != authorTarget+"/custody.json" {
+			t.Fatal("OIDC HA lost the independently bound D4 author identity", name)
+		}
 		for key := range node.Environment {
 			if strings.HasPrefix(key, "LANTERN_SECURITY_") || strings.HasPrefix(key, "LANTERN_OIDC_") || strings.HasPrefix(key, "LANTERN_PEER_") || strings.HasPrefix(key, "LANTERN_TLS_") || strings.HasPrefix(key, "LANTERN_CDC_") || strings.HasPrefix(key, "LANTERN_GRAPH_SNAPSHOT_SPOOL_") {
 				t.Fatal("OIDC HA bypassed required supplied JSON with separate environment", name, key)
 			}
 		}
-		input, material, state, timeSource := false, false, false, false
+		input, material, state, author, timeSource := false, false, false, false, false
 		for _, config := range node.Configs {
 			timeSource = timeSource || config.Source == "native-time-source" && config.Target == "/etc/ntp.conf" && config.Mode == "0444"
 		}
@@ -2161,12 +2300,15 @@ func TestComposeDeclarativeOIDCHAExample(t *testing.T) {
 				}
 				stateOwners[volume.Source] = name
 			}
+			if volume.Target == authorTarget {
+				author = volume.Type == "bind" && !volume.ReadOnly && !volume.Bind.CreateHostPath && volume.Source == filepath.Join(authorRoot, name)
+			}
 			if volume.Source == directory || strings.HasPrefix(volume.Source, filepath.Join(directory, "operator")) || strings.Contains(volume.Target, "snapshot-spool") || strings.HasPrefix(volume.Target, "/material") && volume.Target != ownMaterial {
 				t.Fatal("OIDC HA node mounted another trust role or unused graph staging", name)
 			}
 		}
-		if !input || !material || !state || !timeSource {
-			t.Fatal("OIDC HA node lacks required isolated input/material/state/native source", name)
+		if !input || !material || !state || !author || !timeSource {
+			t.Fatal("OIDC HA node lacks required isolated input/material/state/author/native source", name)
 		}
 		initial := rendered.Services[fmt.Sprintf("init-node-%d", index)]
 		if !initial.ReadOnly || !reflect.DeepEqual(initial.Entrypoint, node.Entrypoint) || !reflect.DeepEqual(initial.Command, []string{"init-security"}) || !reflect.DeepEqual(initial.Volumes, node.Volumes) || !reflect.DeepEqual(initial.Configs, node.Configs) {
@@ -2194,7 +2336,8 @@ func TestComposeDeclarativeOIDCHAExample(t *testing.T) {
 	}
 	publisher := rendered.Services["membershippublisher"]
 	for _, volume := range publisher.Volumes {
-		if strings.HasPrefix(volume.Target, "/material/") && !strings.HasSuffix(volume.Target, "/membership") {
+		if strings.HasPrefix(volume.Source, authorRoot+string(filepath.Separator)) ||
+			strings.HasPrefix(volume.Target, "/material/") && !strings.HasSuffix(volume.Target, "/membership") {
 			t.Fatal("publisher received serving workload keys instead of renewable membership only")
 		}
 	}
@@ -2236,7 +2379,7 @@ func TestHelmWorkloadSecretProjectionCopy(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			values := helmOIDCValues()
 			if mode == "off" {
-				values = []string{"nativeTime.configMap=workload-time", "peerPlane.enabled=true", "peerPlane.deployment=01000000000000000000000000000000", "peerPlane.workloadIDPrefix=spiffe://lantern.test/nodes", "peerPlane.membershipConfigMap=membership", "peerPlane.operatorKeySecret=operator-public", "peerPlane.identitySecret=identities", "publicTLS.existingSecret=public"}
+				values = []string{"nativeTime.configMap=workload-time", "peerPlane.enabled=true", "peerPlane.deployment=01000000000000000000000000000000", "peerPlane.workloadIDPrefix=spiffe://lantern.test/nodes", "peerPlane.membershipConfigMap=membership", "peerPlane.operatorKeySecret=operator-public", "peerPlane.identitySecret=identities", "publicTLS.existingSecret=public", "authorCustody.persistence.storageClass=author-durable"}
 			}
 			args := []string{"template", "matrix", filepath.Join(root, "deploy/helm/lantern")}
 			for _, value := range values {

@@ -115,28 +115,30 @@ From `deploy/compose`, select a unique project and the private env file:
 dc() { docker compose --project-name lantern-off-example \
   --env-file /absolute/private/off/compose.env -f docker-compose.yml "$@"; }
 dc config --quiet
-# Once only, for three NEW private graph directories:
-for node in lantern-0 lantern-1 lantern-2; do
-  dc run --rm --no-deps "$node" init-graph-store --target /state/graph
-done
-# Once only, for three NEW empty private membership state directories:
-dc -f off-initialize.yml up -d --no-build --wait --wait-timeout 120 lantern-0 lantern-1 lantern-2
-# Inspect logs and require CLEAN shutdown before continuing:
-dc stop -t 45 lantern-0 lantern-1 lantern-2
-# Every ordinary start, including the first complete stack, resumes intact state:
-dc up -d --no-build --wait --wait-timeout 120
 ```
 
 Before first setup, prepare distinct empty private `state/lantern-N`,
 `backup/lantern-N` and `spool/lantern-N` directories owned by the selected UID/GID
-(mode 0700). The canonical stack binds them without host-path creation. It
-never changes ownership or initializes a missing directory at startup.
+(mode `0700`). Prepare `LANTERN_AUTHOR_CUSTODY_ROOT` and enroll all three
+stopped GraphOnly authors using the [D4 genesis procedure](author-genesis.md).
+Each node must be active at the common initial epoch before activating OFF
+membership state. The canonical stack requires all bind sources to exist.
 Each node keeps its [Tarp](https://github.com/anaregdesign/tarp) database in
 `/state/graph` and writes private backups to a separate volume. Leave
 `LANTERN_NODE_ID` unset or set it in the matching env file to the value printed
-by that node's initialization command. Its 128 MiB peer Snapshot spool accepts
+by that node's `data-author status`. Its 128 MiB peer Snapshot spool accepts
 frames up to 32 MiB. See the [private recovery procedure](../../docs/backup.md)
 for Origin continuity after destructive loss.
+
+With the publisher still active, initialize private membership once on the
+three stopped Servers. Check for CLEAN shutdown before ordinary resume.
+
+```sh
+dc -f off-initialize.yml up -d --no-build --wait --wait-timeout 120 lantern-0 lantern-1 lantern-2
+dc stop -t 45 lantern-0 lantern-1 lantern-2
+dc up -d --no-build --wait --wait-timeout 120
+```
+
 Never include `off-initialize.yml` during ordinary restart or recover by deleting
 volumes. Missing/partial/mismatched native state is a failure to diagnose.
 
@@ -151,8 +153,8 @@ backend access; keep its unauthenticated ingress local/private.
 Follow the existing [three-node preparation and lifecycle guide](oidc-ha/README.md),
 using canonical `-f docker-compose.oidc.yml`. It reuses the existing HA
 implementation, not a second replication framework. The guide covers complete
-current startup JSON on provision/init/every start, distinct node custody,
-separate graph database initialization, retained membership publication, exact HTTPS
+current startup JSON on provision/init/every start, distinct security and data author custody,
+stopped D4 enrollment, retained membership publication, exact HTTPS
 origin, verified upstream TLS, scoped MCP credentials and clean restart.
 
 The default HTTPS edge is <https://localhost:8443>. Browser/auth/control traffic
@@ -191,13 +193,16 @@ by itself prove all-replica convergence/outage or global policy acceptance.
 
 Stop clients/proxies/Prometheus/relays first, drain all Servers while the
 publisher remains live, confirm CLEAN state, then stop the publisher. Retain
-all volumes, receipt inputs, private keys and journals. Resume in the ordinary
+all volumes, author custody, receipt inputs, private keys and journals. Resume in the ordinary
 configuration; never use `down -v`, reinitialize, or reset trust to obtain a pass.
 
 The redundant generic HA and named-spool overlays have been removed; both
 canonical stacks already own those resources. The standalone
 [`docker-compose.membership.yml`](docker-compose.membership.yml) retains the
 specialized static/renewable/state operator layout and its optional OFF spool
-bind addon; it is not merged with a canonical stack. `docker-compose.off.yml`
+bind addon. It also requires a private per-node `LANTERN_AUTHOR_CUSTODY_ROOT`
+and an active [D4 author checkpoint](author-genesis.md) at every peer. Use
+the configured `LANTERN_DATA_DIR` in the stopped commands for this layout.
+`docker-compose.off.yml`
 remains an explicitly selected small standalone development example. Existing
 physical Dart, real-provider app and Kubernetes acceptance holds remain separate.

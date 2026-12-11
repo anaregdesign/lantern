@@ -36,7 +36,7 @@ const (
 //   - LANTERN_RECEIPT_RETENTION       immutable one-hour to 30-day Go duration
 //   - LANTERN_RECEIPT_MAX_ENTRIES     positive retained-receipt entry cap
 //   - LANTERN_RECEIPT_MAX_BYTES       positive retained-receipt logical byte cap
-//   - LANTERN_NODE_ID                 explicit nonzero stable origin identity
+//   - LANTERN_NODE_ID                 optional native peer Origin assertion, required for standalone Receipt
 //
 // Durable construction alone does not enable a public receipt surface. Final
 // activation additionally requires runtime, backup, recovery, and bearer-auth
@@ -94,8 +94,8 @@ func validateReceiptConfig(
 	if config.Epoch == (mutationreceipt.Epoch{}) {
 		return errors.New("LANTERN_RECEIPT_EPOCH must be a nonzero 32-hex-character value in receipt mode")
 	}
-	if !replication.nodeIDExplicit || replication.NodeID == (hlc.NodeID{}) {
-		return errors.New("LANTERN_NODE_ID must be explicitly set to a nonzero 32-hex-character value in receipt mode")
+	if !replication.nativePeerPlane && !replication.nodeIDExplicit {
+		return errors.New("LANTERN_NODE_ID must be explicitly set to a nonzero 32-hex-character value in standalone receipt mode")
 	}
 	if config.MaxBytes <= 0 {
 		return errors.New("LANTERN_RECEIPT_MAX_BYTES must be positive in receipt mode")

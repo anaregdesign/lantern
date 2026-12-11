@@ -144,15 +144,27 @@ reconciliation. If continuity at the original endpoint cannot be proved,
 reconcile a possibly sent ID by status only. Restore native authority and
 membership through their separate custody procedures.
 
-Replicated GraphOnly startup requires an initialized Graph directory.
-Membership observations do not change that requirement. After fencing and
-draining the old issuer, retain the final recovery point's NodeID and cut
-SHA-256 in independent custody. `restore-graph-store` uses both to verify the
-selected image's Graph, Origin frontier and HLC before publishing the restored
-directory. If that evidence is unavailable, `init-graph-store` explicitly
-publishes an empty store with a new random Origin at a nonexistent target.
-Reconcile the replacement through the configured authoritative cohort before
-routing to it. The operator performs both commands outside a serving process.
+Every configured native data peer listener requires an existing D4-enrolled
+Graph, its configured independent checkpoint and exact selected author
+certificate under current workload membership. This includes a fixed
+single-member OIDC cohort and applies in GraphOnly and Receipt mode. Require
+an active checkpoint that binds the persisted Graph Origin and certifies the
+selected history before traffic is admitted. A supplied `LANTERN_NODE_ID`
+must match that persisted Origin. Peer-mode Receipt opens an existing ledger
+under its immutable `restart` policy. A scheduled Backup or a serving-time
+`fresh` Receipt initializer supplies no authority to create a peer cut.
+
+For a new Origin, use `data-author enrollment` to derive the reviewed public
+identity inputs from the configured signed workload roster and local workload
+certificate. `data-author init` creates the empty native state and an independent
+checkpoint while stopped. Select the approved genesis or successor before
+starting the Server. For a same-Origin physical replacement, fence and drain
+the old issuer and retain the final point's NodeID and cut SHA-256. Use
+`restore-graph-store` with that independently witnessed cut and the same author
+checkpoint. Keep the checkpoint outside Graph, Search and Backup storage and
+retain it through restore. When the final cut is unknown, reconcile a new
+Origin under the separately authorized procedure. `init-graph-store` provides a
+standalone Graph with a new random Origin.
 
 ## Cross-publisher D4 coverage
 
@@ -453,4 +465,4 @@ network/service performance and time accuracy require runtime evidence.
 - `Lantern.HA.same_cohort_renewal_preserves_data_authority`, `Lantern.HA.advanced_lease_cannot_roll_back_cohort` and `Lantern.HA.missed_withdrawal_cannot_reuse_prior_data_authority` check the independent version floors and restarted cohort binding.
 - `Lantern.HA.local_success_allows_a_stale_peer`, `Lantern.HA.failover_to_another_endpoint_is_status_only` and `Lantern.HA.stale_backup_or_live_old_origin_cannot_reactivate_epoch` verify acknowledgment and destructive-recovery boundaries.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
-- `Lantern.HA.replicated_graph_only_start_requires_initialized_graph` verifies startup refuses a missing or uncertified Graph even with a scheduled recovery point.
+- `Lantern.HA.native_peer_start_requires_bound_custody` and `Lantern.HA.native_peer_start_refuses_fresh_receipts_and_unverified_graph` verify startup for every cohort size, configured custody, matching Graph identity and certified existing state.

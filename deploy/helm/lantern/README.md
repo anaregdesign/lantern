@@ -2,7 +2,9 @@
 
 The default is one OFF Server with graph backups, an internal public Service,
 and loopback diagnostics. Authentication has no zero-config dependency on an
-IdP or security Store. Multiple replicas require OFF peer material or the fixed OIDC identity topology.
+IdP or security Store. Multiple replicas require OFF peer material or the
+fixed OIDC identity topology. Every pod with a private data listener requires
+its own prepared author custody checkpoint, including single-member OIDC.
 
 ```sh
 helm lint deploy/helm/lantern
@@ -29,15 +31,14 @@ only signed private origins; they do not authorize membership.
 The peer Service uses its own port (6381), includes bootstrapping pods and
 never exposes the public APIs. The client Service remains readiness gated.
 Choose `peerPlane.mode=fresh` only for first enrollment and `resume` afterward.
-Per-pod `runtime-state` PVCs retain the graph database, replication progress, optional receipts, anti-rollback enrollment and sys: state.
+Per-pod `runtime-state` PVCs retain the Graph database, replication progress,
+optional receipts, the workload membership checkpoint, and sys: state.
 Never use an emptyDir or copied state file as proof of continuity.
 
-For a new replicated GraphOnly deployment, provision each Pod's runtime PVC
-and mount it with a stopped Server's UID and GID. On each new PVC run
-`/app/lantern init-graph-store --target <runtimeState.dir>/graph` with the same
-image and Graph budgets as the Server. This also applies to multi-member OIDC
-GraphOnly. Use the [private recovery procedure](../../../docs/backup.md) for
-a replacement PVC.
+Complete the [author custody enrollment](#prepare-per-node-author-custody)
+before starting the StatefulSet, using the signed workload configuration
+that the node will serve with. Use the [private recovery procedure](../../../docs/backup.md)
+for an existing or replacement Graph PVC.
 
 Private peers (including OFF) and OIDC require `nativeTime.configMap`. Supply its
 public `ntp.conf` key with exactly `server time.asia.apple.com`; the chart mounts
@@ -47,6 +48,65 @@ arm64 qualified private OFF each own one clock; OIDC borrows its existing owner.
 Missing/invalid input refuses on those targets. Other existing OFF/native-TLS
 platforms retain the guarded scalar path and its rollback limitation; OIDC's
 platform scope is unchanged. Standalone OFF adds no owner or source dependency.
+
+
+### Prepare per-node author custody
+
+Set `authorCustody.persistence.storageClass` to the CSI StorageClass for
+custody. `authorCustody.persistence.size` defaults to `1Gi`. The chart defines
+an exclusive `ReadWriteOncePod` claim named
+`author-custody-<StatefulSet name>-<ordinal>` for each Pod. Provision those claims
+with their final names before starting the serving StatefulSet. Bind each claim
+to retained writable storage that is independent of the runtime, Graph,
+Search, and Backup volumes. Verify the backing volumes and their failure
+domains before deployment. Keep the claim with the same ordinal across
+restarts, Pod replacements, and Graph recovery. Confirm that the CSI driver
+supports the access mode, native locking, atomic rename, and file and
+directory sync. Use a backing volume with a retain policy.
+[Kubernetes volume access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#access-modes)
+
+The Server mounts the claim at `/var/lib/lantern-author` and receives
+`LANTERN_DATA_AUTHOR_CUSTODY_FILE=/var/lib/lantern-author/custody.json`.
+Set the runtime and Backup locations through `runtimeState.dir` and
+`backup.dir` so Helm can check all three mounts for overlap.
+Prepare the claim with the final workload UID and GID. The mount must support
+owner-private `0600` files for both the checkpoint and its `.lease`. The chart
+sets `fsGroupChangePolicy: OnRootMismatch` for peer workloads. Prepare the
+volume root with the Pod's `fsGroup`, setgid, and group read/write/search
+permissions so a kubelet applying that policy can skip recursive permission
+changes. Verify private file modes after mount with drivers that apply
+`fsGroup` themselves.
+[Kubernetes volume ownership and permissions](https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#configure-volume-permission-and-ownership-change-policy-for-pods)
+
+1. Use an operator-controlled stopped-node environment with the final image,
+   workload inputs, native time, Graph budgets, UID/GID, and paths. Mount only
+   the target ordinal's runtime and custody claims. Use the target node's
+   signed workload roster and run `/app/lantern data-author enrollment` to read
+   the reviewed enrollment inputs. Run `data-author init --target <runtimeState.dir>/graph`
+   with its domain digest, member ID, and raw Ed25519 public key as
+   `--domain-sha256`, `--member-id`, and `--public-key`. In Receipt mode use the
+   final `restart` policy and qualified UTC. Record the initialized Origin and
+   verify `phase unenrolled` with `data-author status`.
+2. Prepare one complete genesis plan for the cohort. On the stopped donor,
+   run `data-author propose-genesis`. On the offline operator host, use
+   `data-author sign-genesis` with the same plan, signed roster, and exact
+   proposal. Keep the operator's private signing key off Kubernetes workloads
+   and their mounted Secrets.
+3. On every stopped node run `data-author activate-genesis` with the exact
+   signed certificate and roster. Verify `phase active` and the expected epoch
+   on every target with `data-author status`. Release the maintenance mounts
+   before serving starts. The chart starts the ordinary Server, which checks
+   the existing native Graph and independent custody. The workload init
+   container copies only its workload input files.
+
+The [HA runbook](../../../docs/ha-runbook.md#24-enroll-an-empty-d4-history)
+lists the complete command arguments. Use its
+[successor and recovery procedure](../../../docs/ha-runbook.md#25-select-a-nonempty-d4-successor)
+for an existing history or a later cohort change.
+
+For OIDC, run the explicit `init-security` command with the same supplied JSON
+and workload material before author activation. Complete both initializations
+before serving.
 
 
 ## OIDC/RBAC

@@ -1,4 +1,10 @@
 {{- include "lantern.validateSecurity" . -}}
+{{- include "lantern.validateAuthorCustody" . -}}
+{{- $nativePeers := or .Values.peerPlane.enabled (eq .Values.auth.mode "oidc") -}}
+{{- $podSecurityContext := deepCopy .Values.podSecurityContext -}}
+{{- if $nativePeers -}}
+{{- $_ := set $podSecurityContext "fsGroupChangePolicy" "OnRootMismatch" -}}
+{{- end -}}
 {{- if and .Values.runtimeState.persistence.existingClaim (gt (int .Values.replicaCount) 1) }}
 {{- fail "each Lantern node requires its own runtime-state volume; use volumeClaimTemplates for multiple replicas" }}
 {{- end }}
@@ -38,7 +44,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- toYaml $podSecurityContext | nindent 8 }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
@@ -197,6 +203,10 @@ spec:
             {{- end }}
             - name: LANTERN_DATA_DIR
               value: {{ printf "%s/graph" .Values.runtimeState.dir | quote }}
+            {{- if $nativePeers }}
+            - name: LANTERN_DATA_AUTHOR_CUSTODY_FILE
+              value: /var/lib/lantern-author/custody.json
+            {{- end }}
             {{- if eq .Values.auth.mode "oidc" }}
             - name: LANTERN_AUTH_MODE
               value: oidc
@@ -283,6 +293,10 @@ spec:
             {{- end }}
             - name: runtime-state
               mountPath: {{ .Values.runtimeState.dir }}
+            {{- if $nativePeers }}
+            - name: author-custody
+              mountPath: /var/lib/lantern-author
+            {{- end }}
             {{- if or .Values.peerPlane.enabled (eq .Values.auth.mode "oidc") }}
             - name: workload-time
               mountPath: /etc/ntp.conf
@@ -361,8 +375,18 @@ spec:
           persistentVolumeClaim:
             claimName: {{ .Values.runtimeState.persistence.existingClaim | quote }}
         {{- end }}
-  {{- if or (and .Values.backup.enabled .Values.backup.persistence.enabled (not .Values.backup.persistence.existingClaim)) (not .Values.runtimeState.persistence.existingClaim) }}
+  {{- if or $nativePeers (and .Values.backup.enabled .Values.backup.persistence.enabled (not .Values.backup.persistence.existingClaim)) (not .Values.runtimeState.persistence.existingClaim) }}
   volumeClaimTemplates:
+    {{- if $nativePeers }}
+    - metadata:
+        name: author-custody
+      spec:
+        accessModes: [ReadWriteOncePod]
+        storageClassName: {{ .Values.authorCustody.persistence.storageClass | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.authorCustody.persistence.size | quote }}
+    {{- end }}
     {{- if and .Values.backup.enabled .Values.backup.persistence.enabled (not .Values.backup.persistence.existingClaim) }}
     - metadata:
         name: backup

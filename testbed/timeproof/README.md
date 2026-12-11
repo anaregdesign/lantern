@@ -6,6 +6,13 @@ Execution currently selects Linux arm64/amd64 with the existing read-only
 `/etc/ntp.conf` containing exactly `server time.asia.apple.com` and a newline.
 It never changes host settings, time services, privileges or network policy.
 
+The current launcher provisions membership and the three serving lifetimes.
+Mandatory D4 startup also requires a selected author genesis on each node.
+The stopped activation commands each acquire a separate qualified time owner;
+the existing receipt measures only the three serving owners. A qualifying run
+is pending integration that keeps all required acquisitions inside the same
+deadline and aggregate counter budget.
+
 Prepare from a clean exact source, using the repository-pinned Go binary. The
 preparation directory must be new and outside the checkout. This builds the
 normal App test child and existing fixture provisioner from a read-only Git

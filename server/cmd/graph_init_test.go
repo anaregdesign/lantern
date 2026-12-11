@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -38,5 +39,18 @@ func TestInitGraphStorePublishesNewOriginOnce(t *testing.T) {
 	}
 	if err := graph.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInitGraphStoreRefusesNativePeerProfiles(t *testing.T) {
+	for _, env := range [][]string{{"LANTERN_PEER_LISTEN_ADDR=127.0.0.1:6381"}, {"LANTERN_AUTH_MODE=oidc"}} {
+		dir := filepath.Join(t.TempDir(), "graph")
+		err := initGraphStore(t.Context(), []string{"--target", dir}, io.Discard, env)
+		if err == nil || !strings.Contains(err.Error(), "data-author init") {
+			t.Fatalf("native peer initialization did not require author enrollment: %v", err)
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refusal created standalone state in a peer profile: %v", err)
+		}
 	}
 }

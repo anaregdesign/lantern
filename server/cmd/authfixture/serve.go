@@ -65,7 +65,7 @@ func fixtureEnvironment(node fixtureNode, overrides map[string]string) ([]string
 			return nil, errors.New("invalid fixture override")
 		}
 		_, locked := node.Environment[key]
-		if key == "LANTERN_PORT" || strings.HasPrefix(key, "LANTERN_TLS_") || strings.HasPrefix(key, "LANTERN_PEER_") || strings.HasPrefix(key, "LANTERN_SECURITY_") || strings.HasPrefix(key, "LANTERN_OIDC_") || strings.HasPrefix(key, "LANTERN_CDC_") {
+		if key == "LANTERN_PORT" || strings.HasPrefix(key, "LANTERN_TLS_") || strings.HasPrefix(key, "LANTERN_PEER_") || strings.HasPrefix(key, "LANTERN_SECURITY_") || strings.HasPrefix(key, "LANTERN_OIDC_") || strings.HasPrefix(key, "LANTERN_CDC_") || strings.HasPrefix(key, "LANTERN_DATA_AUTHOR_") {
 			locked = true
 		}
 		if locked && key != "LANTERN_METRICS_ADDR" && key != "LANTERN_LOG_LEVEL" {
@@ -343,29 +343,12 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 	// Explicit initialization is a distinct native owner for each original node.
 	// Complete all initializations before opening any serving authority.
 	for i, node := range result.Nodes {
-		replicated := node.PeerOrigin != "" || (node.StartupFile != "" && len(result.Nodes) > 1)
-		mode := node.Environment["LANTERN_RECEIPT_MODE"]
-		initGraph := replicated && (mode == "" || mode == "graph-only")
-		if initGraph {
-			node.Environment["LANTERN_NODE_ID"] = ""
+		if node.StartupFile == "" || node.initialized {
+			continue
 		}
 		env, err := fixtureEnvironment(node, fixtureNodeOverrides(overrides, i))
 		if err != nil {
 			return err
-		}
-		if initGraph {
-			log, err := privatefile.Create(filepath.Join(dir, node.Name+"-graph-init.log"), os.O_WRONLY)
-			if err != nil {
-				return err
-			}
-			command := exec.CommandContext(ctx, binary, "init-graph-store", "--target", node.Environment["LANTERN_DATA_DIR"])
-			command.Env, command.Stdout, command.Stderr = env, log, log
-			if err := errors.Join(command.Run(), log.Close()); err != nil {
-				return errors.Join(errors.New("explicit fixture Graph initialization failed"), err)
-			}
-		}
-		if node.StartupFile == "" || node.initialized {
-			continue
 		}
 		log, err := privatefile.Create(filepath.Join(dir, node.Name+"-init.log"), os.O_WRONLY)
 		if err != nil {
@@ -380,7 +363,7 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 		}
 		result.Nodes[i].initialized = true
 	}
-	return nil
+	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides)
 }
 
 func fixtureNodeOverrides(overrides []map[string]string, i int) map[string]string {

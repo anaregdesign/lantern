@@ -119,9 +119,6 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if authorCustodyFile != "" && peerPlane.ListenAddress == "" {
-		return nil, errDataAuthorUnbound
-	}
 	operational := config.Load(reader, securityConfig.Mode == "oidc")
 	cfg := &Config{
 		Security:           securityConfig,
@@ -174,6 +171,9 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.MutationLog.validateRetainedBytes(); err != nil {
+		return nil, err
+	}
+	if err := validateDataAuthorProfile(cfg.Replication, cfg.Receipts.Mode, authorCustodyFile); err != nil {
 		return nil, err
 	}
 	if err := validateReceiptConfig(cfg.Receipts, cfg.Backup, cfg.Replication); err != nil {

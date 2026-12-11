@@ -132,6 +132,11 @@ func TestReceiptHALaunchOwnsCohortThroughCertificationAndCleanup(t *testing.T) {
 				if err = h.bindNodes(&f); err != nil {
 					t.Fatal(err)
 				}
+				if phase == "certified" {
+					if err := initializeFixtureNodes(ctx, &f, binary, dir, nil); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if phase == "partial_failure" {
 					f.Nodes[3].Environment["LANTERN_PORT"] = "1"
 				}

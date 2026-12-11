@@ -170,13 +170,14 @@ security material and state through their separate procedures. Start a
 recovered Receipt node with `LANTERN_RECEIPT_MODE=restart` and its original
 configured epoch.
 
-For a fresh GraphOnly member or a replacement with an unknown final cut, run
-`lantern init-graph-store --target /storage/graph` under the Server's storage
-owner before serving. The target must be absent and its parent must already
-exist. The command prints the new random NodeID. If you configure
-`LANTERN_NODE_ID`, supply that new value. Keep the former Origin fenced and
-reconcile a replacement with the authoritative cohort before routing to it.
-For a Receipt epoch with unknown continuity, follow the explicit new-epoch
+For a fresh standalone GraphOnly store, run `lantern init-graph-store --target
+/storage/graph` under the Server's storage owner. The target must be absent
+and its parent must already exist. The command prints the new Graph Origin.
+For a fresh peer or a replacement with an unknown final cut, keep the former
+Origin fenced and enroll a new peer Origin under the
+[stopped author workflow](ha-runbook.md#24-enroll-an-empty-d4-history) or
+[all-author successor workflow](ha-runbook.md#25-select-a-nonempty-d4-successor).
+A Receipt epoch with unknown continuity follows the explicit new-epoch
 procedure in the [HA contract](specification/ha.md#node-recovery-and-destructive-loss).
 
 Standalone GraphOnly startup can select the newest private point when the
