@@ -274,7 +274,7 @@ func TestBackupper_ServerInternal_RoundTrip_E2E(t *testing.T) {
 	}
 
 	// Server-internal dump (same path as the periodic loop).
-	if _, err := backup.NewGraphStore(srcSvc, srcRuntime.GraphStore(), cfg, nil, nil).BackupNow(ctx); err != nil {
+	if _, err := backup.NewGraphStore(srcRuntime, cfg, nil, nil).BackupNow(ctx); err != nil {
 		t.Fatalf("BackupNow: %v", err)
 	}
 	time.Sleep(time.Until(expiresBeforeRestore) + 25*time.Millisecond)

@@ -214,10 +214,7 @@ func (g *sealedReceiptGraph) records(ctx context.Context, section receiptSpoolSe
 			return
 		}
 		reader := io.NewSectionReader(g.spool, int64(section.offset), readerSize)
-		err := visitVerifiedReceiptSnapshotSpool(ctx, reader, section.frames, section.size, section.digest, g.limits, func(i uint64, raw []byte) error {
-			if i < start || i >= end {
-				return nil
-			}
+		err := visitVerifiedReceiptSnapshotSpool(ctx, reader, section, g.limits, start, end, func(_ uint64, raw []byte) error {
 			if !yield(raw, nil) {
 				return errStopReceiptGraphIteration
 			}

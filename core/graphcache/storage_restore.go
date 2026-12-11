@@ -290,7 +290,13 @@ func (c *GraphCache[S, T]) PrepareReceiptStorageSnapshotCandidate(
 	}
 	c.mu.RLock()
 	mode := c.storage.vertexOmissionPolicy()
+	partitioned := c.storage != nil && c.storage.settledEdgeHeaderLineage != 0
 	c.mu.RUnlock()
+	if partitioned {
+		// The selector requires the durable partition's proof. Materializing
+		// a candidate here cannot make it eligible for selection.
+		return nil, graphstore.ErrGenerationChanged
+	}
 	if mode.sparse() && !candidate.supportsSparseStorageRestore() {
 		return nil, errors.New("graphcache: sparse recovery requires storage-backed query projections")
 	}
@@ -327,10 +333,14 @@ func (c *GraphCache[S, T]) PrepareReceiptStorageSnapshotCandidate(
 func (c *GraphCache[S, T]) PrepareGraphOnlyStorageSnapshotCandidate(
 	ctx context.Context, rows *graphstore.Rows[S, T], target *graphstore.Generation, now time.Time,
 ) (candidate *GraphCache[S, T], searchErr, err error) {
-	candidate = c.NewStorageSnapshotCandidate()
 	c.mu.RLock()
 	mode := restoreStorageGraphOnlySnapshot | c.storage.vertexOmissionPolicy()
+	partitioned := c.storage != nil && c.storage.settledEdgeHeaderLineage != 0
 	c.mu.RUnlock()
+	if partitioned {
+		return nil, nil, graphstore.ErrGenerationChanged
+	}
+	candidate = c.NewStorageSnapshotCandidate()
 	searchErr, err = candidate.restoreStagedGraphOnlyStorage(ctx, rows, target, now, mode)
 	if err != nil {
 		return nil, nil, err

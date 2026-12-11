@@ -140,7 +140,7 @@ func TestPublicCertificationRequiresExactInstalledServicesAndTransport(t *testin
 			c.anti = replication.NewAntiEntropy(replication.AntiEntropyConfig{Pump: c.pump, SearchConfigFingerprint: fingerprint}, nil, nil, nil)
 		},
 		func(c *managedOperationalCertified) {
-			c.backup = backup.NewGraphStore(foreign, data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil)
+			c.backup = backup.NewGraphStore(securityDataFixture(t), backup.Config{Interval: time.Hour}, nil, nil)
 		},
 	} {
 		wrong := operational

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -722,6 +723,210 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTarpFreshReceiptPersistsClockInGenesis(t *testing.T) {
+	var genesisRevision, genesisSequence uint64
+	for _, test := range []struct {
+		name  string
+		clock time.Time
+	}{
+		{"epoch", time.UnixMilli(0)},
+		{"advancing", time.UnixMilli(2000)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := certifiedReceiptOrdinaryAddConfig(t.TempDir())
+			cfg.Now = time.UnixMilli(0)
+			cfg.Receipt.ClockHighWater = test.clock
+			r, _ := openCertifiedReceiptOrdinaryAddDatabase(t, cfg, true, 0)
+			if err := r.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				cut, err := readTarpReceiptCut(view.Snapshot, view.Generation)
+				if err != nil {
+					return err
+				}
+				if cut.highWater != test.clock.UnixMilli() || !cut.matchesPublished(r.receipt) || cut.count != 0 {
+					t.Fatalf("fresh Receipt cut: %+v", cut)
+				}
+				if test.clock.Equal(cfg.Now) {
+					genesisRevision, genesisSequence = view.Revision, view.Snapshot.Sequence()
+				} else if view.Revision != genesisRevision || view.Snapshot.Sequence() != genesisSequence {
+					t.Fatalf("fresh clock added a commit: revision/sequence = %d/%d, want %d/%d",
+						view.Revision, view.Snapshot.Sequence(), genesisRevision, genesisSequence)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Run("unrepresentable", func(t *testing.T) {
+		cfg := certifiedReceiptOrdinaryAddConfig(t.TempDir())
+		cfg.Now = time.UnixMilli(maxTarpReceiptClockMillis + 1)
+		rt, err := OpenReceiptDatabase(t.Context(), cfg, true)
+		if rt != nil {
+			t.Cleanup(func() { _ = rt.Close() })
+		}
+		if rt != nil || !errors.Is(err, mutationreceipt.ErrInvalidClock) {
+			t.Fatalf("unrepresentable Fresh clock: %v/%v", rt, err)
+		}
+		db, err := graphstore.OpenExisting(t.Context(), cfg.Path, cfg.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if got := db.CommittedRevision(); got != 0 {
+			t.Fatalf("unrepresentable clock selected Graph revision %d", got)
+		}
+	})
+}
+
+func TestTarpReceiptRestartPersistsClockBeforeReadOnlySnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		now := time.Now().Truncate(time.Millisecond)
+		cfg := certifiedReceiptOrdinaryAddConfig(t.TempDir())
+		r, s := openCertifiedReceiptOrdinaryAddDatabase(t, cfg, true, 0)
+		expiry := timestamppb.New(now.Add(time.Hour))
+		seed := func(key string, tag byte, issued time.Time) (*pb.PutVerticesRequest, []byte) {
+			t.Helper()
+			req := &pb.PutVerticesRequest{
+				Vertices: []*pb.Vertex{{
+					Key: key, Expiration: expiry, Value: &pb.Vertex_String_{String_: key},
+				}},
+				IfAbsent: true, ReceiptContext: publicReceiptContext(t, r, tag, 1),
+			}
+			req.ReceiptContext.OperationIds[0] = receiptOperationID(t, cfg.Receipt.Epoch, issued, tag).Bytes()
+			resp, err := s.Public().PutVertices(ctx, req)
+			if got := resp.GetOutcomes(); err != nil || len(got) != 1 || got[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+				t.Fatalf("seed %s receipt: %v/%v", key, resp, err)
+			}
+			data, err := proto.MarshalOptions{Deterministic: true}.Marshal(resp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return req, data
+		}
+		oldIssued := now.Add(-time.Minute)
+		old, _ := seed("expired-receipt", 0x31, oldIssued)
+		live, result := seed("live-receipt", 0x32, now)
+		statusReq := &pb.GetReceiptStatusesRequest{OperationIds: [][]byte{
+			old.GetReceiptContext().GetOperationIds()[0], live.GetReceiptContext().GetOperationIds()[0],
+		}}
+		advanced := oldIssued.Add(cfg.Receipt.Retention)
+		type selected struct {
+			cut                            tarpReceiptCut
+			generation, revision, sequence uint64
+			originals, relay               [2]string
+			origin                         string
+		}
+		read := func() (cut selected) {
+			t.Helper()
+			if err := r.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				cut.generation, cut.revision, cut.sequence = view.Generation, view.Revision, view.Snapshot.Sequence()
+				var err error
+				cut.cut, err = readTarpReceiptCut(view.Snapshot, view.Generation)
+				if err != nil {
+					return err
+				}
+				for i, id := range statusReq.OperationIds {
+					row, err := view.Snapshot.Get(append(tarpServiceKey(view.Generation, tarpReceiptRow), id...))
+					if err != nil {
+						return err
+					}
+					cut.originals[i] = string(row)
+					row, err = view.Snapshot.Get(tarpEntryKey(view.Generation, uint64(i+1)))
+					if err != nil {
+						return err
+					}
+					cut.relay[i] = string(row)
+				}
+				row, err := view.Snapshot.Get(tarpOriginKey(view.Generation, cfg.NodeID))
+				cut.origin = string(row)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return cut
+		}
+		closeRuntime := func() {
+			t.Helper()
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		want := read()
+		closeRuntime()
+		cfg.Now = advanced
+		r, _ = openCertifiedReceiptOrdinaryAddDatabase(t, cfg, false, 0)
+		stream := &snapshotFrameSink{}
+		if err := r.Replication().Snapshot(ctx, &pb.SnapshotRequest{
+			RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, NamespaceFormat: cfg.NamespaceFormat,
+		}, stream); err != nil || len(stream.frames) == 0 {
+			t.Fatalf("first read-only Snapshot: %d frames/%v", len(stream.frames), err)
+		}
+		header := stream.frames[0].GetHeader()
+		if header.GetReceiptMetadata().GetClockHighWaterUnixMs() != uint64(advanced.UnixMilli()) ||
+			hlcFromProto(header.GetCutoffHlc()).WallNs < advanced.UnixNano() || header.GetCutoffLocalSeq() != 2 {
+			t.Errorf("first Snapshot did not expose the certified startup floor and Relay frontier: %v", header)
+		}
+		var receiptIDs [][]byte
+		for _, frame := range stream.frames {
+			if row := frame.GetReceipt(); row != nil {
+				receiptIDs = append(receiptIDs, row.GetOperationId())
+			}
+		}
+		if len(receiptIDs) != 1 || !bytes.Equal(receiptIDs[0], statusReq.OperationIds[1]) {
+			t.Errorf("first Snapshot included the elapsed original: %x", receiptIDs)
+		}
+		want.cut.highWater = advanced.UnixMilli()
+		want.revision++
+		want.sequence += 2
+		if got := read(); got != want {
+			t.Errorf("startup did not select only Receipt clock and Graph H: revision/seq/clock = %d/%d/%d, want %d/%d/%d",
+				got.revision, got.sequence, got.cut.highWater, want.revision, want.sequence, want.cut.highWater)
+		}
+		closeRuntime() // Still no client mutation or clock-advancing status read after the first restart.
+
+		cfg.Now = now
+		r, s = openCertifiedReceiptOrdinaryAddDatabase(t, cfg, false, 0)
+		if got := read(); got != want {
+			t.Errorf("rolled-back restart did not preserve the selected cut: revision/seq/clock = %d/%d/%d",
+				got.revision, got.sequence, got.cut.highWater)
+		}
+		capability, err := s.GetReceiptCapability(ctx, nil)
+		if err != nil || !capability.GetEnabled() || capability.GetServerNowUnixMs() != uint64(advanced.UnixMilli()) ||
+			!proto.Equal(capability.GetEndpoint(), live.GetReceiptContext().GetEndpoint()) ||
+			!bytes.Equal(capability.GetPolicy().GetFingerprint(), want.cut.policy[:]) {
+			t.Errorf("rolled-back capability changed the clock or binding: %v/%v", capability, err)
+		}
+		status, err := s.GetReceiptStatuses(ctx, statusReq)
+		if got := status.GetStatuses(); err != nil || len(got) != 2 ||
+			got[0].GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_NO_LONGER_PROVABLE || got[0].GetReceipt() != nil ||
+			got[1].GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+			t.Errorf("rolled-back status exposed an elapsed Original or lost a live one: %v/%v", status, err)
+		}
+		beforeReplay := read()
+		if reply, err := s.Public().PutVertices(ctx, old); reply != nil || !errors.Is(err, mutationreceipt.ErrNoLongerProvable) {
+			t.Errorf("elapsed Original became replayable after rollback: %v/%v", reply, err)
+		}
+		replay, err := s.Public().PutVertices(ctx, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := proto.MarshalOptions{Deterministic: true}.Marshal(replay)
+		if err != nil || !bytes.Equal(result, encoded) || read() != beforeReplay {
+			t.Errorf("live duplicate changed its result or selected Graph/Receipt/Origin/Relay cut: %x/%v", encoded, err)
+		}
+		for _, req := range []*pb.PutVerticesRequest{old, live} {
+			expected := req.GetVertices()[0]
+			got, err := s.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: expected.GetKey()})
+			if err != nil || !proto.Equal(got.GetVertex(), expected) {
+				t.Errorf("Receipt retention changed Vertex or its absolute TTL: %v/%v", got, err)
+			}
+		}
+		closeRuntime()
+	})
 }
 
 func TestTarpReceiptRestartPreservesAcceptedRemoteClockFloor(t *testing.T) {

@@ -131,29 +131,50 @@ func TestTarpRetainedRelayPinsExactPayloadsAcrossEvictionAndReopen(t *testing.T)
 }
 
 func TestTarpRetainedRelayReadErrorFencesServing(t *testing.T) {
-	r, s := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "store"), 3)
-	if _, err := s.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "original"}}); err != nil {
-		t.Fatal(err)
-	}
-	err := r.GraphStore().Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
-		key := tarpEntryKey(gen, 1)
-		raw, err := snap.Get(key)
-		if err != nil {
-			return err
-		}
-		raw = bytes.Clone(raw)
-		raw[len(raw)-1] ^= 1
-		b.Put(key, raw)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = r.log.VisitRetained(func(mutationlog.Entry) error { t.Fatal("corrupt entry delivered"); return nil }); err == nil {
-		t.Fatal("corruption accepted")
-	}
-	if _, err = s.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "original"}); err == nil {
-		t.Fatal("corrupt history left public reads open")
+	for _, mode := range []string{"detached", "startup"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "store")
+			var r *ServingRuntime
+			var s *Executor
+			if mode == "startup" {
+				r, s = openNamespacedStoredPrefixRuntime(t, dir)
+			} else {
+				r, s = openTarpTestRuntime(t, dir, 3)
+			}
+			pub := s.Public()
+			if _, err := pub.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "original"}}); err != nil {
+				t.Fatal(err)
+			}
+			err := r.GraphStore().Update(func(gen uint64, snap *tarp.Snapshot, b *tarp.WriteBatch) error {
+				key := tarpEntryKey(gen, 1)
+				raw, err := snap.Get(key)
+				if err != nil {
+					return err
+				}
+				raw = bytes.Clone(raw)
+				raw[len(raw)-1] ^= 1
+				b.Put(key, raw)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "startup" {
+				rep := r.Replication()
+				err = r.CertifyStartupInstallation(s, rep, 0)
+				if r.frames != nil || s.frames != nil || rep.frames != nil {
+					t.Fatal("corruption installed a startup frame proof")
+				}
+			} else {
+				err = r.log.VisitRetained(func(mutationlog.Entry) error { t.Fatal("corrupt entry delivered"); return nil })
+			}
+			if !errors.Is(err, errInvalidRetainedRelay) || r.GraphStore().StorageObservation().GraphReadViews != 0 {
+				t.Fatalf("corruption not refused with pin released: %v", err)
+			}
+			if _, err = pub.GetVertex(t.Context(), &pb.GetVertexRequest{Key: "original"}); err == nil {
+				t.Fatal("corrupt history left public reads open")
+			}
+		})
 	}
 }
 

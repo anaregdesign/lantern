@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,12 @@ import (
 const (
 	productionPreviewMaxBytes      = 64 << 20
 	productionPreviewMaxCandidates = 1024
+
+	// A private point has cut.json, image/, BACKUP, CURRENT, one MANIFEST,
+	// and DATA members. Even the pinned Tarp format's empty active DATA
+	// segment has a 64-byte header; sealed segments are larger.
+	previewFixedPointMembers  = 5
+	previewMinNativeDATABytes = 64
 )
 
 // ErrRetentionPreviewLimit means the connected node cannot provide a complete
@@ -44,6 +51,11 @@ type retentionPreviewCandidate struct {
 	digest [sha256.Size]byte
 }
 
+type retentionPreviewBudget struct {
+	bytesLeft   int64
+	membersLeft int64
+}
+
 // PreviewRetention validates owned candidates without modifying the directory.
 // Reduction review must reject an incomplete preview. Keep-all adoption need
 // not request a preview and therefore remains possible for a large catalog.
@@ -61,8 +73,7 @@ func (b *Backupper) previewRetention(ctx context.Context, retain int, maxBytes i
 	return preview, err
 }
 
-// retentionCatalog requires the existing attempt guard. Production uses the
-// same bounded validation as review, without recursively taking that guard.
+// retentionCatalog requires the existing attempt guard.
 func (b *Backupper) retentionCatalog(ctx context.Context, retain int, maxBytes int64, maxCandidates int) (preview RetentionPreview, candidates []retentionPreviewCandidate, err error) {
 	if err := ctx.Err(); err != nil {
 		return preview, nil, err
@@ -85,7 +96,13 @@ func (b *Backupper) retentionCatalog(ctx context.Context, retain int, maxBytes i
 	if b.graphStore == nil {
 		return preview, nil, ErrProductionUnavailable
 	}
-	remaining := maxBytes
+	budget := retentionPreviewBudget{
+		bytesLeft: maxBytes,
+		// Bound work even for empty or malformed files without excluding a
+		// supported image that fits the existing byte and candidate caps.
+		membersLeft: maxBytes/previewMinNativeDATABytes +
+			previewFixedPointMembers*int64(min(maxCandidates, receiptBackupDirectoryMaxEntries)),
+	}
 	validated := 0
 	visited := false
 	err = b.scanReceiptBackupDirectory(func(entry os.DirEntry) error {
@@ -104,14 +121,13 @@ func (b *Backupper) retentionCatalog(ctx context.Context, retain int, maxBytes i
 			return ErrRetentionPreviewLimit
 		}
 		path := filepath.Join(b.cfg.Dir, entry.Name())
-		size, err := graphPointBytes(ctx, path)
+		size, err := b.censusRetentionPoint(ctx, path, &budget)
 		if err != nil {
 			return err
 		}
-		if size > remaining {
-			return ErrRetentionPreviewLimit
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		remaining -= size
 		cut, raw, _, err := loadGraphPoint(ctx, path, b.cfg.InstanceID, id, b.cfg.NamespaceFormat)
 		if err != nil {
 			return previewCandidateError(err)
@@ -144,6 +160,61 @@ func (b *Backupper) retentionCatalog(ctx context.Context, retain int, maxBytes i
 		preview.Fingerprint = fmt.Sprintf("%x", hash.Sum(nil))
 	}
 	return preview, candidates, err
+}
+
+func (b *Backupper) censusRetentionPoint(ctx context.Context, path string, budget *retentionPreviewBudget) (int64, error) {
+	var size int64
+	count := func(entry os.DirEntry) error {
+		if entry.IsDir() {
+			// Refuse an incomplete census rather than count an uninspected
+			// subtree as zero bytes. A native Tarp image is flat.
+			return ErrRetentionPreviewLimit
+		}
+		n, err := graphPointMemberBytes(entry)
+		if err != nil {
+			return err
+		}
+		if n > budget.bytesLeft {
+			return ErrRetentionPreviewLimit
+		}
+		budget.bytesLeft -= n
+		size += n
+		return nil
+	}
+	scan := func(dirPath string, visit func(os.DirEntry) error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir, err := b.fs.openDir(dirPath)
+		if err != nil {
+			return err
+		}
+		return scanBackupDirectory(dir, receiptBackupDirectoryReadBatch, func(entry os.DirEntry) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if budget.membersLeft <= 0 {
+				return ErrRetentionPreviewLimit
+			}
+			budget.membersLeft--
+			return visit(entry)
+		})
+	}
+	root, err := b.fs.lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !root.IsDir() {
+		err = count(fs.FileInfoToDirEntry(root))
+		return size, err
+	}
+	err = scan(path, func(entry os.DirEntry) error {
+		if entry.Name() == nativeImage && entry.IsDir() {
+			return scan(filepath.Join(path, nativeImage), count)
+		}
+		return count(entry)
+	})
+	return size, err
 }
 
 func previewCandidateError(err error) error {

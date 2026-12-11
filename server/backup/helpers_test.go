@@ -64,6 +64,10 @@ func (b *Backupper) graphPoints(ctx context.Context) ([]graphPoint, error) {
 	return points, nil
 }
 
+type archiveTestWriter func([]byte) (int, error)
+
+func (w archiveTestWriter) Write(p []byte) (int, error) { return w(p) }
+
 func producerCapture(a wholeStateArchive) dataruntime.ReceiptWholeStateCapture {
 	retired, err := mutationreceipt.NewRetiredCatalog(mutationreceipt.RetiredCatalogConfig{
 		ActiveEpoch:    a.Policy.Epoch,
@@ -82,6 +86,18 @@ func producerCapture(a wholeStateArchive) dataruntime.ReceiptWholeStateCapture {
 		Graph: a.Graph, Receipts: a.Receipts, Retired: retiredSnapshot,
 		Policy: a.Policy, Origins: a.Origins,
 	}
+}
+
+func stageBorrowedReceiptArchive(
+	ctx context.Context,
+	archive wholeStateArchive,
+	expected mutationreceipt.Config,
+	configure func(*graphcache.GraphCache[string, *pb.Vertex]) error,
+) (*dataruntime.ReceiptBaselineCandidate, error) {
+	candidate, _, err := (ReceiptBaselineCodec{}).StageReceiptBaselineCapture(
+		ctx, producerCapture(archive), dataruntime.BorrowedGraphFrames, expected, time.Hour, configure,
+	)
+	return candidate, err
 }
 
 func addContributionTombstoneToArchive(a *wholeStateArchive, id graphcache.ContribID, deadline time.Time) {
@@ -191,7 +207,7 @@ func testBackupper(t *testing.T, cfg Config) *Backupper {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rt.Close() })
-	return NewGraphStore(rt.Executor(), rt.GraphStore(), cfg, nil, nil)
+	return NewGraphStore(rt, cfg, nil, nil)
 }
 
 func testConfig(dir string) Config {

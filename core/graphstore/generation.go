@@ -26,7 +26,7 @@ var (
 	ErrGenerationChanged = errors.New("graphstore: active state changed during generation install")
 	// ErrGenerationBusy means another install owns this DB's staging slot.
 	ErrGenerationBusy = errors.New("graphstore: generation install in progress")
-	// ErrSnapshotReclaimPending means a previous Snapshot still owns the managed staging range.
+	// ErrSnapshotReclaimPending means a previous Snapshot's inactive range still owns the managed slot.
 	ErrSnapshotReclaimPending = errors.New("graphstore: Snapshot generation reclamation in progress")
 	// ErrGenerationClosed means the staging handle was published or aborted.
 	ErrGenerationClosed = errors.New("graphstore: generation install is closed")
@@ -86,7 +86,7 @@ func readSnapshotGeneration(ctx context.Context, snap *tarp.Snapshot, head manif
 			return 0, ErrInvalidManifest
 		}
 		managed = binary.BigEndian.Uint64(row.Key[1:])
-		if managed <= 1 || managed == head.active || managed > head.allocated {
+		if managed == 0 || managed == head.active || managed > head.allocated {
 			return 0, ErrInvalidManifest
 		}
 	}
@@ -106,9 +106,9 @@ func (db *DB) BeginGenerationContext(ctx context.Context) (*Generation, error) {
 	return db.beginGeneration(ctx, false)
 }
 
-// BeginSnapshotGenerationContext reserves one managed replacement range. A
-// prior abandoned Snapshot must finish its ordinary generation reclamation
-// before another can allocate, even across reopen or an unrelated selector.
+// BeginSnapshotGenerationContext reserves one managed Snapshot slot. An
+// abandoned candidate or its predecessor after selection holds the slot until
+// pin-safe logical reclamation finishes, including across process restart.
 func (db *DB) BeginSnapshotGenerationContext(ctx context.Context) (*Generation, error) {
 	return db.beginGeneration(ctx, true)
 }
@@ -454,8 +454,12 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	db.pinMu.Unlock()
 	var batch tarp.WriteBatch
 	managedSnapshot := db.snapshotGeneration.Load() == g.id
+	predecessor := db.head.active
 	if managedSnapshot {
+		// Transfer the slot in the same transaction as the selector. A pin
+		// can retain the predecessor even after the selected cut moves.
 		batch.Put(generationMarker(g.id), nil)
+		batch.Put(generationMarker(predecessor), []byte(snapshotGenerationMarker))
 	}
 	err = db.commit(next, &batch)
 	db.pinMu.Lock()
@@ -468,7 +472,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 		return err
 	}
 	if managedSnapshot {
-		db.snapshotGeneration.Store(0)
+		db.snapshotGeneration.Store(predecessor)
 	}
 	db.staging = nil
 	db.requestReclamation()

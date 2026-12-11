@@ -256,8 +256,8 @@ does not affect fileless recovery. Existing in-engine orphans still fail
 Tarp's Full name validation. This is not a startup scavenger or a
 restart-persistent quota ledger.
 
-Native GraphOnly and Receipt Snapshot replacement uses one cleanup slot for
-the candidate base before selection and for the retired image afterward. A failed
+The independent Origin recovery image uses a cleanup slot for the candidate
+base before native Snapshot selection and the retired image afterward. A failed
 close keeps that image and its logical charge, plus any
 volume reservation, until cleanup succeeds. This also applies without a
 volume budget and during accepted Add repair, which does not reserve fresh
@@ -761,7 +761,7 @@ scan work, writer or Tarp buffers, request-owned bounds, old pins, or RSS.
 
 The application LRU can share typed eviction, cost accounting and metrics. Each consumer owns its key's store and revision provenance, its observation-time validity and authorization checks, plus any pending load reservations. Compare reuse of decoded values, ordered adjacency pages, exact folds and Receipt results under comparable total budgets. An eviction releases optional reuse; authoritative existence and accepted-operation repair remain defined by their owners.
 
-GraphStore admits one managed Snapshot generation at a time, including an abandoned candidate recovered after reopen. Its existing generation marker owns reclamation in bounded row-deletion batches. A retry can advance one batch before deferring admission. The selected Graph, replay scratch, foreground repair and pinned retired generations follow their own lifetimes. The managed Snapshot limit counts indexed candidates. Physical file size and time to reuse depend on Tarp reclamation, compaction and the release of reader pins.
+GraphStore has one managed Snapshot generation slot. Managed Snapshot selection transfers the slot from the staged candidate to the replaced generation in the same commit that changes the active cut. An abandoned candidate or replaced predecessor holds the slot across reopen until bounded logical reclamation completes. A retry can advance one batch before deferring admission; it cannot reclaim a held read pin or Source retirement owner. The slot is not a byte reservation: deleting indexed rows does not free physical capacity for the next install. Tarp reclamation and compaction still require ordinary filesystem headroom and must respect engine pins. Replay scratch and independently pinned cuts outside the managed slot keep their own limits and lifetimes.
 
 **Ordinary retired-generation reclaim.** The [worker and managed Snapshot
 retry](../core/graphstore/generation.go) share one `DB.mu` chunk. Both Graph

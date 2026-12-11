@@ -24,7 +24,7 @@ import (
 // matching origin and retained relay cut. On success the runtime owns db.
 // On failure the caller retains ownership and must discard the candidate.
 func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string) (*ServingRuntime, error) {
-	r, err := newTarpServingRuntime(ctx, graph, db, opts, stage, namespace, nil, [32]byte{})
+	r, err := newTarpServingRuntime(ctx, graph, db, opts, stage, namespace, nil, [32]byte{}, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func NewTarpGraphServingRuntime(ctx context.Context, graph *graphcache.GraphCach
 	return r, nil
 }
 
-func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte) (_ *ServingRuntime, result error) {
+func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[string, *pb.Vertex], db *graphstore.DB, opts mutationlog.Options, stage TarpGraphStager, namespace string, policy *mutationreceipt.Config, fingerprint [32]byte, freshReceiptClockMillis int64) (_ *ServingRuntime, result error) {
 	if db == nil || graph == nil || !graph.StorageBoundTo(db) || stage == nil || opts.WAL != nil || opts.Retained != nil {
 		return nil, errors.New("Tarp graph runtime requires an owned graph, database and graph stager")
 	}
@@ -101,7 +101,7 @@ func newTarpServingRuntime(ctx context.Context, graph *graphcache.GraphCache[str
 	}()
 	log, err := mutationlog.ResumeRetainedFrom(opts, func(visit func(mutationlog.Entry) error) (uint64, error) {
 		var err error
-		resumed, err = relay.resume(ctx, visit)
+		resumed, err = relay.resume(ctx, visit, freshReceiptClockMillis)
 		if err != nil {
 			return 0, err
 		}
@@ -238,7 +238,7 @@ var errInvalidTarpRelayEntry = errors.New("invalid or noncontiguous Tarp relay e
 
 // resume always validates before enabling writes. A changed replay capacity
 // can discard the oldest retained entries, but can never rewind the local tip.
-func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) error) (tarpRelayStartup, error) {
+func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) error, freshReceiptClockMillis int64) (tarpRelayStartup, error) {
 	if err := ctx.Err(); err != nil {
 		return tarpRelayStartup{}, err
 	}
@@ -267,7 +267,7 @@ func (r *tarpRelay) resume(ctx context.Context, visit func(mutationlog.Entry) er
 				if err != nil {
 					return err
 				}
-				ledger := tarpReceiptCut{epoch: r.receiptPolicy.Epoch, policy: r.fingerprint, endpoint: endpoint}
+				ledger := tarpReceiptCut{epoch: r.receiptPolicy.Epoch, policy: r.fingerprint, endpoint: endpoint, highWater: freshReceiptClockMillis}
 				b.Put(tarpServiceKey(gen, tarpReceiptManifest), ledger.encode())
 			}
 			b.Put(tarpServiceKey(gen, tarpRelayManifest), (tarpRelayCut{first: 1, receipts: r.receiptPolicy != nil}).encode(r.namespace))
@@ -522,7 +522,7 @@ func validateRetainedRelayOrigins(ctx context.Context, view *graphstore.ReadView
 		}
 		return checkTarpRelayTerminal(row, terminal.LastSeq, terminal.LastHLC)
 	}
-	err := graphstore.VerifyOrderedScratchKeys(ctx, view.Database().Directory(), relayOriginScratchWidth, cut.last-(cut.first-1), scan, func(key string) error {
+	err := view.Database().VerifyAcceptedOrderedScratchKeys(ctx, relayOriginScratchWidth, cut.last-(cut.first-1), scan, func(key string) error {
 		var id hlc.NodeID
 		copy(id[:], key[:len(id)])
 		row, err := readTarpOrigin([]byte(key[len(id)+8:]), id)

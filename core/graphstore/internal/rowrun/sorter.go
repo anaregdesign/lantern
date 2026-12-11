@@ -24,6 +24,7 @@ const (
 	maxPendingEntries = 4096
 	maxPendingBytes   = 4 << 20
 	pendingEntryBytes = 48
+	runFilePrefix     = ".lantern-row-plan-"
 
 	// EditHeaderBytes counts the fixed framing and checksum of each edit.
 	EditHeaderBytes = 13
@@ -41,6 +42,13 @@ type rowChange struct {
 	deleted bool
 }
 
+type filePlacement uint8
+
+const (
+	explicitDirectory filePlacement = iota + 1
+	strictStorageRoot
+)
+
 // Sorter coalesces writes into bounded sorted runs. Equal keys are resolved
 // in favor of the newer run. Binary merges retain only a logarithmic number
 // of open runs and never materialize the complete distinct key set.
@@ -48,7 +56,7 @@ type Sorter struct {
 	ctx              context.Context
 	maxRecordBytes   int64
 	dir              string
-	exactDirectory   bool
+	placement        filePlacement
 	prepareDirectory func() error
 	workspace        *Workspace
 	byteLease        *ByteLease
@@ -74,7 +82,17 @@ func (s *Sorter) UseByteLease(lease *ByteLease) {
 func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace, prepareDirectory func() error) *Sorter {
 	return &Sorter{
 		ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace,
-		exactDirectory: true, prepareDirectory: prepareDirectory,
+		placement: explicitDirectory, prepareDirectory: prepareDirectory,
+	}
+}
+
+// NewAtStorageRoot never creates a named run in the storage root or moves
+// the run to a different filesystem. Spilling opens an anonymous file or
+// exclusively creates and unlinks a sibling before writing.
+func NewAtStorageRoot(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace) *Sorter {
+	return &Sorter{
+		ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace,
+		placement: strictStorageRoot,
 	}
 }
 
@@ -320,13 +338,18 @@ func (s *Sorter) writeRun(rows iter.Seq2[Edit, error], encoded uint64) (_ *rowRu
 }
 
 func (s *Sorter) openRunFile() (*os.File, error) {
+	if s.placement == strictStorageRoot {
+		return privatefile.OpenUnlinkedOnVolume(s.dir, func(parent, _ string) (*os.File, error) {
+			return privatefile.CreateTemp(parent, runFilePrefix)
+		})
+	}
 	if s.prepareDirectory != nil {
 		if err := s.prepareDirectory(); err != nil {
 			return nil, err
 		}
 		s.prepareDirectory = nil
 	}
-	return openRowRunFile(s.dir, s.exactDirectory)
+	return openRowRunFile(s.dir, s.placement == explicitDirectory)
 }
 
 // OpenAnonymousRunFile opens unlinked scratch storage using the same
@@ -342,9 +365,9 @@ func openUnlinkedRowRunFile(directory string, exact bool) (*os.File, error) {
 	if !exact {
 		directory = filepath.Dir(directory)
 	}
-	file, err := privatefile.CreateTemp(directory, ".lantern-row-plan-")
+	file, err := privatefile.CreateTemp(directory, runFilePrefix)
 	if !exact && (errors.Is(err, os.ErrPermission) || isReadOnlyPlanDir(err)) {
-		file, err = privatefile.CreateTemp(os.TempDir(), ".lantern-row-plan-")
+		file, err = privatefile.CreateTemp(os.TempDir(), runFilePrefix)
 	}
 	if err != nil {
 		return nil, err

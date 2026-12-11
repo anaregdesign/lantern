@@ -295,6 +295,26 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 	replication *Replication,
 	maxSendBytes int,
 ) error {
+	return r.certifyInstallation(primary, replication, maxSendBytes, false)
+}
+
+// CertifyStartupInstallation is the managed composition barrier. Neither
+// surface may admit mutations while it runs. Initial namespaced Tarp
+// certification can therefore verify the stable retained suffix in place.
+func (r *ServingRuntime) CertifyStartupInstallation(
+	primary *Executor,
+	replication *Replication,
+	maxSendBytes int,
+) error {
+	return r.certifyInstallation(primary, replication, maxSendBytes, true)
+}
+
+func (r *ServingRuntime) certifyInstallation(
+	primary *Executor,
+	replication *Replication,
+	maxSendBytes int,
+	startup bool,
+) error {
 	if !r.ownsSurfaces(primary, replication) {
 		return errors.New("service: runtime installation requires both surfaces from the same live serving runtime")
 	}
@@ -317,7 +337,11 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 	if r.frames != nil && (r.frames.maxBytes != maxSendBytes || primary.frames != r.frames || replication.frames != r.frames) {
 		return errors.New("service: replication send limit differs from the certified serving runtime")
 	}
-	if err := r.log.VisitRetained(func(entry mutationlog.Entry) error {
+	visitRetained := r.log.VisitRetained
+	if startup && r.frames == nil && r.tarp != nil && r.namespaceFormat != "" {
+		visitRetained = r.log.VisitStableRetained
+	}
+	if err := visitRetained(func(entry mutationlog.Entry) error {
 		if _, err := validateReplicationFrameSize(entry.Op, maxSendBytes); err != nil {
 			return fmt.Errorf(
 				"service: retained replication frame at local log seq %d is not streamable: %w",

@@ -29,42 +29,39 @@ type archiveEdgeKey struct{ tail, head string }
 
 func TestReceiptWholeStateArchiveStageKeepsDetachedReceiptAndCut(t *testing.T) {
 	archive := wholeStateArchiveFixture(t)
-	raw := encodedWholeStateArchive(t, archive)
-	stage, err := stageReceiptWholeStateArchive(context.Background(), bytes.NewReader(raw), archive.Policy, time.Hour, nil)
+	stage, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stage.policy != archive.Policy || stage.cutoffLocalSeq != archive.Graph[0].GetHeader().GetCutoffLocalSeq() ||
-		!reflect.DeepEqual(stage.origins, archive.Origins) || stage.cutoffHLC != archive.Origins[0].LastHLC {
+	if stage.Policy != archive.Policy || stage.CutoffLocalSeq != archive.Graph[0].GetHeader().GetCutoffLocalSeq() ||
+		!reflect.DeepEqual(stage.Origins, archive.Origins) || stage.CutoffHLC != archive.Origins[0].LastHLC {
 		t.Fatalf("staged cut drift: %+v", stage)
 	}
-	gotReceipts, err := stage.receipts.Snapshot()
+	gotReceipts, err := stage.Receipts.Snapshot()
 	if err != nil || !reflect.DeepEqual(gotReceipts, archive.Receipts) {
 		t.Fatalf("staged receipts = %+v, %v", gotReceipts, err)
 	}
-	if got, _, ok := stage.graph.GetEdgeDetail("tail", "head"); !ok || got != 1.5 {
+	if got, _, ok := stage.Graph.GetEdgeDetail("tail", "head"); !ok || got != 1.5 {
 		t.Fatalf("staged Add contribution = %v, %t", got, ok)
 	}
-	stagedGraph := stage.graph.SnapshotReplication()
+	stagedGraph := stage.Graph.SnapshotReplication()
 	if len(stagedGraph.Graph.Edges) != 1 ||
 		len(stagedGraph.Graph.Edges[0].Contributions) != 1 ||
 		!stagedGraph.Graph.Edges[0].Contributions[0].Expiration.IsZero() {
 		t.Fatalf("permanent Add contribution gained an expiration: %+v", stagedGraph.Graph.Edges)
 	}
-	if got := stage.graph.CountByPrefix(""); got != 2 {
+	if got := stage.Graph.CountByPrefix(""); got != 2 {
 		t.Fatalf("staged prefix index count = %d, want 2", got)
 	}
-	// Decoder, Store, and graph own their data after staging. The archived
-	// bytes and decoded frame pointers cannot be used to change the result.
-	raw[0] ^= 1
+	// The captured rows and frame pointers cannot change the staged result.
 	archive.Receipts.Receipts[0].Result[0] ^= 1
 	archive.Graph[1].GetVertex().Vertex.Key = "changed"
 	archive.Origins[0].LastSeq++
-	again, err := stage.receipts.Snapshot()
-	if err != nil || !reflect.DeepEqual(again, gotReceipts) || stage.origins[0].LastSeq != 7 {
+	again, err := stage.Receipts.Snapshot()
+	if err != nil || !reflect.DeepEqual(again, gotReceipts) || stage.Origins[0].LastSeq != 7 {
 		t.Fatalf("staged receipt/origin alias: %+v, %v", again, err)
 	}
-	if _, ok := stage.graph.GetVertex("tail"); !ok {
+	if _, ok := stage.Graph.GetVertex("tail"); !ok {
 		t.Fatal("staged graph aliased input frame")
 	}
 }
@@ -78,23 +75,20 @@ func TestReceiptWholeStateArchiveStageRetainsFiniteSourcesWithInfiniteSum(t *tes
 	next := proto.Clone(contributions[0]).(*pb.SnapshotEdgeContribution)
 	next.ContribId[0]++
 	archive.Graph[3].GetEdge().Contributions = append(contributions, next)
-	raw := encodedWholeStateArchive(t, archive)
-	stage, err := stageReceiptWholeStateArchive(
-		context.Background(), bytes.NewReader(raw), archive.Policy, time.Hour, nil,
-	)
+	stage, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 	if err != nil {
 		t.Fatalf("stage finite source contributions: %v", err)
 	}
-	if got, live := stage.graph.GetWeight("tail", "head"); !live || !math.IsInf(float64(got), 1) {
+	if got, live := stage.Graph.GetWeight("tail", "head"); !live || !math.IsInf(float64(got), 1) {
 		t.Fatalf("staged finite contributions yielded %v, live=%t, want +Inf", got, live)
 	}
-	edges := stage.graph.SnapshotEdges()
+	edges := stage.Graph.SnapshotEdges()
 	if len(edges) != 1 || len(edges[0].Contributions) != 2 ||
 		edges[0].Contributions[0].Weight != math.MaxFloat32 ||
 		edges[0].Contributions[1].Weight != math.MaxFloat32 {
 		t.Fatalf("staging changed source contributions: %+v", edges)
 	}
-	receipts, err := stage.receipts.Snapshot()
+	receipts, err := stage.Receipts.Snapshot()
 	if err != nil || len(receipts.Receipts) != 1 || !bytes.Equal(receipts.Receipts[0].Result, result) {
 		t.Fatalf("staging changed original RESULT bits: %+v, %v", receipts.Receipts, err)
 	}
@@ -107,21 +101,18 @@ func TestReceiptWholeStateArchiveStageRestoresContributionTombstone(t *testing.T
 	archive.Graph[3].GetEdge().Contributions[0].Expiration = timestamppb.New(dataExpiration)
 	deletedID := graphcache.ContribID{8}
 	addContributionTombstoneToArchive(&archive, deletedID, deadline)
-	raw := encodedWholeStateArchive(t, archive)
-	stage, err := stageReceiptWholeStateArchive(
-		t.Context(), bytes.NewReader(raw), archive.Policy, time.Hour, nil,
-	)
+	stage, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := stage.graph.SnapshotReplication()
+	snapshot := stage.Graph.SnapshotReplication()
 	if len(snapshot.Tombstones.EdgeContributions) != 1 ||
 		snapshot.Tombstones.EdgeContributions[0].EdgeContributionKey !=
 			(graphcache.EdgeContributionKey[string]{Tail: "tail", Head: "head", ContribID: deletedID}) ||
 		!snapshot.Tombstones.EdgeContributions[0].Expiration.Equal(deadline) {
 		t.Fatalf("staged per-ID D4 floor differs from archive: %+v", snapshot.Tombstones.EdgeContributions)
 	}
-	if weight, expiration, ok := stage.graph.GetEdgeDetail("tail", "head"); !ok ||
+	if weight, expiration, ok := stage.Graph.GetEdgeDetail("tail", "head"); !ok ||
 		weight != 1.5 || !expiration.Equal(dataExpiration) || expiration.Equal(deadline) {
 		t.Fatalf("staged Add data TTL changed to tombstone D4: %v, %v, %t", weight, expiration, ok)
 	}
@@ -129,20 +120,20 @@ func TestReceiptWholeStateArchiveStageRestoresContributionTombstone(t *testing.T
 		WallNs: archive.Graph[0].GetHeader().GetCutoffHlc().GetWallNs() + 1,
 		NodeID: archive.Origins[0].Origin,
 	}
-	if stage.graph.AddEdgeWithExpirationContribHLC(
+	if stage.Graph.AddEdgeWithExpirationContribHLC(
 		"tail", "head", 100, dataExpiration, deletedID, newer,
 	) {
 		t.Fatal("staged D4 floor allowed a newer replay of the removed ID")
 	}
-	if weight, _, _ := stage.graph.GetEdgeDetail("tail", "head"); weight != 1.5 {
+	if weight, _, _ := stage.Graph.GetEdgeDetail("tail", "head"); weight != 1.5 {
 		t.Fatalf("staged edge changed on removed ID replay: %v", weight)
 	}
-	if !stage.graph.AddEdgeWithExpirationContribHLC(
+	if !stage.Graph.AddEdgeWithExpirationContribHLC(
 		"tail", "head", 2, dataExpiration, graphcache.ContribID{9}, newer,
 	) {
 		t.Fatal("staged floor blocked a different Add identity")
 	}
-	if weight, _, _ := stage.graph.GetEdgeDetail("tail", "head"); weight != 3.5 {
+	if weight, _, _ := stage.Graph.GetEdgeDetail("tail", "head"); weight != 3.5 {
 		t.Fatalf("surviving and new Add weights = %v, want 3.5", weight)
 	}
 }
@@ -152,10 +143,7 @@ func TestReceiptWholeStateArchiveStageRejectsDerivedAggregate(t *testing.T) {
 	edge := archive.Graph[3].GetEdge()
 	edge.Contributions = nil
 	edge.DerivedAggregate = &pb.SnapshotEdgeDerivedAggregate{Weight: float32(math.Inf(1))}
-	raw := uncheckedArchiveWithGraph(t, archive)
-	stage, err := stageReceiptWholeStateArchive(
-		context.Background(), bytes.NewReader(raw), archive.Policy, time.Hour, nil,
-	)
+	stage, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 	if stage != nil || !errors.Is(err, errWholeStateArchive) ||
 		!strings.Contains(err.Error(), "receipt Snapshot cannot contain a derived edge aggregate") {
 		t.Fatalf("receipt archive admitted graph-only aggregate: stage=%p, err=%v", stage, err)
@@ -223,24 +211,21 @@ func TestReceiptWholeStateArchiveStageReconstructsCausalGraphAndIndexes(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := wholeStateArchive{Graph: capture.Graph, Receipts: capture.Receipts, Policy: capture.Policy, Origins: capture.Origins}
-	var raw bytes.Buffer
-	if err := encodeWholeStateArchive(&raw, before); err != nil {
-		t.Fatal(err)
-	}
 	configure := func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
 		c.EnableSearchIndex(func(key string, _ *pb.Vertex) search.Document { return search.Text(key) }, strings.Compare)
 		return nil
 	}
-	stage, err := stageReceiptWholeStateArchive(context.Background(), bytes.NewReader(raw.Bytes()), policy, time.Hour, configure)
+	stage, _, err := (ReceiptBaselineCodec{}).StageReceiptBaselineCapture(
+		t.Context(), capture, dataruntime.BorrowedGraphFrames, policy, time.Hour, configure,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stage.cutoffLocalSeq != before.Graph[0].GetHeader().GetCutoffLocalSeq() || len(stage.origins) != len(before.Origins) {
+	if stage.CutoffLocalSeq != capture.Graph[0].GetHeader().GetCutoffLocalSeq() || len(stage.Origins) != len(capture.Origins) {
 		t.Fatalf("staged cutoff/origins drift: %+v", stage)
 	}
-	graph := stage.graph.SnapshotReplication()
-	assertStagedLiveGraphMatchesArchive(t, graph, before.Graph)
+	graph := stage.Graph.SnapshotReplication()
+	assertStagedLiveGraphMatchesArchive(t, graph, capture.Graph)
 	if len(graph.Barriers.Vertices) != 1 || len(graph.Tombstones.Vertices) != 1 ||
 		len(graph.Barriers.Edges) != 2 || len(graph.Tombstones.Edges) != 2 {
 		t.Fatalf("staged causal floors drift: %+v", graph)
@@ -255,36 +240,36 @@ func TestReceiptWholeStateArchiveStageReconstructsCausalGraphAndIndexes(t *testi
 			t.Fatalf("Edge D4 deadline changed: %v, want %v", marker.Expiration, future)
 		}
 	}
-	if got := stage.graph.CountByPrefix("barrier-endpoint"); got != 1 {
+	if got := stage.Graph.CountByPrefix("barrier-endpoint"); got != 1 {
 		t.Fatalf("barrier endpoint prefix count = %d", got)
 	}
-	if got := stage.graph.CountByPrefix("tombstone-endpoint"); got != 1 {
+	if got := stage.Graph.CountByPrefix("tombstone-endpoint"); got != 1 {
 		t.Fatalf("tombstone endpoint prefix count = %d", got)
 	}
-	if got := stage.graph.SearchIndexMemoryStats(); got.Health != search.IndexHealthy || got.Documents == 0 {
+	if got := stage.Graph.SearchIndexMemoryStats(); got.Health != search.IndexHealthy || got.Documents == 0 {
 		t.Fatalf("staged search index = %+v", got)
 	}
-	if stage.graph.PutVertexWithExpirationHLC("barrier-endpoint", &pb.Vertex{Key: "barrier-endpoint"}, future, stamp(0)) {
+	if stage.Graph.PutVertexWithExpirationHLC("barrier-endpoint", &pb.Vertex{Key: "barrier-endpoint"}, future, stamp(0)) {
 		t.Fatal("staged vertex barrier did not reject older Put")
 	}
-	if stage.graph.PutVertexWithExpirationHLC("tombstone-endpoint", &pb.Vertex{Key: "tombstone-endpoint"}, future, stamp(0)) {
+	if stage.Graph.PutVertexWithExpirationHLC("tombstone-endpoint", &pb.Vertex{Key: "tombstone-endpoint"}, future, stamp(0)) {
 		t.Fatal("staged vertex tombstone did not reject older Put")
 	}
-	if stage.graph.PutEdgeWithExpirationHLC("tail", "head", 9, future, stamp(0)) {
+	if stage.Graph.PutEdgeWithExpirationHLC("tail", "head", 9, future, stamp(0)) {
 		t.Fatal("staged edge barrier did not reject older Put")
 	}
-	if weight, _, ok := stage.graph.GetEdgeDetail("tail", "head"); !ok || weight != 2 {
+	if weight, _, ok := stage.Graph.GetEdgeDetail("tail", "head"); !ok || weight != 2 {
 		t.Fatalf("staged Add after barrier = %v, %t", weight, ok)
 	}
-	if weight, _, ok := stage.graph.GetEdgeDetail("put-tail", "put-head"); !ok || weight != 9 {
+	if weight, _, ok := stage.Graph.GetEdgeDetail("put-tail", "put-head"); !ok || weight != 9 {
 		t.Fatalf("staged Put plus Add = %v, %t", weight, ok)
 	}
 	// The installed Add identity is still effective: replaying it must not
 	// accumulate a second contribution.
-	if stage.graph.AddEdgeWithExpirationContribHLC("tail", "head", 2, future, graphcache.ContribID{3}, stamp(8)) {
+	if stage.Graph.AddEdgeWithExpirationContribHLC("tail", "head", 2, future, graphcache.ContribID{3}, stamp(8)) {
 		t.Fatal("staged Add ContribID was lost")
 	}
-	if weight, _, ok := stage.graph.GetEdgeDetail("tail", "head"); !ok || weight != 2 {
+	if weight, _, ok := stage.Graph.GetEdgeDetail("tail", "head"); !ok || weight != 2 {
 		t.Fatalf("staged edge changed after duplicate Add: %v, %t", weight, ok)
 	}
 }
@@ -339,25 +324,23 @@ func assertStagedLiveGraphMatchesArchive(t *testing.T, staged graphcache.Replica
 
 func TestReceiptWholeStateArchiveStageFailsWithoutCandidate(t *testing.T) {
 	archive := wholeStateArchiveFixture(t)
-	raw := encodedWholeStateArchive(t, archive)
 	badPolicy := archive.Policy
 	badPolicy.MaxEntries++
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
+	valid, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name      string
-		ctx       context.Context
-		raw       []byte
 		policy    mutationreceipt.Config
 		configure func(*graphcache.GraphCache[string, *pb.Vertex]) error
+		want      string
 	}{
-		{"truncated late footer", context.Background(), raw[:len(raw)-1], archive.Policy, nil},
-		{"wrong policy", context.Background(), raw, badPolicy, nil},
-		{"canceled", canceled, raw, archive.Policy, nil},
-		{"configurator populated graph", context.Background(), raw, archive.Policy, func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
+		{"wrong policy", badPolicy, nil, "archive policy differs from expected policy"},
+		{"configurator populated graph", archive.Policy, func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
 			return c.PutVertexWithExpiration("extra", &pb.Vertex{Key: "extra"}, time.Now().Add(time.Hour))
-		}},
-		{"configurator hid dangling edge", context.Background(), raw, archive.Policy, func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
+		}, "graph configurator populated"},
+		{"configurator hid dangling edge", archive.Policy, func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
 			// The archive has tail/head vertices and a 1.5-weight Add. A
 			// hidden 99-weight bucket would become visible during their replay.
 			c.PutEdgeWithExpiration("tail", "head", 99, time.Now().Add(time.Hour))
@@ -367,30 +350,23 @@ func TestReceiptWholeStateArchiveStageFailsWithoutCandidate(t *testing.T) {
 					len(visible.Vertices), len(visible.Edges), c.EdgeCount())
 			}
 			return nil
-		}},
-		{"search budget", context.Background(), raw, archive.Policy, func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
+		}, "graph configurator populated"},
+		{"search budget", archive.Policy, func(c *graphcache.GraphCache[string, *pb.Vertex]) error {
 			c.EnableSearchIndex(func(key string, _ *pb.Vertex) search.Document { return search.Text(key) }, strings.Compare,
 				graphcache.WithSearchAnalysisLimits(search.SearchAnalysisLimits{MaxDocumentBytes: 1}))
 			return nil
-		}},
+		}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			candidate, err := stageReceiptWholeStateArchive(tc.ctx, bytes.NewReader(tc.raw), tc.policy, time.Hour, tc.configure)
-			if err == nil || candidate != nil {
+			candidate, err := stageBorrowedReceiptArchive(t.Context(), archive, tc.policy, tc.configure)
+			if err == nil || candidate != nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("failed staging returned candidate=%p, err=%v", candidate, err)
 			}
 		})
 	}
-	if candidate, err := stageReceiptWholeStateArchive(context.Background(), nil, archive.Policy, time.Hour, nil); candidate != nil || !errors.Is(err, errWholeStateArchive) {
-		t.Fatalf("nil reader returned candidate=%p, err=%v", candidate, err)
-	}
-	// A failed attempt cannot mutate the encoded archive or any prior
+	// A failed attempt cannot mutate the capture or any prior
 	// detached candidate; the entire staging graph is private to that call.
-	valid, err := stageReceiptWholeStateArchive(context.Background(), bytes.NewReader(raw), archive.Policy, time.Hour, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _, ok := valid.graph.GetEdgeDetail("tail", "head"); !ok || got != 1.5 {
+	if got, _, ok := valid.Graph.GetEdgeDetail("tail", "head"); !ok || got != 1.5 {
 		t.Fatalf("valid prior candidate changed: %v, %t", got, ok)
 	}
 	if !proto.Equal(archive.Graph[3], wholeStateArchiveFixture(t).Graph[3]) {
@@ -415,12 +391,7 @@ func TestReceiptWholeStateArchiveStageRejectsInconsistentFloors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			archive := wholeStateArchiveFixture(t)
 			tc.edit(&archive)
-			var raw bytes.Buffer
-			// Preserve the invalid graph inside a correctly checksummed container.
-			if _, err := writeValidatedWholeStateArchive(t.Context(), &raw, archive); err != nil {
-				t.Fatal(err)
-			}
-			candidate, err := stageReceiptWholeStateArchive(t.Context(), &raw, archive.Policy, time.Hour, nil)
+			candidate, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 			if !errors.Is(err, errWholeStateArchive) || candidate != nil {
 				t.Fatalf("inconsistent archive yielded candidate=%p, err=%v", candidate, err)
 			}
@@ -457,13 +428,7 @@ func TestReceiptWholeStateArchiveStageRejectsDuplicateTombstones(t *testing.T) {
 			*tt.count(footer.GetFooter()) = 2
 			candidate.Graph = append([]*pb.SnapshotResponse{archive.Graph[0], tt.frame, tt.frame}, archive.Graph[1:len(archive.Graph)-1]...)
 			candidate.Graph = append(candidate.Graph, footer)
-			var raw bytes.Buffer
-			// Write a correct container so receive-side identity validation
-			// handles the repeated record.
-			if _, err := writeValidatedWholeStateArchive(t.Context(), &raw, candidate); err != nil {
-				t.Fatal(err)
-			}
-			got, err := stageReceiptWholeStateArchive(t.Context(), &raw, archive.Policy, time.Hour, nil)
+			got, err := stageBorrowedReceiptArchive(t.Context(), candidate, archive.Policy, nil)
 			if got != nil || !errors.Is(err, errWholeStateArchive) || !strings.Contains(err.Error(), "duplicate") {
 				t.Fatalf("duplicate marker produced (%v, %v)", got, err)
 			}
@@ -498,15 +463,11 @@ func TestReceiptWholeStateArchiveStageReapsNaturallyExpiredTombstones(t *testing
 	footer.VertexTombstoneCount++
 	footer.EdgeTombstoneCount++
 	footer.EdgeContributionTombstoneCount++
-	raw := encodedWholeStateArchive(t, archive)
-
-	candidate, err := stageReceiptWholeStateArchive(
-		context.Background(), bytes.NewReader(raw), archive.Policy, time.Hour, nil,
-	)
+	candidate, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tombstones := candidate.graph.SnapshotReplication().Tombstones
+	tombstones := candidate.Graph.SnapshotReplication().Tombstones
 	if len(tombstones.Vertices) != 0 || len(tombstones.Edges) != 0 ||
 		len(tombstones.EdgeContributions) != 0 {
 		t.Fatalf("expired tombstones were resurrected: %+v", tombstones)
@@ -518,29 +479,27 @@ func TestReceiptArchiveRetainsEdgeOnlyHistoryWithMissingHead(t *testing.T) {
 	archive.Graph[3].GetEdge().NoEndpointCreation = true
 	archive.Graph = append(archive.Graph[:2], archive.Graph[3:]...)
 	archive.Graph[len(archive.Graph)-1].GetFooter().VertexCount = 1
-	raw := encodedWholeStateArchive(t, archive)
-	stage, err := stageReceiptWholeStateArchive(t.Context(), bytes.NewReader(raw), archive.Policy, time.Hour, nil)
+	stage, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := stage.graph.GetVertex("head"); ok {
+	if _, ok := stage.Graph.GetVertex("head"); ok {
 		t.Fatal("archive fabricated missing head")
 	}
-	if len(stage.graph.SnapshotEdges()) != 0 {
+	if len(stage.Graph.SnapshotEdges()) != 0 {
 		t.Fatal("archive exposed dangling Edge")
 	}
-	if rows := stage.graph.SnapshotReplication().Graph.Edges; len(rows) != 1 || len(rows[0].Contributions) != 1 {
+	if rows := stage.Graph.SnapshotReplication().Graph.Edges; len(rows) != 1 || len(rows[0].Contributions) != 1 {
 		t.Fatal("archive erased accepted Add", rows)
 	}
-	if err := stage.graph.PutVertex("head", &pb.Vertex{Key: "head"}); err != nil {
+	if err := stage.Graph.PutVertex("head", &pb.Vertex{Key: "head"}); err != nil {
 		t.Fatal(err)
 	}
-	if weight, ok := stage.graph.GetWeight("tail", "head"); !ok || weight != 1.5 {
+	if weight, ok := stage.Graph.GetWeight("tail", "head"); !ok || weight != 1.5 {
 		t.Fatal("archive history changed", weight, ok)
 	}
 	archive.Graph[2].GetEdge().NoEndpointCreation = false
-	var invalid bytes.Buffer
-	if err := encodeWholeStateArchive(&invalid, archive); err == nil {
+	if _, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil); err == nil {
 		t.Fatal("unflagged dangling history accepted")
 	}
 }
@@ -558,15 +517,14 @@ func TestReceiptArchiveInheritedVertexExpiresInTransit(t *testing.T) {
 		footer.GetFooter().VertexCausalBarrierCount = 1
 		footer.GetFooter().EdgeCount = 0
 		archive.Graph = []*pb.SnapshotResponse{archive.Graph[0], barrier, archive.Graph[1], archive.Graph[2], footer}
-		raw := encodedWholeStateArchive(t, archive)
 		time.Sleep(time.Minute)
-		stage, err := stageReceiptWholeStateArchive(t.Context(), bytes.NewReader(raw), archive.Policy, time.Hour, nil)
+		stage, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		want, _ := archiveHLC(v.Hlc)
-		floors := stage.graph.SnapshotCausalBarriers().Vertices
-		if _, found := stage.graph.GetVertex(key); found || len(floors) != 1 || floors[0].Key != key || floors[0].HLC != want {
+		floors := stage.Graph.SnapshotCausalBarriers().Vertices
+		if _, found := stage.Graph.GetVertex(key); found || len(floors) != 1 || floors[0].Key != key || floors[0].HLC != want {
 			t.Fatalf("at the deadline: live=%t, floors=%v, want %v", found, floors, want)
 		}
 	})

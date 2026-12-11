@@ -549,16 +549,18 @@ and floor changes through WAL repair. Where a pending mutation prevents proving
 the ordered candidates, the handler returns a retryable error before applying
 the Delete.
 
-Dense durable Receipt archive capture borrows one certified pin for Graph,
-Receipt and Origin rows. Its Graph frames include retained Edge floors and
-the barriers derived from expired Put rows.
+Native Receipt baseline validation streams Graph, Receipt and Origin records
+from the certified evidence. Graph frames include retained Edge floors and
+barriers from expired Put rows. The canonical digest uses fixed-size receipt
+encoding fragments and keeps exact Original bytes and resource order.
 
-The namespaced Receipt provider certifies the same selected durable Edge
-topology while qualifying its Vertex attachment headers. Graph certification
-precedes the initial Receipt clock write and the relay trim. Ordinary and
-Receipt-backed writes retain only the affected ownership evidence, and a native
-selection can carry the topology witness into the replacement generation while
-admitted readers finish on their old cuts.
+The namespaced Receipt provider certifies the selected Edge topology and Vertex
+attachment headers. Fresh initialization records the first Receipt clock with
+the empty ledger and Relay genesis. Reopen certifies the selected cut before
+persisting any required clock advance. Native startup validates a pinned Relay
+suffix one retained reference at a time. Snapshot selection carries its
+normalized Graph proof into the new generation and transfers the managed slot
+to the predecessor until old read pins and retirement owners drain.
 
 Native anti-entropy can reserve a finite tail before installation. Its token
 binds the admitted peer and the responder's local position at the Snapshot.

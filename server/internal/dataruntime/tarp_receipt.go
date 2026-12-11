@@ -31,7 +31,8 @@ const (
 	tarpRetiredRow      byte = 7
 	tarpReceiptBaseline byte = 8
 
-	tarpReceiptManifestBytes = 229
+	tarpReceiptManifestBytes  = 229
+	maxTarpReceiptClockMillis = math.MaxInt64 / int64(time.Millisecond)
 	// ReceiptPolicy contains a 16-byte epoch, 32-byte fingerprint, and
 	// three single-field unsigned varints.
 	tarpReceiptPolicyBytes = 2 + 16 + 2 + 32 + 3*11
@@ -99,7 +100,7 @@ func readTarpReceiptCutContext(ctx context.Context, snap *tarp.Snapshot, gen uin
 	copy(c.baselineDigest[:], raw[157:189])
 	c.bytes = binary.BigEndian.Uint64(raw[189:197])
 	copy(c.deadlineRoot[:], raw[197:229])
-	if c.epoch == (mutationreceipt.Epoch{}) || c.endpoint == ([16]byte{}) || c.highWater < 0 || c.highWater > math.MaxInt64/int64(time.Millisecond) {
+	if c.epoch == (mutationreceipt.Epoch{}) || c.endpoint == ([16]byte{}) || c.highWater < 0 || c.highWater > maxTarpReceiptClockMillis {
 		return c, errors.New("invalid Tarp receipt binding or high-water")
 	}
 	marker, err := readTarpReceiptValue(ctx, snap, tarpServiceKey(gen, tarpReceiptBaseline), receiptBaselineMarkerSize)
@@ -375,7 +376,17 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err := reclaimRetiredBaselineSpool(retiredSpoolPath); err != nil {
 		return nil, fmt.Errorf("remove interrupted receipt baseline spool: %w", err)
 	}
-	rt, err := newTarpServingRuntime(ctx, graph, db, config.Log, stage, config.NamespaceFormat, &policy, validator.PolicyFingerprint())
+	startup := config.Receipt
+	var freshClockMillis int64
+	if fresh {
+		// The empty ledger and its first clock can share the genesis commit.
+		startup.ClockHighWater = tarpReceiptStartupClock(config, 0)
+		if !startup.ClockHighWater.Before(time.UnixMilli(maxTarpReceiptClockMillis + 1)) {
+			return nil, fmt.Errorf("initialize Tarp receipt clock: %w", mutationreceipt.ErrInvalidClock)
+		}
+		freshClockMillis = startup.ClockHighWater.UnixMilli()
+	}
+	rt, err := newTarpServingRuntime(ctx, graph, db, config.Log, stage, config.NamespaceFormat, &policy, validator.PolicyFingerprint(), freshClockMillis)
 	if err != nil {
 		return nil, err
 	}
@@ -394,16 +405,8 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	now := config.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	startup := config.Receipt
-	if startup.ClockHighWater.Before(now) {
-		startup.ClockHighWater = now
-	}
-	if recovered := time.UnixMilli(cut.highWater); startup.ClockHighWater.Before(recovered) {
-		startup.ClockHighWater = recovered
+	if !fresh {
+		startup.ClockHighWater = tarpReceiptStartupClock(config, cut.highWater)
 	}
 	// Certify the exact private Graph cut before attaching the Receipt clock.
 	// Its initial durable clock advance can change the application revision.
@@ -445,6 +448,20 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	}
 	ready = true
 	return rt, nil
+}
+
+func tarpReceiptStartupClock(config ReceiptDatabaseConfig, recoveredMillis int64) time.Time {
+	now := config.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if configured := config.Receipt.ClockHighWater; now.Before(configured) {
+		now = configured
+	}
+	if recovered := time.UnixMilli(recoveredMillis); now.Before(recovered) {
+		now = recovered
+	}
+	return now
 }
 
 // readTarpReceiptStartupState certifies both ledger families before attaching

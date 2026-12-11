@@ -126,12 +126,13 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 			ctx := t.Context()
 			err := restoreGraphPoint(ctx, tc.point.path, target, cfg.InstanceID, tc.point.cut.ID, cfg.NamespaceFormat, node, tc.point.digest, tarpstorage.Budgets{}, files)
 			if tc.afterRename {
-				if err != syncErr || syncs != 1 {
+				if !errors.Is(err, ErrPublicationUncertain) || !errors.Is(err, syncErr) ||
+					errors.Is(err, ErrStagingCleanup) || errors.Is(err, fs.ErrPermission) || syncs != 1 {
 					t.Fatalf("renamed target returned %v after %d syncs", err, syncs)
 				}
 			} else {
 				var cleanup *os.PathError
-				if !errors.Is(err, ErrStagingCleanup) || !errors.Is(err, fs.ErrPermission) ||
+				if errors.Is(err, ErrPublicationUncertain) || !errors.Is(err, ErrStagingCleanup) || !errors.Is(err, fs.ErrPermission) ||
 					!errors.As(err, &cleanup) || cleanup.Path != stage || !strings.Contains(err.Error(), "restored graph or service rows differ from source cut") || syncs != 0 {
 					t.Fatalf("rejected restore lost its original error or cleanup failure: %v, syncs=%d", err, syncs)
 				}
@@ -142,7 +143,7 @@ func TestRestoreGraphPointStageCleanup(t *testing.T) {
 					t.Fatalf("correct prior recovery point was not restorable: %v", err)
 				}
 			}
-			if err := RestoreGraphStore(ctx, refused.path, target, cfg.InstanceID, node, refused.digest); !errors.Is(err, fs.ErrExist) {
+			if err := RestoreGraphStore(ctx, refused.path, target, cfg.InstanceID, node, refused.digest); !errors.Is(err, fs.ErrExist) || errors.Is(err, ErrPublicationUncertain) {
 				t.Fatalf("restore was not refused for the existing target: %v", err)
 			}
 			checkPrior(t, target)

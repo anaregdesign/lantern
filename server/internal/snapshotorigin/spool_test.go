@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/privatefile"
 )
 
 func TestSpoolSealsOrderedRowsAndRefusesCorruptRead(t *testing.T) {
@@ -17,20 +18,21 @@ func TestSpoolSealsOrderedRowsAndRefusesCorruptRead(t *testing.T) {
 		{Origin: first, LastSeq: 5, LastHLC: hlc.Timestamp{NodeID: first, WallNs: 10}},
 		{Origin: last, LastSeq: 9, LastHLC: hlc.Timestamp{NodeID: last, WallNs: 20, Logical: 4}},
 	}
-	ctx := t.Context()
+	ctx, dir := t.Context(), t.TempDir()
 	raw := AppendRow(AppendRow(nil, rows[0]), rows[1])
 	digest := sha256.Sum256(raw)
-	s, err := NewSpool(t.TempDir(), uint64(len(rows)), digest[:], rows[1].LastHLC)
+	s, err := NewEphemeralReceiptSpool(ctx, func() (*os.File, error) {
+		return privatefile.OpenUnlinkedOnVolume(dir, func(parent, _ string) (*os.File, error) {
+			return privatefile.CreateTemp(parent, "origin-")
+		})
+	}, uint64(len(rows)), digest[:], rows[1].LastHLC, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := s.owned.Name()
+	file := s.owned
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("temporary Origin file still exists: %v", err)
+			t.Error(err)
 		}
 	})
 	if err := s.Append(ctx, 1, raw[RowBytes:]); !errors.Is(err, ErrInvalid) {
@@ -69,11 +71,17 @@ func TestSpoolSealsOrderedRowsAndRefusesCorruptRead(t *testing.T) {
 	if _, _, err := s.Point(canceled, first); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled point lookup: %v", err)
 	}
-	if _, err := s.owned.WriteAt([]byte{1}, fileRowBytes+17); err != nil {
+	if _, err := file.WriteAt([]byte{1}, fileRowBytes+17); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.Point(ctx, last); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("returned damaged Origin as authoritative: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closing the spool left its Origin descriptor open: %v", err)
 	}
 }
 

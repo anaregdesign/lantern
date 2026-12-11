@@ -124,6 +124,14 @@ func (g *Generation) MatchesSelectedRead(view *ReadView) bool {
 	return g.graphSeal == generationGraphVerified
 }
 
+// GraphSealedNormalizedAt reports whether this hidden Graph was verified at
+// the required application sample before the selector can begin.
+func (g *Generation) GraphSealedNormalizedAt(at time.Time) bool {
+	g.db.mu.Lock()
+	defer g.db.mu.Unlock()
+	return g.graphSeal == generationGraphVerified && g.graphNormalizedAt != nil && g.graphNormalizedAt.Equal(at)
+}
+
 // SelectedGraphNormalizedAt reports whether this generation's selection pin
 // carries a successful normalized seal at the same application sample.
 func (g *Generation) SelectedGraphNormalizedAt(view *ReadView, at time.Time) bool {

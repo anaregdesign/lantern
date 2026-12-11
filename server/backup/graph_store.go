@@ -32,9 +32,10 @@ const cutFile = "cut.json"
 const nativeImage = "image"
 const maxGraphCutBytes = 8192
 
-// ErrPublicationUncertain means a point was renamed into place but syncing
-// the parent directory failed. Inspect the returned point ID before retrying.
-var ErrPublicationUncertain = errors.New("backup: recovery point publication is uncertain")
+// ErrPublicationUncertain means a point or restored target was renamed
+// into place but syncing the parent directory failed. Inspect the point ID
+// or restore target before retrying.
+var ErrPublicationUncertain = errors.New("backup: graph storage publication durability is uncertain")
 
 // ErrStagingCleanup marks a failed, unpublished attempt whose staging directory
 // could not be removed. The error also wraps the original and filesystem errors.
@@ -67,9 +68,14 @@ func marshalGraphCut(cut graphStoreCut) ([]byte, error) {
 	}{cut, sha256.Sum256(raw)})
 }
 
-// NewGraphStore uses Tarp's native backup for this certified node's periodic,
-// manual and shutdown backups. Public BackupSnapshot remains a graph export.
-func NewGraphStore(svc *dataruntime.Executor, db *graphstore.DB, cfg Config, reg prometheus.Registerer, logger *slog.Logger) *Backupper {
+// NewGraphStore takes the native backup source and its exact executor from one
+// serving runtime. Public BackupSnapshot remains a logical graph export.
+func NewGraphStore(runtime *dataruntime.ServingRuntime, cfg Config, reg prometheus.Registerer, logger *slog.Logger) *Backupper {
+	db := runtime.GraphStore()
+	var svc *dataruntime.Executor
+	if db != nil {
+		svc = runtime.Executor()
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -448,6 +454,7 @@ func validateGraphPointMembers(dir string) error {
 	return nil
 }
 
+// graphPointBytes counts the producer-owned stage without a preview allowance.
 func graphPointBytes(ctx context.Context, root string) (int64, error) {
 	info, err := os.Lstat(root)
 	if err != nil {
@@ -468,23 +475,33 @@ func graphPointBytes(ctx context.Context, root string) (int64, error) {
 				return count(filepath.Join(path, child.Name()), child)
 			})
 		}
-		if !entry.Type().IsRegular() {
-			return errors.New("backup: unexpected non-regular private backup member")
-		}
-		info, err := entry.Info()
+		n, err := graphPointMemberBytes(entry)
 		if err != nil {
 			return err
 		}
-		if info.Size() < 0 || info.Size() > math.MaxInt64-size {
+		if n > math.MaxInt64-size {
 			return errors.New("backup: invalid private backup size")
 		}
-		size += info.Size()
+		size += n
 		return nil
 	}
-	// Malformed points still count against retention review's byte allowance
-	// before validation. A valid Tarp point has only two directory levels.
 	err = count(root, fs.FileInfoToDirEntry(info))
 	return size, err
+}
+
+func graphPointMemberBytes(entry fs.DirEntry) (int64, error) {
+	if !entry.Type().IsRegular() {
+		return 0, errors.New("backup: unexpected non-regular private backup member")
+	}
+	info, err := entry.Info()
+	if err != nil {
+		return 0, err
+	}
+	size := info.Size()
+	if size < 0 {
+		return 0, errors.New("backup: invalid private backup size")
+	}
+	return size, nil
 }
 
 func loadGraphPoint(ctx context.Context, dir, instance string, id uint64, namespace string) (graphStoreCut, []byte, tarp.BackupInfo, error) {

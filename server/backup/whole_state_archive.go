@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"time"
-	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 
@@ -19,12 +18,10 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 )
 
-// This private codec is a framing prerequisite for ADR 0010, not a backup
-// producer or restore path. Its caller must capture Graph, Receipts, and
-// Origins under one publication cut, then verify the WAL frontier and choose
-// the active epoch before installing anything. A graph-only Snapshot header
-// is rejected even when receipt rows happen to be present. The existing .lbk
-// graph dump never enters this codec and cannot certify receipt continuity.
+// This private framing defines the active section of a native Receipt
+// baseline identity (ADR 0010). Its caller certifies Graph, Receipts, and
+// Origins at one publication cut. Neither physical Tarp restore nor logical
+// Graph dumps consume this format.
 const (
 	wholeStateArchiveMagic      = "LANTARCH"
 	wholeStateArchiveVersion    = uint16(4)
@@ -34,7 +31,7 @@ const (
 	wholeStateArchiveHeaderSize = 8 + 2 + 2 + 4 + 16 + 32 + 8 + 8 + 4 + 8
 	wholeStateArchiveFooterSize = 8 + 8 + 8 + sha256.Size
 	wholeStateArchiveReceiptMin = 49 + 16 + 4 + 4 + 1 + 32 + 24 + 1 + 8 + 4 + 1 + 4 + 4
-	wholeStateArchiveOriginSize = 16 + 8 + 8 + 4 + 16
+	archiveReceiptFragmentBytes = 4 << 10
 
 	wholeStateGraphRecord   = byte(1)
 	wholeStateReceiptRecord = byte(2)
@@ -62,24 +59,6 @@ type wholeStateArchive struct {
 
 func wholeStateArchiveError(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errWholeStateArchive, fmt.Sprintf(format, args...))
-}
-
-// encodeWholeStateArchive writes a deterministic, bounded v4 container. A
-// SHA-256 footer detects accidental truncation or corruption; it is not an
-// authenticity signature and cannot prove that the producer captured one
-// atomic graph/receipt/origin cut.
-func encodeWholeStateArchive(w io.Writer, a wholeStateArchive) error {
-	if err := validateWholeStateArchive(a); err != nil {
-		return err
-	}
-	var out bytes.Buffer
-	if _, err := writeValidatedWholeStateArchive(context.Background(), &out, a); err != nil {
-		return err
-	}
-	if err := writeArchiveBytes(w, out.Bytes()); err != nil {
-		return fmt.Errorf("backup: write whole-state archive: %w", err)
-	}
-	return nil
 }
 
 func writeValidatedWholeStateArchive(ctx context.Context, w io.Writer, a wholeStateArchive) (int, error) {
@@ -119,18 +98,24 @@ func writeValidatedWholeStateArchive(ctx context.Context, w io.Writer, a wholeSt
 			return 0, err
 		}
 	}
-	return writeArchiveSectionWithHeader(ctx, w, header.Bytes(), counts, streamedHeader, func(visit func(byte, []byte) error) error {
+	return writeArchiveSectionWithHeader(ctx, w, header.Bytes(), counts, streamedHeader, func(visit archiveRecordVisitor) error {
 		return visitWholeStateArchiveRecordsAfterHeader(ctx, a, visit, streamedHeader != nil)
 	})
 }
 
 // writeArchiveSection emits one canonical section with a digest over its header
 // and body. The sink can be a hash when an installer only needs the identity.
-func writeArchiveSection(ctx context.Context, w io.Writer, header []byte, counts []uint64, records func(func(byte, []byte) error) error) (int, error) {
+func writeArchiveSection(ctx context.Context, w io.Writer, header []byte, counts []uint64, records func(archiveRecordVisitor) error) (int, error) {
 	return writeArchiveSectionWithHeader(ctx, w, header, counts, nil, records)
 }
 
-// archiveStreamRecord projects the legacy first Graph record in bounded
+// Each callback consumes its borrowed record synchronously.
+type archiveRecordVisitor struct {
+	raw     func(byte, []byte) error
+	receipt func(byte, mutationreceipt.Receipt) error
+}
+
+// archiveStreamRecord projects the canonical first Graph record in bounded
 // fragments. The archive prefixes it with the same previously checked length.
 type archiveStreamRecord struct {
 	size  int
@@ -139,7 +124,7 @@ type archiveStreamRecord struct {
 
 func writeArchiveSectionWithHeader(
 	ctx context.Context, w io.Writer, header []byte, counts []uint64, first *archiveStreamRecord,
-	records func(func(byte, []byte) error) error,
+	records func(archiveRecordVisitor) error,
 ) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -176,16 +161,24 @@ func writeArchiveSectionWithHeader(
 			return 0, wholeStateArchiveError("streamed Graph header is shorter than its framed size")
 		}
 	}
-	if err := records(func(kind byte, payload []byte) error {
-		if err := ctx.Err(); err != nil {
+	var receipts archiveReceiptWriter
+	if err := records(archiveRecordVisitor{
+		raw: func(kind byte, payload []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var err error
+			size, err = checkedArchiveRecordSize(size, len(payload))
+			if err != nil {
+				return err
+			}
+			return writeArchiveRecordBytes(body, kind, payload)
+		},
+		receipt: func(kind byte, receipt mutationreceipt.Receipt) error {
+			var err error
+			size, err = receipts.writeRecord(ctx, body, kind, size, receipt)
 			return err
-		}
-		var err error
-		size, err = checkedArchiveRecordSize(size, len(payload))
-		if err != nil {
-			return err
-		}
-		return writeArchiveRecordBytes(body, kind, payload)
+		},
 	}); err != nil {
 		return 0, err
 	}
@@ -238,15 +231,8 @@ func validateWholeStateArchiveEncoding(ctx context.Context, a wholeStateArchive)
 	if err := validateWholeStateArchive(a); err != nil {
 		return err
 	}
-	size := wholeStateArchiveHeaderSize
-	if err := visitWholeStateArchiveRecords(ctx, a, func(_ byte, payload []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var err error
-		size, err = checkedArchiveRecordSize(size, len(payload))
-		return err
-	}); err != nil {
+	size, err := measureWholeStateArchiveRecords(ctx, a, nil)
+	if err != nil {
 		return err
 	}
 	if size+5+wholeStateArchiveFooterSize > wholeStateArchiveMaxBytes {
@@ -255,14 +241,44 @@ func validateWholeStateArchiveEncoding(ctx context.Context, a wholeStateArchive)
 	return nil
 }
 
-// The visitor consumes each payload before returning. The graph encoder
-// reuses a single frame buffer across validation, digest and archive writes.
-func visitWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, visit func(byte, []byte) error) error {
-	return visitWholeStateArchiveRecordsAfterHeader(ctx, a, visit, false)
+func measureWholeStateArchiveRecords(ctx context.Context, a wholeStateArchive, graph func([]byte) error) (int, error) {
+	size := wholeStateArchiveHeaderSize
+	admit := func(payloadSize int) error {
+		var err error
+		size, err = checkedArchiveRecordSize(size, payloadSize)
+		return err
+	}
+	if err := visitWholeStateArchiveRecordsAfterHeader(ctx, a, archiveRecordVisitor{
+		raw: func(kind byte, payload []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := admit(len(payload)); err != nil {
+				return err
+			}
+			if kind == wholeStateGraphRecord && graph != nil {
+				return graph(payload)
+			}
+			return nil
+		},
+		receipt: func(_ byte, receipt mutationreceipt.Receipt) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			payloadSize, err := archiveReceiptSize(receipt)
+			if err != nil {
+				return err
+			}
+			return admit(payloadSize)
+		},
+	}, false); err != nil {
+		return 0, err
+	}
+	return size, nil
 }
 
 func visitWholeStateArchiveRecordsAfterHeader(
-	ctx context.Context, a wholeStateArchive, visit func(byte, []byte) error, firstWritten bool,
+	ctx context.Context, a wholeStateArchive, visit archiveRecordVisitor, firstWritten bool,
 ) error {
 	if a.hasCountedOriginHeader() != firstWritten {
 		return wholeStateArchiveError("counted Origin source requires its streamed Graph header")
@@ -276,7 +292,7 @@ func visitWholeStateArchiveRecordsAfterHeader(
 		if err := validateArchiveGraphFrameWire(payload); err != nil {
 			return err
 		}
-		if err := visit(wholeStateGraphRecord, payload); err != nil {
+		if err := visit.raw(wholeStateGraphRecord, payload); err != nil {
 			return err
 		}
 		scratch = payload
@@ -300,7 +316,7 @@ func visitWholeStateArchiveRecordsAfterHeader(
 			if err := validateWire(raw); err != nil {
 				return err
 			}
-			if err := visit(wholeStateGraphRecord, raw); err != nil {
+			if err := visit.raw(wholeStateGraphRecord, raw); err != nil {
 				return err
 			}
 			count++
@@ -323,20 +339,20 @@ func visitWholeStateArchiveRecordsAfterHeader(
 			if err != nil {
 				return err
 			}
-			if err := visit(wholeStateReceiptRecord, encodeArchiveReceipt(receipt)); err != nil {
+			if err := visit.receipt(wholeStateReceiptRecord, receipt); err != nil {
 				return err
 			}
 		}
 	} else {
 		for _, receipt := range a.Receipts.Receipts {
-			if err := visit(wholeStateReceiptRecord, encodeArchiveReceipt(receipt)); err != nil {
+			if err := visit.receipt(wholeStateReceiptRecord, receipt); err != nil {
 				return err
 			}
 		}
 	}
 	writeOrigin := func(origin dataruntime.OriginState) error {
 		payload := encodeArchiveOrigin(origin)
-		return visit(wholeStateOriginRecord, payload)
+		return visit.raw(wholeStateOriginRecord, payload)
 	}
 	if a.originSource != nil {
 		for origin, err := range a.originSource.Rows(ctx) {
@@ -359,115 +375,6 @@ func visitWholeStateArchiveRecordsAfterHeader(
 
 func (a wholeStateArchive) hasCountedOriginHeader() bool {
 	return a.originSource != nil && a.originSource.UsesCountedHeader()
-}
-
-// decodeWholeStateArchive returns no partial state. It rejects missing,
-// reordered, duplicate, unknown, oversized, or damaged records before a
-// future installer may inspect the decoded value.
-func decodeWholeStateArchive(r io.Reader) (wholeStateArchive, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, wholeStateArchiveMaxBytes+1))
-	if err != nil {
-		return wholeStateArchive{}, fmt.Errorf("backup: read whole-state archive: %w", err)
-	}
-	return decodeWholeStateArchiveBytes(raw, false)
-}
-
-// decodeWholeStateArchiveBytes can enforce the canonical baseline encoding by
-// comparing each record's bytes as it decodes. The fixed header, ordered record
-// lengths and checked footer already determine the remaining encoding.
-func decodeWholeStateArchiveBytes(raw []byte, canonical bool) (wholeStateArchive, error) {
-	if len(raw) > wholeStateArchiveMaxBytes || len(raw) < wholeStateArchiveHeaderSize+5+wholeStateArchiveFooterSize {
-		return wholeStateArchive{}, wholeStateArchiveError("invalid archive size")
-	}
-	if string(raw[:8]) != wholeStateArchiveMagic || binary.BigEndian.Uint16(raw[8:10]) != wholeStateArchiveVersion ||
-		binary.BigEndian.Uint16(raw[10:12]) != wholeStateArchiveReceipts || binary.BigEndian.Uint32(raw[12:16]) != 0 {
-		return wholeStateArchive{}, wholeStateArchiveError("unknown magic, version, features, or reserved header")
-	}
-	var a wholeStateArchive
-	a.Receipts.Version = 1
-	copy(a.Receipts.Epoch[:], raw[16:32])
-	copy(a.Receipts.PolicyFingerprint[:], raw[32:64])
-	highWater := binary.BigEndian.Uint64(raw[64:72])
-	retentionMS := binary.BigEndian.Uint64(raw[72:80])
-	maxEntries := binary.BigEndian.Uint32(raw[80:84])
-	maxBytes := binary.BigEndian.Uint64(raw[84:92])
-	if highWater > math.MaxInt64 || retentionMS > uint64(math.MaxInt64/int64(time.Millisecond)) || maxEntries > math.MaxInt32 {
-		return wholeStateArchive{}, wholeStateArchiveError("out-of-range receipt policy")
-	}
-	a.Receipts.ClockHighWaterMillis = int64(highWater)
-	a.Policy = mutationreceipt.Config{
-		Epoch: a.Receipts.Epoch, Retention: time.Duration(retentionMS) * time.Millisecond,
-		MaxEntries: int(maxEntries), MaxBytes: maxBytes, ClockHighWater: time.UnixMilli(a.Receipts.ClockHighWaterMillis),
-	}
-	off, phase := wholeStateArchiveHeaderSize, byte(wholeStateGraphRecord)
-	for off < len(raw) {
-		start := off
-		if len(raw)-off < 5 {
-			return wholeStateArchive{}, wholeStateArchiveError("truncated record prefix")
-		}
-		kind, size := raw[off], binary.BigEndian.Uint32(raw[off+1:off+5])
-		off += 5
-		if size == 0 || size > wholeStateArchiveMaxFrame || uint64(size) > uint64(len(raw)-off) {
-			return wholeStateArchive{}, wholeStateArchiveError("invalid record length")
-		}
-		payload := raw[off : off+int(size)]
-		off += int(size)
-		if kind == wholeStateFooterRecord {
-			if off != len(raw) || len(payload) != wholeStateArchiveFooterSize {
-				return wholeStateArchive{}, wholeStateArchiveError("missing or trailing footer bytes")
-			}
-			want := sha256.Sum256(raw[:start])
-			if !bytes.Equal(payload[24:], want[:]) || binary.BigEndian.Uint64(payload[:8]) != uint64(len(a.Graph)) ||
-				binary.BigEndian.Uint64(payload[8:16]) != uint64(len(a.Receipts.Receipts)) ||
-				binary.BigEndian.Uint64(payload[16:24]) != uint64(len(a.Origins)) {
-				return wholeStateArchive{}, wholeStateArchiveError("footer count or checksum mismatch")
-			}
-			if err := validateWholeStateArchive(a); err != nil {
-				return wholeStateArchive{}, err
-			}
-			return a, nil
-		}
-		if kind < phase || kind > wholeStateOriginRecord {
-			return wholeStateArchive{}, wholeStateArchiveError("unknown or reordered record kind %d", kind)
-		}
-		phase = kind
-		switch kind {
-		case wholeStateGraphRecord:
-			if err := validateArchiveGraphFrameWire(payload); err != nil {
-				return wholeStateArchive{}, err
-			}
-			frame := &pb.SnapshotResponse{}
-			if err := proto.Unmarshal(payload, frame); err != nil || frame.GetEntry() == nil {
-				return wholeStateArchive{}, wholeStateArchiveError("invalid graph frame")
-			}
-			if canonical {
-				encoded, err := (proto.MarshalOptions{Deterministic: true}).Marshal(frame)
-				if err != nil || !bytes.Equal(payload, encoded) {
-					return wholeStateArchive{}, wholeStateArchiveError("archive is not canonical")
-				}
-			}
-			a.Graph = append(a.Graph, frame)
-		case wholeStateReceiptRecord:
-			receipt, err := decodeArchiveReceipt(payload)
-			if err != nil {
-				return wholeStateArchive{}, err
-			}
-			if canonical && !bytes.Equal(payload, encodeArchiveReceipt(receipt)) {
-				return wholeStateArchive{}, wholeStateArchiveError("archive is not canonical")
-			}
-			a.Receipts.Receipts = append(a.Receipts.Receipts, receipt)
-		case wholeStateOriginRecord:
-			origin, err := decodeArchiveOrigin(payload)
-			if err != nil {
-				return wholeStateArchive{}, err
-			}
-			if canonical && !bytes.Equal(payload, encodeArchiveOrigin(origin)) {
-				return wholeStateArchive{}, wholeStateArchiveError("archive is not canonical")
-			}
-			a.Origins = append(a.Origins, origin)
-		}
-	}
-	return wholeStateArchive{}, wholeStateArchiveError("missing footer")
 }
 
 func validateWholeStateArchive(a wholeStateArchive) error {
@@ -545,80 +452,102 @@ func writeArchiveU64(w *bytes.Buffer, value uint64) {
 	w.Write(b[:])
 }
 
-func encodeArchiveReceipt(r mutationreceipt.Receipt) []byte {
-	var b bytes.Buffer
-	b.Write(r.ID[:])
-	b.Write(r.Group[:])
-	writeArchiveU32(&b, r.Index)
-	writeArchiveU32(&b, r.Count)
-	b.WriteByte(byte(r.Kind))
-	b.Write(r.Digest[:])
-	b.Write(r.ContribID[:])
-	if r.HasContrib {
-		b.WriteByte(1)
-	} else {
-		b.WriteByte(0)
+func archiveReceiptSize(r mutationreceipt.Receipt) (int, error) {
+	left := wholeStateArchiveMaxFrame - wholeStateArchiveReceiptMin
+	for _, width := range [...]int{len(r.Result), len(r.Resource.Key), len(r.Resource.Head)} {
+		if width > left {
+			return 0, wholeStateArchiveError("record exceeds byte limit")
+		}
+		left -= width
 	}
-	writeArchiveU64(&b, uint64(r.DeadlineMillis))
-	writeArchiveU32(&b, uint32(len(r.Result)))
-	b.Write(r.Result)
-	if r.LifecycleReduction {
-		b.WriteByte(1)
-	} else {
-		b.WriteByte(0)
-	}
-	writeArchiveU32(&b, uint32(len(r.Resource.Key)))
-	b.WriteString(r.Resource.Key)
-	writeArchiveU32(&b, uint32(len(r.Resource.Head)))
-	b.WriteString(r.Resource.Head)
-	return b.Bytes()
+	return wholeStateArchiveMaxFrame - left, nil
 }
 
-func decodeArchiveReceipt(raw []byte) (mutationreceipt.Receipt, error) {
-	var r mutationreceipt.Receipt
-	if len(raw) < wholeStateArchiveReceiptMin {
-		return r, wholeStateArchiveError("short receipt record")
+type archiveReceiptWriter struct {
+	scratch *[archiveReceiptFragmentBytes]byte
+}
+
+func (w *archiveReceiptWriter) writeRecord(ctx context.Context, dst io.Writer, kind byte, current int, r mutationreceipt.Receipt) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	copy(r.ID[:], raw[:49])
-	copy(r.Group[:], raw[49:65])
-	r.Index = binary.BigEndian.Uint32(raw[65:69])
-	r.Count = binary.BigEndian.Uint32(raw[69:73])
-	r.Kind = mutationreceipt.Kind(raw[73])
-	copy(r.Digest[:], raw[74:106])
-	copy(r.ContribID[:], raw[106:130])
-	if raw[130] > 1 {
-		return r, wholeStateArchiveError("invalid contribution flag")
+	payloadSize, err := archiveReceiptSize(r)
+	if err != nil {
+		return 0, err
 	}
-	r.HasContrib = raw[130] == 1
-	r.DeadlineMillis = int64(binary.BigEndian.Uint64(raw[131:139]))
-	size := binary.BigEndian.Uint32(raw[139:143])
-	if uint64(size) > uint64(len(raw)-wholeStateArchiveReceiptMin) {
-		return r, wholeStateArchiveError("receipt result length mismatch")
+	end, err := checkedArchiveRecordSize(current, payloadSize)
+	if err != nil {
+		return 0, err
 	}
-	r.Result = append([]byte(nil), raw[143:143+int(size)]...)
-	off := 143 + int(size)
-	if raw[off] > 1 {
-		return r, wholeStateArchiveError("invalid original lifecycle effect")
+	if err := writeArchiveRecordPrefix(dst, kind, payloadSize); err != nil {
+		return 0, err
 	}
-	r.LifecycleReduction = raw[off] == 1
-	off++
-	keySize := binary.BigEndian.Uint32(raw[off : off+4])
-	off += 4
-	if uint64(keySize) > uint64(len(raw)-off-4) || keySize > mutationreceipt.MaxResourceIdentityBytes {
-		return r, wholeStateArchiveError("receipt resource length mismatch")
+	if w.scratch == nil {
+		w.scratch = new([archiveReceiptFragmentBytes]byte)
 	}
-	r.Resource.Key = string(raw[off : off+int(keySize)])
-	off += int(keySize)
-	headSize := binary.BigEndian.Uint32(raw[off : off+4])
-	off += 4
-	if uint64(headSize) != uint64(len(raw)-off) || uint64(keySize)+uint64(headSize) > mutationreceipt.MaxResourceIdentityBytes {
-		return r, wholeStateArchiveError("receipt resource length mismatch")
+	if err := writeArchiveReceiptParts(r, w.scratch[:], func(part []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return writeArchiveBytes(dst, part)
+	}); err != nil {
+		return 0, err
 	}
-	r.Resource.Head = string(raw[off:])
-	if !utf8.ValidString(r.Resource.Key) || !utf8.ValidString(r.Resource.Head) || (r.Resource.Key == "" && r.Resource.Head != "") {
-		return r, wholeStateArchiveError("invalid receipt resource identity")
+	return end, nil
+}
+
+// The frame and section lengths have already been checked. Use the section's
+// scratch for fixed fields and string fragments; Result is borrowed directly.
+func writeArchiveReceiptParts(r mutationreceipt.Receipt, scratch []byte, write func([]byte) error) error {
+	fields := append(scratch[:0], r.ID[:]...)
+	fields = append(fields, r.Group[:]...)
+	fields = binary.BigEndian.AppendUint32(fields, r.Index)
+	fields = binary.BigEndian.AppendUint32(fields, r.Count)
+	fields = append(fields, byte(r.Kind))
+	fields = append(fields, r.Digest[:]...)
+	fields = append(fields, r.ContribID[:]...)
+	var flag byte
+	if r.HasContrib {
+		flag = 1
 	}
-	return r, nil
+	fields = append(fields, flag)
+	fields = binary.BigEndian.AppendUint64(fields, uint64(r.DeadlineMillis))
+	fields = binary.BigEndian.AppendUint32(fields, uint32(len(r.Result)))
+	if err := write(fields); err != nil {
+		return err
+	}
+	for result := r.Result; len(result) > 0; {
+		n := min(len(result), len(scratch))
+		if err := write(result[:n]); err != nil {
+			return err
+		}
+		result = result[n:]
+	}
+	flag = 0
+	if r.LifecycleReduction {
+		flag = 1
+	}
+	if err := write(binary.BigEndian.AppendUint32(append(scratch[:0], flag), uint32(len(r.Resource.Key)))); err != nil {
+		return err
+	}
+	if err := writeArchiveReceiptKey(r.Resource.Key, scratch, write); err != nil {
+		return err
+	}
+	if err := write(binary.BigEndian.AppendUint32(scratch[:0], uint32(len(r.Resource.Head)))); err != nil {
+		return err
+	}
+	return writeArchiveReceiptKey(r.Resource.Head, scratch, write)
+}
+
+func writeArchiveReceiptKey(key string, scratch []byte, write func([]byte) error) error {
+	for len(key) > 0 {
+		n := copy(scratch, key)
+		if err := write(scratch[:n]); err != nil {
+			return err
+		}
+		key = key[n:]
+	}
+	return nil
 }
 
 func encodeArchiveOrigin(o dataruntime.OriginState) []byte {
@@ -629,17 +558,4 @@ func encodeArchiveOrigin(o dataruntime.OriginState) []byte {
 	writeArchiveU32(&b, o.LastHLC.Logical)
 	b.Write(o.LastHLC.NodeID[:])
 	return b.Bytes()
-}
-
-func decodeArchiveOrigin(raw []byte) (dataruntime.OriginState, error) {
-	var o dataruntime.OriginState
-	if len(raw) != wholeStateArchiveOriginSize {
-		return o, wholeStateArchiveError("invalid origin record length")
-	}
-	copy(o.Origin[:], raw[:16])
-	o.LastSeq = binary.BigEndian.Uint64(raw[16:24])
-	o.LastHLC.WallNs = int64(binary.BigEndian.Uint64(raw[24:32]))
-	o.LastHLC.Logical = binary.BigEndian.Uint32(raw[32:36])
-	copy(o.LastHLC.NodeID[:], raw[36:52])
-	return o, nil
 }

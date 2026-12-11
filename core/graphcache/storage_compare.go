@@ -3,8 +3,10 @@ package graphcache
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"time"
 
@@ -621,24 +623,54 @@ func matchesOrderedStorageWeight[S comparable, T any](ctx context.Context, rows 
 	if len(w.values) != row.Retained.Count {
 		return false, nil
 	}
-	// A partially replayed warm bucket owns its values. Verify each original
-	// physical identity and reject duplicate entries even when their bytes match.
-	seen := make(map[graphstore.SourceID]struct{}, len(w.values))
-	for _, value := range w.values {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		entry := value.sourceEntry()
-		if _, duplicate := seen[entry.ID]; duplicate {
-			return false, nil
-		}
-		seen[entry.ID] = struct{}{}
-		stored, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, entry.ID)
-		if err != nil || !found || !stored.Equal(entry.Source) {
-			return false, err
-		}
+	// Verify each applied Original's identity and bytes before spilling its
+	// fixed-width identity into an ordered run. Keep duplicate detection
+	// bounded without reordering the accepted Source slice.
+	if len(w.values) == 0 {
+		return true, ctx.Err()
 	}
-	return true, ctx.Err()
+	const sourceIDBytes = 24 + 8
+	matches := true
+	err := view.Database().WithOrderedScratchKeys(ctx, sourceIDBytes, uint64(len(w.values)),
+		func(add func([]byte) error) (bool, error) {
+			var identity [sourceIDBytes]byte
+			for _, value := range w.values {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				entry := value.sourceEntry()
+				stored, found, err := rows.GetSource(view.Snapshot, view.Generation, row.Key, entry.ID)
+				if err != nil {
+					return false, err
+				}
+				if !found || !stored.Equal(entry.Source) {
+					matches = false
+					return false, nil
+				}
+				copy(identity[:24], entry.ID.ContribID[:])
+				binary.BigEndian.PutUint64(identity[24:], entry.ID.Ordinal)
+				if err := add(identity[:]); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		}, func(identities iter.Seq2[string, error]) error {
+			var previous [sourceIDBytes]byte
+			havePrevious := false
+			for identity, err := range identities {
+				if err != nil {
+					return err
+				}
+				if havePrevious && identity == string(previous[:]) {
+					matches = false
+					return nil
+				}
+				copy(previous[:], identity)
+				havePrevious = true
+			}
+			return nil
+		})
+	return matches && err == nil, err
 }
 
 func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K], scratch *[]graphstore.SourceEntry) bool {

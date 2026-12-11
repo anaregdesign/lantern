@@ -762,6 +762,34 @@ func TestReceiptSnapshotCollectorLimitsCountContributionRemoval(t *testing.T) {
 	assertReceiptSnapshotTempDirEmpty(t, dir)
 }
 
+func TestReceiptSnapshotCollectorRefusesForeignNamespaceBeforeWritingFrames(t *testing.T) {
+	frames, policy := receiptSnapshotCollectorFixture(t)
+	for _, namespace := range []string{"", "foreign"} {
+		t.Run("namespace="+namespace, func(t *testing.T) {
+			dir := t.TempDir()
+			collector := newReceiptSnapshotTestCollector(t, dir, policy, receiptSnapshotCollectorLimits())
+			collector.config.ExpectedNamespaceFormat = keyspace.Version
+			budget := scratch.NewVolumeBudget(collector.config.Limits.MaxCanonicalSpoolBytes + 1<<20)
+			collector.config.CanonicalSpoolVolumeBudget = budget
+			input := cloneReceiptSnapshotCollectorFrames(frames)
+			input[0].GetHeader().NamespaceFormat = namespace
+			stream := &receiptSnapshotTestStream{frames: input, current: -1, before: func(index int) {
+				if index > 0 {
+					t.Fatal("foreign namespace reached a body frame")
+				}
+			}}
+			if candidate, err := collector.collect(t.Context(), stream, true); candidate != nil ||
+				!errors.Is(err, errReceiptSnapshotCollect) || !strings.Contains(err.Error(), "namespace format") {
+				t.Fatalf("foreign Snapshot = %v/%v", candidate, err)
+			}
+			assertReceiptSnapshotTempDirEmpty(t, dir)
+			if got := budget.Observe(); got != (scratch.VolumeObservation{}) {
+				t.Fatalf("refusal retained canonical scratch: %+v", got)
+			}
+		})
+	}
+}
+
 func TestReceiptSnapshotCollectorRejectsMalformedStreamsWithoutArtifacts(t *testing.T) {
 	valid, policy := receiptSnapshotCollectorFixture(t)
 	streamFailure := errors.New("injected receive failure")
@@ -1218,7 +1246,8 @@ func TestVerifiedReceiptSnapshotSpoolReusesBoundedFrameStorage(t *testing.T) {
 	}
 	storage := make(map[*byte]struct{})
 	reader := bytes.NewReader(spool)
-	err := visitVerifiedReceiptSnapshotSpool(t.Context(), reader, limits.MaxFrames, uint64(len(spool)), sha256.Sum256(spool), limits, func(index uint64, frame []byte) error {
+	section := receiptSpoolSection{size: uint64(len(spool)), frames: limits.MaxFrames, digest: sha256.Sum256(spool)}
+	err := visitVerifiedReceiptSnapshotSpool(t.Context(), reader, section, limits, 0, section.frames, func(index uint64, frame []byte) error {
 		size := firstSize + int(index)
 		if len(frame) != size || cap(frame) > lastSize || frame[len(frame)-1] != byte(size) {
 			t.Fatalf("frame %d: len=%d cap=%d", index, len(frame), cap(frame))
@@ -1287,6 +1316,15 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 	t.Run("checked sections and custody at exact limits", func(t *testing.T) {
 		dir := t.TempDir()
 		collector := newReceiptSnapshotTestCollector(t, dir, policy, limits)
+		open := collector.openNativeSpool
+		var originFile *os.File
+		collector.openNativeSpool = func(dir string, role receiptSnapshotSpoolRole) (*os.File, error) {
+			file, err := open(dir, role)
+			if role == receiptSnapshotCountedOrigins {
+				originFile = file
+			}
+			return file, err
+		}
 		budget := scratch.NewVolumeBudget(8 << 20)
 		collector.config.CanonicalSpoolVolumeBudget = budget
 		directory, err := os.Open(dir)
@@ -1305,6 +1343,9 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = candidate.Close() })
+		if originFile == nil || originFile == candidate.spool {
+			t.Fatal("counted Origin did not obtain its own native receive descriptor")
+		}
 		meta := candidate.Metadata()
 		if meta.SpoolBytes+originBytes != limits.MaxCanonicalSpoolBytes ||
 			!proto.Equal(meta.Header.GetReceiptMetadata().GetOriginSection(), metadata.GetOriginSection()) {
@@ -1345,6 +1386,9 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 		}
 		if err := candidate.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if _, err := originFile.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("closed candidate retained the counted Origin descriptor: %v", err)
 		}
 		if got := budget.Observe().AccountedBytes; got != 0 {
 			t.Fatalf("closed candidate retained %d bytes of charge", got)

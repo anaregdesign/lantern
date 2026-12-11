@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -89,23 +88,64 @@ func wholeStateArchiveFixtureAt(t *testing.T, issued time.Time) wholeStateArchiv
 		Origins: []dataruntime.OriginState{{Origin: origin, LastSeq: 7, LastHLC: ts}}}
 }
 
-func encodedWholeStateArchive(t *testing.T, a wholeStateArchive) []byte {
-	t.Helper()
-	var out bytes.Buffer
-	if err := encodeWholeStateArchive(&out, a); err != nil {
-		t.Fatal(err)
-	}
-	return out.Bytes()
-}
-
 type archiveShortWriter struct{}
 
 func (archiveShortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 
 func TestWholeStateArchiveRejectsShortWrite(t *testing.T) {
-	err := encodeWholeStateArchive(archiveShortWriter{}, wholeStateArchiveFixture(t))
-	if !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("short write = %v, want io.ErrShortWrite", err)
+	size, err := writeValidatedWholeStateArchive(t.Context(), archiveShortWriter{}, wholeStateArchiveFixture(t))
+	if size != 0 || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write returned size=%d err=%v, want no identity and io.ErrShortWrite", size, err)
+	}
+}
+
+func TestWholeStateArchiveReceiptRecord(t *testing.T) {
+	a := wholeStateArchiveFixture(t)
+	row := &a.Receipts.Receipts[0]
+	row.Resource = mutationreceipt.ResourceIdentity{Key: "tail", Head: "head"}
+
+	t.Run("Preflight", func(t *testing.T) {
+		var output bytes.Buffer
+		var writer archiveReceiptWriter
+		const framedWidth = 5 + 152 + len("original-result") + len("tail") + len("head")
+		current := wholeStateArchiveMaxBytes - framedWidth
+		if _, err := writer.writeRecord(t.Context(), &output, wholeStateReceiptRecord, current+1, *row); !errors.Is(err, errWholeStateArchive) || output.Len() != 0 {
+			t.Fatalf("one byte over limit wrote %d bytes: %v", output.Len(), err)
+		}
+		if end, err := writer.writeRecord(t.Context(), &output, wholeStateReceiptRecord, current, *row); err != nil ||
+			end != wholeStateArchiveMaxBytes || output.Len() != framedWidth {
+			t.Fatalf("exact fit wrote %d bytes, section ends at %d: %v", output.Len(), end, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"ShortWrite", io.ErrShortWrite},
+		{"Canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stopped := false
+			sink := archiveTestWriter(func(p []byte) (int, error) {
+				if stopped {
+					t.Fatal("continued writing after the Receipt key was interrupted")
+				}
+				if string(p) == row.Resource.Key {
+					stopped = true
+					if tc.err == io.ErrShortWrite {
+						return len(p) - 1, nil
+					}
+					cancel()
+				}
+				return len(p), nil
+			})
+			if size, err := writeValidatedWholeStateArchive(ctx, sink, a); !stopped || size != 0 || !errors.Is(err, tc.err) {
+				t.Fatalf("interrupted key: stopped=%t size=%d err=%v, want %v", stopped, size, err, tc.err)
+			}
+		})
 	}
 }
 
@@ -130,77 +170,37 @@ func TestWholeStateArchiveCapacityBounds(t *testing.T) {
 				// an unrelated fingerprint mismatch.
 				a.Receipts.PolicyFingerprint = store.PolicyFingerprint()
 			}
-			var output bytes.Buffer
-			err := encodeWholeStateArchive(&output, a)
+			err := validateWholeStateArchiveEncoding(t.Context(), a)
 			if !valid {
-				if !errors.Is(err, errWholeStateArchive) || output.Len() != 0 {
-					t.Fatalf("invalid capacity wrote archive: bytes=%d error=%v", output.Len(), err)
-				}
-				if err := validateWholeStateArchive(a); !errors.Is(err, errWholeStateArchive) {
-					t.Fatalf("shared archive validation accepted invalid capacity: %v", err)
+				if !errors.Is(err, errWholeStateArchive) {
+					t.Fatalf("archive accepted invalid capacity: %v", err)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := decodeWholeStateArchive(&output)
-			if err != nil || got.Policy.MaxEntries != value {
-				t.Fatalf("capacity changed across v4 encoding: value=%d error=%v", got.Policy.MaxEntries, err)
+			var output bytes.Buffer
+			if _, err := writeValidatedWholeStateArchive(t.Context(), &output, a); err != nil {
+				t.Fatal(err)
+			}
+			if got := binary.BigEndian.Uint32(output.Bytes()[80:84]); int(got) != value {
+				t.Fatalf("v4 archive encoded capacity %d, want %d", got, value)
 			}
 		})
 	}
 }
 
-func TestWholeStateArchiveRoundTrip(t *testing.T) {
+func TestWholeStateArchiveCanonicalEncoding(t *testing.T) {
 	a := wholeStateArchiveFixture(t)
 	a.Receipts.Receipts[0].Resource = mutationreceipt.ResourceIdentity{Key: "sys:logical:tail", Head: "data:logical:head"}
-	raw := encodedWholeStateArchive(t, a)
-	got, err := decodeWholeStateArchive(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Graph) != len(a.Graph) || !reflect.DeepEqual(got.Receipts, a.Receipts) ||
-		!reflect.DeepEqual(got.Origins, a.Origins) || got.Policy != a.Policy {
-		t.Fatalf("archive round trip drift: got %+v", got)
-	}
-	for i := range a.Graph {
-		if !proto.Equal(got.Graph[i], a.Graph[i]) {
-			t.Fatalf("graph frame %d changed", i)
-		}
-	}
-	if got.Graph[3].GetEdge().GetContributions()[0].GetContribId()[0] != 7 {
-		t.Fatal("Add contribution identity was folded away")
-	}
-	var second bytes.Buffer
-	if err := encodeWholeStateArchive(&second, got); err != nil || !bytes.Equal(second.Bytes(), raw) {
-		t.Fatalf("archive encoding is not deterministic: %v", err)
-	}
-}
-
-func TestWholeStateArchivePreservesContributionTombstone(t *testing.T) {
-	a := wholeStateArchiveFixture(t)
-	deadline := time.Now().Add(2 * time.Hour).UTC()
-	dataExpiration := deadline.Add(-time.Hour)
-	id := graphcache.ContribID{8}
-	a.Graph[3].GetEdge().Contributions[0].Expiration = timestamppb.New(dataExpiration)
-	addContributionTombstoneToArchive(&a, id, deadline)
-	raw := encodedWholeStateArchive(t, a)
-	got, err := decodeWholeStateArchive(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	marker := got.Graph[1].GetEdgeContributionTombstone()
-	if len(got.Graph) != 6 || marker == nil ||
-		!bytes.Equal(marker.GetContribId(), id[:]) ||
-		!marker.GetExpiration().AsTime().Equal(deadline) ||
-		got.Graph[len(got.Graph)-1].GetFooter().GetEdgeContributionTombstoneCount() != 1 ||
-		!got.Graph[4].GetEdge().GetContributions()[0].GetExpiration().AsTime().Equal(dataExpiration) {
-		t.Fatalf("archive lost per-ID D4 floor or confused it with data TTL: %+v", got.Graph)
-	}
-	var again bytes.Buffer
-	if err := encodeWholeStateArchive(&again, got); err != nil || !bytes.Equal(again.Bytes(), raw) {
-		t.Fatalf("per-ID archive encoding is not deterministic: %v", err)
+	// Golden from the original LANTARCH v4 encoder, including the footer.
+	const wantSize = 691
+	const wantDigest = "bfb7f383e1159b58d83080d3961e38a21f3c449c2386ab9f9258c4a977c30e5d"
+	hash := sha256.New()
+	size, err := writeValidatedWholeStateArchive(t.Context(), hash, a)
+	if digest := hex.EncodeToString(hash.Sum(nil)); err != nil || size != wantSize || digest != wantDigest {
+		t.Fatalf("canonical active section size=%d SHA-256=%s error=%v", size, digest, err)
 	}
 }
 
@@ -258,112 +258,25 @@ func TestWholeStateArchivePreservesReceiptKindsAndOpaqueResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive.Policy.ClockHighWater = archive.Receipts.ClockHighWater()
-	raw := encodedWholeStateArchive(t, archive)
-	decoded, err := decodeWholeStateArchive(bytes.NewReader(raw))
+	staged, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Receipts.Receipts) != len(cases) {
-		t.Fatalf("decoded receipt rows = %d, want %d", len(decoded.Receipts.Receipts), len(cases))
+	for _, row := range archive.Receipts.Receipts {
+		row.Result[0] ^= 0xff
+	}
+	state, err := staged.Receipts.Snapshot()
+	if err != nil || len(state.Receipts) != len(cases) {
+		t.Fatalf("staged %d receipt rows, want %d: %v", len(state.Receipts), len(cases), err)
 	}
 	byKind := make(map[mutationreceipt.Kind][]byte, len(cases))
-	for _, receipt := range decoded.Receipts.Receipts {
+	for _, receipt := range state.Receipts {
 		byKind[receipt.Kind] = receipt.Result
 	}
 	for _, tc := range cases {
 		if got := byKind[tc.kind]; !bytes.Equal(got, tc.result) {
-			t.Fatalf("decoded %v result = %x, want %x", tc.kind, got, tc.result)
+			t.Fatalf("staged %v result = %x, want %x", tc.kind, got, tc.result)
 		}
-	}
-	var reencoded bytes.Buffer
-	if err := encodeWholeStateArchive(&reencoded, decoded); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(reencoded.Bytes(), raw) {
-		t.Fatal("receipt archive round trip was not canonical")
-	}
-	decoded.Receipts.Receipts[0].Result[0] ^= 0xff
-	again, err := decodeWholeStateArchive(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, receipt := range again.Receipts.Receipts {
-		for _, tc := range cases {
-			if receipt.Kind == tc.kind && !bytes.Equal(receipt.Result, tc.result) {
-				t.Fatalf("decoded %v result aliases prior archive: %x", tc.kind, receipt.Result)
-			}
-		}
-	}
-}
-
-func TestWholeStateArchiveRejectsDamageAndDowngrade(t *testing.T) {
-	raw := encodedWholeStateArchive(t, wholeStateArchiveFixture(t))
-	mutate := func(f func([]byte)) []byte { copied := append([]byte(nil), raw...); f(copied); return copied }
-	withFooterDigest := func(b []byte) []byte {
-		footer := len(b) - wholeStateArchiveFooterSize - 5
-		checksum := sha256.Sum256(b[:footer])
-		copy(b[footer+5+24:], checksum[:])
-		return b
-	}
-	for _, tc := range []struct {
-		name string
-		raw  []byte
-	}{
-		{"legacy lbk", []byte{0x02, 0x0a, 0x00}},
-		{"truncated", raw[:len(raw)-1]},
-		{"extra byte", append(append([]byte(nil), raw...), 0)},
-		{"bad magic", mutate(func(b []byte) { b[0] ^= 1 })},
-		{"unclassified v1", mutate(func(b []byte) { b[9] = 1 })},
-		{"unproven v2", mutate(func(b []byte) { b[9] = 2 })},
-		{"future version", mutate(func(b []byte) { b[9] = byte(wholeStateArchiveVersion + 1) })},
-		{"missing receipt feature", mutate(func(b []byte) { b[11] = 0 })},
-		{"unknown feature", mutate(func(b []byte) { b[11] = 3 })},
-		{"nonzero reserved", mutate(func(b []byte) { b[15] = 1 })},
-		{"checksum damage", mutate(func(b []byte) { b[wholeStateArchiveHeaderSize+6] ^= 1 })},
-		{"footer count damage", withFooterDigest(mutate(func(b []byte) { b[len(b)-wholeStateArchiveFooterSize] ^= 1 }))},
-		{"oversized record", mutate(func(b []byte) {
-			binary.BigEndian.PutUint32(b[wholeStateArchiveHeaderSize+1:], wholeStateArchiveMaxFrame+1)
-		})},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got, err := decodeWholeStateArchive(bytes.NewReader(tc.raw)); !errors.Is(err, errWholeStateArchive) || len(got.Graph) != 0 {
-				t.Fatalf("damaged archive returned %+v, %v", got, err)
-			}
-		})
-	}
-}
-
-func TestWholeStateArchiveDecodeRejectsGraphOnlyWithValidChecksum(t *testing.T) {
-	for _, format := range []pb.SnapshotFormat{
-		pb.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED,
-		pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
-		pb.SnapshotFormat(99),
-	} {
-		t.Run(format.String(), func(t *testing.T) {
-			raw := append([]byte(nil), encodedWholeStateArchive(t, wholeStateArchiveFixture(t))...)
-			frameStart := wholeStateArchiveHeaderSize + 5
-			frameSize := int(binary.BigEndian.Uint32(raw[wholeStateArchiveHeaderSize+1:]))
-			frame := &pb.SnapshotResponse{}
-			if err := proto.Unmarshal(raw[frameStart:frameStart+frameSize], frame); err != nil {
-				t.Fatal(err)
-			}
-			frame.GetHeader().Format = format
-			modified, err := (proto.MarshalOptions{Deterministic: true}).Marshal(frame)
-			if err != nil {
-				t.Fatal(err)
-			}
-			footerStart := len(raw) - 5 - wholeStateArchiveFooterSize
-			corrupt := append([]byte(nil), raw[:wholeStateArchiveHeaderSize+5]...)
-			binary.BigEndian.PutUint32(corrupt[wholeStateArchiveHeaderSize+1:], uint32(len(modified)))
-			corrupt = append(corrupt, modified...)
-			corrupt = append(corrupt, raw[frameStart+frameSize:footerStart]...)
-			digest := sha256.Sum256(corrupt)
-			corrupt = append(corrupt, raw[footerStart:footerStart+5+24]...)
-			corrupt = append(corrupt, digest[:]...)
-			if _, err := decodeWholeStateArchive(bytes.NewReader(corrupt)); !errors.Is(err, errWholeStateArchive) {
-				t.Fatalf("graph-only or unknown format decoded: %v", err)
-			}
-		})
 	}
 }
 
@@ -393,6 +306,10 @@ func TestWholeStateArchiveRejectsInconsistentCut(t *testing.T) {
 			a.Graph[len(a.Graph)-1].GetFooter().EdgeContributionTombstoneCount++
 		}},
 		{"graph order", func(a *wholeStateArchive) { a.Graph[1], a.Graph[3] = a.Graph[3], a.Graph[1] }},
+		{"typed-nil Vertex entry", func(a *wholeStateArchive) {
+			var entry *pb.SnapshotResponse_Vertex
+			a.Graph[1].Entry = entry
+		}},
 		{"unknown nested graph field", func(a *wholeStateArchive) {
 			a.Graph[1].GetVertex().ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
 		}},
@@ -401,15 +318,13 @@ func TestWholeStateArchiveRejectsInconsistentCut(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := wholeStateArchiveFixture(t)
 			tc.edit(&a)
-			if err := encodeWholeStateArchive(&bytes.Buffer{}, a); !errors.Is(err, errWholeStateArchive) {
+			if err := validateWholeStateArchiveEncoding(t.Context(), a); !errors.Is(err, errWholeStateArchive) {
 				t.Fatalf("invalid cut accepted: %v", err)
 			}
 		})
 	}
 }
 
-// An archive producer must refuse malformed graph frames, and a decoder must
-// still refuse the same frames if an attacker repairs the container checksum.
 func TestWholeStateArchiveRejectsInvalidGraphPayload(t *testing.T) {
 	badTimestamp := func() *timestamppb.Timestamp { return &timestamppb.Timestamp{Seconds: 253402300800} }
 	insertBody := func(a *wholeStateArchive, frames ...*pb.SnapshotResponse) {
@@ -600,13 +515,8 @@ func TestWholeStateArchiveRejectsInvalidGraphPayload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := wholeStateArchiveFixture(t)
 			tc.edit(&a)
-			if err := encodeWholeStateArchive(&bytes.Buffer{}, a); !errors.Is(err, errWholeStateArchive) || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("encode malformed graph = %v, want %q", err, tc.want)
-			}
-			raw := uncheckedArchiveWithGraph(t, a)
-			if decoded, err := decodeWholeStateArchive(bytes.NewReader(raw)); !errors.Is(err, errWholeStateArchive) ||
-				!strings.Contains(err.Error(), tc.want) || len(decoded.Graph) != 0 {
-				t.Fatalf("decode malformed graph = %+v, %v, want %q", decoded, err, tc.want)
+			if err := validateWholeStateArchiveEncoding(t.Context(), a); !errors.Is(err, errWholeStateArchive) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("malformed graph validation = %v, want %q", err, tc.want)
 			}
 		})
 	}
@@ -624,10 +534,7 @@ func TestWholeStateArchiveRejectsNonFiniteSourceBeforeStaging(t *testing.T) {
 		t.Run(weight.name, func(t *testing.T) {
 			archive := wholeStateArchiveFixture(t)
 			archive.Graph[3].GetEdge().Contributions[0].Weight = weight.value
-			raw := uncheckedArchiveWithGraph(t, archive)
-			candidate, err := stageReceiptWholeStateArchive(
-				context.Background(), bytes.NewReader(raw), archive.Policy, time.Hour, nil,
-			)
+			candidate, err := stageBorrowedReceiptArchive(t.Context(), archive, archive.Policy, nil)
 			if candidate != nil || !errors.Is(err, errWholeStateArchive) {
 				t.Fatalf("invalid source archive yielded candidate=%p, err=%v", candidate, err)
 			}
@@ -661,9 +568,8 @@ func TestWholeStateArchiveAcceptsCausalAndLocalOnlyGraphPayload(t *testing.T) {
 		{Weight: 2, Hlc: putFloor}, // zero ContribID is the single Put row
 		add,                        // Add retains its own later causal position
 	}
-	raw := encodedWholeStateArchive(t, a)
-	if decoded, err := decodeWholeStateArchive(bytes.NewReader(raw)); err != nil || len(decoded.Graph) != len(a.Graph) {
-		t.Fatalf("causal graph archive = %d frames, %v", len(decoded.Graph), err)
+	if err := validateWholeStateArchiveEncoding(t.Context(), a); err != nil {
+		t.Fatalf("causal graph archive: %v", err)
 	}
 }
 
@@ -677,47 +583,7 @@ func TestWholeStateArchiveAcceptsNewerAddOverRetainedEdgeTombstone(t *testing.T)
 	}}}
 	a.Graph = append(a.Graph[:1], append([]*pb.SnapshotResponse{marker}, a.Graph[1:]...)...)
 	a.Graph[len(a.Graph)-1].GetFooter().EdgeTombstoneCount++
-	raw := encodedWholeStateArchive(t, a)
-	if _, err := decodeWholeStateArchive(bytes.NewReader(raw)); err != nil {
+	if err := validateWholeStateArchiveEncoding(t.Context(), a); err != nil {
 		t.Fatalf("newer Add over retained tombstone: %v", err)
 	}
-}
-
-// Forge a correctly framed and checksummed archive after bypassing the
-// producer's semantic checks. This tests the decoder rather than checksum
-// rejection; it is never used by the production path.
-func uncheckedArchiveWithGraph(t *testing.T, a wholeStateArchive) []byte {
-	t.Helper()
-	baseline := encodedWholeStateArchive(t, wholeStateArchiveFixture(t))
-	var out bytes.Buffer
-	out.Write(baseline[:wholeStateArchiveHeaderSize])
-	for _, frame := range a.Graph {
-		payload, err := (proto.MarshalOptions{Deterministic: true}).Marshal(frame)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeArchiveRecordBytes(&out, wholeStateGraphRecord, payload); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, receipt := range a.Receipts.Receipts {
-		if err := writeArchiveRecordBytes(&out, wholeStateReceiptRecord, encodeArchiveReceipt(receipt)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, origin := range a.Origins {
-		if err := writeArchiveRecordBytes(&out, wholeStateOriginRecord, encodeArchiveOrigin(origin)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	digest := sha256.Sum256(out.Bytes())
-	var footer bytes.Buffer
-	writeArchiveU64(&footer, uint64(len(a.Graph)))
-	writeArchiveU64(&footer, uint64(len(a.Receipts.Receipts)))
-	writeArchiveU64(&footer, uint64(len(a.Origins)))
-	footer.Write(digest[:])
-	if err := writeArchiveRecordBytes(&out, wholeStateFooterRecord, footer.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-	return out.Bytes()
 }

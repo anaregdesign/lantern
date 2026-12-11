@@ -2043,7 +2043,7 @@ func testPhysicalENOSPCReceiptClockHighWater(t *testing.T, volume physicalENOSPC
 	}
 	// Establish the real process-owned Origin recovery image before filling
 	// the volume, so this case reaches the later mandatory clock write.
-	preflight, err := newTarpServingRuntime(ctx, graph, db, cfg.Log, stage, cfg.NamespaceFormat, &policy, validator.PolicyFingerprint())
+	preflight, err := newTarpServingRuntime(ctx, graph, db, cfg.Log, stage, cfg.NamespaceFormat, &policy, validator.PolicyFingerprint(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

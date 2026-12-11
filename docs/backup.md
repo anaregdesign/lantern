@@ -117,6 +117,12 @@ parent-directory sync failure after rename is different: inspect the
 returned backup point ID or restore target before retrying. The attempt
 does not remove the renamed data.
 
+The private producer captures the exact GraphStore and executor of its serving
+runtime. The independent Receipt baseline identity is computed from the sealed
+Snapshot stream. The installer validates the configured namespace on the
+first header and builds the candidate from a rewindable source. The digest
+uses bounded fragments of the Original's result and resource keys.
+
 One physical backup or retention operation runs at a time. Manual production,
 retention cleanup retries and retention previews can share one waiting slot.
 Canceling a waiting call frees its slot. Further calls can retry after the
@@ -124,6 +130,9 @@ active operation or waiter finishes. The Go backup API returns
 `ErrProductionBusy` when both slots are occupied, and the Settings retention
 preview reports `Unavailable`. The periodic and final shutdown attempts keep
 their own wait under the scheduler's existing context.
+Retention previews also bound the number of members inspected inside each
+point. If a complete census exceeds that bound, the preview refuses rather
+than authorizing retention reduction from a partial result.
 
 To preserve a receipt epoch across loss of its data volume, stop admitting
 mutations to that node, drain accepted operations and quiesce incoming
@@ -210,10 +219,12 @@ node must retain its assigned identity and join the configured native cluster
 through Lantern's authenticated replication path. See the
 [HA runbook](ha-runbook.md) and [replication contract](replication.md).
 
-File-backed independent Origin recovery uses unnamed storage inside the
-Graph volume on Linux when the filesystem supports it. Otherwise, including
-on macOS, the database needs a writable, protected parent directory on the
-same filesystem for an empty private sibling workspace. Mount the volume at
+File-backed independent Origin recovery, Receipt Snapshot receive spools,
+counted Resume scratch and database-bound ordered proofs use unnamed storage
+inside the Graph volume on Linux when the filesystem supports it. Otherwise,
+including on macOS, the database needs a writable, protected parent directory
+on the same filesystem for private sibling files. Receive and proof scratch
+unlink those names before writing data. Mount the volume at
 the parent and put the Graph database in a child directory if unnamed
 creation is unavailable. The Server never puts named recovery files in the
 Tarp inventory or falls back to another volume. It will not adopt an

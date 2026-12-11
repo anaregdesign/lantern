@@ -182,6 +182,30 @@ func TestMatchesCleanStorageGenerationUsesOrderedColdSources(t *testing.T) {
 	bucket.changes[id] = sourceChange{source: graphstore.Source{HLC: source.HLC, Weight: 2, Expiration: expiration}}
 	check(false)
 	bucket.changes = nil
+	// A replayed resident bucket can have a different Source slice order.
+	// Prove identity equality without sorting the accepted slice in place.
+	bucket.cold = false
+	bucket.values = make([]weightValue, 0, count)
+	for ordinal := uint64(count); ordinal != 0; ordinal-- {
+		bucket.values = append(bucket.values, weightValue{ordinal: ordinal, value: float32(ordinal % 5),
+			expiration: expiration, hlc: hlc.Timestamp{WallNs: int64(ordinal)}})
+	}
+	repair := func(want bool) {
+		t.Helper()
+		if equal, err := graph.MatchesStorageGeneration(ctx, rows, view); err != nil || equal != want {
+			t.Fatalf("resident replay proof = %t, %v, want %t", equal, err, want)
+		}
+	}
+	repair(true)
+	if bucket.values[0].ordinal != count || bucket.values[count-1].ordinal != 1 {
+		t.Fatal("verification changed the resident Source order")
+	}
+	last := bucket.values[count-1]
+	bucket.values[count-1] = bucket.values[0]
+	repair(false)
+	bucket.values[count-1] = last
+	bucket.cold = true
+	bucket.values = nil
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		w.Put(append(graphstore.ServicePrefix(gen), 42), []byte("new revision"))
 		return nil

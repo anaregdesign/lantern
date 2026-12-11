@@ -12,9 +12,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// StageReceiptBaselineCapture verifies the same canonical archive boundaries
-// without assembling or decoding a combined archive. It takes ownership of
-// private frames from a sealed native Snapshot and detaches borrowed frames.
+// StageReceiptBaselineCapture validates a captured cut against the canonical
+// identity bounds. It owns private frames handed off by the sealed native
+// Snapshot collector and detaches borrowed frames.
 func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	ctx context.Context,
 	capture dataruntime.ReceiptWholeStateCapture,
@@ -50,7 +50,7 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 	}
 	archive.Graph = frames
 	archive.Policy.ClockHighWater = archive.Receipts.ClockHighWater()
-	stage, err := stageDecodedReceiptWholeStateArchive(ctx, archive, expected, defaultTTL, configureGraph)
+	stage, err := stageCapturedReceiptWholeState(ctx, archive, expected, defaultTTL, configureGraph)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -65,28 +65,20 @@ func (ReceiptBaselineCodec) StageReceiptBaselineCapture(
 
 func prepareReceiptBaselineGraph(ctx context.Context, archive wholeStateArchive, ownership dataruntime.ReceiptBaselineGraphOwnership) ([]*pb.SnapshotResponse, error) {
 	frames := archive.Graph
+	var detach func([]byte) error
 	if ownership == dataruntime.BorrowedGraphFrames {
 		frames = make([]*pb.SnapshotResponse, 0, len(archive.Graph))
-	}
-	size := wholeStateArchiveHeaderSize
-	if err := visitWholeStateArchiveRecords(ctx, archive, func(kind byte, payload []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var err error
-		size, err = checkedArchiveRecordSize(size, len(payload))
-		if err != nil {
-			return err
-		}
-		if kind == wholeStateGraphRecord && ownership == dataruntime.BorrowedGraphFrames {
+		detach = func(payload []byte) error {
 			frame := new(pb.SnapshotResponse)
 			if err := proto.Unmarshal(payload, frame); err != nil || frame.GetEntry() == nil {
 				return wholeStateArchiveError("invalid graph frame")
 			}
 			frames = append(frames, frame)
+			return nil
 		}
-		return nil
-	}); err != nil {
+	}
+	size, err := measureWholeStateArchiveRecords(ctx, archive, detach)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := checkedArchiveRecordSize(size, wholeStateArchiveFooterSize); err != nil {

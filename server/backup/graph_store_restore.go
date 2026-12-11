@@ -122,7 +122,10 @@ func restoreGraphPoint(ctx context.Context, source, target, instance string, id 
 	if renamed, err = renameReceiptBackupExclusive(restored, target); err != nil {
 		return err
 	}
-	return files.syncPointDir(parent)
+	if err := files.syncPointDir(parent); err != nil {
+		return fmt.Errorf("%w for restored target %q: sync parent directory: %w", ErrPublicationUncertain, target, err)
+	}
+	return nil
 }
 
 func checkRestoredGraph(ctx context.Context, db *graphstore.DB, cut graphStoreCut) error {

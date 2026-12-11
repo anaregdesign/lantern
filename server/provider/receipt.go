@@ -192,7 +192,7 @@ func NewRuntimeCertified(
 	replication *dataruntime.Replication,
 	netConfig NetConfig,
 ) (runtimeCertified, error) {
-	if err := runtime.CertifyInstallationWithReplicationSendLimit(
+	if err := runtime.CertifyStartupInstallation(
 		primary,
 		replication,
 		netConfig.MaxSendMsgBytes,

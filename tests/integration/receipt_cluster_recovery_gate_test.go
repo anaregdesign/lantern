@@ -207,7 +207,7 @@ func TestPublicReceiptClusterLossBackupRestore_RealConnectWire(t *testing.T) {
 	backupDir := t.TempDir()
 	const instance = "cluster-restore"
 	var audit bytes.Buffer
-	producer := backup.NewGraphStore(follower.server.svc, follower.runtime.GraphStore(), backup.Config{Enabled: true, Dir: backupDir, Interval: time.Hour, Retain: 1, InstanceID: instance, NamespaceFormat: follower.config.NamespaceFormat}, nil, slog.New(slog.NewJSONHandler(&audit, nil)))
+	producer := backup.NewGraphStore(follower.runtime, backup.Config{Enabled: true, Dir: backupDir, Interval: time.Hour, Retain: 1, InstanceID: instance, NamespaceFormat: follower.config.NamespaceFormat}, nil, slog.New(slog.NewJSONHandler(&audit, nil)))
 	stats, err := producer.BackupNow(ctx)
 	if err != nil || stats.Bytes <= 0 || stats.Members != 2 {
 		t.Fatalf("physical recovery point = %+v, %v", stats, err)

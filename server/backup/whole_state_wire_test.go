@@ -1,9 +1,6 @@
 package backup
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"testing"
@@ -100,22 +97,7 @@ func TestArchiveGraphWireRejectsNativeOriginSectionFields(t *testing.T) {
 	}
 }
 
-func archiveWireReplaceFirstFrame(t *testing.T, baseline, frame []byte) []byte {
-	t.Helper()
-	frameStart := wholeStateArchiveHeaderSize + 5
-	oldSize := int(binary.BigEndian.Uint32(baseline[wholeStateArchiveHeaderSize+1:]))
-	footerStart := len(baseline) - 5 - wholeStateArchiveFooterSize
-	out := append([]byte(nil), baseline[:frameStart]...)
-	binary.BigEndian.PutUint32(out[wholeStateArchiveHeaderSize+1:], uint32(len(frame)))
-	out = append(out, frame...)
-	out = append(out, baseline[frameStart+oldSize:footerStart]...)
-	digest := sha256.Sum256(out)
-	out = append(out, baseline[footerStart:footerStart+5+24]...)
-	out = append(out, digest[:]...)
-	return out
-}
-
-func TestArchiveGraphWireAcceptsReorderedFieldsAcrossArchiveDecode(t *testing.T) {
+func TestArchiveGraphWireAcceptsReorderedFields(t *testing.T) {
 	a := wholeStateArchiveFixture(t)
 	secondOrigin := a.Origins[0]
 	secondOrigin.Origin[0]++
@@ -147,10 +129,9 @@ func TestArchiveGraphWireAcceptsReorderedFieldsAcrossArchiveDecode(t *testing.T)
 	if err := validateArchiveGraphFrameWire(frame); err != nil {
 		t.Fatalf("valid reordered graph frame rejected: %v", err)
 	}
-	archive := archiveWireReplaceFirstFrame(t, encodedWholeStateArchive(t, a), frame)
-	decoded, err := decodeWholeStateArchive(bytes.NewReader(archive))
-	if err != nil || !proto.Equal(decoded.Graph[0], a.Graph[0]) {
-		t.Fatalf("reordered archive graph = (%v, %v), want equivalent header", decoded.Graph, err)
+	decoded, err := decodeReceiptSnapshotSpoolFrame(frame)
+	if err != nil || !proto.Equal(decoded, a.Graph[0]) {
+		t.Fatalf("reordered Snapshot header = (%v, %v), want equivalent header", decoded, err)
 	}
 }
 
@@ -196,9 +177,8 @@ func TestArchiveGraphWireRejectsAmbiguousOrMalformedFields(t *testing.T) {
 			if err := validateArchiveGraphFrameWire(tc.frame); !errors.Is(err, errWholeStateArchive) {
 				t.Fatalf("malformed frame accepted: %v", err)
 			}
-			archive := archiveWireReplaceFirstFrame(t, encodedWholeStateArchive(t, a), tc.frame)
-			if decoded, err := decodeWholeStateArchive(bytes.NewReader(archive)); !errors.Is(err, errWholeStateArchive) || len(decoded.Graph) != 0 {
-				t.Fatalf("malformed archive returned (%+v, %v)", decoded, err)
+			if decoded, err := decodeReceiptSnapshotSpoolFrame(tc.frame); !errors.Is(err, errReceiptSnapshotCollect) || decoded != nil {
+				t.Fatalf("malformed spooled frame returned (%+v, %v)", decoded, err)
 			}
 		})
 	}

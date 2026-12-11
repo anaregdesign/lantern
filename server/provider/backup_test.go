@@ -1,12 +1,15 @@
 package provider
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
@@ -158,18 +161,64 @@ func TestNewBackupperSelectsCertifiedRuntimeMode(t *testing.T) {
 
 	for _, mode := range []ReceiptMode{ReceiptModeGraphOnly, ReceiptModeFresh} {
 		t.Run(string(mode), func(t *testing.T) {
+			ctx := t.Context()
 			cfg := ReceiptConfig{Mode: mode}
 			if mode == ReceiptModeFresh {
 				cfg = validReceiptProviderConfig(mode)
 			}
-			rt, primary, cert := certifiedSnapshotInstallerRuntime(t, cfg)
 			dir := t.TempDir()
-			points := backup.Config{Enabled: true, Dir: dir, Interval: time.Hour, Retain: 1, InstanceID: "owner", NamespaceFormat: rt.DataNamespaceFormat(), RestoreOnStart: true}
+			bootstrap, err := LoadConfig(envconfig.NewReader([]string{
+				"LANTERN_DATA_DIR=" + t.TempDir(), "LANTERN_BACKUP_DIR=" + dir,
+				"LANTERN_BACKUP_INSTANCE_ID=owner", "LANTERN_BACKUP_RETAIN=1",
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			points := bootstrap.Backup
+			log := MutationLogConfig{Capacity: 8, SubscriberBuffer: 2}
+			replication := ReplicationConfig{NodeID: hlc.NodeID{0x61}, nodeIDExplicit: true}
+			rt, closeRuntime, err := NewServingRuntime(cfg, bootstrap.Cache, SearchConfig{}, log, replication, points, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(closeRuntime)
+			primary := rt.Executor().WithTombstoneTTL(time.Hour)
+			cert, err := NewRuntimeCertified(rt, primary, rt.Replication(), NetConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
 			owner, err := NewBackupper(points, cfg, rt, primary, cert, prometheus.NewRegistry(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			stats, err := owner.BackupNow(t.Context())
+			if !owner.UsesExecutor(primary) || owner.Production().Config.Enabled {
+				t.Fatal("disabled provider owner did not keep the mounted primary")
+			}
+			security, closeSecurity, err := NewSecurityRuntime(ctx, SecurityConfig{Mode: "off"}, rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(closeSecurity)
+			manager, err := NewManagedOperationalRuntime(ctx, security, NewOperationalBootstrapConfig(bootstrap))
+			if err != nil {
+				t.Fatal(err)
+			}
+			managed, err := NewManagedBackupRuntime(ctx, manager, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := primary.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:before-backup"}}); err != nil {
+				t.Fatal(err)
+			}
+			var want dataruntime.TarpBackupWitness
+			if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				var err error
+				want, err = rt.TarpBackupWitness(view.Snapshot, view.Generation)
+				return err
+			}); err != nil || want.LocalSeq != 1 || want.ReceiptEpoch != cfg.Epoch {
+				t.Fatalf("source cut = %+v, %v", want, err)
+			}
+			stats, err := owner.BackupNow(ctx)
 			if err != nil || stats.Members != 2 || stats.Bytes <= 0 {
 				t.Fatalf("private backup: %+v, %v", stats, err)
 			}
@@ -177,22 +226,41 @@ func TestNewBackupperSelectsCertifiedRuntimeMode(t *testing.T) {
 			if err != nil || len(entries) != 1 || !entries[0].IsDir() || !strings.HasPrefix(entries[0].Name(), "lantern-tarp-") {
 				t.Fatalf("private backup points: %v, %v", entries, err)
 			}
-			if _, err := tarp.VerifyBackup(t.Context(), filepath.Join(dir, entries[0].Name(), "image")); err != nil {
+			point := filepath.Join(dir, entries[0].Name())
+			info, err := tarp.VerifyBackup(ctx, filepath.Join(point, "image"))
+			if err != nil {
 				t.Fatal(err)
 			}
+			raw, err := os.ReadFile(filepath.Join(point, "cut.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cut struct {
+				Namespace       string
+				DatabaseID      [16]byte
+				StorageSequence uint64
+				Application     dataruntime.TarpBackupWitness
+			}
+			if err := json.Unmarshal(raw, &cut); err != nil || cut.Namespace != keyspace.Version ||
+				cut.DatabaseID != info.DatabaseID || cut.StorageSequence != info.LastUserSequence || cut.Application != want {
+				t.Fatalf("published cut = %+v, want source %+v and native image %+v: %v", cut, want, info, err)
+			}
+			preview, err := NewManagedBackupPreviewer(managed)(ctx, 1)
+			if err != nil || !preview.Complete || preview.ValidBackups != 1 || preview.PruneBackups != 0 {
+				t.Fatalf("managed preview = %+v, %v", preview, err)
+			}
 			if mode == ReceiptModeFresh {
-				if _, err := primary.PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "acknowledged-after-backup"}}); err != nil {
+				if _, err := primary.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:acknowledged-after-backup"}}); err != nil {
 					t.Fatal(err)
 				}
 				target := filepath.Join(t.TempDir(), "lost")
-				if err := backup.RestoreGraphStoreOnStartup(t.Context(), target, rt.NodeID(), points); err == nil {
+				if err := backup.RestoreGraphStoreOnStartup(ctx, target, rt.NodeID(), points); err == nil {
 					t.Fatal("automatic graph-only discovery accepted a private receipt image")
 				}
 				cfg.Mode = ReceiptModeRestart
-				_, cleanup, err := NewServingRuntime(cfg,
-					CacheConfig{CacheSettings: CacheSettings{TTL: time.Hour, DataDir: target}},
-					SearchConfig{}, MutationLogConfig{Capacity: 8, SubscriberBuffer: 2},
-					ReplicationConfig{NodeID: rt.NodeID(), nodeIDExplicit: true}, points, nil)
+				cache := bootstrap.Cache
+				cache.DataDir = target
+				_, cleanup, err := NewServingRuntime(cfg, cache, SearchConfig{}, log, replication, points, nil)
 				if cleanup != nil {
 					cleanup()
 				}

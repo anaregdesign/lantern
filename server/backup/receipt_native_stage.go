@@ -216,7 +216,10 @@ func stageNativeReceiptEdge(
 			switch len(contribution.GetContribId()) {
 			case 0:
 				if !cache.IsLiveAt(expiration, now) {
-					return wholeStateArchiveError("staged edge Put was causally rejected")
+					// The sealed input pairs a stamped reset with an equal D3
+					// barrier, already staged before the Edge section. Leave it
+					// in place and continue with the strictly newer Adds.
+					continue
 				}
 				header.HLC, _ = archiveHLC(edge.GetHlc())
 			case len(id.ContribID):

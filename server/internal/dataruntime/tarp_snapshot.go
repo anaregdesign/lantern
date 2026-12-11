@@ -508,7 +508,7 @@ func (s *Executor) prepareInitialSnapshotProjection(
 	}
 	if rebuildProjection {
 		seal := initial.rows.SealStagedGraph
-		if len(initial.pendingAdds) != 0 {
+		if len(initial.pendingAdds) != 0 || s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
 			seal = initial.rows.SealNormalizedStagedGraph
 		}
 		if err := seal(ctx, projection.target, initial.at); err != nil {

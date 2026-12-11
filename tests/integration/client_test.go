@@ -152,6 +152,19 @@ func TestGraphOnlyMutationCancellationOverRealConnect(t *testing.T) {
 	if err != nil || got.Msg.GetEffectiveWeight() != 7 || executor.LocalSeq(rt.NodeID()) != before+1 {
 		t.Fatalf("Add retry = %v/%v, want one committed Source", got, err)
 	}
+	t.Run("empty Add", func(t *testing.T) {
+		before := executor.LocalSeq(rt.NodeID())
+		request := connect.NewRequest(&pb.AddEdgesRequest{})
+		request.Header().Set("X-Test-Cancel-Mutation", "1")
+		if _, err := rpc.AddEdges(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+			t.Fatalf("canceled empty Add = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+		}
+		got, err := rpc.AddEdges(ctx, connect.NewRequest(&pb.AddEdgesRequest{}))
+		if err != nil || got.Msg.GetWritten() != 0 || len(got.Msg.GetEffectiveWeights()) != 0 ||
+			executor.LocalSeq(rt.NodeID()) != before+1 {
+			t.Fatalf("empty Add retry = %v/%v, want one committed relay entry and no writes", got, err)
+		}
+	})
 	t.Run("conditional Put", func(t *testing.T) {
 		put := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{{Key: "new"}}}
 		before := executor.LocalSeq(rt.NodeID())

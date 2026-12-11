@@ -11,10 +11,19 @@ import (
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 )
 
+type orderedScratchPlacement struct {
+	directory   string
+	prepare     func() error
+	storageRoot bool
+}
+
+func (db *DB) orderedScratchPlacement() orderedScratchPlacement {
+	return orderedScratchPlacement{directory: db.Directory(), storageRoot: true}
+}
+
 // VerifyOrderedScratchKeys collects and visits fixed-width keys in byte order.
-// The caller supplies an upper bound on key count. Only fixed-size sort runs
-// reside in memory, and temporary files are anonymous or unlinked before
-// receiving data. Equal keys are preserved for the verifier.
+// The caller supplies a scratch directory (not a storage root) and an upper
+// bound on key count. Equal keys are preserved for the verifier.
 func VerifyOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
@@ -23,35 +32,44 @@ func VerifyOrderedScratchKeys(
 }
 
 // VerifyOrderedScratchKeysWithSpillDirectory verifies previously accepted
-// state without fresh volume admission. It calls prepare only before the first
-// file open, never for a resident proof, and closes all runs before returning.
-// The caller owns cleanup of the prepared directory.
+// state in a caller-owned workspace, without fresh volume admission. It calls
+// prepare only before the first file open, never for a resident proof, and
+// closes all runs before returning. The caller owns cleanup of the directory.
 func VerifyOrderedScratchKeysWithSpillDirectory(
 	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
-	return verifyOrderedScratchKeys(ctx, directory, prepare, width, maxKeys, nil, build, verify)
+	return verifyOrderedScratchKeys(ctx, orderedScratchPlacement{directory: directory, prepare: prepare}, width, maxKeys, nil, build, verify)
 }
 
 // VerifyOrderedScratchKeys charges a fresh verification's sort runs to the
-// database's optional cooperating scratch budget. Small resident runs do
-// not acquire a volume lease. Callers verifying previously accepted state
-// may use the package-level function without this admission.
+// database's optional cooperating scratch budget. Spills use the database's
+// filesystem without creating names in the storage root.
 func (db *DB) VerifyOrderedScratchKeys(
 	ctx context.Context, width int, maxKeys uint64,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
-	return verifyOrderedScratchKeys(ctx, db.Directory(), nil, width, maxKeys, db.VolumeBudget(), build, verify)
+	return verifyOrderedScratchKeys(ctx, db.orderedScratchPlacement(), width, maxKeys, db.VolumeBudget(), build, verify)
+}
+
+// VerifyAcceptedOrderedScratchKeys verifies committed database state without
+// fresh volume admission. Spills obey the same storage-root placement as a
+// fresh database-bound verification.
+func (db *DB) VerifyAcceptedOrderedScratchKeys(
+	ctx context.Context, width int, maxKeys uint64,
+	build func(add func([]byte) error) error, verify func(string) error,
+) error {
+	return verifyOrderedScratchKeys(ctx, db.orderedScratchPlacement(), width, maxKeys, nil, build, verify)
 }
 
 func verifyOrderedScratchKeys(
-	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64, volume *scratch.VolumeBudget,
+	ctx context.Context, placement orderedScratchPlacement, width int, maxKeys uint64, volume *scratch.VolumeBudget,
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
 	if build == nil || verify == nil {
 		return errors.New("graphstore: invalid ordered scratch key callbacks")
 	}
-	return withOrderedScratchKeys(ctx, directory, prepare, width, maxKeys, volume, func(add func([]byte) error) (bool, error) {
+	return withOrderedScratchKeys(ctx, placement, width, maxKeys, volume, func(add func([]byte) error) (bool, error) {
 		return true, build(add)
 	}, func(keys iter.Seq2[string, error]) error {
 		for key, err := range keys {
@@ -70,29 +88,31 @@ func verifyOrderedScratchKeys(
 // Build may return false to discard the keys without sealing or using them.
 // The add function and the sealed iterator are valid only in their respective
 // callbacks. Only fixed-size sort runs reside in memory, and equal keys are
-// preserved in byte order. This form does not reserve shared volume capacity.
+// preserved in byte order. This form uses a caller-owned scratch directory
+// (not a storage root) and does not reserve shared volume capacity.
 func WithOrderedScratchKeys(
 	ctx context.Context, directory string, width int, maxKeys uint64,
 	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) error {
-	return withOrderedScratchKeys(ctx, directory, nil, width, maxKeys, nil, build, use)
+	return withOrderedScratchKeys(ctx, orderedScratchPlacement{directory: directory}, width, maxKeys, nil, build, use)
 }
 
 // WithOrderedScratchKeys is the database-bound form for fresh work. Spilled
-// runs hold the database's optional scratch volume budget through use.
+// runs hold the database's optional scratch volume budget through use and
+// do not create names in the storage root.
 func (db *DB) WithOrderedScratchKeys(
 	ctx context.Context, width int, maxKeys uint64,
 	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) error {
-	return withOrderedScratchKeys(ctx, db.Directory(), nil, width, maxKeys, db.VolumeBudget(), build, use)
+	return withOrderedScratchKeys(ctx, db.orderedScratchPlacement(), width, maxKeys, db.VolumeBudget(), build, use)
 }
 
 func withOrderedScratchKeys(
-	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64, volume *scratch.VolumeBudget,
+	ctx context.Context, placement orderedScratchPlacement, width int, maxKeys uint64, volume *scratch.VolumeBudget,
 	build func(add func([]byte) error) (bool, error), use func(iter.Seq2[string, error]) error,
 ) (err error) {
 	const ordinalWidth = 8
-	if directory == "" || build == nil || use == nil ||
+	if placement.directory == "" || build == nil || use == nil ||
 		width <= 0 || width > math.MaxInt-ordinalWidth || uint64(width) > math.MaxUint32-ordinalWidth ||
 		maxKeys > math.MaxInt64/(uint64(width)+ordinalWidth+rowrun.EditHeaderBytes) {
 		return errors.New("graphstore: invalid ordered scratch key limits")
@@ -100,19 +120,22 @@ func withOrderedScratchKeys(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var workspace *rowrun.Workspace
+	const levels = 8
+	// One full stack can coexist with the new run and a merge output.
+	workspace := rowrun.NewWorkspace(levels, levels+2)
 	var lease *rowrun.ByteLease
 	if volume != nil {
-		const levels = 8
-		// One full stack can coexist with the new run and a merge output.
-		files := rowrun.NewWorkspace(levels, levels+2)
-		workspace = &files
 		// Each key belongs to one input run. During a merge, the same
 		// encoded rows can also reside in its output until the inputs close.
 		recordBytes := uint64(width) + ordinalWidth + rowrun.EditHeaderBytes
 		lease = rowrun.NewPerRunByteLease(2*maxKeys*recordBytes, volume)
 	}
-	sorter := rowrun.NewInDirectory(ctx, directory, int64(width)+ordinalWidth, workspace, prepare)
+	var sorter *rowrun.Sorter
+	if placement.storageRoot {
+		sorter = rowrun.NewAtStorageRoot(ctx, placement.directory, int64(width)+ordinalWidth, &workspace)
+	} else {
+		sorter = rowrun.NewInDirectory(ctx, placement.directory, int64(width)+ordinalWidth, &workspace, placement.prepare)
+	}
 	sorter.UseByteLease(lease)
 	defer func() {
 		err = errors.Join(err, sorter.Close())

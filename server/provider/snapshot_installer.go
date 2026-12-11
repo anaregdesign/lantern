@@ -71,6 +71,7 @@ func NewSnapshotInstallerSelection(
 	collectorConfig := backup.ReceiptSnapshotCollectorConfig{
 		TempDir:                    cacheConfig.DataDir,
 		CanonicalSpoolVolumeBudget: store.VolumeBudget(),
+		ExpectedNamespaceFormat:    runtime.DataNamespaceFormat(),
 		Limits: backup.ReceiptSnapshotCollectorLimits{
 			MaxFrameBytes:          receiptSnapshotInstallerMaxFrameBytes,
 			MaxFrames:              maxFrames,

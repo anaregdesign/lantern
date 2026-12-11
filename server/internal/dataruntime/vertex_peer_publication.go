@@ -40,7 +40,7 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 	var items []graphcache.VertexItem[string, *pb.Vertex]
 	var overlappingPut *pendingVertexPutCut
 	if deleteName != "" {
-		if len(keys) == 0 || !certified {
+		if !certified {
 			return "", nil
 		}
 	} else {
@@ -57,7 +57,8 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 		if !certified {
 			return "", nil
 		}
-		if !s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
+		// An empty Delete publishes only Origin and Relay.
+		if len(keys) != 0 && !s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
 			if len(items) != 1 || !items[0].CausalBarrier {
 				return "", nil
 			}

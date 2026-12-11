@@ -558,13 +558,26 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 		t.Fatal(err)
 	}
 	if marker, err := db.raw.Get(generationMarker(target.ID())); err != nil || len(marker) != 0 {
-		t.Fatalf("selection did not clear the managed reservation: %x, %v", marker, err)
+		t.Fatalf("selected generation marker = %x, %v; want empty", marker, err)
 	}
-	checkReservation(0)
-	last, err := db.BeginSnapshotGenerationContext(ctx)
-	if err != nil {
+	checkReservation(1)
+	if next, err := db.BeginSnapshotGenerationContext(ctx); next != nil || !errors.Is(err, ErrSnapshotReclaimPending) {
+		t.Fatalf("replacement while the predecessor is pinned = %v, %v", next, err)
+	}
+	if err := db.Reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
+	checkReservation(1)
+	checkRow(current.Snapshot.Get, current.Generation, 1, "selected")
+	checkRow(db.raw.Get, current.Generation, 1, "selected")
+	if err := current.Close(); err != nil {
+		t.Fatal(err)
+	}
+	last, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil || last.ID() != target.ID()+1 {
+		t.Fatalf("replacement after predecessor release = %v, %v", last, err)
+	}
+	checkRow(db.raw.Get, current.Generation, 1, "")
 	last.Abort()
 	checkReservation(1)
 	if err := db.Reclaim(ctx); err != nil {
@@ -574,7 +587,70 @@ func TestManagedSnapshotGenerationReclaimsBeforeReplacingReservation(t *testing.
 		t.Fatalf("completed reclaim still has a marker: %v", err)
 	}
 	checkReservation(0)
-	checkRow(current.Snapshot.Get, current.Generation, 1, "selected")
+}
+
+func TestManagedSnapshotGenerationRestoresFirstPredecessorDebt(t *testing.T) {
+	ctx, dir, node := t.Context(), t.TempDir(), hlc.NodeID{1}
+	db, err := Open(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	oldKey := func(i uint32) []byte {
+		return binary.BigEndian.AppendUint32(append(ServicePrefix(1), 1), i)
+	}
+	const last = 257
+	if err := db.UpdateServiceRows(ctx, func(_ uint64, _ *tarp.Snapshot, w Writer) error {
+		for i := uint32(1); i <= last; i++ {
+			w.Put(oldKey(i), []byte("prior"))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey := append(ServicePrefix(replacement.ID()), 1)
+	if err := replacement.Apply(func(_ uint64, w Writer) error {
+		w.Put(newKey, []byte("selected"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.Publish(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	revision := db.CommittedRevision()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = OpenExisting(ctx, dir, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next, err := db.BeginSnapshotGenerationContext(ctx); next != nil || !errors.Is(err, ErrSnapshotReclaimPending) {
+		t.Fatalf("replacement before bounded reclaim of generation 1 = %v, %v", next, err)
+	}
+	if _, err := db.raw.Get(oldKey(256)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("first reclaim page did not remove row 256: %v", err)
+	}
+	if got, err := db.raw.Get(oldKey(last)); err != nil || string(got) != "prior" {
+		t.Fatalf("reclaim exceeded one page: %q, %v", got, err)
+	}
+	if got, err := db.raw.Get(newKey); err != nil || string(got) != "selected" ||
+		db.head.active != replacement.ID() || db.CommittedRevision() != revision {
+		t.Fatalf("reclaim changed the selected cut: %q, %v, %+v", got, err, db.head)
+	}
+	next, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil || next.ID() != replacement.ID()+1 {
+		t.Fatalf("replacement after completing reclaim = %v, %v", next, err)
+	}
+	next.Abort()
+	if _, err := db.raw.Get(oldKey(last)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("bounded reclaim left the final inactive row: %v", err)
+	}
 }
 
 func TestManagedSnapshotGenerationRejectsCorruptReservationOnOpen(t *testing.T) {

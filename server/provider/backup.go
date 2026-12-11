@@ -97,8 +97,7 @@ func NewBackupper(
 		certified.replication == nil {
 		return nil, errors.New("backup: requires the exact certified serving runtime")
 	}
-	db := runtime.GraphStore()
-	if db == nil {
+	if runtime.GraphStore() == nil {
 		return nil, errors.New("backup: requires the runtime-owned graph store")
 	}
 	if cfg.NamespaceFormat != runtime.DataNamespaceFormat() || cfg.NamespaceFormat != svc.DataNamespaceFormat() {
@@ -119,5 +118,5 @@ func NewBackupper(
 	default:
 		return nil, errors.New("backup: invalid receipt mode")
 	}
-	return backup.NewGraphStore(svc, db, cfg, reg, logger), nil
+	return backup.NewGraphStore(runtime, cfg, reg, logger), nil
 }

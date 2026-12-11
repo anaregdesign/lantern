@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
-	"math"
-	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
@@ -25,7 +23,7 @@ var errTarpReceiptPrunePageFull = errors.New("tarp receipt prune page full")
 // advanceReceiptClock linearizes time observation independently of reclaim.
 // It also serves read-only status and capability requests.
 func (r *tarpRelay) advanceReceiptClock(ms int64) error {
-	if ms < 0 || ms > math.MaxInt64/int64(time.Millisecond) {
+	if ms < 0 || ms > maxTarpReceiptClockMillis {
 		return mutationreceipt.ErrInvalidClock
 	}
 	err := r.db.UpdateServiceRows(context.Background(), func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {

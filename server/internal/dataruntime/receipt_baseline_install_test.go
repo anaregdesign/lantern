@@ -32,30 +32,26 @@ import (
 )
 
 type receiptBaselineTestCodec struct {
-	raw      []byte
-	build    func() (*ReceiptBaselineCandidate, error)
-	onEncode func(ReceiptWholeStateCapture)
+	raw       []byte
+	build     func() (*ReceiptBaselineCandidate, error)
+	onCapture func(ReceiptWholeStateCapture)
 }
 
-func (c *receiptBaselineTestCodec) EncodeCombinedReceiptBaseline(
-	ctx context.Context,
-	capture ReceiptWholeStateCapture,
-) ([]byte, error) {
+func (c *receiptBaselineTestCodec) observeCapture(ctx context.Context, capture ReceiptWholeStateCapture) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
-	if c.onEncode != nil {
-		c.onEncode(capture)
+	if c.onCapture != nil {
+		c.onCapture(capture)
 	}
-	return append([]byte(nil), c.raw...), nil
+	return nil
 }
 
 func (c *receiptBaselineTestCodec) DigestCombinedReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) ([32]byte, uint64, error) {
-	raw, err := c.EncodeCombinedReceiptBaseline(ctx, capture)
-	if err != nil {
+	if err := c.observeCapture(ctx, capture); err != nil {
 		return [32]byte{}, 0, err
 	}
-	return sha256.Sum256(raw), uint64(len(raw)), nil
+	return sha256.Sum256(c.raw), uint64(len(c.raw)), nil
 }
 
 func (c *receiptBaselineTestCodec) StageReceiptBaselineCapture(
@@ -66,7 +62,7 @@ func (c *receiptBaselineTestCodec) StageReceiptBaselineCapture(
 	_ time.Duration,
 	_ func(*graphcache.GraphCache[string, *pb.Vertex]) error,
 ) (*ReceiptBaselineCandidate, []*pb.SnapshotResponse, error) {
-	if _, err := c.EncodeCombinedReceiptBaseline(ctx, capture); err != nil {
+	if err := c.observeCapture(ctx, capture); err != nil {
 		return nil, nil, err
 	}
 	candidate, err := c.build()
@@ -373,7 +369,7 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 		config.Now = config.Receipt.ClockHighWater
 		config.BaselineCodec = image.codec
 		var prepared *ReceiptWholeStateCapture
-		image.codec.onEncode = func(capture ReceiptWholeStateCapture) {
+		image.codec.onCapture = func(capture ReceiptWholeStateCapture) {
 			if capture.Receipts.ClockHighWaterMillis == config.Now.UnixMilli() {
 				prepared = &capture
 			}
@@ -1240,7 +1236,7 @@ func TestInstallReceiptBaselineRejectsChangedActiveWitnessBeforeSelection(t *tes
 	runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
 	endpoint := runtime.receipt.generation
 	encodes := 0
-	image.codec.onEncode = func(capture ReceiptWholeStateCapture) {
+	image.codec.onCapture = func(capture ReceiptWholeStateCapture) {
 		encodes++
 		if encodes == 2 {
 			// Keep the row identity and charged bytes. The staged outcome

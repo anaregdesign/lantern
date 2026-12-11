@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -105,7 +106,8 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, rpcwire.ContextError(err)
 	}
 	if len(items) == 0 {
-		return nil, nil, nil
+		results, err := s.tryPublishEmptyStoredEdgeAdd(ctx, m, ts, local)
+		return results, nil, err
 	}
 	if local {
 		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
@@ -247,6 +249,42 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	}
 	stage.Commit()
 	return nil, effect, rpcErr
+}
+
+func (s *Executor) tryPublishEmptyStoredEdgeAdd(ctx context.Context, m *pb.Mutation, ts hlc.Timestamp, local bool) (graphcache.EdgeAddOutcomes, error) {
+	if m.GetOp().GetAddEdges() == nil {
+		return nil, nil
+	}
+	graph := s.storedEdgeGraphLocked()
+	if graph == nil {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	}
+	if !s.hasCertifiedGraphOnlyVertexOwner(graph) {
+		return nil, nil
+	}
+	effect, err := buildGraphAddEffectEnvelope(m, nil, local)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
+	}
+	// An empty Add still advances Origin and Relay, but owns no Graph preimage.
+	s.receiptOriginCutMu.Lock()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	if err := publication.publishStagedGraph(ctx, effect, ts, emptyGraphAddRows{}, nil, nil); err != nil {
+		return nil, err
+	}
+	return graphcache.EdgeAddOutcomes{}, nil
+}
+
+type emptyGraphAddRows struct{}
+
+func (emptyGraphAddRows) StoreRows(ctx context.Context, _ *graphstore.Rows[string, *pb.Vertex], _ *tarp.Snapshot,
+	_ graphstore.Writer, _ uint64, keys graphcache.StorageKeys[string],
+) error {
+	if len(keys.Vertices) != 0 || len(keys.Edges) != 0 || len(keys.Contributions) != 0 || keys.EdgeRemovals.HasWriteScope() {
+		return graphstore.ErrInvalidRow
+	}
+	return ctx.Err()
 }
 
 // The serving cut stabilizes the pending owner's scope. A nil endpoint set

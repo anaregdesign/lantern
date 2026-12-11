@@ -463,7 +463,7 @@ func TestContributionDelete_ReceiptRetryAndStatusRealConnectWire(t *testing.T) {
 
 	cfg := backup.Config{Dir: t.TempDir(), InstanceID: "contribution-delete", Interval: time.Hour, NamespaceFormat: restarted.runtime.DataNamespaceFormat()}
 	var audit bytes.Buffer
-	backupper := backup.NewGraphStore(restarted.server.svc, restarted.runtime.GraphStore(), cfg, nil, slog.New(slog.NewJSONHandler(&audit, nil)))
+	backupper := backup.NewGraphStore(restarted.runtime, cfg, nil, slog.New(slog.NewJSONHandler(&audit, nil)))
 	if _, err := backupper.BackupNow(ctx); err != nil {
 		t.Fatal(err)
 	}
