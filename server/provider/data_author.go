@@ -192,9 +192,13 @@ func openDataAuthor(ctx context.Context, db *graphstore.DB, cfg CacheConfig, rec
 	case authorcustody.Active:
 		coverage, err = RestoreDataAuthorCoverage(ctx, db, state, cfg.authorStartup.identityConfig)
 	case authorcustody.Selecting:
-		coverage, err = ReconcileDataAuthorSuccessor(ctx, db, owner, receipt, cfg.authorStartup.identityConfig)
-		if err == nil {
-			state, err = owner.State()
+		if state.IsSelectingGenesis() {
+			err = fmt.Errorf("%w: prepared genesis requires the exact genesis certificate and roster", authorcustody.ErrPending)
+		} else {
+			coverage, err = ReconcileDataAuthorSuccessor(ctx, db, owner, receipt, cfg.authorStartup.identityConfig)
+			if err == nil {
+				state, err = owner.State()
+			}
 		}
 	case authorcustody.Recovering:
 		var policy *mutationreceipt.Config

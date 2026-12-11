@@ -189,10 +189,13 @@ roster, the shared empty profile and any immutable Receipt policy. The stopped
 donor signs its verified empty profile. The operator checks the complete plan
 and signs that exact proposal separately. Each node rechecks its own enrolled
 identity, absence of existing Graph, Origin, Relay, Receipt and retirement state,
-and qualified time. The native generation retains the certificate and its exact
-historical roster before the independent custody checkpoint activates. An
-interrupted activation with a prepared artifact can finish with those same bytes
-only. An already populated history follows predecessor reconciliation.
+and qualified time. Lantern computes the exact target digest with the new
+certificate and roster row. It synchronizes the independent selection record
+and terminal custody checkpoint before inserting the row into the native cut.
+The prepared checkpoint activates only after the exact new cut and current
+authority are verified. An interrupted activation resumes with the same
+immutable artifact and prepared checkpoint. An already populated history follows
+predecessor reconciliation.
 
 An OFF peer or provisioned OIDC peer can explicitly supply the signed genesis
 certificate and its exact signed roster at first Server start. Before acquiring
@@ -503,6 +506,7 @@ configured time source.
 - `Lantern.HA.Membership.strictMajoritiesIntersect`, `Lantern.HA.Membership.insufficientFixedVotersCannotAuthorize` and `Lantern.HA.Membership.laterPreparePreservesChosenValue` verify fixed-cohort authority constraints.
 - `Lantern.HA.missing_evidence_cannot_authorize_snapshot`, `Lantern.HA.relay_gap_requires_snapshot`, `Lantern.HA.partial_replay_retains_lag` and `Lantern.HA.contiguous_committed_replay_decreases_distance` check recovery evidence and conditional progress.
 - `Lantern.HA.foreign_or_retired_original_cannot_acknowledge` and `Lantern.HA.indexed_original_ack_requires_exact_selected_evidence` verify the selected Relay witness for acknowledging a duplicate.
+- `Lantern.HA.indexed_relay_origin_has_no_gap_before_frontier` and `Lantern.HA.indexed_relay_origin_cannot_exceed_frontier` check the exact retained suffix from the ordered Original positions and primary terminal.
 - `Lantern.HA.startup_admission_requires_durable_projection` and `Lantern.HA.managed_writer_always_requires_staged_publication` check startup and writer selection.
 - `Lantern.HA.frontier_alone_cannot_certify_duplicate` and `Lantern.HA.different_original_at_committed_sequence_conflicts` check historical identity.
 - `Lantern.HA.replacement_at_same_origin_cannot_claim_tail` and `Lantern.HA.tail_claim_requires_exact_capture_and_is_single_use` verify handoff ownership.
@@ -530,5 +534,6 @@ configured time source.
 - `Lantern.HA.missing_final_origin_witness_cannot_authorize_rebind` and `Lantern.HA.fenced_origin_cannot_rebind_with_older_sequence` verify the Origin rollback rule.
 - `Lantern.HA.native_peer_start_requires_bound_custody` and `Lantern.HA.native_peer_start_refuses_fresh_receipts_and_unverified_graph` verify startup for every cohort size, configured custody, matching Graph identity and certified existing state.
 - `Lantern.HA.prepared_genesis_requires_exact_request_and_workload`, `Lantern.HA.prepared_genesis_carries_one_time_owner_into_serving` and `Lantern.HA.prepared_oidc_genesis_reuses_provisioned_control_time` verify the exact handoff and the same owner across activation and serving, including OIDC control binding.
+- `Lantern.HA.prepared_genesis_custody_binds_exact_native_target` binds the prepared terminal custody to the exact initial native selection.
 - `Lantern.HA.oidc_receipt_preparation_persists_the_same_qualified_upper_bound` checks the exact Receipt profile and persisted clock from the stopped control owner's qualified interval.
 - `Lantern.HA.configured_receipt_qualification_requires_one_native_cohort_and_six_owners` checks that configured-source evidence binds each ready Receipt peer to one selection and that its six owners meet the aggregate acquisition budgets.

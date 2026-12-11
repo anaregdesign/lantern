@@ -111,6 +111,23 @@ func RestoreWithBudgets(ctx context.Context, source, destination string, budgets
 // attachments and selected Edge Source counts on the same cut. Length
 // framing and ordered keys make the digest independent of Tarp compaction.
 func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([32]byte, error) {
+	return selectedStateDigest(ctx, generation, snap, nil)
+}
+
+// StateDigestWithInsertedServiceRow computes the same ordered digest if one
+// absent opaque service key were inserted into this exact pinned cut.
+func StateDigestWithInsertedServiceRow(ctx context.Context, generation uint64, snap *tarp.Snapshot, key, value []byte) ([32]byte, error) {
+	prefix := ServicePrefix(generation)
+	if !bytes.HasPrefix(key, prefix) || len(key) <= len(prefix) || key[len(prefix)] >= edgeFloorCensusFamily {
+		return [32]byte{}, ErrInvalidRow
+	}
+	if _, err := rowSize(generation, key, value); err != nil {
+		return [32]byte{}, err
+	}
+	return selectedStateDigest(ctx, generation, snap, &tarp.Entry{Key: key, Value: value})
+}
+
+func selectedStateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot, inserted *tarp.Entry) ([32]byte, error) {
 	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return [32]byte{}, err
@@ -118,13 +135,13 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 	if head.active != generation {
 		return [32]byte{}, ErrInvalidManifest
 	}
-	return stateDigest(ctx, snap, head)
+	return stateDigest(ctx, snap, head, inserted)
 }
 
 // The selector can also supply the exact manifest it is about to commit.
 // Selection only changes manifest and reservation records, which are outside
 // the row streams. The inherited Source ledger is interpreted by this head.
-func stateDigest(ctx context.Context, snap *tarp.Snapshot, head manifest) ([32]byte, error) {
+func stateDigest(ctx context.Context, snap *tarp.Snapshot, head manifest, inserted *tarp.Entry) ([32]byte, error) {
 	generation := head.active
 	debt, err := readSourceRetirementLedger(ctx, snap, head)
 	if err != nil {
@@ -177,7 +194,19 @@ func stateDigest(ctx context.Context, snap *tarp.Snapshot, head manifest) ([32]b
 		if err != nil {
 			return [32]byte{}, err
 		}
+		if inserted != nil {
+			switch bytes.Compare(inserted.Key, row.Key) {
+			case 0:
+				return [32]byte{}, fmt.Errorf("%w: prospective service row already exists", ErrInvalidRow)
+			case -1:
+				hashRow(*inserted)
+				inserted = nil
+			}
+		}
 		hashRow(row)
+	}
+	if inserted != nil {
+		hashRow(*inserted)
 	}
 	if err := census.finish(); err != nil {
 		return [32]byte{}, err

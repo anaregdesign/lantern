@@ -7,7 +7,9 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,15 +22,35 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/tarp"
+	"golang.org/x/sys/unix"
 )
 
 func TestAuthorGenesisSelectsOneCertificateAcrossCohortAndRestarts(t *testing.T) {
+	testAuthorGenesisSelection(t, false)
+}
+
+func TestAuthorGenesisPhysicalCustodyENOSPC(t *testing.T) {
+	testAuthorGenesisSelection(t, true)
+}
+
+func testAuthorGenesisSelection(t *testing.T, physical bool) {
+	t.Helper()
 	for _, format := range []pb.SnapshotFormat{pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT} {
 		t.Run(format.String(), func(t *testing.T) {
 			ctx := t.Context()
 			now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 			observe := func() (time.Time, time.Time, error) { return now, now, nil }
 			root := t.TempDir()
+			var heldDir string
+			var exhaust func() func()
+			if physical {
+				heldDir, exhaust = PhysicalENOSPCWorkspace(t)
+				var custodyVolume, graphVolume unix.Stat_t
+				if err := errors.Join(unix.Stat(heldDir, &custodyVolume), unix.Stat(root, &graphVolume)); err != nil ||
+					custodyVolume.Dev == graphVolume.Dev {
+					t.Fatalf("genesis custody and Graph require separate filesystems: %v", err)
+				}
+			}
 			domain := peerauth.Domain{AuthMode: "off", Deployment: [16]byte{3}, NamespaceFormat: keyspace.Version, TrustDigest: [32]byte{4}}
 			operator := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
 			operatorPublic := operator.Public().(ed25519.PublicKey)
@@ -59,6 +81,9 @@ func TestAuthorGenesisSelectsOneCertificateAcrossCohortAndRestarts(t *testing.T)
 				var err error
 				n.graph = filepath.Join(root, fmt.Sprintf("graph-%d", i))
 				n.journal = filepath.Join(root, fmt.Sprintf("author-%d", i))
+				if physical && i == 0 {
+					n.journal = filepath.Join(heldDir, "custody")
+				}
 				n.db, err = graphstore.Open(ctx, n.graph, hlc.NodeID{})
 				if err != nil {
 					t.Fatal(err)
@@ -139,35 +164,90 @@ func TestAuthorGenesisSelectsOneCertificateAcrossCohortAndRestarts(t *testing.T)
 			if _, err := ReadAuthorCoverageSelection(ctx, nodes[0].db); !errors.Is(err, tarp.ErrNotFound) {
 				t.Fatalf("rejected genesis left a selected artifact: %v", err)
 			}
-			observations := 0
+			first := &nodes[0]
+			var release func()
+			if physical {
+				raw, err := os.ReadFile(first.journal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				clearPressure := exhaust()
+				if _, err := activate(*first, signed, observe); !errors.Is(err, syscall.ENOSPC) || first.db.CommittedRevision() != 1 {
+					t.Fatalf("genesis with no custody capacity reached native selection: %v", err)
+				}
+				after, err := os.ReadFile(first.journal)
+				if err != nil || !bytes.Equal(after, raw) {
+					t.Fatalf("refused preparation changed canonical custody: %v", err)
+				}
+				if _, err := ReadAuthorCoverageSelection(ctx, first.db); !errors.Is(err, tarp.ErrNotFound) {
+					t.Fatalf("refused preparation selected a native artifact: %v", err)
+				}
+				clearPressure()
+			}
+			reopenFirst := func() {
+				t.Helper()
+				if err := errors.Join(first.db.Close(), first.owner.Close()); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				first.db, err = graphstore.OpenExisting(ctx, first.graph, first.identity.Origin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				first.owner, err = authorcustody.Open(first.journal, first.identity)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			beforeAttempt := errors.New("clock unavailable after custody preparation")
+			if _, err := activate(*first, signed, func() (time.Time, time.Time, error) {
+				state, err := first.owner.State()
+				if err != nil {
+					return time.Time{}, time.Time{}, err
+				}
+				if state.IsSelectingGenesis() {
+					return time.Time{}, time.Time{}, beforeAttempt
+				}
+				return observe()
+			}); !errors.Is(err, beforeAttempt) || first.db.CommittedRevision() != 1 {
+				t.Fatalf("lost preselector authority advanced the native cut: %v", err)
+			}
+			if _, err := ReadAuthorCoverageSelection(ctx, first.db); !errors.Is(err, tarp.ErrNotFound) {
+				t.Fatalf("lost preselector authority selected a certificate: %v", err)
+			}
+			reopenFirst()
+			other := certificate
+			other.Ends++
+			replacement := sign(other)
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, replacement, format, receiptPolicy, receiptEpoch); !errors.Is(err, authorcustody.ErrConflict) {
+				t.Fatalf("replacement genesis passed preflight with the predecessor selected: %v", err)
+			}
+			if _, err := activate(*first, replacement, observe); !errors.Is(err, authorcustody.ErrConflict) {
+				t.Fatalf("prepared custody admitted a different certificate before native selection: %v", err)
+			}
+			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, signed, format, receiptPolicy, receiptEpoch); err != nil {
+				t.Fatalf("exact prepared genesis failed retry preflight: %v", err)
+			}
 			expired := errors.New("clock unavailable after native preparation")
-			if _, err := activate(nodes[0], signed, func() (time.Time, time.Time, error) {
+			observations := 0
+			if _, err := activate(*first, signed, func() (time.Time, time.Time, error) {
 				observations++
-				if observations > 1 {
+				if first.db.CommittedRevision() == 2 {
 					return time.Time{}, time.Time{}, expired
+				}
+				if physical && observations == 2 {
+					release = exhaust()
 				}
 				return observe()
 			}); !errors.Is(err, expired) {
 				t.Fatalf("expected prepared but inactive genesis: %v", err)
 			}
-			if state, err := nodes[0].owner.State(); err != nil || state.Phase != authorcustody.Unenrolled {
-				t.Fatalf("activation escaped before final trusted sample: %+v, %v", state, err)
+			pending, err := first.owner.State()
+			if err != nil || !pending.IsSelectingGenesis() || pending.Selection.Epoch.Certificate != sha256.Sum256(signed.Certificate) ||
+				physical && release == nil || first.db.CommittedRevision() != 2 {
+				t.Fatalf("activation did not preserve the prepared checkpoint before final trusted sample: %+v, %v", pending, err)
 			}
-			first := &nodes[0]
-			if err := errors.Join(first.db.Close(), first.owner.Close()); err != nil {
-				t.Fatal(err)
-			}
-			first.db, err = graphstore.OpenExisting(ctx, first.graph, first.identity.Origin)
-			if err != nil {
-				t.Fatal(err)
-			}
-			first.owner, err = authorcustody.Open(first.journal, first.identity)
-			if err != nil {
-				t.Fatal(err)
-			}
-			other := certificate
-			other.Ends++
-			replacement := sign(other)
+			reopenFirst()
 			if err := CheckAuthorGenesisPreimage(ctx, first.db, first.owner, keyspace.Version, replacement, format, receiptPolicy, receiptEpoch); !errors.Is(err, authorcustody.ErrConflict) {
 				t.Fatalf("replacement genesis passed stopped startup preflight: %v", err)
 			}
@@ -200,6 +280,9 @@ func TestAuthorGenesisSelectsOneCertificateAcrossCohortAndRestarts(t *testing.T)
 				if err != nil || state.Phase != authorcustody.Active || state.Epoch.Certificate != sha256.Sum256(signed.Certificate) {
 					t.Fatalf("did not retain the same active genesis: %+v, %v", state, err)
 				}
+				if i == 0 && (state.Acknowledged != pending.Selection.After || state.Revision != pending.Revision+1) {
+					t.Fatalf("activation after interruption did not select the exact prepared checkpoint: %+v", state)
+				}
 				selected, err := ReadAuthorCoverageSelection(ctx, n.db)
 				if err != nil {
 					t.Fatal(err)
@@ -212,6 +295,10 @@ func TestAuthorGenesisSelectsOneCertificateAcrossCohortAndRestarts(t *testing.T)
 				if err := CheckAuthorCoverageEpoch(verified, n.identity, state.Epoch); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if release != nil {
+				release()
+				t.Log("genesis settled the exact native postimage after cold reopen with zero available custody blocks")
 			}
 		})
 	}

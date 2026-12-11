@@ -146,13 +146,21 @@ that the receiver has no installed baseline, accepted Receipt, Origin, Relay,
 Graph row or retired D4 evidence. Preserve the higher local clock in that empty
 receiver and compute retained outcomes at that clock. Source contribution
 identity is independent from receipt operation identity, so deleting a Source
-cannot rewrite the Add Original. Active and retired catalogs, including deadlines, are durable and
-queried by bounded lookup or ordered verification. Release expired physical
-rows in bounded turns without changing the high-water or expanding old-ID
-eligibility. Ordinary reclaim visits one retired policy at a time and removes
-a bounded prefix of rows ordered by deadline within that epoch. Remove the
-policy in the same commit as its last row and update the retired witness
-atomically. A pinned predecessor keeps its own policy, rows and clock.
+cannot rewrite the Add Original. Active and retired catalogs, including
+deadlines, are durable and queried by bounded lookup or ordered verification.
+For each retained retired row, persist its exact epoch, group, position and
+count posting and its contribution identity posting when present. Verify each
+posting against the primary row and use the ordered posting range to require
+one count per group, unique positions and exact cardinality. Verify committed
+retired relationships directly on the pinned cut. Build and validate the
+postings in Lantern before selecting an incoming image.
+
+Release expired physical rows in bounded turns without changing the
+high-water or expanding old-ID eligibility. Ordinary reclaim visits one
+retired policy at a time and removes a bounded prefix of rows ordered by
+deadline within that epoch. Remove the
+policy in the same commit as its last row and update the retired witness and
+postings atomically. A pinned predecessor keeps its own policy, rows and clock.
 
 ## Replication and Snapshot
 
@@ -261,10 +269,17 @@ Keep a file-backed Origin image charged to its actual filesystem while it is
 being built, selected or awaiting descriptor retirement. Fresh rotation and
 Snapshot selection must fit both images before the candidate can replace the
 selected one. Cold serving startup must admit its selected image before
-readiness. Account mandatory repair of a previously accepted Original and
-verification of committed Relay and Receipt histories against the same owner.
-This accepted work bypasses fresh admission and reduces the capacity available
-to fresh work until its files release. Memory-only Origin frontiers and
+readiness. Stopped verification of a selected cut reads the retained Relay
+chain, both Original locators and the exact primary Origin frontier directly
+from one pin. It does not build a serving Origin image. Each retained
+Original has its immediate successor at a strictly later retained Relay
+position or matches the selected terminal for its Origin, including HLC.
+Both locator counts match the physically owned chain. This proof uses point
+and ordered reads within a fixed decoded workspace, without a sort run.
+
+Charge mandatory repair of a previously accepted Original to the same owner.
+Accepted work bypasses fresh admission and reduces the capacity available to
+fresh work until its files release. Memory-only Origin frontiers and
 verification without spill carry no file reservation.
 
 An enrolled D4 ordinary write uses the native batch or bounded staged input
@@ -301,6 +316,7 @@ transport, process and filesystem boundaries.
 
 - `Lantern.Durability.authorizedDuplicateReturnsOriginal` proves that a live, authorized, matching Receipt returns the prior result bytes, even across a changed continuity marker.
 - `Lantern.Durability.unseenRetiredReceiptCannotExecute` rules out new execution of a missing retired-epoch operation.
+- `Lantern.Durability.retired_receipt_position_is_unique` checks that exact postings and a common group count bind one Original to each retired position.
 - `Lantern.Durability.unseenExpiredReceiptCannotExecute` rules out new execution after an absent operation's deadline.
 - `Lantern.Durability.reclaim_expired_retired_receipt_preserves_decision` proves that removing an expired retired row preserves the modeled replay decision.
 - `Lantern.Durability.mutationAuthorityPrecedesReplay` rejects new execution and confirmed replay before lookup when write authority fails.

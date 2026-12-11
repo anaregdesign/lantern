@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"time"
@@ -112,8 +113,8 @@ func ReadAuthorCoverageSelection(ctx context.Context, db *graphstore.DB) (select
 
 // SelectAuthorGenesis verifies the signed common genesis against an exact
 // stopped, newly enrolled native Graph. The caller holds both exclusive
-// owners through this operation. A crash after the native commit may retry
-// only the same canonical artifact against the same otherwise empty cut.
+// owners through this operation. The independent checkpoint binds the exact
+// artifact and both native cuts before the coverage row is selected.
 func SelectAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string,
 	selection AuthorCoverageSelection, domain peerauth.Domain, operator ed25519.PublicKey,
 	observe func() (time.Time, time.Time, error)) (*historycoverage.Verified, error) {
@@ -137,7 +138,8 @@ func SelectAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *authorcu
 		return nil, err
 	}
 	if marker == ([32]byte{}) || marker != state.Identity.Digest() || state.Identity.Origin != db.NodeID() ||
-		state.Identity.Domain != domain.Digest() || state.Phase != authorcustody.Unenrolled && state.Phase != authorcustody.Active {
+		state.Identity.Domain != domain.Digest() ||
+		state.Phase != authorcustody.Unenrolled && state.Phase != authorcustody.Active && !state.IsSelectingGenesis() {
 		return nil, authorcustody.ErrConflict
 	}
 	lower, upper, err := observe()
@@ -145,7 +147,8 @@ func SelectAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *authorcu
 		return nil, err
 	}
 	var verified *historycoverage.Verified
-	var prepared bool
+	var nativeSelected bool
+	var before, after authorcustody.Cut
 	var preimageSequence uint64
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		preimageSequence = view.Snapshot.Sequence()
@@ -154,8 +157,10 @@ func SelectAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *authorcu
 		if err != nil {
 			return err
 		}
-		prepared = len(existing) != 0
-		if prepared && !bytes.Equal(existing, raw) || !prepared && state.Phase != authorcustody.Unenrolled {
+		nativeSelected = len(existing) != 0
+		if nativeSelected && !bytes.Equal(existing, raw) ||
+			nativeSelected && state.Phase == authorcustody.Unenrolled ||
+			!nativeSelected && state.Phase == authorcustody.Active {
 			return authorcustody.ErrConflict
 		}
 		verified, err = historycoverage.VerifyGenesis(selection.Certificate, domain, operator, selection.Roster, format, policy, lower, upper)
@@ -166,16 +171,42 @@ func SelectAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *authorcu
 		if !ok || local.Binding.Origin != state.Identity.Origin || local.Binding.Key != state.Identity.Key {
 			return authorcustody.ErrConflict
 		}
-		return nil
+		if nativeSelected {
+			if state.IsSelectingGenesis() {
+				after = state.Selection.After
+				return CheckAuthorCoverageEpoch(verified, state.Identity, state.Selection.Epoch)
+			}
+			after = state.Acknowledged
+			return CheckAuthorCoverageEpoch(verified, state.Identity, state.Epoch)
+		}
+		before, err = ReadAuthorCustodyCut(ctx, view, namespace, true)
+		if err != nil {
+			return err
+		}
+		after = before
+		after.Revision++
+		after.Rows, err = graphstore.StateDigestWithInsertedServiceRow(ctx, view.Generation, view.Snapshot,
+			tarpServiceKey(view.Generation, tarpAuthorCoverage), raw)
+		return err
 	}); err != nil {
 		return nil, err
 	}
-	if !prepared {
+	if !nativeSelected {
+		if err := owner.PrepareGenesis(verified, before, after, lower, upper); err != nil {
+			return nil, err
+		}
 		if err := db.UpdateServiceRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
 			if gen != 1 || snap.Sequence() != preimageSequence {
 				return authorcustody.ErrConflict
 			}
 			if _, err := readAuthorCoverageRow(ctx, snap, gen); !errors.Is(err, tarp.ErrNotFound) {
+				return authorcustody.ErrConflict
+			}
+			lower, upper, err := observe()
+			if err != nil {
+				return err
+			}
+			if !verified.ValidAt(lower, upper) {
 				return authorcustody.ErrConflict
 			}
 			writer.Put(tarpServiceKey(gen, tarpAuthorCoverage), raw)
@@ -196,11 +227,14 @@ func SelectAuthorGenesis(ctx context.Context, db *graphstore.DB, owner *authorcu
 		if err != nil {
 			return err
 		}
+		if cut != after {
+			return authorcustody.ErrConflict
+		}
 		lower, upper, err := observe()
 		if err != nil {
 			return err
 		}
-		return owner.ActivateGenesis(verified, cut, lower, upper)
+		return owner.FinishSelection(verified, cut, lower, upper)
 	}); err != nil {
 		return nil, err
 	}
@@ -288,8 +322,8 @@ func ReadAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *aut
 }
 
 // CheckAuthorGenesisPreimage validates the exact stopped profile before opening
-// live workload time. A retry may find the identical native selection already
-// committed while independent custody remains Unenrolled.
+// live workload time. A retry must match the independent selection and may
+// find its native coverage row already committed.
 func CheckAuthorGenesisPreimage(ctx context.Context, db *graphstore.DB, owner *authorcustody.Owner, namespace string,
 	selection AuthorCoverageSelection, format pb.SnapshotFormat, policy [32]byte, receiptEpoch mutationreceipt.Epoch,
 ) error {
@@ -322,8 +356,22 @@ func readAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *aut
 	if err != nil {
 		return unspecified, [32]byte{}, err
 	}
-	if state.Phase != authorcustody.Unenrolled || marker != state.Identity.Digest() || db.NodeID() != state.Identity.Origin {
+	if marker != state.Identity.Digest() || db.NodeID() != state.Identity.Origin {
 		return unspecified, [32]byte{}, authorcustody.ErrConflict
+	}
+	pending := state.IsSelectingGenesis()
+	if state.Phase != authorcustody.Unenrolled && (!pending || len(expected) == 0) {
+		return unspecified, [32]byte{}, authorcustody.ErrConflict
+	}
+	if pending {
+		selection, err := parseAuthorCoverageSelection(expected)
+		if err != nil {
+			return unspecified, [32]byte{}, err
+		}
+		if state.Selection.Epoch.Certificate != sha256.Sum256(selection.Certificate) ||
+			state.Selection.Epoch.Roster != historycoverage.RosterDigest(selection.Roster) {
+			return unspecified, [32]byte{}, authorcustody.ErrConflict
+		}
 	}
 	var format pb.SnapshotFormat
 	var policy [32]byte
@@ -334,8 +382,20 @@ func readAuthorGenesisProfile(ctx context.Context, db *graphstore.DB, owner *aut
 		if err != nil {
 			return err
 		}
-		if len(existing) != 0 && !bytes.Equal(existing, expected) {
+		if len(existing) != 0 && (!pending || !bytes.Equal(existing, expected)) {
 			return authorcustody.ErrConflict
+		}
+		if pending {
+			cut, err := ReadAuthorCustodyCut(ctx, view, namespace, true)
+			if err != nil {
+				return err
+			}
+			if len(existing) == 0 && cut != state.Selection.Before || len(existing) != 0 && cut != state.Selection.After {
+				return authorcustody.ErrConflict
+			}
+			if err := owner.CheckPreparedSelection(*state.Selection); err != nil {
+				return err
+			}
 		}
 		if receiptEpoch != (mutationreceipt.Epoch{}) {
 			ledger, err := readTarpReceiptCut(view.Snapshot, view.Generation)

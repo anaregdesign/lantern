@@ -53,17 +53,16 @@ const (
 // in favor of the newer run. Binary merges retain only a logarithmic number
 // of open runs and never materialize the complete distinct key set.
 type Sorter struct {
-	ctx              context.Context
-	maxRecordBytes   int64
-	dir              string
-	placement        filePlacement
-	prepareDirectory func() error
-	workspace        *Workspace
-	byteLease        *ByteLease
-	pending          map[string]rowChange
-	bytes            int
-	levels           []*rowRun
-	run              *rowRun
+	ctx            context.Context
+	maxRecordBytes int64
+	dir            string
+	placement      filePlacement
+	workspace      *Workspace
+	byteLease      *ByteLease
+	pending        map[string]rowChange
+	bytes          int
+	levels         []*rowRun
+	run            *rowRun
 }
 
 // New uses directory for temporary runs and bounds each scratch record.
@@ -78,11 +77,10 @@ func (s *Sorter) UseByteLease(lease *ByteLease) {
 }
 
 // NewInDirectory keeps every run in the explicitly supplied scratch directory.
-// An optional preparation callback runs before the first file open.
-func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace, prepareDirectory func() error) *Sorter {
+func NewInDirectory(ctx context.Context, directory string, maxRecordBytes int64, workspace *Workspace) *Sorter {
 	return &Sorter{
 		ctx: ctx, dir: directory, maxRecordBytes: maxRecordBytes, workspace: workspace,
-		placement: explicitDirectory, prepareDirectory: prepareDirectory,
+		placement: explicitDirectory,
 	}
 }
 
@@ -342,12 +340,6 @@ func (s *Sorter) openRunFile() (*os.File, error) {
 		return privatefile.OpenUnlinkedOnVolume(s.dir, func(parent, _ string) (*os.File, error) {
 			return privatefile.CreateTemp(parent, runFilePrefix)
 		})
-	}
-	if s.prepareDirectory != nil {
-		if err := s.prepareDirectory(); err != nil {
-			return nil, err
-		}
-		s.prepareDirectory = nil
 	}
 	return openRowRunFile(s.dir, s.placement == explicitDirectory)
 }

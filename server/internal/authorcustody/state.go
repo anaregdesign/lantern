@@ -286,7 +286,8 @@ func (s State) valid() bool {
 			return false
 		}
 		before, after := s.Selection.Before, s.Selection.After
-		if before.Origin != after.Origin || before.Original != after.Original || after.Clock.Less(before.Clock) ||
+		if (after.Generation <= before.Generation && !s.IsSelectingGenesis()) ||
+			before.Origin != after.Origin || before.Original != after.Original || after.Clock.Less(before.Clock) ||
 			!after.Receipt.continuesEpoch(before.Receipt) {
 			return false
 		}

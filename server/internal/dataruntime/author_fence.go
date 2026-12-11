@@ -6,7 +6,6 @@ import (
 	"errors"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
-	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
@@ -50,7 +49,6 @@ func VerifyStoppedAuthorCut(ctx context.Context, db *graphstore.DB, namespace st
 		return authorcustody.Cut{}, err
 	}
 	relay := &tarpRelay{db: db, namespace: namespace, author: &AuthorCustodyRuntime{Coverage: coverage}}
-	defer func() { result = errors.Join(result, relay.recoveryOrigins.close()) }()
 	if policy != nil {
 		cfg := clearReceiptClockHighWater(*policy)
 		validator, err := mutationreceipt.New(cfg)
@@ -59,19 +57,15 @@ func VerifyStoppedAuthorCut(ctx context.Context, db *graphstore.DB, namespace st
 		}
 		relay.receiptPolicy, relay.fingerprint = &cfg, validator.PolicyFingerprint()
 	}
-	// No serving handles are constructed and no retained entry is released.
-	verified, err := relay.resume(ctx, func(mutationlog.Entry) error { return nil }, 0)
+	verified, err := relay.verifySelectedRelay(ctx, view, nil)
 	if err != nil {
 		return authorcustody.Cut{}, err
-	}
-	if verified.recovery != nil {
-		defer func() { result = errors.Join(result, verified.recovery.close()) }()
 	}
 	if requireRetainedOriginal && !verified.localOriginalVerified {
 		return authorcustody.Cut{}, authorcustody.ErrConflict
 	}
 	if relay.receiptPolicy != nil {
-		_, err = readTarpReceiptStartupState(ctx, db, view.Snapshot, view.Generation, *relay.receiptPolicy, db.Directory()+retiredBaselineSpoolSuffix, namespace != "")
+		_, err = readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, *relay.receiptPolicy, namespace != "")
 		if err != nil {
 			return authorcustody.Cut{}, err
 		}

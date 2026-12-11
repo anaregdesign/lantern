@@ -25,8 +25,8 @@ type ReceiptSnapshotKeyVerifier func(
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error
 
-// verifyReceiptSnapshotRelationships proves uniqueness in a receipt row
-// stream, including a signed Snapshot or the retired rows on Full reopen.
+// verifyReceiptSnapshotRelationships proves uniqueness before an incoming
+// receipt row stream can become a selected generation.
 // Position postings sort by epoch, group and index. Contribution postings sort
 // by epoch and ID. The sorter preserves duplicates across run boundaries.
 func verifyReceiptSnapshotRelationships(

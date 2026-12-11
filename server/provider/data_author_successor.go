@@ -311,7 +311,7 @@ func ResumeDataAuthorSuccessor(ctx context.Context, db *graphstore.DB, owner *au
 	if err != nil {
 		return err
 	}
-	if state.Phase != authorcustody.Selecting || state.Selection == nil {
+	if state.Phase != authorcustody.Selecting || state.Selection == nil || state.IsSelectingGenesis() {
 		return authorcustody.ErrConflict
 	}
 	var receipt *mutationreceipt.Config

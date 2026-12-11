@@ -7,7 +7,6 @@ import (
 	"iter"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"testing"
 
 	"github.com/anaregdesign/lantern/core/hlc"
@@ -262,60 +261,5 @@ func TestVerifyOrderedScratchKeysChargesOnlySpilledProofs(t *testing.T) {
 	}
 	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) {
 		t.Fatalf("interrupted proof retained a lease: %+v", got)
-	}
-}
-
-func TestVerifyAcceptedOrderedScratchKeysChargesSpillsAtExhaustedFreshCapacity(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	db, err := Open(ctx, filepath.Join(dir, "graph"), hlc.NodeID{1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	budget := scratch.NewVolumeBudget(0)
-	if err := db.SetVolumeBudget(budget); err != nil {
-		t.Fatal(err)
-	}
-	workspace := filepath.Join(dir, "receipt-proof")
-	prepare := func() error { return os.Mkdir(workspace, 0o700) }
-	const width = 8
-	verify := func(ctx context.Context, rows uint64, visit func(string) error) error {
-		return db.VerifyAcceptedOrderedScratchKeysWithSpillDirectory(ctx, workspace, prepare, width, rows, func(add func([]byte) error) error {
-			var key [width]byte
-			for n := rows; n > 0; n-- {
-				binary.BigEndian.PutUint64(key[:], n)
-				if err := add(key[:]); err != nil {
-					return err
-				}
-			}
-			return nil
-		}, visit)
-	}
-	if err := verify(ctx, 2, func(string) error {
-		if got := budget.Observe(); got != (scratch.VolumeObservation{}) {
-			t.Fatalf("resident accepted proof charged scratch: %+v", got)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(workspace); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("resident accepted proof created workspace: %v", err)
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if err := verify(ctx, 9_000, func(key string) error {
-		if got := budget.Observe(); got.AccountedBytes == 0 || got.Refusals != 0 || binary.BigEndian.Uint64([]byte(key)) != 1 {
-			t.Fatalf("spilled accepted proof lacked a sorted charged run: %+v", got)
-		}
-		cancel()
-		return ctx.Err()
-	}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("accepted proof at zero fresh capacity: %v", err)
-	}
-	files, err := os.ReadDir(workspace)
-	if got := budget.Observe(); got != (scratch.VolumeObservation{}) || err != nil || len(files) != 0 {
-		t.Fatalf("interrupted accepted proof retained charge or run: %+v, %v, %v", got, files, err)
 	}
 }

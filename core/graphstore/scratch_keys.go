@@ -13,9 +13,7 @@ import (
 
 type orderedScratchPlacement struct {
 	directory   string
-	prepare     func() error
 	storageRoot bool
-	accepted    bool
 }
 
 func (db *DB) orderedScratchPlacement() orderedScratchPlacement {
@@ -40,29 +38,6 @@ func (db *DB) VerifyOrderedScratchKeys(
 	build func(add func([]byte) error) error, verify func(string) error,
 ) error {
 	return verifyOrderedScratchKeys(ctx, db.orderedScratchPlacement(), width, maxKeys, db.VolumeBudget(), build, verify)
-}
-
-// VerifyAcceptedOrderedScratchKeys accounts for proof spills from committed
-// database state outside fresh admission. Spills obey the same storage-root
-// placement as a fresh database-bound verification.
-func (db *DB) VerifyAcceptedOrderedScratchKeys(
-	ctx context.Context, width int, maxKeys uint64,
-	build func(add func([]byte) error) error, verify func(string) error,
-) error {
-	placement := db.orderedScratchPlacement()
-	placement.accepted = true
-	return verifyOrderedScratchKeys(ctx, placement, width, maxKeys, db.VolumeBudget(), build, verify)
-}
-
-// VerifyAcceptedOrderedScratchKeysWithSpillDirectory accounts for committed
-// state proof in an explicit workspace. It calls prepare only at first spill.
-// Runs close on return. The caller owns directory cleanup.
-func (db *DB) VerifyAcceptedOrderedScratchKeysWithSpillDirectory(
-	ctx context.Context, directory string, prepare func() error, width int, maxKeys uint64,
-	build func(add func([]byte) error) error, verify func(string) error,
-) error {
-	placement := orderedScratchPlacement{directory: directory, prepare: prepare, accepted: true}
-	return verifyOrderedScratchKeys(ctx, placement, width, maxKeys, db.VolumeBudget(), build, verify)
 }
 
 func verifyOrderedScratchKeys(
@@ -131,13 +106,13 @@ func withOrderedScratchKeys(
 		// Each key belongs to one input run. During a merge, the same
 		// encoded rows can also reside in its output until the inputs close.
 		recordBytes := uint64(width) + ordinalWidth + rowrun.EditHeaderBytes
-		lease = rowrun.NewPerRunByteLease(2*maxKeys*recordBytes, volume, placement.accepted)
+		lease = rowrun.NewPerRunByteLease(2*maxKeys*recordBytes, volume)
 	}
 	var sorter *rowrun.Sorter
 	if placement.storageRoot {
 		sorter = rowrun.NewAtStorageRoot(ctx, placement.directory, int64(width)+ordinalWidth, &workspace)
 	} else {
-		sorter = rowrun.NewInDirectory(ctx, placement.directory, int64(width)+ordinalWidth, &workspace, placement.prepare)
+		sorter = rowrun.NewInDirectory(ctx, placement.directory, int64(width)+ordinalWidth, &workspace)
 	}
 	sorter.UseByteLease(lease)
 	defer func() {

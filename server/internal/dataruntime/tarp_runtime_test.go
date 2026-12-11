@@ -422,15 +422,15 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 		wrongRoot      bool
 		interleaved    bool
 	}{
-		{name: "missing terminal Origin", mismatch: "more origins than its manifest"},
+		{name: "missing terminal Origin", mismatch: "terminal origin is missing"},
 		{name: "different terminal Origin with the same count", substitute: true, mismatch: "terminal origin is missing"},
 		{name: "Origin before retained suffix", seq: 1, mismatch: "terminal sequence differs"},
-		{name: "Origin after retained suffix", seq: 3, mismatch: "terminal sequence differs"},
+		{name: "Origin after retained suffix", seq: 3, mismatch: "noncontiguous origin sequence"},
 		{name: "different HLC at the same sequence", seq: 2, mismatch: "terminal HLC differs"},
 		{name: "wrong root with a matching terminal", wrongRoot: true, mismatch: "invalid Tarp Origin proof"},
 		{name: "duplicate sequence before recovered ring", relayFault: "duplicate", mismatch: "invalid retained Original reference"},
-		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "more origins than its manifest"},
-		{name: "extra interleaved Origin before recovered ring", interleaved: true, relayFault: "other", mismatch: "more origins than its manifest"},
+		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "terminal origin is missing"},
+		{name: "extra interleaved Origin before recovered ring", interleaved: true, relayFault: "other", mismatch: "terminal origin is missing"},
 		{name: "interleaved sequence gap before recovered ring", interleaved: true, relayFault: "gap", mismatch: "noncontiguous origin sequence"},
 		{name: "interleaved terminal HLC before recovered ring", interleaved: true, relayFault: "stamp", mismatch: "terminal HLC differs"},
 	} {

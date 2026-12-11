@@ -140,7 +140,8 @@ func prepareDataAuthorStartup(ctx context.Context, cache CacheConfig, peer PeerP
 	if err != nil {
 		return nil, nil, err
 	}
-	if state.Identity.Origin != db.NodeID() || state.Phase != authorcustody.Unenrolled && state.Phase != authorcustody.Active {
+	if state.Identity.Origin != db.NodeID() ||
+		state.Phase != authorcustody.Unenrolled && state.Phase != authorcustody.Active && !state.IsSelectingGenesis() {
 		return nil, nil, authorcustody.ErrConflict
 	}
 	selection, err := readDataAuthorGenesisSelection(genesis.certificateFile, genesis.rosterFile)

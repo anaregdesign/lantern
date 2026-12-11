@@ -376,6 +376,7 @@ func (s *RetiredBaselineSpool) stage(ctx context.Context, target *graphstore.Gen
 			identity := retiredBaselineRowIdentity(p.Epoch, row.ID)
 			cut.addRetired(tarpRetiredRow, identity[:], raw)
 			batch.Put(append(tarpServiceKey(batch.ID(), tarpRetiredRow), identity[:]...), raw)
+			putTarpRetiredReceiptRelationships(batch, batch.ID(), p.Epoch, row)
 			if err := batch.Err(); err != nil {
 				return err
 			}

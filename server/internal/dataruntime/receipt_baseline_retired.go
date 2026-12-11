@@ -99,8 +99,9 @@ func (t *tarpReceiptTable) retiredBaselineRows(ctx context.Context) iter.Seq2[re
 	}
 }
 
-// Each source has its own clock and per-epoch limits. The relationship proof
-// checks the distinct raw union, including the rows pruned at the new clock.
+// Check the live stream under its source clock and per-epoch limits. Transfer
+// checks relationships for the distinct raw union. A selected ledger certifies
+// its relationships directly from durable postings.
 type retiredBaselineInput struct {
 	active       mutationreceipt.Config
 	highWater    int64
@@ -150,8 +151,8 @@ func (v *retiredBaselineInput) check(record retiredBaselineRecord) error {
 }
 
 // reclaimRetiredBaselineSpool runs under the graph database's process lock.
-// It handles pre-unlink names, old staging data and accepted-state proof
-// scratch. Refuse to recurse into an unmarked directory.
+// It handles pre-unlink names and unselected staging data. Refuse to recurse
+// into an unmarked directory.
 func reclaimRetiredBaselineSpool(dir string) error {
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {

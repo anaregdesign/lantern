@@ -198,6 +198,44 @@ theorem indexed_original_ack_requires_exact_selected_evidence (w : OriginalIndex
   · simp only [classifyDelivery, ite_eq_right historical] at ack
     split at ack <;> contradiction
 
+/-- The index contains only retained positions. The native scan verifies it
+against the physical chain, and every terminal matches the primary frontier. -/
+def validIndexedRelayOrigin (index : Nat → Option Nat) (frontier : Nat) : Prop :=
+  ∀ seq pos, index seq = some pos →
+    seq = frontier ∨ ∃ next, index (seq + 1) = some next ∧ pos < next
+
+theorem indexed_relay_origin_has_no_gap_before_frontier (index : Nat → Option Nat)
+    (frontier first pos offset : Nat) (valid : validIndexedRelayOrigin index frontier)
+    (starts : index first = some pos) (within : first + offset ≤ frontier) :
+    ∃ atOffset, index (first + offset) = some atOffset := by
+  induction offset with
+  | zero =>
+      exact ⟨pos, by simpa using starts⟩
+  | succ offset extend =>
+      obtain ⟨atOffset, found⟩ := extend (by omega)
+      rcases valid (first + offset) atOffset found with terminal | ⟨next, nextFound, _⟩
+      · omega
+      · exact ⟨next, by simpa [Nat.add_assoc] using nextFound⟩
+
+theorem indexed_relay_origin_cannot_exceed_frontier (index : Nat → Option Nat)
+    (frontier tip seq position : Nat) (valid : validIndexedRelayOrigin index frontier)
+    (bounded : ∀ s p, index s = some p → p ≤ tip)
+    (retained : index seq = some position) : seq ≤ frontier := by
+  apply Nat.le_of_not_gt
+  intro exceeds
+  have extending : ∀ offset, ∃ pos, index (seq + offset) = some pos ∧ position + offset ≤ pos := by
+    intro offset
+    induction offset with
+    | zero => exact ⟨position, by simpa using retained, by simp⟩
+    | succ offset step =>
+        obtain ⟨pos, found, advanced⟩ := step
+        rcases valid (seq + offset) pos found with terminal | ⟨next, nextFound, later⟩
+        · omega
+        · exact ⟨next, by simpa [Nat.add_assoc] using nextFound, by omega⟩
+  obtain ⟨pos, found, advanced⟩ := extending (tip + 1)
+  have limited := bounded _ _ found
+  omega
+
 def managedStartup (projection relay : Bool) : Bool := projection && relay
 
 theorem startup_admission_requires_durable_projection (relay : Bool) :
@@ -526,6 +564,8 @@ structure GenesisHandoff where
   alreadySelected : Option (Nat × Nat)
   signedEmptyCutVerified : Bool
   exactWorkloadCurrent : Bool
+  nativeTarget : Nat
+  preparedCustody : Option Nat
   starts : Nat
   low : Nat
   high : Nat
@@ -538,6 +578,7 @@ def canSelectPreparedGenesis (e : GenesisHandoff) : Prop :=
   e.explicitRequest = some (e.certificate, e.roster) ∧
     (∀ cut, e.alreadySelected = some cut → cut = (e.certificate, e.roster)) ∧
     e.signedEmptyCutVerified = true ∧ e.exactWorkloadCurrent = true ∧
+    e.preparedCustody = some e.nativeTarget ∧
     e.starts ≤ e.low ∧ e.low ≤ e.high ∧ e.high < e.ends ∧
     match e.mode with
     | .off => e.controlTimeOwner = none
@@ -558,11 +599,16 @@ theorem prepared_genesis_carries_one_time_owner_into_serving (e : GenesisHandoff
     custodyActive = true ∧ e.activationTimeOwner = e.servingTimeOwner :=
   adopted.2
 
+theorem prepared_genesis_custody_binds_exact_native_target (e : GenesisHandoff)
+    (selected : canSelectPreparedGenesis e) :
+    e.preparedCustody = some e.nativeTarget :=
+  selected.2.2.2.2.1
+
 theorem prepared_oidc_genesis_reuses_provisioned_control_time (e : GenesisHandoff)
     (custodyActive : Bool) (mode : e.mode = .oidc)
     (adopted : canAdoptPreparedGenesis e custodyActive) :
     e.controlTimeOwner = some e.servingTimeOwner := by
-  obtain ⟨⟨_, _, _, _, _, _, _, owner⟩, _, shared⟩ := adopted
+  obtain ⟨⟨_, _, _, _, _, _, _, _, owner⟩, _, shared⟩ := adopted
   rw [mode] at owner
   exact owner.trans (congrArg some shared)
 

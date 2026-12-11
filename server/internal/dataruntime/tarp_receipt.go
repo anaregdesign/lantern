@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"os"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -61,7 +60,7 @@ func (c tarpReceiptCut) matchesPublished(runtime *receiptServingRuntime) bool {
 }
 
 func (c tarpReceiptCut) encode() []byte {
-	out := append([]byte("LNRC3"), c.epoch[:]...)
+	out := append([]byte("LNRC4"), c.epoch[:]...)
 	out = append(out, c.policy[:]...)
 	out = append(out, c.endpoint[:]...)
 	out = binary.BigEndian.AppendUint64(out, uint64(c.highWater))
@@ -83,7 +82,7 @@ func readTarpReceiptCutContext(ctx context.Context, snap *tarp.Snapshot, gen uin
 	if err != nil {
 		return c, err
 	}
-	if len(raw) >= 5 && string(raw[:5]) != "LNRC3" {
+	if len(raw) >= 5 && string(raw[:5]) != "LNRC4" {
 		return c, fmt.Errorf("unsupported Tarp receipt manifest format %q", raw[:5])
 	}
 	if len(raw) != tarpReceiptManifestBytes {
@@ -406,7 +405,7 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	cut, err := readTarpReceiptStartupState(ctx, db, view.Snapshot, view.Generation, policy, retiredSpoolPath, config.NamespaceFormat != "")
+	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy, config.NamespaceFormat != "")
 	_ = view.Close()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
@@ -470,63 +469,13 @@ func tarpReceiptStartupClock(config ReceiptDatabaseConfig, recoveredMillis int64
 	return now
 }
 
-// readTarpReceiptStartupState certifies both ledger families before attaching
-// the Store's clock sink. Active groups are joined in index order; retired
-// relationships use fixed-width scratch runs. Result bytes stay in the scan.
-func readTarpReceiptStartupState(ctx context.Context, db *graphstore.DB, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, scratchDir string, requireResource bool) (_ tarpReceiptCut, err error) {
+// readTarpReceiptStartupState certifies the pinned primary ledger, active
+// deadline and admission indexes, and retired relationship postings before
+// attaching the Store clock sink. Accepted-state verification uses no spill.
+func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, requireResource bool) (tarpReceiptCut, error) {
 	t, err := openTarpReceiptTable(ctx, gen, snap, policy, requireResource)
 	if err != nil {
 		return tarpReceiptCut{}, err
 	}
-	if t.cut.count > uint64(policy.MaxEntries) || t.cut.bytes > policy.MaxBytes {
-		return tarpReceiptCut{}, mutationreceipt.ErrCapacity
-	}
-	if err := verifyTarpReceiptDeadlines(ctx, gen, snap, policy, t.cut, nil); err != nil {
-		return tarpReceiptCut{}, err
-	}
-	retiredConfig, _, err := retiredCatalogConfig(policy, t.cut.highWater)
-	if err != nil {
-		return tarpReceiptCut{}, err
-	}
-	policies := t.retiredPolicyCount
-	if t.cut.retiredCount < policies {
-		return tarpReceiptCut{}, errors.New("receipt ledger differs from committed witness")
-	}
-	maxRetiredRows := min(uint64(retiredConfig.MaxEntries), t.cut.retiredCount-policies)
-	// Small histories need no sorter. Larger histories charge the shared volume
-	// owner only if the accepted-state proof spills.
-	const maxInMemoryRetiredRelationships = 256
-	if maxRetiredRows <= maxInMemoryRetiredRelationships {
-		retiredConfig.MaxEntries = int(max(1, maxRetiredRows))
-		retired, err := mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
-		if err != nil {
-			return tarpReceiptCut{}, err
-		}
-		return t.cut, t.validateStartupRows(ctx, retired)
-	}
-	var prepared bool
-	defer func() {
-		if prepared {
-			err = errors.Join(err, os.RemoveAll(scratchDir))
-		}
-	}()
-	prepare := func() error {
-		if err := prepareRetiredBaselineSpoolDirectory(scratchDir); err != nil {
-			return err
-		}
-		prepared = true
-		return nil
-	}
-	verify := func(ctx context.Context, width int, maxKeys uint64, build func(func([]byte) error) error, visit func(string) error) error {
-		return db.VerifyAcceptedOrderedScratchKeysWithSpillDirectory(ctx, scratchDir, prepare, width, maxKeys, build, visit)
-	}
-	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch, verify,
-		func(record func(mutationreceipt.SnapshotRelationship) error) error {
-			retired, err := mutationreceipt.NewRetiredSnapshotValidatorRecordingRelationships(retiredConfig, record)
-			if err != nil {
-				return err
-			}
-			return t.validateStartupRows(ctx, retired)
-		})
-	return t.cut, err
+	return t.cut, t.certifyLedger(ctx)
 }

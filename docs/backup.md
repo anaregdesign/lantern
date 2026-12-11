@@ -47,11 +47,12 @@ point and that binary. For graph-only transfers, export the public graph with
 the old binary and import it into a fresh directory. Receipt epochs, source identities and causal history
 require a private recovery point and a compatible binary.
 
-Receipt-enabled Tarp directories use the `LNRC3` ledger manifest. It binds the
-active Receipt deadline index alongside group and contribution bindings and
-the original logical byte count. Reverse postings retain the original Receipt
-ID so expiry and later reuse of a binding can be verified independently.
-Restart verifies the primary rows and indexes before serving. Status and
+Receipt-enabled Tarp directories use the `LNRC4` ledger manifest. It binds the
+active Receipt deadline index, the original logical byte count, and the
+retired policy and row witness. Group and contribution postings retain the
+exact Receipt ID. Restart verifies their complete correspondence to the
+primary rows in both catalogs. Retired relationship checks need no scratch
+workspace. Status and
 capability observations persist the Receipt clock independently of cleanup.
 Expired rows can remain in a physical recovery point. Receipt status, live
 usage and private Snapshot evidence use the certified clock and omit expired

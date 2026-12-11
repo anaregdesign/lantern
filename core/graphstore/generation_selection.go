@@ -31,11 +31,11 @@ func (db *DB) generationSelectionWitnessLocked(ctx context.Context, snap *tarp.S
 	if before != db.head {
 		return GenerationSelectionWitness{}, ErrInvalidManifest
 	}
-	beforeDigest, err := stateDigest(ctx, snap, before)
+	beforeDigest, err := stateDigest(ctx, snap, before, nil)
 	if err != nil {
 		return GenerationSelectionWitness{}, err
 	}
-	afterDigest, err := stateDigest(ctx, snap, next)
+	afterDigest, err := stateDigest(ctx, snap, next, nil)
 	if err != nil {
 		return GenerationSelectionWitness{}, err
 	}

@@ -1054,15 +1054,18 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
-	receiptSeal, err := stageTarpActiveReceipts(ctx, target, activePolicy, &cut,
-		receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource))
-	if err != nil {
+	if err := stageTarpActiveReceipts(ctx, target, activePolicy, &cut,
+		receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource)); err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	if spool := item.capture.RetiredSpool; spool != nil {
 		if err := spool.stage(ctx, target, &cut); err != nil {
 			return nil, err
 		}
+	}
+	receiptSeal, err := sealTarpReceiptLedger(ctx, target, activePolicy, cut, s.runtime.tarp.namespace != "")
+	if err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	originRows := receiptBaselineOriginRows(ctx, item.capture.Origins, item.capture.OriginSource)
 	originProof, err := stageTarpOrigins(ctx, target, originRows)
@@ -1355,7 +1358,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 				}
 			}
 			if !stage.origins.matches(projection.target, staged, cut) ||
-				!stage.receiptSeal.Matches(projection.target, staged, tarpActiveReceiptFamilies[:]...) {
+				!stage.receiptSeal.Matches(projection.target, staged, tarpReceiptLedgerFamilies[:]...) {
 				return &mutationlog.DefiniteWALAbort{Cause: graphstore.ErrGenerationServiceUnverified}
 			}
 			got, err := r.readCut(snap, staged)

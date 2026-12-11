@@ -3,40 +3,35 @@ package authorcustody
 import (
 	"time"
 
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 )
 
-// ActivateGenesis acknowledges an explicitly verified empty history after
-// the exact certificate and roster have been durably stored in the selected
-// native Graph. This transition is available only to a newly enrolled Origin.
-func (o *Owner) ActivateGenesis(verified *historycoverage.Verified, observed Cut, lower, upper time.Time) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if err := o.readyLocked(); err != nil {
-		return err
-	}
-	state := o.state
-	if !verified.IsEmptyGenesis() || !verified.ValidAt(lower, upper) ||
-		verified.Transition().Domain != state.Identity.Domain || !observed.recoveryWitness(state.Identity) ||
-		observed.Generation != 1 || observed.Revision != 2 || observed.LocalSeq != 0 ||
-		observed.Origin != (historycoverage.OriginPoint{}) || observed.Receipt.Count != 0 || observed.Receipt.RetiredCount != 0 {
+// IsSelectingGenesis distinguishes the first authority of an empty native
+// Graph from a successor that changes the selected generation.
+func (s State) IsSelectingGenesis() bool {
+	return s.Phase == Selecting && s.Selection != nil && s.Epoch == (Epoch{}) &&
+		s.Selection.Epoch.Number == 1 && genesisCutChange(s.Selection.Before, s.Selection.After)
+}
+
+func genesisCutChange(before, after Cut) bool {
+	expected := before
+	expected.Revision = 2
+	expected.Rows = after.Rows
+	return before.Generation == 1 && before.Revision == 1 && before.LocalSeq == 0 &&
+		before.Origin == (historycoverage.OriginPoint{}) && before.Receipt.Count == 0 &&
+		before.Receipt.RetiredCount == 0 && before.Rows != after.Rows && after == expected
+}
+
+// PrepareGenesis durably binds an explicitly verified empty history to the
+// exact native preimage and postimage. The caller has proved that every Origin
+// point is absent on that preimage. FinishSelection still requires the actual
+// selected cut and a fresh qualified interval.
+func (o *Owner) PrepareGenesis(verified *historycoverage.Verified, before, after Cut, lower, upper time.Time) error {
+	if !verified.IsEmptyGenesis() || !verified.ValidAt(lower, upper) || !genesisCutChange(before, after) {
 		return ErrConflict
 	}
-	author, ok := verified.Author(state.Identity.Member)
-	if !ok || !state.Identity.matches(author.Binding) {
-		return ErrConflict
-	}
-	transition := verified.Transition()
-	epoch := Epoch{
-		Number: verified.Epoch(), Certificate: verified.Digest(), Roster: verified.ActiveRosterDigest(),
-		Cohort: verified.ActiveCohort(), Starts: transition.Starts, Ends: transition.Ends, Binding: author.Binding,
-	}
-	if state.Phase == Active && state.Pending == nil && state.Epoch == epoch && state.Acknowledged == observed {
-		return nil
-	}
-	if state.Phase != Unenrolled {
-		return ErrConflict
-	}
-	state.Phase, state.Epoch, state.Acknowledged = Active, epoch, observed
-	return o.persistLocked(state)
+	return o.BeginSelection(verified, verified.Cut(), func(hlc.NodeID) (historycoverage.OriginPoint, error) {
+		return historycoverage.OriginPoint{}, nil
+	}, before, after)
 }

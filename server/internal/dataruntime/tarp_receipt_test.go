@@ -22,6 +22,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -520,150 +521,155 @@ func TestTarpReceiptRetiredWitnessCorruptionRejectsCaptureAndRestart(t *testing.
 	}
 }
 
-func TestTarpReceiptStartupDefersRetiredProofWorkspace(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		spill bool
-	}{
-		{name: "resident"},
-		{name: "spill", spill: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
-			config.Receipt.MaxEntries = 2049
-			image := newReceiptBaselineTestImage(t, config)
-			issued := image.capture.Receipts.ClockHighWater()
-			retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, issued.UnixMilli(), 0x53)
-			member := &retired.Epochs[0]
-			seed := member.State.Receipts[0]
-			// Each Add contributes two postings. One extra Put crosses the
-			// sorter's 4,096-posting bound without changing the byte limit.
-			count := 2048
-			if tc.spill {
-				count++
-			}
-			member.State.Receipts = make([]mutationreceipt.Receipt, count)
-			for i := range member.State.Receipts {
-				var nonce [24]byte
-				binary.BigEndian.PutUint64(nonce[:], uint64(i+1))
-				row := seed
-				id, err := mutationreceipt.NewID(member.Policy.Epoch, issued, nonce)
-				if err != nil {
-					t.Fatal(err)
-				}
-				row.ID = id
-				copy(row.Group[:], nonce[:])
-				if i < 2048 {
-					row.Kind, row.HasContrib, row.ContribID = mutationreceipt.AddEdge, true, nonce
-					row.Result = []byte{0x3f, 0x80, 0, 0}
-				}
-				member.State.Receipts[i] = row
-			}
-			setReceiptBaselineTestRetired(&image, retired)
-			config.BaselineCodec = image.codec
-			runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
-			if err := primary.InstallReceiptBaseline(ctx, image.capture); err != nil {
-				t.Fatal(err)
-			}
-			var before TarpBackupWitness
-			db := runtime.GraphStore()
-			budget := scratch.NewVolumeBudget(0)
-			if err := db.SetVolumeBudget(budget); err != nil {
-				t.Fatal(err)
-			}
-			revision := db.CommittedRevision()
-			scratchDir := runtime.receipt.retiredSpoolPath
-			unavailable := filepath.Join(t.TempDir(), "missing-parent", "proof")
-			if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
-				var err error
-				before, err = runtime.TarpBackupWitness(snap, gen)
-				if err != nil {
-					return err
-				}
-				cut, err := readTarpReceiptStartupState(ctx, db, snap, gen, runtime.receipt.policy, unavailable, false)
-				if tc.spill {
-					if !errors.Is(err, os.ErrNotExist) {
-						t.Errorf("spilled proof without workspace = %v, want missing directory", err)
-					}
-				} else if err != nil || cut.endpoint != before.ReceiptGeneration || cut.retiredDigest != before.ReceiptRetiredDigest {
-					t.Errorf("resident proof required a writable workspace or changed the cut: %v", err)
-				}
-				cut, err = readTarpReceiptStartupState(ctx, db, snap, gen, runtime.receipt.policy, scratchDir, false)
-				if err != nil || cut.endpoint != before.ReceiptGeneration || cut.retiredDigest != before.ReceiptRetiredDigest {
-					t.Fatalf("accepted proof at zero fresh capacity changed or rejected the cut: %v", err)
-				}
-				if got := budget.Observe(); got != (scratch.VolumeObservation{}) {
-					t.Fatalf("accepted Receipt proof refused or retained scratch: %+v", got)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := runtime.Close(); err != nil {
-				t.Fatal(err)
-			}
+func TestTarpReceiptStartupNeedsNoRetiredProofWorkspace(t *testing.T) {
+	testTarpReceiptStartupWithoutRetiredWorkspace(t, filepath.Join(t.TempDir(), "graph.db"), nil)
+}
 
-			db, err := graphstore.OpenExisting(ctx, config.Path, config.NodeID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = db.Close() })
-			if err := db.SetVolumeBudget(budget); err != nil {
-				t.Fatal(err)
-			}
-			graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](config.DefaultTTL)
-			if err := durableRuntimeGraphPolicy(config)(graph); err != nil {
-				t.Fatal(err)
-			}
-			stage, err := RestoreGraphStorage(ctx, graph, db)
-			if err != nil {
-				t.Fatal(err)
-			}
-			reopened, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, config, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = reopened.Close() })
-			primary, replication := reopened.Executor().WithTombstoneTTL(time.Hour), reopened.Replication()
-			if err := reopened.CertifyInstallation(primary, replication); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Lstat(scratchDir); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("Full reopen left a retired proof workspace: %v", err)
-			}
-			if got := budget.Observe(); got.AccountedBytes != 0 {
-				t.Fatalf("Full reopen retained proof scratch: %+v", got)
-			}
-			if reopened.GraphStore().CommittedRevision() != revision || primary.LocalSeq(image.origin) != 1 {
-				t.Fatal("Full reopen changed the accepted revision or origin")
-			}
-			if err := reopened.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
-				after, err := reopened.TarpBackupWitness(snap, gen)
-				if err != nil {
-					return err
-				}
-				if after != before || after.ReceiptCount != 1 || after.ReceiptRetiredCount != uint64(count+1) {
-					t.Fatal("Full reopen changed the accepted witness")
-				}
-				table, err := openTarpReceiptTable(ctx, gen, snap, reopened.receipt.policy, false)
-				if err != nil {
-					return err
-				}
-				active, actual, err := table.capture(ctx)
-				if err != nil {
-					return err
-				}
-				if !slices.EqualFunc(active.Receipts, image.capture.Receipts.Receipts, sameReceiptWALDecision) ||
-					len(actual.Epochs) != 1 || actual.Epochs[0].Policy != member.Policy ||
-					!slices.EqualFunc(actual.Epochs[0].State.Receipts, member.State.Receipts, sameReceiptWALDecision) {
-					t.Fatal("Full reopen changed an active or retired Original")
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-		})
+func TestTarpReceiptRetiredRelationshipPhysicalENOSPC(t *testing.T) {
+	volume := requirePhysicalENOSPCVolume(t)
+	volume.requireEmpty(t)
+	workspace := volume.workspace(t)
+	testTarpReceiptStartupWithoutRetiredWorkspace(t, filepath.Join(workspace, "graph.db"), func() func() {
+		release := volume.exhaust(t, workspace)
+		var free unix.Statfs_t
+		if err := unix.Statfs(workspace, &free); err != nil || free.Bavail != 0 {
+			t.Fatalf("accepted retired proof requires a verified full filesystem: blocks=%d, %v", free.Bavail, err)
+		}
+		return release
+	})
+}
+
+func testTarpReceiptStartupWithoutRetiredWorkspace(t *testing.T, path string, exhaust func() func()) {
+	t.Helper()
+	ctx := t.Context()
+	config := baselineRuntimeTestConfig(path)
+	config.Receipt.MaxEntries = 2049
+	image := newReceiptBaselineTestImage(t, config)
+	issued := image.capture.Receipts.ClockHighWater()
+	retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, issued.UnixMilli(), 0x53)
+	member := &retired.Epochs[0]
+	seed := member.State.Receipts[0]
+	// 4,097 postings exceeded the previous restart sorter's in-memory run.
+	const count = 2049
+	member.State.Receipts = make([]mutationreceipt.Receipt, count)
+	for i := range member.State.Receipts {
+		var nonce [24]byte
+		binary.BigEndian.PutUint64(nonce[:], uint64(i+1))
+		row := seed
+		id, err := mutationreceipt.NewID(member.Policy.Epoch, issued, nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.ID = id
+		copy(row.Group[:], nonce[:])
+		if i < 2048 {
+			row.Kind, row.HasContrib, row.ContribID = mutationreceipt.AddEdge, true, nonce
+			row.Result = []byte{0x3f, 0x80, 0, 0}
+		}
+		member.State.Receipts[i] = row
+	}
+	setReceiptBaselineTestRetired(&image, retired)
+	config.BaselineCodec = image.codec
+	runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
+	if err := primary.InstallReceiptBaseline(ctx, image.capture); err != nil {
+		t.Fatal(err)
+	}
+	var before TarpBackupWitness
+	db := runtime.GraphStore()
+	budget := scratch.NewVolumeBudget(0)
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	revision := db.CommittedRevision()
+	scratchDir := runtime.receipt.retiredSpoolPath
+	if err := db.WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		var err error
+		before, err = runtime.TarpBackupWitness(snap, gen)
+		if err != nil {
+			return err
+		}
+		cut, err := readTarpReceiptStartupState(ctx, snap, gen, runtime.receipt.policy, false)
+		if err != nil || cut.endpoint != before.ReceiptGeneration || cut.retiredDigest != before.ReceiptRetiredDigest {
+			t.Fatalf("accepted proof at zero fresh capacity changed or rejected the cut: %v", err)
+		}
+		if got := budget.Observe(); got != (scratch.VolumeObservation{}) {
+			t.Fatalf("accepted Receipt proof refused or retained scratch: %+v", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.OpenExisting(ctx, config.Path, config.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.SetVolumeBudget(budget); err != nil {
+		t.Fatal(err)
+	}
+	var release func()
+	if exhaust != nil {
+		// Tarp must be opened before testing Lantern's proof. Generic Tarp
+		// open creates its own work directory on this same filesystem.
+		release = exhaust()
+	}
+	graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](config.DefaultTTL)
+	if err := durableRuntimeGraphPolicy(config)(graph); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := RestoreGraphStorage(ctx, graph, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, config, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	primary, replication := reopened.Executor().WithTombstoneTTL(time.Hour), reopened.Replication()
+	if err := reopened.CertifyInstallation(primary, replication); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(scratchDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Full reopen left a retired proof workspace: %v", err)
+	}
+	if got := budget.Observe(); got.AccountedBytes != 0 {
+		t.Fatalf("Full reopen retained proof scratch: %+v", got)
+	}
+	if reopened.GraphStore().CommittedRevision() != revision || primary.LocalSeq(image.origin) != 1 {
+		t.Fatal("Full reopen changed the accepted revision or origin")
+	}
+	if err := reopened.GraphStore().WithCommittedSnapshot(func(gen uint64, snap *tarp.Snapshot) error {
+		after, err := reopened.TarpBackupWitness(snap, gen)
+		if err != nil {
+			return err
+		}
+		if after != before || after.ReceiptCount != 1 || after.ReceiptRetiredCount != uint64(count+1) {
+			t.Fatal("Full reopen changed the accepted witness")
+		}
+		table, err := openTarpReceiptTable(ctx, gen, snap, reopened.receipt.policy, false)
+		if err != nil {
+			return err
+		}
+		active, actual, err := table.capture(ctx)
+		if err != nil {
+			return err
+		}
+		if !slices.EqualFunc(active.Receipts, image.capture.Receipts.Receipts, sameReceiptWALDecision) ||
+			len(actual.Epochs) != 1 || actual.Epochs[0].Policy != member.Policy ||
+			!slices.EqualFunc(actual.Epochs[0].State.Receipts, member.State.Receipts, sameReceiptWALDecision) {
+			t.Fatal("Full reopen changed an active or retired Original")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if release != nil {
+		t.Logf("Lantern startup over the reopened Tarp owner verified %d exact retired Originals without a workspace on the exhausted filesystem", count)
+		release()
 	}
 }
 
@@ -672,10 +678,14 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 		name                 string
 		conflictCount        bool
 		conflictContribution bool
+		orphanPosting        bool
+		missingPosting       bool
 	}{
 		{name: "group position"},
 		{name: "group count", conflictCount: true},
 		{name: "contribution owner", conflictContribution: true},
+		{name: "orphan posting", orphanPosting: true},
+		{name: "missing posting", missingPosting: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
@@ -685,7 +695,6 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 			retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, highWater, 0x53)
 			member := &retired.Epochs[0]
 			row := &member.State.Receipts[0]
-			filler := *row
 			if tc.conflictContribution {
 				row.Kind, row.HasContrib, row.ContribID = mutationreceipt.AddEdge, true, mutationreceipt.ContribID{0x53}
 				row.Result = []byte{0x3f, 0x80, 0, 0}
@@ -705,6 +714,15 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 				duplicate.Group = mutationreceipt.GroupID{0x54}
 			}
 			err := runtime.GraphStore().Update(func(gen uint64, view *tarp.Snapshot, batch *tarp.WriteBatch) error {
+				if tc.missingPosting {
+					batch.Delete(tarpRetiredPositionKey(gen, member.Policy.Epoch, *row))
+					return nil
+				}
+				if tc.orphanPosting {
+					duplicate.Group = mutationreceipt.GroupID{0x54}
+					putTarpRetiredReceiptRelationships(batch, gen, member.Policy.Epoch, duplicate)
+					return nil
+				}
 				cut, err := readTarpReceiptCut(view, gen)
 				if err != nil {
 					return err
@@ -718,20 +736,7 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 				identity := append(append([]byte(nil), member.Policy.Epoch[:]...), duplicate.ID[:]...)
 				cut.addRetired(tarpRetiredRow, identity, raw)
 				batch.Put(append(tarpServiceKey(gen, tarpRetiredRow), identity...), raw)
-				for i := 1; i <= 256; i++ {
-					issued := time.UnixMilli(highWater - int64(i))
-					filler.ID = receiptOperationID(t, member.Policy.Epoch, issued, 0x55)
-					filler.DeadlineMillis = issued.Add(member.Policy.Retention).UnixMilli()
-					filler.Group[0] = 0xff
-					binary.BigEndian.PutUint32(filler.Group[1:], uint32(i))
-					raw, err := encodeTarpReceipt(filler)
-					if err != nil {
-						return err
-					}
-					identity := append(append([]byte(nil), member.Policy.Epoch[:]...), filler.ID[:]...)
-					cut.addRetired(tarpRetiredRow, identity, raw)
-					batch.Put(append(tarpServiceKey(gen, tarpRetiredRow), identity...), raw)
-				}
+				putTarpRetiredReceiptRelationships(batch, gen, member.Policy.Epoch, duplicate)
 				batch.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
 				return nil
 			})
@@ -746,7 +751,7 @@ func TestTarpReceiptStartupChecksRetiredRelationships(t *testing.T) {
 			if reopened != nil {
 				_ = reopened.Close()
 			}
-			if reopened != nil || !errors.Is(err, mutationreceipt.ErrInvalidSnapshot) {
+			if reopened != nil || !errors.Is(err, errTarpRetiredReceiptRelationship) || !errors.Is(err, mutationreceipt.ErrInvalidSnapshot) {
 				t.Fatalf("restart with conflicting retired evidence = %v, %v", reopened, err)
 			}
 			if _, err := os.Lstat(scratch); !errors.Is(err, os.ErrNotExist) {

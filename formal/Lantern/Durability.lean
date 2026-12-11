@@ -518,4 +518,19 @@ theorem underfitBackupLeavesRetentionUnchanged (old : List Backup) (candidate : 
     produceBackup old candidate required limit retain = old := by
   simp [produceBackup, Nat.not_le.mpr underfit]
 
+/-- Ordered postings bind the whole group to one count. Exact forward checks
+require every primary to own the posting for its epoch, group and position. -/
+theorem retired_receipt_position_is_unique
+    (groupCount : Nat → Nat → Option Nat)
+    (rowAt : Nat → Nat → Nat → Nat → Option Nat)
+    (epoch group position leftCount rightCount leftID rightID : Nat)
+    (leftGroup : groupCount epoch group = some leftCount)
+    (rightGroup : groupCount epoch group = some rightCount)
+    (leftPosting : rowAt epoch group position leftCount = some leftID)
+    (rightPosting : rowAt epoch group position rightCount = some rightID) :
+    leftID = rightID := by
+  have sameCount : leftCount = rightCount := Option.some.inj (leftGroup.symm.trans rightGroup)
+  subst rightCount
+  exact Option.some.inj (leftPosting.symm.trans rightPosting)
+
 end Lantern.Durability

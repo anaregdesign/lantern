@@ -17,7 +17,8 @@ import (
 
 const tarpReceiptDeadline byte = 12
 
-var tarpActiveReceiptFamilies = [...]byte{
+var tarpReceiptLedgerFamilies = [...]byte{
+	tarpRetiredPolicy, tarpRetiredRow, tarpRetiredReceiptRelationship,
 	tarpReceiptRow, tarpReceiptGroup, tarpReceiptGroupPosition, tarpReceiptContribution, tarpReceiptDeadline,
 }
 
@@ -173,8 +174,7 @@ func verifyTarpReceiptDeadlines(ctx context.Context, gen uint64, snap *tarp.Snap
 
 func stageTarpActiveReceipts(ctx context.Context, target *graphstore.Generation,
 	policy mutationreceipt.Config, cut *tarpReceiptCut, rows iter.Seq2[mutationreceipt.Receipt, error],
-) (graphstore.GenerationServiceSeal, error) {
-	var empty graphstore.GenerationServiceSeal
+) error {
 	primary := target.NewBatch(ctx, 128, 1<<20)
 	projection := target.NewBatch(ctx, 128, 1<<20)
 	gen := target.ID()
@@ -211,28 +211,16 @@ func stageTarpActiveReceipts(ctx context.Context, target *graphstore.Generation,
 		return projection.Err()
 	})
 	if err != nil {
-		return empty, err
+		return err
 	}
 	if err := cut.setDeadlineRoot(root); err != nil {
-		return empty, err
+		return err
 	}
 	if err := primary.Flush(); err != nil {
-		return empty, err
+		return err
 	}
 	if err := projection.Flush(); err != nil {
-		return empty, err
+		return err
 	}
-	if err := stageTarpReceiptGroups(ctx, target, cut.highWater, cut.count); err != nil {
-		return empty, err
-	}
-	return target.SealServiceRows(ctx, func(active *graphstore.ReadView, staged graphstore.GenerationRows) error {
-		indexes := tarpReceiptIndexVerifier{
-			tarpReceiptAdmission: tarpReceiptAdmission{gen: staged.ID(), snap: active.Snapshot, policy: policy, highWater: cut.highWater},
-			positionLimit:        cut.count,
-		}
-		if err := verifyTarpReceiptDeadlines(ctx, staged.ID(), active.Snapshot, policy, *cut, indexes.check); err != nil {
-			return err
-		}
-		return indexes.finish(ctx)
-	}, tarpActiveReceiptFamilies[:]...)
+	return stageTarpReceiptGroups(ctx, target, cut.highWater, cut.count)
 }

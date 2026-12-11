@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -305,6 +306,51 @@ func TestNativeBackupAndRestoreRejectIncorrectSelectedSourceCount(t *testing.T) 
 				t.Fatalf("private restore with the wrong selected count returned %v", err)
 			}
 		})
+	}
+}
+
+func TestStateDigestWithInsertedServiceRowMatchesNativeCommit(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(ctx, t.TempDir(), hlc.NodeID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	key := func(family byte) []byte { return append(ServicePrefix(1), family) }
+	if err := db.UpdateServiceRows(ctx, func(_ uint64, _ *tarp.Snapshot, rows Writer) error {
+		rows.Put(key(2), []byte("two"))
+		rows.Put(key(4), []byte("four"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range []byte{1, 3, 5} {
+		var prospective [32]byte
+		value := []byte{family, 0, 0xff}
+		if err := db.WithReadView(func(view *ReadView) (err error) {
+			prospective, err = StateDigestWithInsertedServiceRow(ctx, view.Generation, view.Snapshot, key(family), value)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateServiceRows(ctx, func(_ uint64, _ *tarp.Snapshot, rows Writer) error {
+			rows.Put(key(family), value)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithReadView(func(view *ReadView) error {
+			actual, err := StateDigest(ctx, view.Generation, view.Snapshot)
+			if err != nil || actual != prospective {
+				return fmt.Errorf("family %d predicted %x, committed %x: %v", family, prospective, actual, err)
+			}
+			if _, err := StateDigestWithInsertedServiceRow(ctx, view.Generation, view.Snapshot, key(family), value); !errors.Is(err, ErrInvalidRow) {
+				return fmt.Errorf("occupied family %d was accepted: %v", family, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

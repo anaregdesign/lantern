@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -86,6 +87,53 @@ func checkRelayOriginalPair(ctx context.Context, snap *tarp.Snapshot, gen, posit
 		return nil, errInvalidRelayOriginal
 	}
 	return identity, nil
+}
+
+// Each retained Original either has its immediate successor at a later Relay
+// position or equals the exact primary frontier. The chain scan establishes
+// the index bijection, so a successor reference cannot stand in for a row.
+func validateIndexedRelayOrigin(ctx context.Context, view *graphstore.ReadView, cut tarpRelayCut,
+	id hlc.NodeID, seq, position uint64, stamp hlc.Timestamp,
+) error {
+	var encoded [tarpOriginValueBytes]byte
+	if _, err := readTarpOrigin(appendTarpOrigin(encoded[:0], seq, stamp), id); err != nil {
+		return err
+	}
+	if seq != math.MaxUint64 {
+		successor := relayOriginalIdentity(id, seq+1)
+		raw, err := readRelayOriginalReference(ctx, view.Snapshot, tarpOriginalKey(view.Generation, successor[:]), relaySequenceWidth)
+		if err == nil {
+			next := binary.BigEndian.Uint64(raw)
+			if next == 0 || next > cut.last {
+				return errInvalidRelayOriginal
+			}
+			if next >= cut.first {
+				if next <= position {
+					return errors.New("relay has a noncontiguous origin sequence")
+				}
+				return nil
+			}
+		} else if !errors.Is(err, tarp.ErrNotFound) {
+			return err
+		}
+	}
+	raw, err := tarpstorage.GraphRecords.Read(ctx, view.Snapshot, tarpOriginKey(view.Generation, id), admitTarpOriginPrimaryWidth)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return errors.New("relay terminal origin is missing from frontier")
+	}
+	if err != nil {
+		return err
+	}
+	row, err := readTarpOrigin(raw, id)
+	if err != nil {
+		return err
+	}
+	// Missing a next index while primary progress is further ahead is a gap,
+	// including when another retained row claims that later primary sequence.
+	if row.LastSeq > seq {
+		return errors.New("relay has a noncontiguous origin sequence")
+	}
+	return checkTarpRelayTerminal(row, seq, stamp)
 }
 
 // Startup has already joined every physically owned relay position to

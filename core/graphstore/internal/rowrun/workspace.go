@@ -26,13 +26,12 @@ type ByteLease struct {
 	used         uint64
 	volume       *scratch.VolumeLease
 	perRunVolume bool
-	accepted     bool
 }
 
 // NewPerRunByteLease reserves volume for each run until it closes. A merge
 // reserves the sum of its input sizes, exact for distinct physical keys.
-func NewPerRunByteLease(limit uint64, volume *scratch.VolumeBudget, accepted bool) *ByteLease {
-	return &ByteLease{Limit: limit, Volume: volume, perRunVolume: true, accepted: accepted}
+func NewPerRunByteLease(limit uint64, volume *scratch.VolumeBudget) *ByteLease {
+	return &ByteLease{Limit: limit, Volume: volume, perRunVolume: true}
 }
 
 func (l *ByteLease) admitFile(ctx context.Context, file *os.File, workspace *Workspace, encoded uint64) (*scratch.VolumeLease, error) {
@@ -52,11 +51,7 @@ func (l *ByteLease) admitFile(ctx context.Context, file *os.File, workspace *Wor
 	if l.perRunVolume {
 		bytes, files = encoded, 1
 	}
-	reserve := l.Volume.Reserve
-	if l.accepted {
-		reserve = l.Volume.ReserveAccepted
-	}
-	lease, err := reserve(ctx, file, bytes, files)
+	lease, err := l.Volume.Reserve(ctx, file, bytes, files)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

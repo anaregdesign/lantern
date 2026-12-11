@@ -309,6 +309,18 @@ func stageExpiredRetiredReceipts(ctx context.Context, gen uint64, snap *tarp.Sna
 		if err := mutationreceipt.ValidateStoredActiveReceiptRow(policy.Config, cut.highWater, row); err != nil {
 			return errors.Join(errTarpRetiredReceiptCut, err)
 		}
+		position := tarpRetiredPositionKey(gen, epoch, row)
+		if err := checkTarpRetiredReceiptRelationship(ctx, snap, position, row.ID); err != nil {
+			return err
+		}
+		b.Delete(position)
+		if row.HasContrib {
+			contribution := tarpRetiredContributionKey(gen, epoch, row.ContribID)
+			if err := checkTarpRetiredReceiptRelationship(ctx, snap, contribution, row.ID); err != nil {
+				return err
+			}
+			b.Delete(contribution)
+		}
 		cut.toggleRetired(tarpRetiredRow, key[len(family):], raw)
 		b.Delete(key)
 		rows++

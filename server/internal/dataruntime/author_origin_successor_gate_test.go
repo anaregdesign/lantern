@@ -554,9 +554,23 @@ func verifyOriginSuccessorStartupBudget(t *testing.T, ctx context.Context, donor
 	}
 
 	domain := epoch.manifest.Domain
-	low := scratch.NewVolumeBudget(charge - 1)
-	db, owner := openOriginSuccessorWithVolume(t, ctx, donor, false, epoch.at, low)
+	stopped := scratch.NewVolumeBudget(0)
+	db, owner := openOriginSuccessorWithVolume(t, ctx, donor, false, epoch.at, stopped)
 	savedCut, savedState := snapshot(db, owner)
+	if cut, err := VerifyStoppedAuthorCut(ctx, db, keyspace.Version, epoch.selected, nil, true); err != nil || cut != savedCut {
+		t.Fatalf("stopped author could not prove its exact selected cut without a serving Origin image: %v", err)
+	}
+	if cut, state := snapshot(db, owner); cut != savedCut || !reflect.DeepEqual(state, savedState) ||
+		stopped.Observe() != (scratch.VolumeObservation{}) {
+		t.Fatalf("stopped proof changed the Graph, custody or fresh shared capacity: %+v", stopped.Observe())
+	}
+	if err := errors.Join(owner.Close(), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("D4 stopped proof certified all %d exact Origins with zero fresh shared volume budget", len(points))
+
+	low := scratch.NewVolumeBudget(charge - 1)
+	db, owner = openOriginSuccessorWithVolume(t, ctx, donor, false, epoch.at, low)
 	rt, err := buildOriginSuccessorRuntime(t, ctx, donor, epoch, db, owner, domain, operator)
 	if rt != nil {
 		_ = rt.Close()
