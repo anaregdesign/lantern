@@ -19,6 +19,20 @@ func setting[T any](key string, fallback T, parse func(*Reader, string, T) T) Se
 
 func (s Setting[T]) Key() string { return s.key }
 
+// RetiredPeerSettingNames identifies unsupported inputs by presence. These
+// names have no parser or default in the live registry.
+func RetiredPeerSettingNames() []string {
+	return []string{
+		"LANTERN_PEERS",
+		"LANTERN_PEER_CA_FILE",
+		"LANTERN_PEER_CLIENT_CERT_FILE",
+		"LANTERN_PEER_CLIENT_KEY_FILE",
+		"LANTERN_PEER_DEFAULT_PORT",
+		"LANTERN_PEER_DISCOVERY",
+		"LANTERN_PEER_DNS_NAME",
+	}
+}
+
 func (s Setting[T]) Default() T { return s.defaultValue }
 
 func (s Setting[T]) Read(reader *Reader) T {
@@ -90,16 +104,9 @@ var (
 	MutationLogSubscriberBuffer     = setting[int]("LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER", 512, (*Reader).Int)
 	MutexProfileFraction            = setting[int]("LANTERN_MUTEX_PROFILE_FRACTION", 0, (*Reader).Int)
 	NodeID                          = setting[string]("LANTERN_NODE_ID", "", (*Reader).String)
-	Peers                           = setting[string]("LANTERN_PEERS", "", (*Reader).String)
-	PeerCAFile                      = setting[string]("LANTERN_PEER_CA_FILE", "", (*Reader).String)
 	PeerCertFile                    = setting[string]("LANTERN_PEER_CERT_FILE", "", (*Reader).String)
-	PeerClientCertFile              = setting[string]("LANTERN_PEER_CLIENT_CERT_FILE", "", (*Reader).String)
-	PeerClientKeyFile               = setting[string]("LANTERN_PEER_CLIENT_KEY_FILE", "", (*Reader).String)
-	PeerDefaultPort                 = setting[string]("LANTERN_PEER_DEFAULT_PORT", "50051", (*Reader).String)
 	PeerDeployment                  = setting[string]("LANTERN_PEER_DEPLOYMENT", "", (*Reader).String)
-	PeerDiscovery                   = setting[string]("LANTERN_PEER_DISCOVERY", "static", (*Reader).String)
 	PeerDiscoveryIntervalMS         = setting[int]("LANTERN_PEER_DISCOVERY_INTERVAL_MS", 10_000, (*Reader).Int)
-	PeerDNSName                     = setting[string]("LANTERN_PEER_DNS_NAME", "", (*Reader).String)
 	PeerKeyFile                     = setting[string]("LANTERN_PEER_KEY_FILE", "", (*Reader).String)
 	PeerListenAddr                  = setting[string]("LANTERN_PEER_LISTEN_ADDR", "", (*Reader).String)
 	PeerMembershipFile              = setting[string]("LANTERN_PEER_MEMBERSHIP_FILE", "", (*Reader).String)
@@ -321,14 +328,7 @@ var descriptions = map[string]string{
 	NodeID.Key():                          "Stable nonzero 32-hex-char (16-byte) Graph Origin. Native peer mode generates and binds it with data-author init. A supplied identity must match the native state. Standalone Receipt requires an explicit matching identity.",
 	TombstoneTTL.Key():                    "Delete-tombstone retention window (D4) and upper bound on caller-supplied expirations. A tombstone consumes one causal-identity entry until expiration; an equal/newer write can transition the same identity between live floor, Put barrier, and tombstone without consuming another slot.",
 
-	Peers.Key():                   "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
-	PeerDiscovery.Key():           "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
-	PeerDNSName.Key():             "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
-	PeerDefaultPort.Key():         "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
-	PeerDiscoveryIntervalMS.Key(): "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
-	PeerCAFile.Key():              "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
-	PeerClientCertFile.Key():      "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
-	PeerClientKeyFile.Key():       "Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected.",
+	PeerDiscoveryIntervalMS.Key(): "Polling interval for eligible peer origins from signed workload membership, in milliseconds.",
 	PumpBackoffMinMS.Key():        "Initial reconnect backoff after a peer session error, in milliseconds.",
 	PumpBackoffMaxMS.Key():        "Reconnect backoff ceiling, in milliseconds.",
 

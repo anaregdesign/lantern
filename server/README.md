@@ -319,10 +319,10 @@ receipt's original four-byte result (including NaN). Tarp recovery preserves
 the accepted sources. A graph-only peer Snapshot can also carry a folded
 aggregate explicitly. Public `PutEdges` requires a finite new source.
 
-Replication-specific variables (`LANTERN_PEERS`, `LANTERN_MAX_REPLICATION_LAG`,
-anti-entropy intervals, etc.) are documented in
-[docs/replication.md](../docs/replication.md) and the runbook at
-[docs/ha-runbook.md](../docs/ha-runbook.md).
+Replication uses the private workload listener and signed membership. The
+[environment reference](../docs/env.md) documents the current replication
+settings and rejected names. See the [HA runbook](../docs/ha-runbook.md) for
+configuration and operation.
 
 OIDC public output reserves memory for each connection and in-flight request
 from a 2 GiB budget. Each request reserves space for decoding and encoding

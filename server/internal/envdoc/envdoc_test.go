@@ -50,6 +50,18 @@ func TestRenderCoversFullRegistry(t *testing.T) {
 			t.Errorf("retired auth section missing presence-rejection guidance %q", want)
 		}
 	}
+	_, retiredPeer, found := strings.Cut(retired, "\n## Retired peer settings\n")
+	if !found {
+		t.Fatal("rendered doc missing separate retired peer section")
+	}
+	for _, key := range envconfig.RetiredPeerSettingNames() {
+		if strings.Contains(live, "| `"+key+"` |") || !strings.Contains(retiredPeer, "- `"+key+"`") {
+			t.Errorf("retired peer setting %s is absent from the retired list or present in the live table", key)
+		}
+	}
+	if !strings.Contains(live, "| `LANTERN_PEER_DISCOVERY_INTERVAL_MS` |") {
+		t.Error("workload polling interval missing from the live table")
+	}
 }
 
 func TestRenderRejectsRetiredSettingsInLiveRegistry(t *testing.T) {
@@ -57,7 +69,8 @@ func TestRenderRejectsRetiredSettingsInLiveRegistry(t *testing.T) {
 	if _, err := provider.LoadConfig(reader); err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	for _, key := range []string{"LANTERN_AUTH_TOKENS", "LANTERN_AUTH_EXEMPT_REFLECTION"} {
+	retired := append(envconfig.RetiredPeerSettingNames(), "LANTERN_AUTH_TOKENS", "LANTERN_AUTH_EXEMPT_REFLECTION")
+	for _, key := range retired {
 		t.Run(key, func(t *testing.T) {
 			specs := append(reader.Known(), envconfig.Spec{Key: key, Kind: "string"})
 			if _, err := Render(specs); err == nil || !strings.Contains(err.Error(), key) {

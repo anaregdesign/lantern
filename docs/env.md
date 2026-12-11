@@ -127,16 +127,9 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER` | int | `512` | Per-subscriber outbound channel depth; a subscriber that falls further behind is gapped. |
 | `LANTERN_MUTEX_PROFILE_FRACTION` | int | `0` | runtime.SetMutexProfileFraction sampling rate (0 = disabled; has runtime cost). |
 | `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) Graph Origin. Native peer mode generates and binds it with data-author init. A supplied identity must match the native state. Standalone Receipt requires an explicit matching identity. |
-| `LANTERN_PEERS` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_CA_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
 | `LANTERN_PEER_CERT_FILE` | string | (empty) | Absolute workload certificate with the approved URI SAN and pinned SPKI. Separate from public TLS identity. |
-| `LANTERN_PEER_CLIENT_CERT_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_CLIENT_KEY_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_DEFAULT_PORT` | string | `50051` | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
 | `LANTERN_PEER_DEPLOYMENT` | string | (empty) | Nonzero deployment ID, exactly 32 lowercase hexadecimal characters, bound into signed membership. |
-| `LANTERN_PEER_DISCOVERY` | string | `static` | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_DISCOVERY_INTERVAL_MS` | int | `10000` | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_DNS_NAME` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
+| `LANTERN_PEER_DISCOVERY_INTERVAL_MS` | int | `10000` | Polling interval for eligible peer origins from signed workload membership, in milliseconds. |
 | `LANTERN_PEER_KEY_FILE` | string | (empty) | Absolute private workload key matching the admitted certificate. |
 | `LANTERN_PEER_LISTEN_ADDR` | string | (empty) | Dedicated private workload host:port. Enables only replication peer APIs, with TLS 1.3 and mutual certificates. Private OFF on Linux amd64/arm64 and Darwin arm64 also requires the declared read-only `/etc/ntp.conf` input (`server time.asia.apple.com`); OIDC borrows authority time. Standalone OFF has no source dependency. |
 | `LANTERN_PEER_MEMBERSHIP_FILE` | string | (empty) | Absolute signed operator membership manifest; reloaded periodically. At most a ten-minute lifetime. |
@@ -213,3 +206,17 @@ Unknown or case-variant `LANTERN_AUTH_*` keys are also rejected. Remove these se
 |---|---|
 | `LANTERN_AUTH_EXEMPT_REFLECTION` | The static-token reflection exemption is unsupported. OIDC reflection requires current schema.read authority. |
 | `LANTERN_AUTH_TOKENS` | Static token lists are unsupported. Use current OIDC API or named machine credentials. |
+
+## Retired peer settings
+
+Explicit presence of any of these keys fails startup, including an empty
+value or a case variant. Use the private workload listener, signed membership
+and its workload TLS settings for HA.
+
+- `LANTERN_PEERS`
+- `LANTERN_PEER_CA_FILE`
+- `LANTERN_PEER_CLIENT_CERT_FILE`
+- `LANTERN_PEER_CLIENT_KEY_FILE`
+- `LANTERN_PEER_DEFAULT_PORT`
+- `LANTERN_PEER_DISCOVERY`
+- `LANTERN_PEER_DNS_NAME`

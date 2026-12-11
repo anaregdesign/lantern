@@ -43,7 +43,7 @@ func prepareSecurityReceiptAuthor(cfg SecurityConfig) (securityReceiptAuthor, er
 		return author, errors.New("init-security --data-author requires provisioned OIDC peer trust")
 	}
 	reader := cfg.environment
-	peer, err := loadPeerPlaneInputs(reader, cfg, loadPeerConfig(reader))
+	peer, err := loadPeerPlaneInputs(reader, cfg)
 	if err != nil {
 		return author, err
 	}

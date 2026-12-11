@@ -2,7 +2,6 @@ package provider
 
 import (
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -12,15 +11,10 @@ import (
 	"github.com/anaregdesign/lantern/server/replication"
 )
 
-// PeerConfig carries replication reconnect/polling intervals and retained legacy
-// topology inputs. BackoffMin/BackoffMax and DiscoveryInterval feed the current
-// managed scheduling owner. Current peer identities and eligible HTTPS origins
-// come from the separately certified signed workload membership.
-//
-// LANTERN_PEERS, legacy static/DNS discovery selectors and public-token peer
-// CA/client-certificate settings do not enable HA. loadPeerPlaneConfig rejects
-// their explicit presence, including empty values; they remain represented here
-// only for that startup refusal and the documented registry contract.
+// PeerConfig carries replication reconnect and polling intervals. In Server
+// composition, identities and eligible HTTPS origins come from certified
+// signed workload membership. Explicit in-process compositions can supply
+// their own peer inputs.
 type PeerConfig struct {
 	Peers             []string
 	CAFile            string
@@ -40,26 +34,9 @@ func NewPeerConfig(c *Config) PeerConfig { return c.Peer }
 // loadPeerConfig reads PeerConfig from the environment. Called from
 // NewConfig so all env reads remain colocated.
 func loadPeerConfig(reader *envconfig.Reader) PeerConfig {
-	raw := strings.TrimSpace(envconfig.Peers.Read(reader))
-	var peers []string
-	if raw != "" {
-		for _, s := range strings.Split(raw, ",") {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				peers = append(peers, s)
-			}
-		}
-	}
 	return PeerConfig{
-		Peers:             peers,
-		CAFile:            envconfig.PeerCAFile.Read(reader),
-		ClientCertFile:    envconfig.PeerClientCertFile.Read(reader),
-		ClientKeyFile:     envconfig.PeerClientKeyFile.Read(reader),
 		BackoffMin:        time.Duration(envconfig.PumpBackoffMinMS.Read(reader)) * time.Millisecond,
 		BackoffMax:        time.Duration(envconfig.PumpBackoffMaxMS.Read(reader)) * time.Millisecond,
-		Discovery:         strings.ToLower(strings.TrimSpace(envconfig.PeerDiscovery.Read(reader))),
-		DNSName:           strings.TrimSpace(envconfig.PeerDNSName.Read(reader)),
-		DefaultPort:       strings.TrimSpace(envconfig.PeerDefaultPort.Read(reader)),
 		DiscoveryInterval: time.Duration(envconfig.PeerDiscoveryIntervalMS.Read(reader)) * time.Millisecond,
 	}
 }

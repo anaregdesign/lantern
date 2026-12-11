@@ -103,7 +103,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		return nil, err
 	}
 	peer := loadPeerConfig(reader)
-	peerPlane, err := loadPeerPlaneConfig(reader, securityConfig, peer)
+	peerPlane, err := loadPeerPlaneConfig(reader, securityConfig)
 	if err != nil {
 		return nil, err
 	}

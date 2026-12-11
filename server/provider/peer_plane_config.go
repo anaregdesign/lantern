@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"reflect"
@@ -21,8 +22,8 @@ type PeerPlaneConfig struct {
 	authorArtifact authorSnapshotPublicationConfig
 }
 
-func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy PeerConfig) (PeerPlaneConfig, error) {
-	cfg, err := loadPeerPlaneInputs(reader, auth, legacy)
+func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig) (PeerPlaneConfig, error) {
+	cfg, err := loadPeerPlaneInputs(reader, auth)
 	if err != nil || cfg.ListenAddress == "" {
 		return cfg, err
 	}
@@ -31,7 +32,7 @@ func loadPeerPlaneConfig(reader *envconfig.Reader, auth SecurityConfig, legacy P
 
 // loadPeerPlaneInputs selects the operator's peer inputs before control custody
 // is opened. The serving loader joins these inputs to recovered control state.
-func loadPeerPlaneInputs(reader *envconfig.Reader, auth SecurityConfig, legacy PeerConfig) (PeerPlaneConfig, error) {
+func loadPeerPlaneInputs(reader *envconfig.Reader, auth SecurityConfig) (PeerPlaneConfig, error) {
 	settings := []envconfig.Setting[string]{
 		envconfig.PeerListenAddr, envconfig.PeerDeployment, envconfig.PeerMembershipMode,
 		envconfig.PeerMembershipFile, envconfig.PeerMembershipStateFile, envconfig.PeerOperatorPublicKeyFile,
@@ -45,10 +46,14 @@ func loadPeerPlaneInputs(reader *envconfig.Reader, auth SecurityConfig, legacy P
 			configured = true
 		}
 	}
+	retired := envconfig.RetiredPeerSettingNames()
 	for name := range reader.Names() {
 		upper := strings.ToUpper(name)
 		if auth.ProvisionedPeer != nil && (strings.HasPrefix(upper, "LANTERN_PEER_") || upper == "LANTERN_PEERS") {
 			return PeerPlaneConfig{}, errors.New("provisioned peer trust cannot be combined with peer environment settings")
+		}
+		if slices.Contains(retired, upper) {
+			return PeerPlaneConfig{}, fmt.Errorf("retired peer setting %s is unsupported; configure signed workload membership", name)
 		}
 		if strings.HasPrefix(upper, "LANTERN_PEER_MEMBERSHIP_") || strings.HasPrefix(upper, "LANTERN_PEER_WORKLOAD_") || strings.HasPrefix(upper, "LANTERN_PEER_OPERATOR_") || strings.HasPrefix(upper, "LANTERN_PEER_TRUST_") {
 			if _, known := values[name]; !known {
@@ -57,7 +62,7 @@ func loadPeerPlaneInputs(reader *envconfig.Reader, auth SecurityConfig, legacy P
 		}
 	}
 	if auth.ProvisionedPeer != nil {
-		if configured || legacyPeerConfigured(legacy) {
+		if configured {
 			return PeerPlaneConfig{}, errors.New("provisioned peer trust cannot be combined with peer environment settings")
 		}
 		if auth.Mode != "oidc" {
@@ -72,13 +77,7 @@ func loadPeerPlaneInputs(reader *envconfig.Reader, auth SecurityConfig, legacy P
 		return cfg, nil
 	}
 	if !configured {
-		if legacyPeerConfigured(legacy) {
-			return PeerPlaneConfig{}, errors.New("HA requires the explicit workload peer plane")
-		}
 		return PeerPlaneConfig{}, nil
-	}
-	if legacyPeerConfigured(legacy) {
-		return PeerPlaneConfig{}, errors.New("signed membership cannot be combined with legacy peer origins, discovery or credentials")
 	}
 	for _, setting := range settings {
 		if values[setting.Key()] == "" {
@@ -98,10 +97,6 @@ func loadPeerPlaneInputs(reader *envconfig.Reader, auth SecurityConfig, legacy P
 	}}
 	copy(cfg.Identity.Deployment[:], id)
 	return cfg, nil
-}
-
-func legacyPeerConfigured(cfg PeerConfig) bool {
-	return len(cfg.Peers) != 0 || cfg.Discovery != "static" || cfg.DNSName != "" || cfg.CAFile != "" || cfg.ClientCertFile != "" || cfg.ClientKeyFile != ""
 }
 
 func bindPeerPlaneAuthority(auth SecurityConfig, cfg PeerPlaneConfig) (PeerPlaneConfig, error) {
