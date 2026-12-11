@@ -39,18 +39,6 @@ off_restart_origin() {
     jq -er 'select(.enabled==true) | .nodeId | select(test("^[0-9a-f]{32}$") and .!="00000000000000000000000000000000")'
 }
 
-off_restart_fixture_progress() {
-  jq -cen --argjson before "$1" --argjson after "$2" '
-    def valid: .schema==1 and .protocol=="lantern_bench_ntp_fixture_v1" and (.pid|type=="number" and .>0) and
-      (.start_nonce|type=="string" and test("^[0-9a-f]{64}$")) and .clock_failure==0 and
-      (.elapsed_ns|type=="number" and .>=0) and (.responses|type=="number" and .>=0) and
-      (.requests|type=="number" and .>=0) and (.invalid|type=="number" and .>=0) and .requests>=.responses;
-    select(($before|valid) and ($after|valid) and $after.start_nonce==$before.start_nonce and
-      $after.pid==$before.pid and $after.elapsed_ns>$before.elapsed_ns and
-      $after.responses>$before.responses and $after.requests>=$before.requests and $after.invalid==$before.invalid) |
-    {before: $before, after: $after}'
-}
-
 run_local_time_off_restart() {
   [[ "${LANTERN_BENCH_LOCAL_TIME_MECHANISM:-0}" == 1 && "$SCENARIO_NAME" == search_qualification &&
      "$receipt_driver" == 0 && "$retained_heap" == 0 && "${KEEP_UP:-0}" == 0 && "${SKIP_UP:-0}" == 0 ]] || return 1
@@ -113,7 +101,7 @@ run_local_time_off_restart() {
   local_time_validate_fixture running <<<"$raw" || return 1
   local_time_network >/dev/null || return 1
   source_after="$(local_time_status "$LOCAL_TIME_FIXTURE_ID" status)" || return 1
-  progress="$(off_restart_fixture_progress "$source_before" "$source_after")" || return 1
+  progress="$(local_time_fixture_progress "$source_before" "$source_after")" || return 1
   peers="$(jq -cn --arg c1 "${members[1]}" --arg c2 "${members[2]}" --arg o1 "${origins[1]}" --arg o2 "${origins[2]}" \
     '[{service:"lantern-1",container:$c1,origin:$o1},{service:"lantern-2",container:$c2,origin:$o2}]')" || return 1
   jq -n --arg original "$original" --arg replacement "$replacement" --arg origin "${origins[0]}" \

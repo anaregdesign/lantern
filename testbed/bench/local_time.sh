@@ -231,6 +231,18 @@ local_time_status() {
   docker exec "$container" wget -qO- -T 2 "http://127.0.0.1:8080/$path"
 }
 
+local_time_fixture_progress() {
+  jq -cen --argjson before "$1" --argjson after "$2" '
+    def valid: .schema==1 and .protocol=="lantern_bench_ntp_fixture_v1" and (.pid|type=="number" and .>0) and
+      (.start_nonce|type=="string" and test("^[0-9a-f]{64}$")) and .clock_failure==0 and
+      (.elapsed_ns|type=="number" and .>=0) and (.responses|type=="number" and .>=0) and
+      (.requests|type=="number" and .>=0) and (.invalid|type=="number" and .>=0) and .requests>=.responses;
+    select(($before|valid) and ($after|valid) and $after.start_nonce==$before.start_nonce and
+      $after.pid==$before.pid and $after.elapsed_ns>$before.elapsed_ns and
+      $after.responses>$before.responses and $after.requests>=$before.requests and $after.invalid==$before.invalid) |
+    {before: $before, after: $after}'
+}
+
 local_time_assert_fixture_only() {
   local containers networks volumes actual
   [[ "${LOCAL_TIME_ACTIVE:-0}" == 1 ]] || return 1

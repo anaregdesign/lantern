@@ -78,7 +78,7 @@ source "$HERE/local_time.sh"
 LOCAL_TIME_ACTIVE=0
 LOCAL_TIME_FIXTURE_ID=""
 local_time_mechanism="${LANTERN_BENCH_LOCAL_TIME_MECHANISM:-0}"
-[[ "$local_time_mechanism" == 0 || "$local_time_mechanism" == 1 ]] || { echo "invalid local time mechanism mode" >&2; exit 2; }
+[[ "$local_time_mechanism" == 0 || "$local_time_mechanism" == 1 || "$local_time_mechanism" == 2 ]] || { echo "invalid local time mechanism mode" >&2; exit 2; }
 
 REPLICA_METRICS_PORTS=("${LANTERN_BENCH_METRICS_PORT_0:-9390}" "${LANTERN_BENCH_METRICS_PORT_1:-9391}" "${LANTERN_BENCH_METRICS_PORT_2:-9392}")
 REPLICA_GRPC_PORTS=("${LANTERN_BENCH_PUBLIC_PORT_0:-6380}" "${LANTERN_BENCH_PUBLIC_PORT_1:-6381}" "${LANTERN_BENCH_PUBLIC_PORT_2:-6382}")
@@ -332,6 +332,15 @@ if [[ "$local_time_mechanism" == 1 ]]; then
        "${EXPECTED_LANTERN_IMAGE_ID:-}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
       die "OFF restart requires an owned fresh project, exact image/source pins, and a new physical result path"
   fi
+fi
+if [[ "$local_time_mechanism" == 2 ]]; then
+  oidc_restart_result="${LANTERN_BENCH_LOCAL_TIME_RESULT:-}"
+  [[ "$SCENARIO_NAME" == receipt_admission_lookup && "$retained_heap" == 0 &&
+     "${KEEP_UP:-0}" == 0 && "${SKIP_UP:-0}" == 0 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 &&
+     "$oidc_restart_result" == /* && "$oidc_restart_result" != */ && ! -e "$oidc_restart_result" && ! -L "$oidc_restart_result" &&
+     "$(cd -- "$(dirname -- "$oidc_restart_result")" && pwd -P)" == "$(dirname -- "$oidc_restart_result")" &&
+     "${EXPECTED_LANTERN_IMAGE_ID:-}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+    die "OIDC Receipt restart requires a fresh pinned normal cohort and a new physical result path"
 fi
 
 render_report() {
@@ -902,6 +911,12 @@ wait_ready() {
   done
 }
 wait_ready
+if [[ "$local_time_mechanism" == 2 ]]; then
+  source "$HERE/local_time_mechanism.sh"
+  source "$HERE/local_time_oidc_restart.sh"
+  run_local_time_oidc_restart || die "local time OIDC Receipt restart mechanism failed"
+  exit 0
+fi
 if [[ "$local_time_mechanism" == 1 ]]; then
   if [[ "$SCENARIO_NAME" == search_qualification ]]; then
     source "$HERE/local_time_off_restart.sh"

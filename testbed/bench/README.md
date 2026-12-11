@@ -292,6 +292,16 @@ result carries `qualification: false` and the harness exits before Search load.
 The OIDC `receipt_admission_lookup` mechanism independently checks a cold resume
 after source loss.
 
+For a healthy OIDC Receipt restart, use the same image and source pins with a
+fresh project and a new result file. Select the protected topology with
+`LEAK_GATE_ONLY=1 LANTERN_BENCH_CPUSET=0-3 LANTERN_BENCH_LOCAL_TIME_MECHANISM=2`
+and run `bash testbed/bench/run.sh receipt_admission_lookup`. The harness creates
+one Receipt-backed Vertex before shutdown. After restart it verifies the same
+Receipt endpoint generation, policy, confirmed original Receipt and Vertex.
+The host client still verifies the fixture CA, `localhost` name and HTTP/2 over
+TLS. The replacement connection forwards only TLS bytes to its literal
+container loopback. The source stays up and the diagnostic exits before load.
+
 Formal load runs require explicit `LANTERN_BENCH_CPUSET=0-3` and at least five
 Docker CPUs: all three Servers share CPUs 0–3; the fixture (0.25 CPU, 64 MiB,
 64 PIDs) and relay (1 CPU, 512 MiB, 128 PIDs) use CPU 4. The

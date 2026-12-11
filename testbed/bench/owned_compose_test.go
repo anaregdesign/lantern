@@ -2874,6 +2874,7 @@ func TestOwnedComposeLocalTimeOFFRestart(t *testing.T) {
 	for _, name := range []string{"same-state", "new-mount", "new-origin", "new-fixture", "no-udp-reply"} {
 		t.Run(name, func(t *testing.T) {
 			script := `set -euo pipefail
+source "${1%/*}/local_time.sh"
 source "$1"
 case_name="$2"
 export LANTERN_BENCH_LOCAL_TIME_MECHANISM=1 LANTERN_BENCH_LOCAL_TIME_RESULT="$OUTDIR/result.json"
