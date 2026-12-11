@@ -91,4 +91,20 @@ theorem scoped_watch_requires_verified_binding (topology : Topology) :
     ¬ mayOpenChangeStream .scopedWatch .publicClient topology false := by
   simp [mayOpenChangeStream]
 
+inductive RelayProjection where
+  | nativeMutation
+  | identityOnly
+  | unknown
+
+def mayOpenNativeRelay (authority : Authority) (topology : Topology) (bindingVerified : Bool)
+    (projection : RelayProjection) (binary bootstrap : Bool) : Prop :=
+  mayOpenChangeStream .nativeRelay authority topology bindingVerified ∧
+    projection = .nativeMutation ∧ binary = true ∧ bootstrap = false
+
+theorem native_relay_requires_binary_mutation (authority : Authority) (topology : Topology)
+    (binding : Bool) (projection : RelayProjection) (binary bootstrap : Bool)
+    (opened : mayOpenNativeRelay authority topology binding projection binary bootstrap) :
+    projection = .nativeMutation ∧ binary = true ∧ bootstrap = false :=
+  opened.2
+
 end Lantern.Contract

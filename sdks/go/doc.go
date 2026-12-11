@@ -95,7 +95,7 @@
 //	                                             remove the next matching set)
 //	plain AddEdge/AddEdges/AddDecayingEdge        no (ContribIDs are forgotten
 //	                                             after Delete or expiration)
-//	Subscribe/Backup/Restore                     no (streaming / io, excluded v1)
+//	WatchChanges/Backup/Restore                  no (streaming / io)
 //
 // Never retried regardless of policy: deterministic outcomes (NotFound,
 // InvalidArgument, FailedPrecondition) and DeadlineExceeded/Canceled (the
@@ -126,7 +126,6 @@
 //   - Reduction    = pb.Reduction    (see illuminate.go)
 //   - Objective    = pb.Objective    (see illuminate.go)
 //   - Weighting    = pb.Weighting    (see illuminate.go)
-//   - ChangeEvent  = pb.Mutation     (see subscribe.go)
 //
 // Because these are true aliases (declared with `type X = pb.X`, not
 // `type X pb.X`), client.Vertex and pb.Vertex are the same type and
@@ -158,15 +157,9 @@
 //     a deliberate shape transformation, not a duplicate data
 //     definition.
 //
-//   - ChangeOrigin / ChangeCursor
-//     Comparable SDK cursor keys for the wire's fixed 16-byte mutation
-//     origin. Proto map keys cannot be bytes, and importing core/hlc here
-//     would violate the SDK's pb-only module boundary.
-//
-//   - IdentityCheckpoint / IdentityChunk
-//     The identity-only CDC projection deliberately has payload-free SDK
-//     shapes: comparable origins and Edge refs, a checked next cursor, and
-//     no possible Vertex value, Edge weight, or contribution ID field.
+//   - ScopedChangeCursor / ChangeFrame
+//     WatchChanges delivers authorized resource invalidations, optional
+//     current images and an opaque cursor bound to that stream's scope.
 //
 // See https://github.com/anaregdesign/lantern/issues/106 for the
 // design discussion.

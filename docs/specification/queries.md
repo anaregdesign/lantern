@@ -166,11 +166,13 @@ Hidden-only commits do not emit an extra frame. A proven gap requires
 authorized rebootstrap. Transport interruption can retry from the last
 applied checkpoint.
 
-Public clients and SDKs use `WatchChanges` for change observation. The private
-workload plane owns raw Relay subscription, per-Origin positions and the
-signed Original evidence carried by native replication frames. The scoped
-change stream never exposes those positions or proofs. An opaque checkpoint
-continues the public stream under its verified binding.
+Public clients and SDKs use `WatchChanges` for change observation, identity
+projection and bootstrap. The private workload plane carries raw Relay as
+full native mutation frames over binary protobuf. It owns per-Origin positions
+and the signed Original evidence carried by those frames. The private adapter
+refuses identity projection, bootstrap and other codecs before opening the
+stream. The scoped change stream keeps the raw positions and proofs private.
+An opaque checkpoint continues the public stream under its verified binding.
 
 `GetServerStatus` and `GetReplicationStatus` are read-only operations
 observations, gated by `Operations/read` in OIDC. Operation permission does
@@ -192,6 +194,7 @@ status preserve the separate resource and authority rules in
 - `Lantern.Query.derived_outage_preserves_certified_graph_reads` and `Lantern.Query.reopened_search_requires_certification` check independent recovery and Search readmission.
 - `Lantern.Query.change_edge_requires_both_reads_even_after_delete` and `Lantern.Query.complete_change_frames_keep_only_final_checkpoint` verify Edge invalidation scope and final-frame checkpoint ownership.
 - `Lantern.Contract.native_relay_requires_signed_peer` and `Lantern.Contract.scoped_watch_requires_verified_binding` check the native workload route and the public stream's admission binding.
+- `Lantern.Contract.native_relay_requires_binary_mutation` checks the private stream's full-mutation encoding and rejects bootstrap at its admission boundary.
 
 The model takes authenticated scopes, an immutable certified view, complete
 ordered index inputs, certified nonzero Edge fold flags and explicit work

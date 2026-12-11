@@ -234,33 +234,36 @@ func TestVertexDeleteReceiptCoordinatorReceiptOnlyPublication(t *testing.T) {
 		t.Fatalf("receipt-only envelope = %#v log=%d seq=%d",
 			envelope, f.log.Len(), f.service.LocalSeq(f.service.clock.NodeID()))
 	}
-	for _, projection := range []pb.SubscribeProjection{
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-	} {
-		ctx, cancel := context.WithCancel(context.Background())
-		sender := &receiptDeleteSubscribeSender{frames: make(chan *pb.SubscribeResponse, 1)}
-		done := make(chan error, 1)
-		go func() {
-			done <- f.replication.Subscribe(ctx, &pb.SubscribeRequest{
-				Projection: projection, FromLocalSeq: 0, AcceptReceiptEnvelopes: true,
-			}, sender)
-		}()
-		frame := waitReceiptTest(t, "Vertex Delete receipt-only Subscribe", sender.frames)
-		if projection == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION {
-			if frame.GetMutation().GetSeq() != 1 ||
-				len(frame.GetMutation().GetOp().GetReplicatedReceiptVertexDelete().GetItems()) != 1 {
-				t.Fatalf("full projection = %+v", frame)
-			}
-		} else if chunk := frame.GetIdentityChunk(); chunk.GetSeq() != 1 ||
-			!chunk.GetIsLast() || len(chunk.GetVertexKeys()) != 0 ||
-			chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY {
-			t.Fatalf("identity projection = %+v", frame)
-		}
-		cancel()
-		if err := waitReceiptTest(t, "Subscribe cancellation", done); connect.CodeOf(err) != connect.CodeCanceled {
-			t.Fatalf("Subscribe cancellation = %v, want canceled", err)
-		}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sender := &receiptDeleteSubscribeSender{frames: make(chan *pb.SubscribeResponse, 1)}
+	done := make(chan error, 1)
+	go func() {
+		done <- f.replication.Subscribe(ctx, &pb.SubscribeRequest{AcceptReceiptEnvelopes: true}, sender)
+	}()
+	frame := waitReceiptTest(t, "Vertex Delete receipt-only Subscribe", sender.frames)
+	mutation := frame.GetMutation()
+	if mutation.GetSeq() != 1 || len(mutation.GetOp().GetReplicatedReceiptVertexDelete().GetItems()) != 1 {
+		t.Fatalf("native receipt-only mutation = %+v", frame)
+	}
+	var projected []*pb.SubscribeResponse
+	if err := projectMutationIdentities(mutation, func(frame *pb.SubscribeResponse) error {
+		projected = append(projected, frame)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(projected) != 1 {
+		t.Fatalf("receipt-only mutation projected %d frames, want 1", len(projected))
+	}
+	chunk := projected[0].GetIdentityChunk()
+	if chunk.GetSeq() != 1 || !chunk.GetIsLast() || len(chunk.GetVertexKeys()) != 0 ||
+		chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY {
+		t.Fatalf("receipt-only identity projection = %+v", chunk)
+	}
+	cancel()
+	if err := waitReceiptTest(t, "Subscribe cancellation", done); connect.CodeOf(err) != connect.CodeCanceled {
+		t.Fatalf("Subscribe cancellation = %v, want canceled", err)
 	}
 }
 

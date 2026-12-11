@@ -2645,6 +2645,7 @@ func TestDurableReceiptWALRuntime_ThreeReplicaAcceptance(t *testing.T) {
 		"receipt-acceptance/head",
 		time.Now().Add(-5*time.Minute),
 	)
+	wantRelayed := proto.Clone(receiptMutation).(*pb.Mutation)
 	if err := a.svc.ApplyMutation(ctx, receiptMutation); err != nil {
 		t.Fatalf("inject private receipt mutation at A: %v", err)
 	}
@@ -2659,38 +2660,13 @@ func TestDurableReceiptWALRuntime_ThreeReplicaAcceptance(t *testing.T) {
 			length, capacity, evicted)
 	}
 
-	identityCtx, identityCancel := context.WithCancel(ctx)
-	identity, err := newReplicationRawClient(t, b.url).Subscribe(
-		identityCtx,
-		connect.NewRequest(&pb.SubscribeRequest{
-			FromSeqPerOrigin: map[string]uint64{
-				aOrigin:       3,
-				receiptOrigin: 1,
-			},
-			Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		}),
-	)
-	if err != nil {
-		identityCancel()
-		t.Fatal(err)
-	}
-	if !identity.Receive() {
-		identityCancel()
-		_ = identity.Close()
-		t.Fatalf("B receipt-only identity frame: %v", identity.Err())
-	}
-	marker := identity.Msg().GetIdentityChunk()
-	if marker == nil || marker.GetSeq() != 1 ||
-		!bytes.Equal(marker.GetOrigin(), receiptOriginID[:]) ||
-		marker.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY ||
-		!marker.GetIsLast() || len(marker.GetVertexKeys())+len(marker.GetEdgeKeys()) != 0 {
-		identityCancel()
-		_ = identity.Close()
-		t.Fatalf("B receipt-only relay marker = %+v", identity.Msg())
-	}
-	identityCancel()
-	if err := identity.Close(); err != nil {
-		t.Fatalf("close B identity stream: %v", err)
+	// B must relay the exact original receipt and its receiver-local lack
+	// of graph effects despite the newer ordinary Delete already installed.
+	relayed := readNativeReceiptRelayMutation(t, ctx, b.url, map[string]uint64{
+		aOrigin: 3, receiptOrigin: 1,
+	})
+	if !proto.Equal(relayed, wantRelayed) {
+		t.Fatalf("B causally rejected receipt Relay = %v, want exact %v", relayed, wantRelayed)
 	}
 
 	if outcome, err := aSDK.PutEdge(
@@ -3526,6 +3502,31 @@ func receiptProtocolStatuses(
 			len(response.Msg.GetStatuses()), len(operationIDs))
 	}
 	return response.Msg.GetStatuses()
+}
+
+func readNativeReceiptRelayMutation(t *testing.T, ctx context.Context, endpoint string, cursor map[string]uint64) *pb.Mutation {
+	t.Helper()
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	stream, err := newReplicationRawClient(t, endpoint).Subscribe(read, connect.NewRequest(&pb.SubscribeRequest{
+		FromSeqPerOrigin: cursor, AcceptReceiptEnvelopes: true,
+	}))
+	if err != nil {
+		t.Fatalf("open binary Receipt Relay: %v", err)
+	}
+	defer func() {
+		if err := stream.Close(); err != nil {
+			t.Errorf("close binary Receipt Relay: %v", err)
+		}
+	}()
+	if !stream.Receive() {
+		t.Fatalf("receive binary Receipt Relay: %v", stream.Err())
+	}
+	mutation := stream.Msg().GetMutation()
+	if mutation == nil {
+		t.Fatalf("binary Receipt Relay returned no mutation: %v", stream.Msg())
+	}
+	return mutation
 }
 
 func requireReceiptDeleteResults(
@@ -4897,37 +4898,22 @@ func TestPublicEdgeDeleteReceipts_ThreeReplicaPartitionAntiEntropy(t *testing.T)
 	requireDeletedEdges("A", a)
 	requireDeletedEdges("B", b)
 
-	identityCtx, stopIdentity := context.WithTimeout(ctx, 2*time.Second)
-	defer stopIdentity()
-	identity, err := newReplicationRawClient(t, b.server.url).Subscribe(
-		identityCtx,
-		connect.NewRequest(&pb.SubscribeRequest{
-			Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-			FromSeqPerOrigin: map[string]uint64{aOrigin: 2},
-		}),
-	)
-	if err != nil {
-		t.Fatalf("B identity-only Subscribe: %v", err)
+	relayed := readNativeReceiptRelayMutation(t, ctx, b.server.url, map[string]uint64{aOrigin: 2})
+	call := relayed.GetOp().GetReplicatedReceiptEdgeDelete()
+	if relayed.GetSeq() != 2 || !bytes.Equal(relayed.GetOrigin(), a.config.NodeID[:]) || call == nil ||
+		!bytes.Equal(call.GetDeploymentEpoch(), aCapability.GetPolicy().GetDeploymentEpoch()) ||
+		!bytes.Equal(call.GetPolicyFingerprint(), aCapability.GetPolicy().GetFingerprint()) ||
+		call.GetTombstoneExpiration().CheckValid() != nil || len(call.GetItems()) != 2 {
+		t.Fatalf("B receipt Relay lost the exact A-origin Delete envelope: %v", relayed)
 	}
-	defer func() { _ = identity.Close() }()
-	if !identity.Receive() {
-		t.Fatalf("B public receipt identity chunk: %v", identity.Err())
-	}
-	chunk := identity.Msg().GetIdentityChunk()
-	// The absent live edge also commits a new tombstone, so CDC names both identities.
-	if chunk == nil ||
-		chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_DELETE_EDGE ||
-		chunk.GetSeq() != 2 ||
-		!bytes.Equal(chunk.GetOrigin(), a.config.NodeID[:]) ||
-		chunk.GetChunkIndex() != 0 || chunk.GetFirstItemIndex() != 0 || !chunk.GetIsLast() ||
-		len(chunk.GetVertexKeys()) != 0 || len(chunk.GetEdgeKeys()) != 2 ||
-		!proto.Equal(chunk.GetEdgeKeys()[0], present) ||
-		!proto.Equal(chunk.GetEdgeKeys()[1], absent) {
-		t.Fatalf("B public receipt identity chunk = %+v, want both committed edge identities", identity.Msg())
-	}
-	stopIdentity()
-	if err := identity.Close(); err != nil {
-		t.Fatalf("close B identity stream: %v", err)
+	// B installs a tombstone for each identity, including the absent Edge.
+	// The retained results are still A's original true and false.
+	for i, key := range []*pb.EdgeKey{present, absent} {
+		item := call.GetItems()[i]
+		if !item.GetCausallyAccepted() || !proto.Equal(item.GetKey(), key) ||
+			!proto.Equal(item.GetReceipt(), aStatuses[i].GetReceipt()) {
+			t.Fatalf("B receipt Relay item[%d] = %v, want floor for %v and original %v", i, item, key, aStatuses[i])
+		}
 	}
 
 	requireExactReceiptCut(t, "C partitioned", waitForReceiptProtocolCut(t, ctx, "C partitioned", c, seedCut, 5*time.Second), seedCut)

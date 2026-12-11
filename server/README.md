@@ -352,12 +352,13 @@ same evidence, not just the origin's possibly sparse frame. A restart fails
 before listener creation if the configured send cap cannot carry any retained
 relay; intrinsic receipt wire bounds are checked even with an unlimited cap.
 Receipt bodies and receipt wire frames each have an independent 8 MiB ceiling.
-The configured send cap still applies. Snapshot has its own transport limits. Full-mutation Subscribe requires binary protobuf
-(Connect, gRPC, or binary gRPC-Web); ProtoJSON is supported only for
-identity-only Subscribe, while gRPC-Web text is unsupported. Configure each
-peer/client read cap to accept at least the maximum frame its senders admit.
+The configured send cap still applies. Snapshot has its own transport limits.
+Native Subscribe carries full mutations over binary protobuf (Connect, gRPC,
+or binary gRPC-Web). Public clients use WatchChanges for identity invalidation
+and bootstrap. Configure each peer read cap to accept at least the maximum
+frame its senders admit.
 
-Native ordinary full, identity and counted Resume streams share a runtime
+Native ordinary Subscribe and counted Resume streams share a runtime
 budget for active relay delivery with public WatchChanges. Before reading a retained row,
 Lantern waits for a complete Tarp read workspace within the request lifetime.
 The wait holds no new read view. It charges ordinary Graph, Put effect and

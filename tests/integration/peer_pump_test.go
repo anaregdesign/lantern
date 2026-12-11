@@ -416,15 +416,18 @@ func TestFullSubscribeRejectsJSONBeforeStreamingAtBinarySendBoundary(t *testing.
 		t.Fatalf("JSON full Subscribe = %v, want explicit binary-only InvalidArgument", err)
 	}
 
-	identity, err := jsonClient.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
+	retired, err := jsonClient.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
 		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true,
 	}))
-	if err != nil {
-		t.Fatalf("JSON identity-only Subscribe: %v", err)
+	if err == nil {
+		defer func() { _ = retired.Close() }()
+		if retired.Receive() {
+			t.Fatal("retired JSON identity stream returned a frame")
+		}
+		err = retired.Err()
 	}
-	defer func() { _ = identity.Close() }()
-	if !identity.Receive() || identity.Msg().GetCheckpoint() == nil {
-		t.Fatalf("JSON identity-only checkpoint = (%v, %v)", identity.Msg(), identity.Err())
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("retired JSON identity Subscribe = %v, want InvalidArgument", err)
 	}
 
 	for _, tc := range []struct {
@@ -1254,56 +1257,38 @@ func TestCertifiedSubscribeFiltersCoveredOriginsAndRejectsMissingTailOverH2C(t *
 		hex.EncodeToString(remoteID[:]):    1,
 	}
 	replication := newReplicationRawClient(t, node.url)
-	for _, projection := range []pb.SubscribeProjection{
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-	} {
-		stream, err := replication.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-			Projection: projection, FromSeqPerOrigin: cursor,
-		}))
-		if err != nil {
-			t.Fatalf("Subscribe(%s): %v", projection, err)
-		}
-		for want := uint64(1); want <= 2; want++ {
-			if !stream.Receive() {
-				t.Fatalf("Subscribe(%s) remote seq %d: %v", projection, want, stream.Err())
-			}
-			frame := stream.Msg()
-			var origin []byte
-			var seq uint64
-			if projection == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY {
-				origin, seq = frame.GetIdentityChunk().GetOrigin(), frame.GetIdentityChunk().GetSeq()
-			} else {
-				origin, seq = frame.GetMutation().GetOrigin(), frame.GetMutation().GetSeq()
-			}
-			if !bytes.Equal(origin, remoteID[:]) || seq != want {
-				t.Fatalf("Subscribe(%s) frame = %v, want remote seq %d", projection, frame, want)
-			}
-		}
-		_ = stream.Close()
+	request := &pb.SubscribeRequest{
+		Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
+		FromSeqPerOrigin: cursor,
 	}
+	stream, err := replication.Subscribe(ctx, connect.NewRequest(request))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for want := uint64(1); want <= 2; want++ {
+		if !stream.Receive() {
+			t.Fatalf("Subscribe remote seq %d: %v", want, stream.Err())
+		}
+		frame := stream.Msg().GetMutation()
+		if !bytes.Equal(frame.GetOrigin(), remoteID[:]) || frame.GetSeq() != want {
+			t.Fatalf("Subscribe frame = %v, want remote seq %d", frame, want)
+		}
+	}
+	_ = stream.Close()
 
 	for i := 0; i < 16; i++ {
 		putLocal(fmt.Sprintf("evict-%d", i))
 	}
-	for _, projection := range []pb.SubscribeProjection{
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-	} {
-		stream, err := replication.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-			Projection: projection, FromSeqPerOrigin: cursor,
-		}))
-		if err == nil {
-			if stream.Receive() {
-				t.Fatalf("Subscribe(%s) streamed across missing remote history", projection)
-			}
-			err = stream.Err()
-			_ = stream.Close()
+	evicted, err := replication.Subscribe(ctx, connect.NewRequest(request))
+	if err == nil {
+		defer func() { _ = evicted.Close() }()
+		if evicted.Receive() {
+			t.Fatal("Subscribe streamed across missing remote history")
 		}
-		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("Subscribe(%s) evicted remote tail = %v, want FailedPrecondition", projection, err)
-		}
+		err = evicted.Err()
 	}
+	requireReplicationGapReason(t, err, "RETAINED_HISTORY_MISSING")
 }
 
 func TestPeerPumpColdSelfEchoReopensFilteredStreamOverH2C(t *testing.T) {

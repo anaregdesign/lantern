@@ -37,7 +37,7 @@ transport.
 | [`receipt_identity.go`](receipt_identity.go), [`receipt.go`](receipt.go), `receipt_*.go` | Identity and context validation feed each mutation's request builder. Receipt mutations share capability and continuity checks before going through the Connect transport helper. |
 | [`prefix.go`](prefix.go), [`edge_prefix.go`](edge_prefix.go), [`search.go`](search.go), [`search_incremental.go`](search_incremental.go) | Prefix scans and search build bounded requests and page through responses. Incremental search builds on the single-query request and response types. |
 | [`contribution_add.go`](contribution_add.go), [`contribution_delete.go`](contribution_delete.go), [`decay.go`](decay.go), [`create.go`](create.go), [`graph_mutation.go`](graph_mutation.go) | Contribution, decay, Create, and mixed mutation methods reuse the shared edge or receipt helpers according to the operation. |
-| [`backup.go`](backup.go), [`subscribe.go`](subscribe.go), [`subscribe_identity.go`](subscribe_identity.go), [`watch_changes.go`](watch_changes.go) | Backup and restore use `internal/graphcodec` for framing. The transport package consumes and closes each stream. Feature methods interpret frames, terminal errors, cursors, and checkpoints. |
+| [`backup.go`](backup.go), [`watch_changes.go`](watch_changes.go) | Backup and restore use `internal/graphcodec` for framing. The transport package consumes and closes each stream. Feature methods interpret frames, terminal errors, cursors, and checkpoints. |
 | [`status.go`](status.go), [`replication_status.go`](replication_status.go), [`health.go`](health.go), [`security.go`](security.go) | Status and identity methods wrap their read-only service calls. Health owns the HTTP probe and uses the client's configured HTTP transport. |
 
 ## Quick start
@@ -246,15 +246,9 @@ A few SDK-only types remain and are intentional, not redundant:
   (`map[string]*Vertex`, `map[string]map[string]float32`) that is more
   convenient for client-side traversal than `pb.Graph`'s flat slice shape.
   This is a deliberate shape transformation, not a duplicate data definition.
-- **`ChangeOrigin` / `ChangeCursor`** — comparable SDK-local cursor keys for
-  Subscribe's fixed 16-byte mutation origins. `ChangeEvent` remains a true
-  alias of the generated `pb.Mutation`; the SDK therefore stays `pb`-only
-  without creating a parallel mutation model or importing `core/hlc`.
-- **`IdentityCheckpoint` / `IdentityChunk`** — the opt-in CDC projection has
-  no graph payload. Its SDK-local shapes convert wire origins and Edge keys
-  into comparable values and separate the bootstrap checkpoint from mutation
-  chunks. They cannot accidentally expose a Vertex value, Edge weight, or
-  contribution ID to a cache invalidation consumer.
+- **`ScopedChangeCursor` / `ChangeFrame`** — public change feeds deliver
+  authorized resource invalidations, optional current images and an opaque
+  resume cursor bound to the subscription's scope.
 
 See [issue #106](https://github.com/anaregdesign/lantern/issues/106) for the
 design discussion.
@@ -269,36 +263,22 @@ design discussion.
 | Scan   | — | `ScanVertices`, `ScanVerticesAll`, `ScanVertexKeys`, `ScanVertexKeysAll`, `ScanEdges`, `ScanEdgesAll`, `CountVerticesByPrefix`, `DeleteVerticesByPrefix`, `DeleteEdgesByPrefix` |
 | Search | `SearchVertices`, `SearchVerticesPage` | `SearchVerticesIter` |
 | Graph  | `Illuminate` | — |
-| Replication | `Subscribe`, `BootstrapIdentity`, `SubscribeIdentity` (server-stream iter.Seq2) | — |
+| Change feed | `WatchChanges` (server-stream `iter.Seq2`) | — |
 | Status | `Ping`, `GetServerStatus`, `GetReplicationStatus` | — |
 | Backup | — | `Backup` / `Restore` |
 
-`Subscribe` accepts a `ChangeCursor` whose values are the next sequence
-expected per origin and yields `*ChangeEvent` mutations directly. Use
-`ChangeOriginFromBytes(event.GetOrigin())` to obtain the comparable cursor key;
-`ChangeOrigin.String()` returns the canonical 32-character hex form used on
-the wire and in diagnostics.
+Use `WatchChanges(ctx, WatchChangesOptions{Prefix: "orders:", Bootstrap: true})`
+to open a scoped change feed. `ChangeIdentity` yields Vertex and Edge
+invalidations. `ChangeValue` also yields the current local image when available.
+Keep the bootstrap tail open while revalidating cached entries with authorized
+reads. Apply every invalidation in a frame before durably storing its cursor.
+Resume with the stored cursor on the same responder and with the same prefix
+and projection. An `ErrChangeGap` when resuming requires a fresh bootstrap and
+revalidation. Cancel the context or break iteration to release the subscriber.
 
-`BootstrapIdentity(ctx)` starts the payload-free CDC projection and yields an
-`*IdentityCheckpoint` first, followed by bounded `*IdentityChunk` events.
-`SubscribeIdentity(ctx, cursor)` resumes with a nonempty per-origin vector of
-**next** sequences. Type-switch on `IdentityChange` to handle the two event
-shapes. A checkpoint is the responder's atomic publication cut, not a
-cluster-wide freshness guarantee. Mark resident cache entries Unknown and
-revalidate them in bounded batches while consuming the live tail. Persist
-invalidated identities and the cursor atomically. `IdentityChunk.NextCursor`
-rejects a non-final chunk; call it only after all chunks of that mutation have
-been applied durably. Replayed final chunks are idempotent. `ErrIdentityGap`
-means the stream cannot prove contiguous progress, so bootstrap and revalidate
-again. Neither HLC ordering nor a quiet stream proves cache freshness.
-
-Both identity methods are long-lived streams. Cancel their context or break
-iteration to release the server subscriber. SDK retries are disabled for these
-methods; callers own the durable cursor across reconnects and endpoint
-failover. Lantern currently has one deployment-wide graph security domain:
-identity prefixes are not tenant access controls.
-`IdentityOperationDeleteEdgeContribution` carries only an Edge `(tail, head)`
-cache invalidation; the stream never reveals which Add row was removed.
+Clients migrating from `Subscribe`, `BootstrapIdentity` or `SubscribeIdentity`
+start with a fresh `WatchChanges` bootstrap. Resume uses the opaque cursor
+issued by that stream. Its scope and projection determine the available data.
 
 `AddEdge` is **additive** (multiple calls add weight, each contribution
 carries its own TTL); `PutEdge` is **idempotent replace** (single weight,

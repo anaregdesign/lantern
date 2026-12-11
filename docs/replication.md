@@ -575,7 +575,7 @@ Consequence:
   origins absent from the cursor are delivered from the oldest
   retained entry (so a freshly-joined origin is picked up
   automatically). Under the same publication cut used to register the
-  live tail, full and identity-only Subscribe prove that each needed
+  live tail, native Subscribe proves that each needed
   origin-anchored entry through the published frontier is still retained.
   A genuinely missing origin entry returns `FailedPrecondition` (`gapped`)
   for Snapshot repair; evicting unrelated already-consumed entries does
@@ -685,7 +685,7 @@ append failed. A publication fault rejects new Subscribe/Snapshot attempts
 until repair, and closes every stream from the previous generation even if
 repair completes quickly.
 
-Ordinary signed Subscribe and native `WatchChanges` share a replay-reference
+Ordinary signed Subscribe and public `WatchChanges` share a replay-reference
 budget equal to two full configured relay windows. The server reserves the
 actual retained suffix
 before copying its references or opening the Tarp read view, and releases the
@@ -695,10 +695,10 @@ the peer can retry its committed cursor. This pressure does not trigger a
 Snapshot. This budget covers retained references. Frame limits and Tarp's
 retained DATA observations remain independent.
 
-Signed namespaced full and identity-only `Subscribe` prove portable resume
-before replay admission without storing a per-Origin prefix table. They
-scan the existing compact relay references for the earliest qualifying local
-position and compare their count with the requested positions in the fully
+Signed namespaced `Subscribe` proves portable resume before replay admission
+without storing a per-Origin prefix table. It scans the existing compact
+relay references for the earliest qualifying local position and compares
+their count with the requested positions in the fully
 verified Origin frontier. Commit and restart certify unique retained positions
 through each Origin's selected terminal; a Snapshot boundary drops the
 previous suffix. The qualifying references are therefore a subset of the
@@ -710,7 +710,7 @@ size, separate from the decoded request cursor, Origin verification, retained
 ring, replay credit and decoder. This adds no Origin cap to the existing
 server request limit; the caller's inline producer policy is independent.
 
-Native `WatchChanges` resume verifies the full selected Origin count and root
+Public `WatchChanges` resume verifies the full selected Origin count and root
 under the subscription's publication cut. It keeps prefix evidence for at most
 the first 128 Origins, the public cursor envelope, and scans the compact relay
 references without copying the ring. Commits and restart certify that retained

@@ -71,16 +71,6 @@ export type {
   PutOutcome,
   VertexPutResult,
 } from "./client.js";
-export { IdentityNextCursor } from "./changes.js";
-export type {
-  IdentityCheckpointFrame,
-  IdentityChunkFrame,
-  IdentityEdgeKey,
-  IdentityFrame,
-  IdentityHlc,
-  IdentityOperation,
-  IdentitySubscribeOptions,
-} from "./changes.js";
 export {
   createIncrementalSearch,
   DEFAULT_DEBOUNCE_MS,

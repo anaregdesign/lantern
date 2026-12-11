@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,7 +20,9 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/replication"
+	"github.com/anaregdesign/lantern/server/service"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -213,7 +217,31 @@ func receiptVertexTailFixtures(
 	return put, putStamp, deleteMutation, deleteStamp
 }
 
-func TestIdentityCDC_SupersededEdgePutDoesNotReviveUnloggedEndpoint(t *testing.T) {
+func fullMutationTail(t *testing.T, ctx context.Context, url string, next uint64) *connect.ServerStreamForClient[pb.SubscribeResponse] {
+	t.Helper()
+	feed, err := newReplicationRawClient(t, url).Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
+		FromLocalSeq: next, AcceptGraphMutations: true, AcceptReceiptEnvelopes: true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = feed.Close() })
+	return feed
+}
+
+func tailMutation(t *testing.T, feed *connect.ServerStreamForClient[pb.SubscribeResponse], origin hlc.NodeID, seq uint64) *pb.Mutation {
+	t.Helper()
+	if !feed.Receive() {
+		t.Fatalf("native tail missed %x/%d: %v", origin, seq, feed.Err())
+	}
+	mutation := feed.Msg().GetMutation()
+	if mutation.GetSeq() != seq || !bytes.Equal(mutation.GetOrigin(), origin[:]) {
+		t.Fatalf("native tail frame = %+v, want %x/%d", feed.Msg(), origin, seq)
+	}
+	return mutation
+}
+
+func TestMutationWire_SupersededEdgePutDoesNotReviveUnloggedEndpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	origin := newPumpNode(t, hlc.NodeID{0xD1, 0x21})
@@ -257,17 +285,7 @@ func TestIdentityCDC_SupersededEdgePutDoesNotReviveUnloggedEndpoint(t *testing.T
 	if !ok {
 		t.Fatal("seed mutations did not enter the log")
 	}
-	feed, err := newReplicationRawClient(t, origin.url).Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		Bootstrap:  true,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() || feed.Msg().GetCheckpoint() == nil {
-		t.Fatalf("identity CDC missed initial checkpoint: %v", feed.Err())
-	}
+	feed := fullMutationTail(t, ctx, origin.url, before+1)
 	stale, err := origin.raw.PutEdges(ctx, connect.NewRequest(&pb.PutEdgesRequest{Edges: []*pb.Edge{{
 		Tail: "lww/tail", Head: "lww/head", Weight: 9, Expiration: expiration,
 	}}}))
@@ -289,15 +307,9 @@ func TestIdentityCDC_SupersededEdgePutDoesNotReviveUnloggedEndpoint(t *testing.T
 	if err != nil || len(accepted.Msg.GetOutcomes()) != 1 || accepted.Msg.GetOutcomes()[0] != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
 		t.Fatalf("accepted Edge Put over h2c = %v, %v", accepted, err)
 	}
-	if !feed.Receive() {
-		t.Fatalf("identity CDC missed accepted control Put: %v", feed.Err())
-	}
-	chunk := feed.Msg().GetIdentityChunk()
-	if chunk == nil || chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_PUT_EDGE ||
-		hex.EncodeToString(chunk.GetOrigin()) != hex.EncodeToString(origin.nodeID[:]) ||
-		chunk.GetSeq() != 2 || len(chunk.GetEdgeKeys()) != 1 ||
-		chunk.GetEdgeKeys()[0].GetTail() != "lww/control" || chunk.GetEdgeKeys()[0].GetHead() != "lww/new" {
-		t.Fatalf("identity CDC emitted a stale or wrong Edge Put: %+v", feed.Msg())
+	entries := tailMutation(t, feed, origin.nodeID, 2).GetOp().GetReplicatedPutEdges().GetEntries()
+	if len(entries) != 1 || !proto.Equal(entries[0].GetLive(), &pb.Edge{Tail: "lww/control", Head: "lww/new", Weight: 3, Expiration: expiration}) {
+		t.Fatalf("native tail emitted a stale or wrong Edge Put: %+v", feed.Msg())
 	}
 	for follower.svc.LocalSeq(origin.nodeID) != 2 {
 		if err := ctx.Err(); err != nil {
@@ -311,10 +323,8 @@ func TestIdentityCDC_SupersededEdgePutDoesNotReviveUnloggedEndpoint(t *testing.T
 	if weight, ok := follower.cache.GetWeight("lww/control", "lww/new"); !ok || weight != 3 {
 		t.Fatalf("follower accepted control Edge = %v/%v, want 3/true", weight, ok)
 	}
-	// One wire batch now mixes a stale loser, a live winner, and a born-
-	// expired causal barrier. The private WAL sidecar can represent these
-	// receiver-local decisions, while current identity CDC still projects
-	// only the two accepted identities in their request order.
+	// A mixed batch relays the live winner and exact causal barrier in request
+	// order. The superseded Edge has no accepted effect.
 	mixed, err := origin.raw.PutEdges(ctx, connect.NewRequest(&pb.PutEdgesRequest{Edges: []*pb.Edge{
 		{Tail: "lww/tail", Head: "lww/head", Weight: 8, Expiration: expiration},
 		{Tail: "mixed/live", Head: "mixed/head", Weight: 4, Expiration: expiration},
@@ -326,15 +336,10 @@ func TestIdentityCDC_SupersededEdgePutDoesNotReviveUnloggedEndpoint(t *testing.T
 		mixed.Msg.GetOutcomes()[2] != pb.PutOutcome_PUT_OUTCOME_EXPIRED {
 		t.Fatalf("mixed Edge Put outcomes over h2c = %v, %v", mixed, err)
 	}
-	if !feed.Receive() {
-		t.Fatalf("identity CDC missed mixed accepted Put: %v", feed.Err())
-	}
-	chunk = feed.Msg().GetIdentityChunk()
-	if chunk == nil || chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_PUT_EDGE ||
-		chunk.GetSeq() != 3 || len(chunk.GetEdgeKeys()) != 2 ||
-		chunk.GetEdgeKeys()[0].GetTail() != "mixed/live" || chunk.GetEdgeKeys()[0].GetHead() != "mixed/head" ||
-		chunk.GetEdgeKeys()[1].GetTail() != "mixed/expired" || chunk.GetEdgeKeys()[1].GetHead() != "mixed/head" {
-		t.Fatalf("identity CDC changed mixed Put projection: %+v", feed.Msg())
+	entries = tailMutation(t, feed, origin.nodeID, 3).GetOp().GetReplicatedPutEdges().GetEntries()
+	if len(entries) != 2 || !proto.Equal(entries[0].GetLive(), &pb.Edge{Tail: "mixed/live", Head: "mixed/head", Weight: 4, Expiration: expiration}) ||
+		!proto.Equal(entries[1].GetCausalBarrier(), &pb.EdgeCausalBarrier{Tail: "mixed/expired", Head: "mixed/head"}) {
+		t.Fatalf("native tail changed mixed Put effects: %+v", feed.Msg())
 	}
 	for follower.svc.LocalSeq(origin.nodeID) != 3 {
 		if err := ctx.Err(); err != nil {
@@ -353,7 +358,7 @@ func TestIdentityCDC_SupersededEdgePutDoesNotReviveUnloggedEndpoint(t *testing.T
 	}
 }
 
-func TestIdentityCDC_DedupedAddDoesNotReviveEndpoint(t *testing.T) {
+func TestMutationWire_DedupedAddDoesNotReviveEndpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	origin := newPumpNode(t, hlc.NodeID{0xD1, 0x31})
@@ -400,17 +405,7 @@ func TestIdentityCDC_DedupedAddDoesNotReviveEndpoint(t *testing.T) {
 			t.Fatalf("%x exposed Edge without endpoint", node.nodeID)
 		}
 	}
-	feed, err := newReplicationRawClient(t, origin.url).Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		Bootstrap:  true,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() || feed.Msg().GetCheckpoint() == nil {
-		t.Fatalf("identity CDC missed checkpoint: %v", feed.Err())
-	}
+	feed := fullMutationTail(t, ctx, origin.url, 3)
 	if got := add(firstID); got != 1 {
 		t.Fatalf("dedup Add effective weight = %v, want 1", got)
 	}
@@ -423,14 +418,10 @@ func TestIdentityCDC_DedupedAddDoesNotReviveEndpoint(t *testing.T) {
 			t.Fatalf("%x revealed old Edge on dedup Add", node.nodeID)
 		}
 	}
-	if !feed.Receive() {
-		t.Fatalf("identity CDC missed conservative Add event: %v", feed.Err())
-	}
-	chunk := feed.Msg().GetIdentityChunk()
-	if chunk == nil || chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_ADD_EDGE ||
-		len(chunk.GetVertexKeys()) != 0 || len(chunk.GetEdgeKeys()) != 1 ||
-		chunk.GetEdgeKeys()[0].GetTail() != "dedup/tail" || chunk.GetEdgeKeys()[0].GetHead() != "dedup/head" {
-		t.Fatalf("dedup Add identity projection = %+v", feed.Msg())
+	firstAdd := tailMutation(t, feed, origin.nodeID, 3).GetOp().GetAddEdges()
+	wantEdge := &pb.Edge{Tail: "dedup/tail", Head: "dedup/head", Weight: 1, Expiration: expiration}
+	if !proto.Equal(firstAdd, &pb.AddEdgesRequest{Edges: []*pb.Edge{wantEdge}, ContribIds: [][]byte{firstID}}) {
+		t.Fatalf("dedup Add native effect = %+v", feed.Msg())
 	}
 	secondID := make([]byte, 24)
 	secondID[0] = 2
@@ -446,21 +437,22 @@ func TestIdentityCDC_DedupedAddDoesNotReviveEndpoint(t *testing.T) {
 			t.Fatalf("%x new Add Edge = %v/%t, want 2/true", node.nodeID, weight, ok)
 		}
 	}
-	if !feed.Receive() || feed.Msg().GetIdentityChunk() == nil || feed.Msg().GetIdentityChunk().GetSeq() != 4 {
-		t.Fatalf("identity CDC missed new Add before mixed batch: %v", feed.Err())
+	if got := tailMutation(t, feed, origin.nodeID, 4).GetOp().GetAddEdges(); !proto.Equal(got, &pb.AddEdgesRequest{Edges: []*pb.Edge{wantEdge}, ContribIds: [][]byte{secondID}}) {
+		t.Fatalf("native tail missed exact new Add before mixed batch: %+v", got)
 	}
-	// This receipt-less batch has no accepted-index sidecar, so identity
-	// CDC conservatively names every original key.
+	// The Original contains all inputs. The receiver suppresses duplicates
+	// using the retained contribution identities, preserving the exact weights.
 	thirdID := make([]byte, 24)
 	thirdID[0] = 3
-	mixed, err := origin.raw.AddEdges(ctx, connect.NewRequest(&pb.AddEdgesRequest{
+	mixedRequest := &pb.AddEdgesRequest{
 		Edges: []*pb.Edge{
 			{Tail: "dedup/tail", Head: "dedup/head", Weight: 1, Expiration: expiration},
 			{Tail: "dedup/tail", Head: "dedup/head", Weight: 3, Expiration: expiration},
 			{Tail: "fresh/tail", Head: "fresh/head", Weight: 1, Expiration: expiration},
 		},
 		ContribIds: [][]byte{firstID, thirdID, nil},
-	}))
+	}
+	mixed, err := origin.raw.AddEdges(ctx, connect.NewRequest(mixedRequest))
 	if err != nil {
 		t.Fatalf("mixed AddEdges over h2c: %v", err)
 	}
@@ -468,16 +460,8 @@ func TestIdentityCDC_DedupedAddDoesNotReviveEndpoint(t *testing.T) {
 		mixed.Msg.GetEffectiveWeights()[0] != 2 || mixed.Msg.GetEffectiveWeights()[1] != 5 || mixed.Msg.GetEffectiveWeights()[2] != 1 {
 		t.Fatalf("mixed AddEdges over h2c = %v, %v", mixed, err)
 	}
-	if !feed.Receive() {
-		t.Fatalf("identity CDC missed mixed Add: %v", feed.Err())
-	}
-	chunk = feed.Msg().GetIdentityChunk()
-	if chunk == nil || chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_ADD_EDGE ||
-		chunk.GetSeq() != 5 || len(chunk.GetEdgeKeys()) != 3 ||
-		chunk.GetEdgeKeys()[0].GetTail() != "dedup/tail" ||
-		chunk.GetEdgeKeys()[1].GetTail() != "dedup/tail" ||
-		chunk.GetEdgeKeys()[2].GetTail() != "fresh/tail" {
-		t.Fatalf("mixed Add changed conservative identity projection: %+v", feed.Msg())
+	if got := tailMutation(t, feed, origin.nodeID, 5).GetOp().GetAddEdges(); !proto.Equal(got, mixedRequest) {
+		t.Fatalf("native tail changed mixed Add Original: %+v", got)
 	}
 	waitForOrigin(5)
 	for _, node := range []*pumpNode{origin, follower} {
@@ -490,9 +474,9 @@ func TestIdentityCDC_DedupedAddDoesNotReviveEndpoint(t *testing.T) {
 	}
 }
 
-func TestIdentityCDC_ReceiptAddReceiverAheadProjectsOnlyAcceptedEdges(t *testing.T) {
+func TestMutationWire_ReceiptAddReceiverAheadRetainsOriginalAndExactEffects(t *testing.T) {
 	if testing.Short() {
-		t.Skip("skipping public three-replica receipt Add identity projection")
+		t.Skip("skipping three-replica Receipt Add tail")
 	}
 	a := newReceiptProtocolWireServer(t, hlc.NodeID{0xD1, 0x41}, 16)
 	b := newReceiptProtocolWireServer(t, hlc.NodeID{0xD1, 0x42}, 16)
@@ -574,16 +558,13 @@ func TestIdentityCDC_ReceiptAddReceiverAheadProjectsOnlyAcceptedEdges(t *testing
 	}
 
 	for _, replica := range []struct {
-		name       string
-		wire       receiptProtocolWireServer
-		seedSeq    uint64
-		accepted   []bool
-		identityOp pb.IdentityOperation
-		keys       []*pb.EdgeKey
+		name     string
+		wire     receiptProtocolWireServer
+		seedSeq  uint64
+		accepted []bool
 	}{
-		{"B", b, bSeedSeq, []bool{false, true}, pb.IdentityOperation_IDENTITY_OPERATION_ADD_EDGE,
-			[]*pb.EdgeKey{{Tail: edges[1].GetTail(), Head: edges[1].GetHead()}}},
-		{"C", c, cSeedSeq, []bool{false, false}, pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY, nil},
+		{"B", b, bSeedSeq, []bool{false, true}},
+		{"C", c, cSeedSeq, []bool{false, false}},
 	} {
 		t.Run(replica.name, func(t *testing.T) {
 			stop := startReceiptProtocolPump(t, ctx, "A->"+replica.name+" receiver-ahead", replica.wire, a)
@@ -635,45 +616,20 @@ func TestIdentityCDC_ReceiptAddReceiverAheadProjectsOnlyAcceptedEdges(t *testing
 			if err := full.Close(); err != nil {
 				t.Fatalf("%s close full stream: %v", replica.name, err)
 			}
-
-			identity, err := newReplicationRawClient(t, replica.wire.server.url).Subscribe(
-				ctx, connect.NewRequest(&pb.SubscribeRequest{
-					Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-					FromSeqPerOrigin: cursor,
-				}),
-			)
-			if err != nil {
-				t.Fatalf("%s identity Subscribe: %v", replica.name, err)
-			}
-			if !identity.Receive() {
-				t.Fatalf("%s identity frame: %v", replica.name, identity.Err())
-			}
-			chunk := identity.Msg().GetIdentityChunk()
-			if chunk == nil || chunk.GetSeq() != aSeq ||
-				!bytes.Equal(chunk.GetOrigin(), a.config.NodeID[:]) ||
-				chunk.GetOperation() != replica.identityOp ||
-				chunk.GetChunkIndex() != 0 || chunk.GetFirstItemIndex() != 0 || !chunk.GetIsLast() ||
-				len(chunk.GetVertexKeys()) != 0 || !proto.Equal(&pb.IdentityChunk{EdgeKeys: chunk.GetEdgeKeys()},
-				&pb.IdentityChunk{EdgeKeys: replica.keys}) {
-				t.Fatalf("%s identity-only Add projection = %+v, want %s with keys %v",
-					replica.name, identity.Msg(), replica.identityOp, replica.keys)
-			}
-			if err := identity.Close(); err != nil {
-				t.Fatalf("%s close identity stream: %v", replica.name, err)
-			}
 		})
 	}
 }
 
 // Synthetic log entries exercise malformed/fail-closed projection over
 // Connect/h2c; these fixtures are not public receipt admission proofs.
-func TestIdentityCDC_ReceiptEdgeDeleteTailFailsClosedAndPreservesCursor(t *testing.T) {
+func TestMutationWire_ReceiptEdgeDeleteTailPreservesEffectsAndFailsClosed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	origin := hlc.NodeID{0xD1, 0x15}
 	node := newPumpNode(t, origin)
 	rep := newReplicationRawClient(t, node.url)
-	for seq, accepted := range [][]bool{{true, false}, {false}} {
+	wantAccepted := [][]bool{{true, false}, {false}}
+	for seq, accepted := range wantAccepted {
 		mutation, stamp := receiptEdgeDeleteTailFixture(t, origin, uint64(seq+1), accepted)
 		if _, err := node.log.Append(mutation, stamp); err != nil {
 			t.Fatal(err)
@@ -696,42 +652,19 @@ func TestIdentityCDC_ReceiptEdgeDeleteTailFailsClosedAndPreservesCursor(t *testi
 		t.Fatal(err)
 	}
 	defer func() { _ = full.Close() }()
-	for seq, count := range []int{2, 1} {
-		if !full.Receive() {
-			t.Fatalf("receipt full frame %d: %v", seq+1, full.Err())
-		}
-		mutation := full.Msg().GetMutation()
-		call := mutation.GetOp().GetReplicatedReceiptEdgeDelete()
-		if mutation.GetSeq() != uint64(seq+1) || call == nil || len(call.GetItems()) != count || mutation.GetOp().GetDeleteEdges() != nil {
+	for seq, accepted := range wantAccepted {
+		mutation := tailMutation(t, full, origin, uint64(seq+1))
+		items := mutation.GetOp().GetReplicatedReceiptEdgeDelete().GetItems()
+		if len(items) != len(accepted) || mutation.GetOp().GetDeleteEdges() != nil {
 			t.Fatalf("receipt full frame %d lost envelope: %+v", seq+1, full.Msg())
 		}
+		for index, item := range items {
+			if item.GetCausallyAccepted() != accepted[index] || item.GetReceipt().GetOriginalResult().GetDeleteEdgeExisted() != accepted[index] ||
+				item.GetKey().GetTail() != "edge/tail" || item.GetKey().GetHead() != "edge/"+strconv.Itoa(index) {
+				t.Fatalf("receipt frame %d changed exact item %d: %+v", seq+1, index, item)
+			}
+		}
 	}
-	identity, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-		Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): 1},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = identity.Close() }()
-	if !identity.Receive() {
-		t.Fatalf("accepted identity: %v", identity.Err())
-	}
-	accepted := identity.Msg().GetIdentityChunk()
-	if accepted == nil || accepted.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_DELETE_EDGE ||
-		accepted.GetSeq() != 1 || len(accepted.GetEdgeKeys()) != 1 || accepted.GetEdgeKeys()[0].GetHead() != "edge/0" {
-		t.Fatalf("accepted identity = %+v", identity.Msg())
-	}
-	if !identity.Receive() {
-		t.Fatalf("receipt-only identity: %v", identity.Err())
-	}
-	marker := identity.Msg().GetIdentityChunk()
-	if marker == nil || marker.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY ||
-		marker.GetSeq() != 2 || marker.GetChunkIndex() != 0 || marker.GetFirstItemIndex() != 0 ||
-		!marker.GetIsLast() || len(marker.GetVertexKeys())+len(marker.GetEdgeKeys()) != 0 {
-		t.Fatalf("receipt-only marker = %+v", identity.Msg())
-	}
-
 	bad, stamp := receiptEdgeDeleteTailFixture(t, origin, 3, []bool{false})
 	bad.GetOp().GetReplicatedReceiptEdgeDelete().Items[0].Receipt.IntentSha256[0] ^= 1
 	if _, err := node.log.Append(bad, stamp); err != nil {
@@ -750,7 +683,7 @@ func TestIdentityCDC_ReceiptEdgeDeleteTailFailsClosedAndPreservesCursor(t *testi
 	}
 }
 
-func TestIdentityCDC_VertexReceiptTailsUseRealWireAndFailClosed(t *testing.T) {
+func TestMutationWire_VertexReceiptTailsPreserveEffectsAndFailClosed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	origin := hlc.NodeID{0xD1, 0x16}
@@ -808,36 +741,6 @@ func TestIdentityCDC_VertexReceiptTailsUseRealWireAndFailClosed(t *testing.T) {
 		t.Fatalf("Vertex Delete receipt envelope changed over h2c: %+v", full.Msg())
 	}
 
-	identity, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-		Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): 1},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = identity.Close() }()
-	if !identity.Receive() {
-		t.Fatalf("Vertex Put identity frame: %v", identity.Err())
-	}
-	putIdentity := identity.Msg().GetIdentityChunk()
-	if putIdentity == nil ||
-		putIdentity.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_PUT_VERTEX ||
-		putIdentity.GetSeq() != 1 ||
-		!reflect.DeepEqual(putIdentity.GetVertexKeys(),
-			[]string{"vertex/permanent", "vertex/expired"}) {
-		t.Fatalf("Vertex Put identity projection = %+v", identity.Msg())
-	}
-	if !identity.Receive() {
-		t.Fatalf("Vertex Delete receipt-only identity frame: %v", identity.Err())
-	}
-	deleteIdentity := identity.Msg().GetIdentityChunk()
-	if deleteIdentity == nil ||
-		deleteIdentity.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY ||
-		deleteIdentity.GetSeq() != 2 || !deleteIdentity.GetIsLast() ||
-		len(deleteIdentity.GetVertexKeys())+len(deleteIdentity.GetEdgeKeys()) != 0 {
-		t.Fatalf("Vertex Delete receipt-only projection = %+v", identity.Msg())
-	}
-
 	bad := proto.Clone(deleteMutation).(*pb.Mutation)
 	bad.Seq = 3
 	bad.Hlc.Logical++
@@ -862,39 +765,58 @@ func TestIdentityCDC_VertexReceiptTailsUseRealWireAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestIdentityCDC_BootstrapLiveExactVictimsAndFullCompatibility(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+func newScopedCDCWire(t *testing.T, data *service.LanternService) graphv1connect.LanternChangeServiceClient {
+	t.Helper()
+	adapter, err := service.NewChangeConnectHandler(data, service.ChangeServiceOptions{
+		CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{7}}}, CurrentKeyVersion: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, handler := graphv1connect.NewLanternChangeServiceHandler(adapter)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return graphv1connect.NewLanternChangeServiceClient(server.Client(), server.URL)
+}
+
+func openScopedCDCStream(t *testing.T, ctx context.Context, client graphv1connect.LanternChangeServiceClient, prefix string) *connect.ServerStreamForClient[pb.WatchChangesResponse] {
+	t.Helper()
+	feed, err := client.WatchChanges(ctx, connect.NewRequest(&pb.WatchChangesRequest{
+		Prefix: prefix, Bootstrap: true, Projection: pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = feed.Close() })
+	if !feed.Receive() || !feed.Msg().GetBootstrap() || len(feed.Msg().GetCursor()) == 0 || len(feed.Msg().GetInvalidations()) != 0 {
+		t.Fatalf("invalid scoped CDC bootstrap: (%v,%v)", feed.Msg(), feed.Err())
+	}
+	return feed
+}
+
+func nextScopedInvalidations(t *testing.T, feed *connect.ServerStreamForClient[pb.WatchChangesResponse]) []*pb.ChangeInvalidation {
+	t.Helper()
+	for feed.Receive() {
+		if entries := feed.Msg().GetInvalidations(); len(entries) != 0 {
+			return entries
+		}
+	}
+	t.Fatalf("missing scoped CDC invalidation: %v", feed.Err())
+	return nil
+}
+
+func TestScopedCDC_ExactVictimsAndIdentityPayload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
-	origin := hlc.NodeID{0xD1, 0x01}
-	node := newPumpNode(t, origin)
-	rep := newReplicationRawClient(t, node.url)
+	node := newPumpNode(t, hlc.NodeID{0xD1, 0x01})
+	changes := newScopedCDCWire(t, node.svc.WithDataNamespace())
 	if _, err := node.raw.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: []*pb.Vertex{
 		{Key: "cap/one", Value: &pb.Vertex_String_{String_: "PRIVATE-VALUE"}},
 		{Key: "cap/two", Value: &pb.Vertex_String_{String_: "PRIVATE-VALUE"}},
 	}})); err != nil {
 		t.Fatal(err)
 	}
-	full, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{FromLocalSeq: 1}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !full.Receive() || full.Msg().GetMutation() == nil || full.Msg().GetIdentityChunk() != nil {
-		t.Fatalf("default Subscribe no longer returns full Mutation: (%v,%v)", full.Msg(), full.Err())
-	}
-	_ = full.Close()
-
-	feed, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() {
-		t.Fatalf("bootstrap checkpoint: %v", feed.Err())
-	}
-	checkpoint := feed.Msg().GetCheckpoint()
-	if checkpoint == nil || checkpoint.GetLastSeqPerOrigin()[hex.EncodeToString(origin[:])] != 1 || feed.Msg().GetMutation() != nil {
-		t.Fatalf("bad identity checkpoint: %+v", feed.Msg())
-	}
+	feed := openScopedCDCStream(t, ctx, changes, "")
 	if _, err := node.raw.DeleteVerticesByPrefix(ctx, connect.NewRequest(&pb.DeleteVerticesByPrefixRequest{Prefix: "cap/", Limit: 1})); err != nil {
 		t.Fatal(err)
 	}
@@ -907,147 +829,58 @@ func TestIdentityCDC_BootstrapLiveExactVictimsAndFullCompatibility(t *testing.T)
 	if _, err := node.raw.DeleteEdge(ctx, connect.NewRequest(&pb.DeleteEdgeRequest{Tail: "edge/a", Head: "edge/b"})); err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []struct {
-		seq  uint64
-		op   pb.IdentityOperation
-		tail string
-		head string
-	}{
-		{seq: 2, op: pb.IdentityOperation_IDENTITY_OPERATION_DELETE_VERTEX},
-		{seq: 3, op: pb.IdentityOperation_IDENTITY_OPERATION_ADD_EDGE, tail: "edge/a", head: "edge/b"},
-		{seq: 4, op: pb.IdentityOperation_IDENTITY_OPERATION_PUT_EDGE, tail: "edge/a", head: "edge/c"},
-		{seq: 5, op: pb.IdentityOperation_IDENTITY_OPERATION_DELETE_EDGE, tail: "edge/a", head: "edge/b"},
-	} {
-		if !feed.Receive() {
-			t.Fatalf("identity event seq %d: %v", expected.seq, feed.Err())
+	for _, expected := range []*pb.EdgeKey{nil, {Tail: "edge/a", Head: "edge/b"}, {Tail: "edge/a", Head: "edge/c"}, {Tail: "edge/a", Head: "edge/b"}} {
+		entries := nextScopedInvalidations(t, feed)
+		if len(entries) != 1 || entries[0].GetCurrentImage() != nil {
+			t.Fatalf("unexpected identity projection: %+v", feed.Msg())
 		}
-		chunk := feed.Msg().GetIdentityChunk()
-		if chunk == nil || chunk.GetSeq() != expected.seq || chunk.GetOperation() != expected.op || !chunk.GetIsLast() || chunk.GetChunkIndex() != 0 || len(chunk.GetOrigin()) != 16 || feed.Msg().GetMutation() != nil {
-			t.Fatalf("bad identity event seq %d: %+v", expected.seq, feed.Msg())
-		}
-		if expected.seq == 2 {
-			if len(chunk.GetVertexKeys()) != 1 || !strings.HasPrefix(chunk.GetVertexKeys()[0], "cap/") {
-				t.Fatalf("prefix did not project exact victim: %+v", chunk)
+		if expected == nil {
+			victim := entries[0].GetVertexKey()
+			if victim != "cap/one" && victim != "cap/two" {
+				t.Fatalf("prefix did not project exact victim: %+v", feed.Msg())
 			}
 			survivor := "cap/one"
-			if chunk.GetVertexKeys()[0] == survivor {
+			if victim == survivor {
 				survivor = "cap/two"
 			}
 			if _, err := node.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: survivor})); err != nil {
 				t.Fatalf("capped prefix removed survivor: %v", err)
 			}
-		} else if len(chunk.GetEdgeKeys()) != 1 || chunk.GetEdgeKeys()[0].GetTail() != expected.tail || chunk.GetEdgeKeys()[0].GetHead() != expected.head {
-			t.Fatalf("edge operation projected wrong pair: %+v", chunk)
+		} else if !proto.Equal(entries[0].GetEdgeKey(), expected) {
+			t.Fatalf("edge operation projected wrong pair: %+v", entries[0])
 		}
 		encoded, err := protojson.Marshal(feed.Msg())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(encoded), "PRIVATE-VALUE") || strings.Contains(string(encoded), "PRIVATE-CONTRIBUTION-ID!") || strings.Contains(string(encoded), "72.5") || strings.Contains(string(encoded), "91.25") {
-			t.Fatalf("identity frame leaked payload: %s", encoded)
+		for _, hidden := range []string{"PRIVATE-VALUE", "PRIVATE-CONTRIBUTION-ID!", "72.5", "91.25"} {
+			if strings.Contains(string(encoded), hidden) {
+				t.Fatalf("scoped identity frame leaked payload: %s", encoded)
+			}
 		}
 	}
 }
 
-func TestIdentityCDC_ChunkedPluralAndVectorGap(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-	origin := hlc.NodeID{0xD1, 0x02}
-	node := newPumpNodeWithSearch(t, origin, 3, true)
-	rep := newReplicationRawClient(t, node.url)
-	vertices := make([]*pb.Vertex, 1025)
-	for i := range vertices {
-		vertices[i] = &pb.Vertex{Key: "bulk/" + strconv.Itoa(i), Value: &pb.Vertex_String_{String_: "PRIVATE-VALUE"}}
-	}
-	feed, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() || feed.Msg().GetCheckpoint() == nil {
-		t.Fatalf("missing bootstrap checkpoint: %v", feed.Err())
-	}
-	if _, err := node.raw.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: vertices})); err != nil {
-		t.Fatal(err)
-	}
-	for i, count := range []int{1024, 1} {
-		if !feed.Receive() {
-			t.Fatalf("plural chunk %d: %v", i, feed.Err())
-		}
-		chunk := feed.Msg().GetIdentityChunk()
-		if chunk == nil || chunk.GetSeq() != 1 || len(chunk.GetVertexKeys()) != count || chunk.GetChunkIndex() != uint32(i) || chunk.GetIsLast() != (i == 1) || proto.Size(feed.Msg()) > 1<<20 {
-			t.Fatalf("plural chunk %d invalid: %+v", i, feed.Msg())
-		}
-	}
-	for i := 2; i <= 4; i++ {
-		if _, err := node.raw.DeleteVertex(ctx, connect.NewRequest(&pb.DeleteVertexRequest{Key: "gap/key"})); err != nil {
-			t.Fatal(err)
-		}
-	}
-	resume, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): 3}}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resume.Close() }()
-	for _, seq := range []uint64{3, 4} {
-		if !resume.Receive() || resume.Msg().GetIdentityChunk().GetSeq() != seq {
-			t.Fatalf("resume seq %d: (%v,%v)", seq, resume.Msg(), resume.Err())
-		}
-	}
-	gap, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(origin[:]): 1}}))
-	if err == nil {
-		if gap.Receive() {
-			t.Fatalf("evicted seq was silently skipped: %+v", gap.Msg())
-		}
-		err = gap.Err()
-		_ = gap.Close()
-	}
-	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "gapped") {
-		t.Fatalf("evicted vector error = %v", err)
-	}
-	bad, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, FromSeqPerOrigin: map[string]uint64{"BAD": 1}}))
-	if err == nil {
-		if bad.Receive() {
-			t.Fatalf("invalid cursor produced frame: %+v", bad.Msg())
-		}
-		err = bad.Err()
-		_ = bad.Close()
-	}
-	if connect.CodeOf(err) != connect.CodeInvalidArgument {
-		t.Fatalf("invalid cursor error = %v", err)
-	}
-}
-
-func TestIdentityCDC_CappedEdgePrefixProjectsOnlyCommittedVictim(t *testing.T) {
+func TestScopedCDC_CappedEdgePrefixProjectsOnlyCommittedVictim(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	node := newPumpNode(t, hlc.NodeID{0xD1, 0x06})
-	rep := newReplicationRawClient(t, node.url)
+	changes := newScopedCDCWire(t, node.svc.WithDataNamespace())
 	for _, head := range []string{"cap/one", "cap/two"} {
 		if _, err := node.raw.PutEdge(ctx, connect.NewRequest(&pb.PutEdgeRequest{Edge: &pb.Edge{Tail: "cap/tail", Head: head, Weight: 9}})); err != nil {
 			t.Fatal(err)
 		}
 	}
-	feed, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() || feed.Msg().GetCheckpoint() == nil {
-		t.Fatalf("missing checkpoint: %v", feed.Err())
-	}
+	feed := openScopedCDCStream(t, ctx, changes, "cap/")
 	deleted, err := node.raw.DeleteEdgesByPrefix(ctx, connect.NewRequest(&pb.DeleteEdgesByPrefixRequest{TailPrefix: "cap/", HeadPrefix: "cap/", Limit: 1}))
 	if err != nil || deleted.Msg.GetDeleted() != 1 {
 		t.Fatalf("capped edge delete = (%v,%v)", deleted, err)
 	}
-	if !feed.Receive() {
-		t.Fatalf("missing capped edge identity: %v", feed.Err())
-	}
-	chunk := feed.Msg().GetIdentityChunk()
-	if chunk == nil || chunk.GetSeq() != 3 || chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_DELETE_EDGE || len(chunk.GetEdgeKeys()) != 1 || !chunk.GetIsLast() {
+	entries := nextScopedInvalidations(t, feed)
+	if len(entries) != 1 || entries[0].GetCurrentImage() != nil {
 		t.Fatalf("prefix projected wrong victim set: %+v", feed.Msg())
 	}
-	victim := chunk.GetEdgeKeys()[0]
+	victim := entries[0].GetEdgeKey()
 	if victim.GetTail() != "cap/tail" || (victim.GetHead() != "cap/one" && victim.GetHead() != "cap/two") {
 		t.Fatalf("wrong edge victim: %+v", victim)
 	}
@@ -1060,43 +893,7 @@ func TestIdentityCDC_CappedEdgePrefixProjectsOnlyCommittedVictim(t *testing.T) {
 	}
 }
 
-type identityStreamMetrics struct {
-	ended chan struct{}
-}
-
-func (*identityStreamMetrics) OnSubscribeStarted()       {}
-func (m *identityStreamMetrics) OnSubscribeEnded()       { close(m.ended) }
-func (*identityStreamMetrics) OnSubscribeDropped(string) {}
-
-func TestIdentityCDC_CancelReleasesSubscriber(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	metrics := &identityStreamMetrics{ended: make(chan struct{})}
-	node := newPumpNodeWithWALAndMetrics(t, hlc.NodeID{0xD1, 0x05}, 16, true, nil, metrics)
-	rep := newReplicationRawClient(t, node.url)
-	streamCtx, stop := context.WithCancel(ctx)
-	feed, err := rep.Subscribe(streamCtx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}))
-	if err != nil {
-		stop()
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() || feed.Msg().GetCheckpoint() == nil {
-		stop()
-		t.Fatalf("missing checkpoint before cancel: (%v,%v)", feed.Msg(), feed.Err())
-	}
-	stop()
-	if feed.Receive() {
-		t.Fatalf("identity feed continued after cancellation: %+v", feed.Msg())
-	}
-	select {
-	case <-metrics.ended:
-	case <-ctx.Done():
-		t.Fatal("canceled identity feed retained its subscriber")
-	}
-}
-
-func TestIdentityCDC_SnapshotInstallGapsExistingStream(t *testing.T) {
+func TestMutationWire_SnapshotInstallGapsExistingStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	source := newPumpNodeWithSearch(t, hlc.NodeID{0xD1, 0x07}, 2, true)
@@ -1106,17 +903,9 @@ func TestIdentityCDC_SnapshotInstallGapsExistingStream(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rep := newReplicationRawClient(t, follower.url)
-	feed, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		Bootstrap:  true,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() || feed.Msg().GetCheckpoint() == nil {
-		t.Fatalf("missing pre-Snapshot checkpoint: %v", feed.Err())
+	feed := fullMutationTail(t, ctx, follower.url, 1)
+	if got := feed.ResponseHeader().Get("Lantern-Replication-Stream-Admission"); got != "accepted-v1" {
+		t.Fatalf("full stream did not admit the pre-Snapshot cut: %q", got)
 	}
 	metrics := &tombstoneSnapshotMetrics{failed: make(chan struct{}, 1), snapshots: make(chan struct{}, 1)}
 	follower.startPumpWithMetrics(ctx, t, []string{source.url}, metrics)
@@ -1131,22 +920,17 @@ func TestIdentityCDC_SnapshotInstallGapsExistingStream(t *testing.T) {
 		t.Fatal("peer Snapshot did not change the graph")
 	}
 	if feed.Receive() || connect.CodeOf(feed.Err()) != connect.CodeFailedPrecondition {
-		t.Fatalf("identity stream survived an unlogged Snapshot graph change: (%v,%v)", feed.Msg(), feed.Err())
+		t.Fatalf("full stream survived an unlogged Snapshot graph change: (%v,%v)", feed.Msg(), feed.Err())
 	}
-	fresh, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		Bootstrap:  true,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = fresh.Close() }()
-	if !fresh.Receive() || fresh.Msg().GetCheckpoint().GetLastSeqPerOrigin()[hex.EncodeToString(source.nodeID[:])] != 6 {
-		t.Fatalf("fresh checkpoint missed verified Snapshot cutoff: (%v,%v)", fresh.Msg(), fresh.Err())
+	status, err := newReplicationRawClient(t, follower.url).PeerStatus(ctx,
+		connect.NewRequest(&pb.PeerStatusRequest{OriginScope: &pb.PeerStatusRequest_Origin{Origin: source.nodeID[:]}}))
+	if err != nil || len(status.Msg.GetOrigins()) != 1 || status.Msg.GetOrigins()[0].GetLastSeq() != 6 ||
+		!bytes.Equal(status.Msg.GetOrigins()[0].GetOrigin(), source.nodeID[:]) {
+		t.Fatalf("peer status missed verified Snapshot cutoff: (%v,%v)", status, err)
 	}
 }
 
-func TestIdentityCDC_AntiEntropySnapshotAlsoGapsExistingStream(t *testing.T) {
+func TestMutationWire_AntiEntropySnapshotGapsExistingStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	source := newPumpNodeWithSearch(t, hlc.NodeID{0xD1, 0x09}, 2, true)
@@ -1156,17 +940,9 @@ func TestIdentityCDC_AntiEntropySnapshotAlsoGapsExistingStream(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rep := newReplicationRawClient(t, follower.url)
-	feed, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		Bootstrap:  true,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = feed.Close() }()
-	if !feed.Receive() || feed.Msg().GetCheckpoint() == nil {
-		t.Fatalf("missing pre-Snapshot checkpoint: %v", feed.Err())
+	feed := fullMutationTail(t, ctx, follower.url, 1)
+	if got := feed.ResponseHeader().Get("Lantern-Replication-Stream-Admission"); got != "accepted-v1" {
+		t.Fatalf("full stream did not admit the pre-Snapshot cut: %q", got)
 	}
 	anti := replication.NewAntiEntropy(replication.AntiEntropyConfig{
 		NodeID: follower.nodeID, Peers: []string{source.url}, Interval: 20 * time.Millisecond,
@@ -1194,7 +970,7 @@ func TestIdentityCDC_AntiEntropySnapshotAlsoGapsExistingStream(t *testing.T) {
 		t.Fatal("anti-entropy Snapshot did not change the graph")
 	}
 	if feed.Receive() || connect.CodeOf(feed.Err()) != connect.CodeFailedPrecondition {
-		t.Fatalf("identity stream survived anti-entropy Snapshot: (%v,%v)", feed.Msg(), feed.Err())
+		t.Fatalf("full stream survived anti-entropy Snapshot: (%v,%v)", feed.Msg(), feed.Err())
 	}
 }
 
@@ -1212,14 +988,17 @@ func (w *checkpointHoldWAL) Write(mutationlog.Entry) error {
 	return nil
 }
 
-func TestIdentityCDC_CheckpointAndTailSharePublicationCut(t *testing.T) {
+func TestScopedCDC_BootstrapAndTailSharePublicationCut(t *testing.T) {
 	for _, mode := range []string{"local", "relay"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()
 			wal := &checkpointHoldWAL{entered: make(chan struct{}), release: make(chan struct{})}
 			node := newPumpNodeWithWAL(t, hlc.NodeID{0xD1, 0x03}, 16, true, wal)
-			rep := newReplicationRawClient(t, node.url)
+			changes := newScopedCDCWire(t, node.svc.WithDataNamespace())
+			var release sync.Once
+			finishWrite := func() { release.Do(func() { close(wal.release) }) }
+			defer finishWrite()
 			writeDone := make(chan error, 1)
 			origin := node.nodeID
 			if mode == "local" {
@@ -1230,21 +1009,31 @@ func TestIdentityCDC_CheckpointAndTailSharePublicationCut(t *testing.T) {
 			} else {
 				origin = hlc.NodeID{0xD1, 0x04}
 				go func() {
-					writeDone <- node.svc.ApplyMutation(ctx, &pb.Mutation{Seq: 1, Origin: origin[:], Hlc: &pb.HLCTimestamp{NodeId: origin[:], WallNs: time.Now().UnixNano()}, Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "cut/first"}}}}}})
+					writeDone <- node.svc.ApplyMutation(ctx, &pb.Mutation{
+						Seq: 1, Origin: origin[:], NamespaceFormat: "namespaced-v1",
+						Hlc: &pb.HLCTimestamp{NodeId: origin[:], WallNs: time.Now().UnixNano()},
+						Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{
+							Vertices: []*pb.Vertex{{Key: "data:cut/first"}},
+						}}},
+					})
 				}()
 			}
 			select {
 			case <-wal.entered:
+			case err := <-writeDone:
+				t.Fatalf("write exited before entering WAL: %v", err)
 			case <-ctx.Done():
 				t.Fatal("write never entered WAL")
 			}
 			type opened struct {
-				feed *connect.ServerStreamForClient[pb.SubscribeResponse]
+				feed *connect.ServerStreamForClient[pb.WatchChangesResponse]
 				err  error
 			}
 			first := make(chan opened, 1)
 			go func() {
-				feed, err := rep.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}))
+				feed, err := changes.WatchChanges(ctx, connect.NewRequest(&pb.WatchChangesRequest{
+					Prefix: "cut/", Projection: pb.ChangeProjection_CHANGE_PROJECTION_IDENTITY, Bootstrap: true,
+				}))
 				if err == nil {
 					if !feed.Receive() {
 						err = feed.Err()
@@ -1254,10 +1043,10 @@ func TestIdentityCDC_CheckpointAndTailSharePublicationCut(t *testing.T) {
 			}()
 			select {
 			case got := <-first:
-				t.Fatalf("checkpoint crossed graph-before-WAL cut: %+v", got)
+				t.Fatalf("bootstrap crossed graph-before-WAL cut: %+v", got)
 			case <-time.After(150 * time.Millisecond):
 			}
-			close(wal.release)
+			finishWrite()
 			if err := <-writeDone; err != nil {
 				t.Fatalf("committing first write: %v", err)
 			}
@@ -1266,14 +1055,18 @@ func TestIdentityCDC_CheckpointAndTailSharePublicationCut(t *testing.T) {
 				t.Fatal(got.err)
 			}
 			defer func() { _ = got.feed.Close() }()
-			if got.feed.Msg().GetCheckpoint().GetLastSeqPerOrigin()[hex.EncodeToString(origin[:])] != 1 {
-				t.Fatalf("checkpoint skipped committed first write: %+v", got.feed.Msg())
+			if !got.feed.Msg().GetBootstrap() || len(got.feed.Msg().GetCursor()) == 0 || len(got.feed.Msg().GetInvalidations()) != 0 {
+				t.Fatalf("invalid scoped bootstrap: %+v", got.feed.Msg())
+			}
+			if _, err := node.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "cut/first"})); err != nil {
+				t.Fatalf("read at the committed bootstrap cut: %v", err)
 			}
 			if _, err := node.raw.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "cut/second"}})); err != nil {
 				t.Fatal(err)
 			}
-			if !got.feed.Receive() || got.feed.Msg().GetIdentityChunk().GetSeq() == 0 {
-				t.Fatalf("live tail missed post-checkpoint write: (%v,%v)", got.feed.Msg(), got.feed.Err())
+			entries := nextScopedInvalidations(t, got.feed)
+			if len(entries) != 1 || entries[0].GetVertexKey() != "cut/second" {
+				t.Fatalf("scoped tail missed post-bootstrap write: %+v", got.feed.Msg())
 			}
 		})
 	}
