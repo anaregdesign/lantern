@@ -208,7 +208,7 @@ func TestTarpRuntimeRejectsMalformedRelayOnFullReopen(t *testing.T) {
 		{"position_gap", "invalid or noncontiguous Tarp relay entry"},
 		{"value_too_wide", "invalid Tarp relay value width"},
 		{"short_value", "invalid Tarp relay value width"},
-		{"body", "unknown version or nonzero reserved header"},
+		{"body", walwire.ErrInvalidRecord.Error()},
 		{"chain", "relay history chain differs"},
 		{"cursor_width", "invalid Tarp relay retirement cursor"},
 	} {
