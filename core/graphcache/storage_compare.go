@@ -559,19 +559,8 @@ func (c *GraphCache[S, T]) matchesStorageEdges(ctx context.Context, rows *graphs
 	if ordered {
 		return c.matchesOrderedStorageEdges(ctx, rows, view, recovery)
 	}
-	var edges int
-	var scratch []graphstore.SourceEntry
-	for row, err := range rows.EdgeBuckets(ctx, view.Snapshot, view.Generation, "") {
-		if err != nil {
-			return false, err
-		}
-		bucket := c.edges.bucket(row.Key.Tail, row.Key.Head)
-		if bucket == nil || !matchesStorageWeight(bucket, row, &scratch) {
-			return false, nil
-		}
-		edges++
-	}
-	return edges == c.edges.count(), nil
+	err = recovery.VerifyEmptyUnorderedEdgeStorage(ctx)
+	return err == nil && c.edges.count() == 0, err
 }
 
 // Snapshot repair can compare a warm replayed bucket, but the normal settled
@@ -671,61 +660,6 @@ func matchesOrderedStorageWeight[S comparable, T any](ctx context.Context, rows 
 			return nil
 		})
 	return matches && err == nil, err
-}
-
-func matchesStorageWeight[K comparable](w *weight, row graphstore.EdgeBucket[K], scratch *[]graphstore.SourceEntry) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	edge, sources := row.Edge, row.Sources
-	if w.lastHLC != edge.HLC || w.lastOrdinal != edge.LastOrdinal {
-		return false
-	}
-	want := len(sources)
-	if w.cold {
-		if w.fold.Count != want {
-			return false
-		}
-		if len(w.changes) > 0 {
-			matched := 0
-			for _, source := range sources {
-				if pending, ok := w.changes[source.ID]; ok {
-					if pending.deleted || !source.Source.Equal(pending.source) {
-						return false
-					}
-					matched++
-				}
-			}
-			if matched != len(w.changes) {
-				return false
-			}
-		}
-		// Online reclamation can invalidate a derived summary without
-		// retaining a second copy of the bucket. The outer comparison
-		// also verifies that this is the active committed storage cut.
-		if w.storedSummaryInvalid {
-			return true
-		}
-		summary, folded := row.RetainedSummary(*scratch)
-		*scratch = folded
-		return matchesStoredSummary(w.fold, summary)
-	}
-	if len(w.values) != want {
-		return false
-	}
-	// Hot rows may have been changed by the failed attempt. Their causal
-	// fold order differs from their physical order, so match by source ID.
-	retained := make(map[graphstore.SourceID]graphstore.Source, want)
-	for _, item := range sources {
-		retained[item.ID] = item.Source
-	}
-	for _, v := range w.values {
-		entry := v.sourceEntry()
-		if stored, ok := retained[entry.ID]; !ok || !entry.Source.Equal(stored) {
-			return false
-		}
-		delete(retained, entry.ID)
-	}
-	return len(retained) == 0
 }
 
 func matchesStoredSummary(cached, summary graph.EdgeSummary) bool {

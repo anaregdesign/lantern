@@ -238,6 +238,13 @@ theorem different_cut_cannot_hydrate (cut : Cut) (rank : Ranked)
     hydrate cut rank = none := by
   rcases mismatch with mismatch | mismatch <;> simp [hydrate, mismatch]
 
+def foldedPrefixAdmissible (sourceOrder : Bool) (primarySources : Nat) : Bool :=
+  sourceOrder || decide (primarySources = 0)
+
+theorem unmarked_fold_requires_no_primary_sources (primarySources : Nat) :
+    foldedPrefixAdmissible false primarySources = true ↔ primarySources = 0 := by
+  simp [foldedPrefixAdmissible]
+
 /-- Induced traversals and exported edge frames select only live, admitted
 edges from the cut. Prefix filtering may admit the seed as a narrow exception
 to the user-supplied prefix; it never exempts scope, namespace or liveness. -/

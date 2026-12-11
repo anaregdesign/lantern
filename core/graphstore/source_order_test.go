@@ -757,7 +757,7 @@ func TestSourceOrderFoldMatchesCanonicalFloat32AndReadBudget(t *testing.T) {
 	}
 	for _, prefix := range []string{"", key.Tail} {
 		count := 0
-		for edge, err := range rows.FoldedEdges(ctx, ordered.Rows(), prefix, now) {
+		for edge, err := range rows.OrderedFoldedEdges(ctx, ordered.Rows(), prefix, now) {
 			if err != nil {
 				t.Fatal(err)
 			}
