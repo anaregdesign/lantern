@@ -61,13 +61,16 @@ type fixture struct {
 	launches            []*fixtureLaunch
 	receiptLaunch       *receiptHALaunch
 	queryStop           func()
-	Nodes               []fixtureNode `json:"nodes"`
-	CAFile              string        `json:"ca_file"`
-	TokenFile           string        `json:"token_file"`
-	HeadWriterTokenFile string        `json:"head_writer_token_file,omitempty"`
-	ClientCertFile      string        `json:"client_cert_file"`
-	ClientKeyFile       string        `json:"client_key_file"`
-	Query               *queryFixture `json:"protected_query,omitempty"`
+	qualifyGraphOnly    bool
+	graphOnlyGenesis    *fixtureGraphOnlyGenesis
+	Nodes               []fixtureNode          `json:"nodes"`
+	CAFile              string                 `json:"ca_file"`
+	TokenFile           string                 `json:"token_file"`
+	HeadWriterTokenFile string                 `json:"head_writer_token_file,omitempty"`
+	ClientCertFile      string                 `json:"client_cert_file"`
+	ClientKeyFile       string                 `json:"client_key_file"`
+	Query               *queryFixture          `json:"protected_query,omitempty"`
+	GraphOnlyProof      *fixtureGraphOnlyProof `json:"oidc_graph_only_proof,omitempty"`
 }
 
 func main() {
@@ -82,12 +85,14 @@ func main() {
 	peerPorts := flag.String("peer-ports", "", "comma-separated private loopback ports; empty disables HA")
 	mode := flag.String("mode", "oidc", "off or oidc")
 	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
+	retainAuthorOperator := flag.String("retain-data-author-operator-key", "", "new private offline file for the original three-member OIDC Receipt fixture operator key")
 	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed author inputs using an OFF Server binary or the existing Compose fixture's runner")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
 	publicMTLS := flag.Bool("public-mtls", false, "require a separate local client certificate on public listeners")
 	receiptHA := flag.Bool("receipt-ha", false, "four-node native receipt HA with a separate control participant and controlled data relay")
+	qualifyGraphOnly := flag.Bool("qualify-oidc-graph-only", false, "observe signed startup and authenticated Graph replication in exactly three allocated OIDC GraphOnly Apps")
 	edgeCreate := flag.Bool("edge-create", false, "qualify standalone existing-endpoint Create under Vertex-derived Head authority")
 	headEdge := flag.Bool("head-edge", false, "qualify standalone Head write-only handling with a separate machine Role")
 	transportProbe := flag.Bool("transport-probe", false, "standalone scoped transport probe with a localhost-only certificate")
@@ -97,6 +102,14 @@ func main() {
 	publicFailure := flag.Bool("failure-report-fd3", false, "also write the bounded supervision failure record to inherited descriptor 3")
 	readyTimeout := flag.Duration("ready-timeout", time.Minute, "bounded verified-TLS production readiness wait")
 	flag.Parse()
+	if *retainAuthorOperator != "" && *bootstrapAuthors == "" {
+		fmt.Fprintln(os.Stderr, "authfixture: retaining the original data-author operator requires author bootstrap")
+		os.Exit(1)
+	}
+	if *qualifyGraphOnly && (*allocatedNodes != 3 || *mode != "oidc" || *serverBinary == "" || *receipt || *receiptHA || *overridesFile != "") {
+		fmt.Fprintln(os.Stderr, "authfixture: OIDC GraphOnly proof requires three supervised native GraphOnly members without overrides")
+		os.Exit(1)
+	}
 	var report *os.File
 	if *publicFailure {
 		var err error
@@ -197,6 +210,9 @@ func main() {
 	if err == nil && *bootstrapAuthors != "" && (*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "") {
 		err = errors.New("bootstrap-data-authors requires a generated unsupervised local fixture")
 	}
+	if err == nil && *retainAuthorOperator != "" && (*bootstrapAuthors == "" || *mode != "oidc" || !*receipt || len(public) != 3 || len(peer) != 3) {
+		err = errors.New("retaining the original data-author operator requires an unsupervised three-member OIDC Receipt author bootstrap")
+	}
 	if err == nil && *prepareAuthors != "" && (!filepath.IsAbs(*prepareAuthors) || *bootstrapAuthors != "" ||
 		*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "" || *mode != "off" ||
 		len(peer) == 0 || *receipt && len(peer) != 3 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute || flag.NArg() != 0) {
@@ -256,6 +272,7 @@ func main() {
 	}
 	result.launches = launches
 	result.receiptLaunch = receiptLaunch
+	result.qualifyGraphOnly = *qualifyGraphOnly
 	if *allocatedNodes == 1 && *mode == "oidc" && len(result.Nodes) == 1 {
 		// One fixed data member still requires its owned workload socket. It
 		// remains standalone for existing-endpoint Create and Head fixtures.
@@ -299,9 +316,17 @@ func main() {
 		if !filepath.IsAbs(*bootstrapAuthors) || len(result.dataMembership.Members) == 0 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute {
 			err = errors.New("bootstrap-data-authors requires an absolute Server binary, signed workload roster and bounded readiness timeout")
 		} else {
+			var retained ed25519.PrivateKey
+			if *retainAuthorOperator != "" {
+				retained = append(ed25519.PrivateKey(nil), result.dataOperator...)
+			}
 			initialization, stop := context.WithTimeout(launchCtx, *readyTimeout)
 			err = initializeFixtureNodes(initialization, &result, *bootstrapAuthors, *directory, nil)
 			stop()
+			if err == nil && len(retained) != 0 {
+				err = retainFixtureOperatorKey(*directory, *retainAuthorOperator, retained)
+			}
+			clear(retained)
 		}
 	}
 	if err == nil && *prepareAuthors != "" {

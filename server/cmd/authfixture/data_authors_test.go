@@ -127,8 +127,8 @@ func TestFixtureDataAuthorBootstrapAdoptsProvisionedOIDC(t *testing.T) {
 	for _, profile := range []struct {
 		nodes   int
 		receipt bool
-	}{{nodes: 1}, {nodes: 3, receipt: true}} {
-		t.Run(fmt.Sprintf("members_%d", profile.nodes), func(t *testing.T) {
+	}{{nodes: 1}, {nodes: 3}, {nodes: 3, receipt: true}} {
+		t.Run(fmt.Sprintf("members_%d_receipt_%t", profile.nodes, profile.receipt), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			directory := filepath.Join(t.TempDir(), "trust")
@@ -141,6 +141,8 @@ func TestFixtureDataAuthorBootstrapAdoptsProvisionedOIDC(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			result.launches = launches
+			result.qualifyGraphOnly = profile.nodes == 3 && !profile.receipt
 			if profile.receipt {
 				if err := addFixtureReceipts(&result, directory); err != nil {
 					t.Fatal(err)
@@ -155,11 +157,24 @@ func TestFixtureDataAuthorBootstrapAdoptsProvisionedOIDC(t *testing.T) {
 			if len(result.dataOperator) != 0 {
 				t.Fatal("the author bootstrap left the offline operator signer in the fixture's serving state")
 			}
+			graphOnlyProof := result.qualifyGraphOnly
+			if (result.graphOnlyGenesis != nil) != graphOnlyProof {
+				t.Fatal("three-member OIDC GraphOnly did not defer signed genesis to its Apps")
+			}
 			children := make([]*fixtureProcess, len(result.Nodes))
 			for i, node := range result.Nodes {
 				if !filepath.IsAbs(node.Environment[envconfig.DataAuthorCustodyFile.Key()]) ||
 					profile.receipt && node.Environment["LANTERN_RECEIPT_MODE"] != "restart" {
 					t.Fatal("initialized native author profile lost custody or receipt continuity")
+				}
+				if graphOnlyProof {
+					if _, err := os.Stat(filepath.Join(directory, node.Name+"-author-select.log")); !os.IsNotExist(err) {
+						t.Fatalf("%s constructed a separate stopped selection owner: %v", node.Name, err)
+					}
+					identity, format, _, err := fixtureInitializedAuthor(ctx, node.Environment[envconfig.DataDir.Key()], node.Environment[envconfig.DataAuthorCustodyFile.Key()], nil)
+					if err != nil || format != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 || fmt.Sprintf("%x", identity.Origin) != result.graphOnlyGenesis.origins[i] {
+						t.Fatalf("%s GraphOnly preparation did not retain its distinct unselected Graph: %v", node.Name, err)
+					}
 				}
 				environment, err := fixtureEnvironment(node, nil)
 				if err != nil {
@@ -172,6 +187,12 @@ func TestFixtureDataAuthorBootstrapAdoptsProvisionedOIDC(t *testing.T) {
 			}
 			if err := waitFixtureReady(ctx, result, children); err != nil {
 				t.Fatal(err)
+			}
+			if graphOnlyProof {
+				proof, err := proveOIDCGraphOnlyFixture(ctx, result)
+				if err != nil || !proof.GraphReplicated || !proof.PublicReceiptDisabled || proof.Origins != result.graphOnlyGenesis.origins || proof.SnapshotFormat != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1.String() {
+					t.Fatalf("missing public and private GraphOnly evidence: %+v, %v", proof, err)
+				}
 			}
 		})
 	}

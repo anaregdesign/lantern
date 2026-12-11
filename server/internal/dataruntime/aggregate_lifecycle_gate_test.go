@@ -26,6 +26,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -62,6 +63,105 @@ type enrolledAggregateEvidence struct {
 	Donor, Prior                 authorcustody.Cut
 	DonorContents, PriorContents [32]byte
 	OriginRoot, Frontier         [32]byte
+}
+
+type enrolledAggregatePlatform struct {
+	ProcessRSSAvailable, CgroupAnonFileAvailable bool
+	CgroupMemoryMax, CgroupSwapMax, CgroupCPUMax string
+}
+
+type enrolledAggregatePhase struct {
+	Name              string
+	Started, Duration time.Duration
+}
+
+type enrolledAggregateStoreSample struct {
+	Phase, Owner               string
+	Elapsed                    time.Duration
+	GraphRevision              uint64
+	OriginRecoveryScratchBytes uint64
+	SnapshotTail               *enrolledAggregateTailSample `json:",omitempty"`
+	Graph                      tarpstorage.Observation
+}
+
+type enrolledAggregateTailSample struct {
+	OccupiedSlots, ChargedEntries, ReservedEncodedBytes int
+	CapacityRefusals                                    uint64
+}
+
+type enrolledAggregateMeasurements struct {
+	RowsPerSide, Origins, SeedPID, PID int
+	PerServingGraphVolumeBudgetBytes   uint64
+	Platform                           enrolledAggregatePlatform
+	ProcessAndCgroup                   any
+	Phases                             []enrolledAggregatePhase
+	Storage                            []enrolledAggregateStoreSample
+	started                            time.Time
+}
+
+func observeEnrolledAggregatePlatform() enrolledAggregatePlatform {
+	var platform enrolledAggregatePlatform
+	status, _ := os.ReadFile("/proc/self/status")
+	for line := range strings.SplitSeq(string(status), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "VmRSS:" && fields[2] == "kB" {
+			_, err := strconv.ParseUint(fields[1], 10, 64)
+			platform.ProcessRSSAvailable = err == nil
+		}
+	}
+	cgroup, _ := os.ReadFile("/proc/self/cgroup")
+	if string(cgroup) != "0::/\n" {
+		return platform
+	}
+	stat, _ := os.ReadFile("/sys/fs/cgroup/memory.stat")
+	var anon, file bool
+	for line := range strings.SplitSeq(string(stat), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		switch fields[0] {
+		case "anon":
+			_, err := strconv.ParseUint(fields[1], 10, 64)
+			anon = err == nil
+		case "file":
+			_, err := strconv.ParseUint(fields[1], 10, 64)
+			file = err == nil
+		}
+	}
+	platform.CgroupAnonFileAvailable = anon && file
+	memoryMax, _ := os.ReadFile("/sys/fs/cgroup/memory.max")
+	swapMax, _ := os.ReadFile("/sys/fs/cgroup/memory.swap.max")
+	cpuMax, _ := os.ReadFile("/sys/fs/cgroup/cpu.max")
+	platform.CgroupMemoryMax = strings.TrimSpace(string(memoryMax))
+	platform.CgroupSwapMax = strings.TrimSpace(string(swapMax))
+	platform.CgroupCPUMax = strings.TrimSpace(string(cpuMax))
+	return platform
+}
+
+func (m *enrolledAggregateMeasurements) phase(name string, work func()) {
+	start := time.Now()
+	work()
+	m.Phases = append(m.Phases, enrolledAggregatePhase{Name: name, Started: start.Sub(m.started), Duration: time.Since(start)})
+}
+
+func (m *enrolledAggregateMeasurements) store(t *testing.T, phase, owner string, db *graphstore.DB, rt *dataruntime.ServingRuntime) tarpstorage.Observation {
+	t.Helper()
+	observation := db.StorageObservation()
+	if !observation.Open || observation.BTreeMemoryBudgetBytes != uint64(enrolledOriginStorage.BTreeMemoryBytes) ||
+		observation.Engine.ValueCache.LimitBytes != uint64(enrolledOriginStorage.ValueCacheBytes) ||
+		observation.Engine.ValueCache.UsedBytes > observation.Engine.ValueCache.LimitBytes {
+		t.Fatalf("%s %s Graph cache budgets drifted: %+v", phase, owner, observation)
+	}
+	sample := enrolledAggregateStoreSample{Phase: phase, Owner: owner, Elapsed: time.Since(m.started),
+		GraphRevision: db.CommittedRevision(), Graph: observation}
+	if rt != nil {
+		sample.OriginRecoveryScratchBytes = rt.OriginRecoveryScratchBytes()
+		slots, entries, bytes, refusals := rt.Replication().SnapshotTailSample()
+		sample.SnapshotTail = &enrolledAggregateTailSample{slots, entries, bytes, refusals}
+	}
+	m.Storage = append(m.Storage, sample)
+	return observation
 }
 
 // Each cell grows all five axes at once under fixed serving, Relay, and
@@ -466,29 +566,62 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 	if raw := readPhysicalReceiptCustodyFile(t, filepath.Join(dir, "aggregate-oracle.json"), 32<<10); json.Unmarshal(raw, &oracle) != nil || oracle.SeedPID == os.Getpid() {
 		t.Fatal("invalid independent aggregate oracle")
 	}
-	issued := oracle.Issued
 	ca, err := x509.ParseCertificate(oracle.CA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	emit := func(phase string, work func()) {
-		t.Helper()
-		record, err := json.Marshal(dataruntime.MeasureEnrolledLifecyclePhase(phase, work))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Logf("enrolled_aggregate_lifecycle rows_per_side=%d origins=%d pid=%d %s", shape.rows, shape.origins, os.Getpid(), record)
-	}
-	open := func(index int, clock int64) *enrolledGraphPeer {
-		return openEnrolledLifecyclePeer(t, ctx, dir, index, oracle.Peers[index], roots, &policy, time.UnixMilli(clock))
+	measurements := enrolledAggregateMeasurements{
+		RowsPerSide: shape.rows, Origins: shape.origins, SeedPID: oracle.SeedPID, PID: os.Getpid(),
+		PerServingGraphVolumeBudgetBytes: enrolledOriginVolume, Platform: observeEnrolledAggregatePlatform(),
 	}
 	var donor, receiver *enrolledGraphPeer
-	emit("donor-cold-startup", func() { donor = open(1, oracle.Donor.Receipt.HighWaterMillis) })
-	defer closeEnrolledOriginPeer(t, donor)
-	emit("predecessor-cold-startup", func() { receiver = open(0, oracle.Prior.Receipt.HighWaterMillis) })
-	defer func() { closeEnrolledOriginPeer(t, receiver) }()
+	measurements.ProcessAndCgroup = dataruntime.MeasureEnrolledLifecyclePhase("aggregate lifecycle", func() {
+		measurements.started = time.Now()
+		donor, receiver = exerciseEnrolledAggregate(t, ctx, dir, shape, policy, oracle, roots, &measurements)
+	})
+	for _, owner := range []struct {
+		name string
+		peer *enrolledGraphPeer
+	}{{"donor", donor}, {"receiver-reopened", receiver}} {
+		observed := measurements.store(t, "quiescent-post-GC", owner.name, owner.peer.db, owner.peer.runtime)
+		if observed.GraphReadViews != 0 || observed.GraphRowRunOpenFiles != 0 ||
+			observed.GraphSnapshotGenerationReservations != 0 || observed.GraphScratchVolumeAccountedBytes != 0 {
+			t.Fatalf("%s retained a Graph pin, plan, workspace or generation slot after drain: %+v", owner.name, observed)
+		}
+	}
+	t.Log("Aggregate memory provenance: 2ms sampling from before cold startup through native GraphStore archive cleanup, with two serving Graphs in one process. " +
+		"Go heap object bytes and Linux process VmRSS are independent measurements. Retained heap is sampled after forced GC with both serving Graphs still open. " +
+		"Namespace-root cgroup v2 anon/file counts include all charged processes and files, including cached fixture seed pages. " +
+		"The sampled peaks are independent and include the test assertions and sampler. Platform availability flags qualify zero values. " +
+		"Tarp cache usage is logical, the B+tree gauge is a configured budget, and GraphStore observations are points in time except the per-open row-run peaks.")
+	raw, err := json.Marshal(measurements)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_MEASURE %s", raw)
+	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_PASS vertices=%d sourceRows=%d vertexFloors=%d activeReceipts=%d origins=%d pinnedPredecessor=true verifiedTail=true cold=true nativeArchive=true",
+		2*shape.rows, 4*shape.rows, 2*shape.rows, 2*shape.rows, shape.origins)
+}
+
+func exerciseEnrolledAggregate(t *testing.T, ctx context.Context, dir string, shape enrolledAggregateShape, policy mutationreceipt.Config,
+	oracle enrolledAggregateEvidence, roots *x509.CertPool, measurements *enrolledAggregateMeasurements,
+) (*enrolledGraphPeer, *enrolledGraphPeer) {
+	t.Helper()
+	issued := oracle.Issued
+	open := func(index int, clock int64) (*enrolledGraphPeer, func()) {
+		peer := openEnrolledLifecyclePeer(t, ctx, dir, index, oracle.Peers[index], roots, &policy, time.UnixMilli(clock))
+		closePeer := sync.OnceFunc(func() { closeEnrolledOriginPeer(t, peer) })
+		t.Cleanup(closePeer)
+		return peer, closePeer
+	}
+	var closeReceiver func()
+	var donor, receiver *enrolledGraphPeer
+	measurements.phase("donor-cold-startup", func() { donor, _ = open(1, oracle.Donor.Receipt.HighWaterMillis) })
+	measurements.store(t, "donor-cold-startup", "donor", donor.db, donor.runtime)
+	measurements.phase("predecessor-cold-startup", func() { receiver, closeReceiver = open(0, oracle.Prior.Receipt.HighWaterMillis) })
+	measurements.store(t, "predecessor-cold-startup", "receiver-predecessor", receiver.db, receiver.runtime)
 	if got := enrolledOriginCut(t, ctx, donor); got != oracle.Donor {
 		t.Fatalf("donor cold startup changed exact selected cut: got %+v, want %+v", got, oracle.Donor)
 	}
@@ -515,7 +648,7 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 	}
 
 	var selectedRoot, selectedFrontier [32]byte
-	emit("signed-snapshot-serving-and-pinned-predecessor", func() {
+	measurements.phase("signed-snapshot-serving-and-pinned-predecessor", func() {
 		candidateReady, releaseCandidate := make(chan struct{}), make(chan struct{})
 		proceed := sync.OnceFunc(func() { close(releaseCandidate) })
 		defer proceed()
@@ -538,6 +671,8 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 		case <-ctx.Done():
 			t.Fatal("signed Snapshot did not reach its pending selection")
 		}
+		measurements.store(t, "signed-snapshot-paused", "receiver", receiver.db, receiver.runtime)
+		measurements.store(t, "signed-snapshot-paused", "donor", donor.db, donor.runtime)
 
 		// Serve an application lookup and a new authenticated donor Original
 		// while the receiver has both positions and the old pinned query owns
@@ -566,7 +701,7 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 		}
 		awaitEnrolledAggregateTail(t, ctx, receiver, shape)
 		stop()
-		if got := receiver.db.StorageObservation(); got.GraphRetiredPinnedGenerations != 1 || got.GraphSnapshotGenerationReservations != 1 {
+		if got := measurements.store(t, "selected-with-predecessor-pinned", "receiver", receiver.db, receiver.runtime); got.GraphRetiredPinnedGenerations != 1 || got.GraphSnapshotGenerationReservations != 1 {
 			t.Fatalf("aggregate Snapshot did not retain its charged predecessor: %+v", got)
 		}
 		if err := verifyEnrolledAggregatePin(ctx, old, oracle.Prior.Rows); err != nil {
@@ -580,7 +715,7 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	emit("predecessor-retirement", func() {
+	measurements.phase("predecessor-retirement", func() {
 		// Admission runs one bounded reclaim turn. Larger predecessors need
 		// several turns even with the last borrower closed.
 		const maxRetirementTurns = 64
@@ -589,7 +724,8 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 			if errors.Is(err, graphstore.ErrSnapshotReclaimPending) {
 				continue
 			}
-			if err != nil || receiver.db.StorageObservation().GraphSnapshotGenerationReservations != 0 {
+			released := measurements.store(t, "predecessor-released", "receiver", receiver.db, receiver.runtime)
+			if err != nil || released.GraphSnapshotGenerationReservations != 0 || released.GraphRetiredPinnedGenerations != 0 {
 				t.Fatalf("old aggregate pin did not drain its generation reservation: %v", err)
 			}
 			t.Logf("aggregate predecessor released after %d bounded reclamation turns", turn+1)
@@ -603,12 +739,13 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 		selected.Receipt.Count != uint64(2*shape.rows) {
 		t.Fatalf("aggregate transfer changed local custody or exact Receipt cardinality: %+v", selected)
 	}
-	closeEnrolledOriginPeer(t, receiver)
-	emit("receiver-cold-startup", func() { receiver = open(0, selected.Receipt.HighWaterMillis) })
+	closeReceiver()
+	measurements.phase("receiver-cold-startup", func() { receiver, _ = open(0, selected.Receipt.HighWaterMillis) })
+	measurements.store(t, "receiver-cold-startup", "receiver-reopened", receiver.db, receiver.runtime)
 	if got := enrolledOriginCut(t, ctx, receiver); got != selected {
 		t.Fatalf("cold startup changed the exact selected aggregate cut: %+v", got)
 	}
-	emit("cold-selected-graph-receipts-and-origins", func() {
+	measurements.phase("cold-selected-graph-receipts-and-origins", func() {
 		if got := enrolledAggregateContents(t, ctx, receiver, policy, issued, shape, 2); got != oracle.DonorContents {
 			t.Fatal("receiver altered exact Graph, Sources, causal floors or Receipt Originals")
 		}
@@ -618,17 +755,18 @@ func measureEnrolledAggregate(t *testing.T, dir string, shape enrolledAggregateS
 		enrolledAggregateReadProbes(t, ctx, receiver, shape)
 		awaitEnrolledAggregateTail(t, ctx, receiver, shape)
 	})
-	emit("same-cut-native-backup-and-restore", func() {
-		verifyEnrolledAggregateNativeArchive(t, ctx, receiver.db, selected, policy, issued, shape, oracle.DonorContents)
+	measurements.phase("same-cut-native-backup-and-restore", func() {
+		verifyEnrolledAggregateNativeArchive(t, ctx, receiver, selected, policy, issued, shape, oracle.DonorContents, measurements)
 	})
-	t.Logf("ENROLLED_AGGREGATE_LIFECYCLE_PASS vertices=%d sourceRows=%d vertexFloors=%d activeReceipts=%d origins=%d pinnedPredecessor=true verifiedTail=true cold=true nativeArchive=true",
-		2*shape.rows, 4*shape.rows, 2*shape.rows, 2*shape.rows, shape.origins)
+	awaitEnrolledSnapshotTailRelease(t, ctx, donor)
+	return donor, receiver
 }
 
-func verifyEnrolledAggregateNativeArchive(t *testing.T, ctx context.Context, source *graphstore.DB, selected authorcustody.Cut,
-	policy mutationreceipt.Config, issued time.Time, shape enrolledAggregateShape, contents [32]byte,
+func verifyEnrolledAggregateNativeArchive(t *testing.T, ctx context.Context, owner *enrolledGraphPeer, selected authorcustody.Cut,
+	policy mutationreceipt.Config, issued time.Time, shape enrolledAggregateShape, contents [32]byte, measurements *enrolledAggregateMeasurements,
 ) {
 	t.Helper()
+	source := owner.db
 	dir := t.TempDir()
 	anchor, err := os.Open(dir)
 	if err != nil {
@@ -674,6 +812,7 @@ func verifyEnrolledAggregateNativeArchive(t *testing.T, ctx context.Context, sou
 	if err != nil {
 		t.Fatalf("independent restore could not admit its overlapping quoted bytes: %v", err)
 	}
+	measurements.store(t, "backup-and-restore-reservations", "receiver-reopened", source, owner.runtime)
 	if err := graphstore.RestoreWithBudgets(ctx, archive, destination, enrolledOriginStorage); err != nil {
 		t.Fatal(err)
 	}
@@ -698,6 +837,7 @@ func verifyEnrolledAggregateNativeArchive(t *testing.T, ctx context.Context, sou
 	if got := enrolledAggregateContents(t, ctx, &enrolledGraphPeer{db: db}, policy, issued, shape, 2); got != contents {
 		t.Fatal("restored native archive altered exact aggregate Graph, Sources, floors or Receipt Originals")
 	}
+	measurements.store(t, "verified-restored-graph", "temporary-restored-graph", db, nil)
 }
 
 func verifyEnrolledAggregatePin(ctx context.Context, old *graphstore.ReadView, want [32]byte) error {

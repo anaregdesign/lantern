@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -120,13 +121,24 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		clear(f.dataOperator)
 		f.dataOperator = nil
 	}()
-	oidcReceipt := prepareStartup && f.dataMembership.Domain.AuthMode == "oidc"
+	oidcStartup := prepareStartup && f.dataMembership.Domain.AuthMode == "oidc"
+	oidcReceipt := oidcStartup && f.Nodes[0].Environment[envconfig.ReceiptMode.Key()] == "restart"
 	offReceipt := prepareStartup && f.dataMembership.Domain.AuthMode == "off" && f.Nodes[0].Environment[envconfig.ReceiptMode.Key()] == "restart"
 	if oidcReceipt {
 		for _, node := range f.Nodes {
 			if !node.initialized || node.StartupFile == "" || node.Environment["LANTERN_RECEIPT_MODE"] != "restart" ||
 				!filepath.IsAbs(node.Environment[envconfig.DataAuthorCustodyFile.Key()]) {
 				return errors.New("prepared Receipt authors require existing init-security Graph and custody")
+			}
+		}
+	} else if oidcStartup {
+		if len(f.Nodes) != 3 || len(f.launches) != 3 {
+			return errors.New("prepared OIDC GraphOnly authors require three owned Apps")
+		}
+		for _, node := range f.Nodes {
+			mode := node.Environment[envconfig.ReceiptMode.Key()]
+			if !node.initialized || node.StartupFile == "" || mode != "" && mode != "graph-only" {
+				return errors.New("prepared OIDC GraphOnly authors require homogeneous initialized security and new Graph targets")
 			}
 		}
 	} else if prepareStartup {
@@ -301,6 +313,18 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		return err
 	}
 	if prepareStartup {
+		if oidcStartup && !oidcReceipt {
+			verified, err := historycoverage.CheckGenesisArtifact(certificate, manifest.Domain, f.dataOperator.Public().(ed25519.PublicKey), priorRoster, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, historycoverage.ReceiptEpochPolicy{})
+			if err != nil || len(verified.Authors) != 3 {
+				return errors.Join(errors.New("fixture did not prepare a signed three-member GraphOnly genesis"), err)
+			}
+			f.graphOnlyGenesis = &fixtureGraphOnlyGenesis{
+				certificateSHA256: sha256.Sum256(certificate), rosterSHA256: historycoverage.RosterDigest(priorRoster),
+			}
+			for i, author := range plan.Authors {
+				f.graphOnlyGenesis.origins[i] = author.Origin
+			}
+		}
 		for _, node := range f.Nodes {
 			node.Environment[envconfig.DataAuthorGenesisCertificateFile.Key()] = certificatePath
 			node.Environment[envconfig.DataAuthorGenesisRosterFile.Key()] = rosterPath

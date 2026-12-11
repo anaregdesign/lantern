@@ -346,6 +346,12 @@ func (p *fixtureReadinessPoll) wait(ctx context.Context) error {
 
 func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir string, overrides []map[string]string) error {
 	receiptGenesis := len(result.Nodes) != 0 && result.Nodes[0].Environment["LANTERN_RECEIPT_MODE"] == "fresh"
+	graphOnlyGenesis := result.qualifyGraphOnly
+	if graphOnlyGenesis {
+		if err := validateOIDCGraphOnlyFixture(*result, overrides); err != nil {
+			return err
+		}
+	}
 	if receiptGenesis {
 		if len(result.dataMembership.Members) != len(result.Nodes) || result.dataMembership.Domain.AuthMode != "oidc" {
 			return errors.New("first Receipt startup requires the complete original OIDC workload cohort")
@@ -393,7 +399,7 @@ func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir st
 		}
 		result.Nodes[i].initialized = true
 	}
-	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides, receiptGenesis)
+	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides, receiptGenesis || graphOnlyGenesis)
 }
 
 func fixtureNodeOverrides(overrides []map[string]string, i int) map[string]string {
@@ -506,6 +512,9 @@ func serveFixture(ctx context.Context, result fixture, binary, dir, overridesFil
 		startup, cancel = context.WithDeadline(ctx, result.launches[0].deadline)
 	}
 	err = waitFixtureReady(startup, result, children)
+	if err == nil && result.graphOnlyGenesis != nil {
+		result.GraphOnlyProof, err = proveOIDCGraphOnlyFixture(startup, result)
+	}
 	cancel()
 	if err != nil {
 		if ctx.Err() != nil {

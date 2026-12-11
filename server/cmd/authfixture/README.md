@@ -17,10 +17,28 @@ absolute path to its selected Server binary when generating an unsupervised
 fixture. The setup completes stopped preparation before emitting the node
 environments.
 
+`-mode oidc -allocated-nodes 3 -serve /absolute/server -qualify-oidc-graph-only`
+prepares three new GraphOnly nodes with distinct enrolled Origins and one
+signed genesis. Each first App selects that genesis using the same OIDC time
+owner it uses for serving. The fixture completes one authenticated public
+Vertex write, reads the same value on all three members, verifies the private
+GraphOnly Snapshot format and matching write frontier over mTLS, and checks
+that every public Receipt capability is disabled. The `oidc_graph_only_proof`
+metadata identifies the observed Origins and the signed artifacts supplied to
+the children. This scope covers startup, profile and replication. Clock
+provenance depends on the supplied executable and needs its own evidence.
+
 For OIDC Receipt, the fixture calls `init-security --data-author` on each
 node with its independent custody directory and established Receipt policy.
 It verifies the stopped state before preparing the signed genesis. The
 ordinary first App selects D4 using its own provisioned OIDC time owner.
+
+An unsupervised three-member OIDC Receipt bootstrap can specify
+`-retain-data-author-operator-key /absolute/offline/operator.key` for tests that
+need to sign a successor. Place the new file in an existing canonical owner-only
+directory outside the fixture. The command writes a private PKCS#8 PEM file
+exclusively. Keep it offline with the retained genesis issuance custody and
+outside every serving mount and evidence archive.
 
 For an unsupervised OFF GraphOnly cohort, `-prepare-data-author-startup` serves
 the same metadata handoff without acquiring workload time. It provisions each
