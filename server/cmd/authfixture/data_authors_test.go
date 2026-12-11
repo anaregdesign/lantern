@@ -2,14 +2,89 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/hlc"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/security"
 )
+
+func TestFixturePreparesOFFReceiptAuthorStartup(t *testing.T) {
+	if !security.NativeWorkloadTimeTarget() {
+		t.Skip("requires controlled native workload time")
+	}
+	binary := fixtureServerBinary(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	directory := filepath.Join(t.TempDir(), "trust")
+	f, err := generate(directory, []int{16380, 16381, 16382}, []int{6381, 6382, 6383}, "off", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := f.dataOperator.Public().(ed25519.PublicKey)
+	if err := addFixtureOFFAuthorReceipts(&f); err != nil {
+		t.Fatal(err)
+	}
+	if err := initializeFixtureDataAuthors(ctx, &f, binary, directory, nil, true); err != nil {
+		for _, node := range f.Nodes {
+			raw, _ := os.ReadFile(filepath.Join(directory, node.Name+"-author-init-stderr.log"))
+			if len(raw) != 0 {
+				t.Logf("%s initializer: %s", node.Name, raw)
+			}
+		}
+		t.Fatal(err)
+	}
+	if len(f.dataOperator) != 0 {
+		t.Fatal("the fixture retained its offline operator signing key")
+	}
+	var selected historycoverage.ReceiptEpochPolicy
+	origins := make(map[hlc.NodeID]bool, len(f.Nodes))
+	for _, node := range f.Nodes {
+		env := node.Environment
+		if env[envconfig.AuthMode.Key()] != "off" || env[envconfig.ReceiptMode.Key()] != "restart" {
+			t.Fatal("a node retained a different startup profile")
+		}
+		raw, err := os.ReadFile(filepath.Join(directory, node.Name+"-author-init.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var observed fixtureAuthorReceiptInit
+		if err := json.Unmarshal(raw, &observed); err != nil || observed.Kind != "receipt_init_time" || !observed.Counters.terminal() {
+			t.Fatalf("%s retained invalid time observation: %v", node.Name, err)
+		}
+		identity, format, policy, err := fixtureInitializedAuthor(ctx, env[envconfig.DataDir.Key()], env[envconfig.DataAuthorCustodyFile.Key()], &observed)
+		if err != nil || format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT || origins[identity.Origin] {
+			t.Fatalf("%s has an invalid stopped Receipt cut: %v", node.Name, err)
+		}
+		origins[identity.Origin] = true
+		if selected == (historycoverage.ReceiptEpochPolicy{}) {
+			selected = policy
+		}
+		if policy != selected || fmt.Sprintf("%x", policy.Epoch) != env[envconfig.ReceiptEpoch.Key()] {
+			t.Fatalf("%s differs from the shared Receipt profile", node.Name)
+		}
+		certificate, err := os.ReadFile(env[envconfig.DataAuthorGenesisCertificateFile.Key()])
+		if err != nil {
+			t.Fatal(err)
+		}
+		roster, err := os.ReadFile(env[envconfig.DataAuthorGenesisRosterFile.Key()])
+		if err != nil {
+			t.Fatal(err)
+		}
+		verified, err := historycoverage.CheckGenesisArtifact(certificate, f.dataMembership.Domain, operator, roster, format, selected)
+		if err != nil || len(verified.Authors) != 3 {
+			t.Fatalf("%s has no exact three-member Receipt genesis: %v", node.Name, err)
+		}
+	}
+}
 
 func TestFixtureDataAuthorBootstrapAdoptsProvisionedOIDC(t *testing.T) {
 	if !security.NativeWorkloadTimeTarget() {

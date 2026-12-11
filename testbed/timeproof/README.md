@@ -6,7 +6,7 @@ Execution currently selects Linux arm64/amd64 with the existing read-only
 `/etc/ntp.conf` containing exactly `server time.asia.apple.com` and a newline.
 It never changes host settings, time services, privileges or network policy.
 
-The launcher provisions membership and prepares one signed empty GraphOnly D4
+The default launcher provisions membership and prepares one signed empty GraphOnly D4
 genesis for the three reserved nodes. The stopped preparation uses the exact
 normal-build child executable to create each Graph and its independent author
 custody. GraphOnly preparation makes no time acquisition. Each of the three
@@ -67,6 +67,39 @@ Reaping a killed process does not establish graceful join. Readiness
 and replication reads may poll within the fixed window; no source preflight
 probe or source-owner restart occurs. Final counters prove actual transaction
 accounting; passive polling is not an atomic network transaction limiter.
+
+## Three-node OFF Receipt
+
+Add `--profile receipt` to each `prepare`, `run`, and `verify` invocation
+and use new preparation and evidence directories. The profile is covered by
+the trusted preparation digest. A GraphOnly preparation cannot launch or
+verify a Receipt run.
+
+The fixture prepares three distinct enrolled Graph Origins with the same
+reviewed `restart` Receipt epoch and policy, then signs the exact typed genesis
+with separate offline issuance custody. Three stopped Receipt initializers
+each own a real configured UTC lease. The three normal serving Apps each own
+a separate lease for genesis activation and serving. The report retains the
+six terminal observations with initialization and serving totals and allows
+at most twelve attempts and twelve writes in total. An unavailable
+initializer observation leaves the run unqualified. There is one attempt
+per process lifecycle and no replacement process.
+
+Preparation is limited to 52 seconds. Public and private wire checks finish
+by 98 seconds, normal work by 100 seconds, stop by 102 seconds, and the total
+launch-through-wait window remains 120 seconds. The Receipt profile uses
+the same configured input, separate active and suspend-inclusive deadline
+checks, and native acquisition limits as the default proof.
+
+The normal Apps reconcile their selected certificate, roster, distinct
+Origins, common Receipt pair and monotonic persisted high-water with the
+original initializer transcripts. Public OFF traffic verifies a normal
+write across the cohort and checks that Receipt capability reveals no
+policy or endpoint. The mutually authenticated peer probes verify the
+other two Origins and their required Receipt Snapshot format. A successful
+run qualifies the OFF Receipt startup, serving and private-wire profile.
+Public authenticated Receipt Originals and interruption through a
+Snapshot selection have their own evidence.
 
 Network-free tests use synthetic receipts/processes, not a real time source:
 

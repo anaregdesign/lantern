@@ -127,18 +127,19 @@ func (c *currentReceiptCohort) signGenesis(t *testing.T) {
 		Key    string `json:"public_key"`
 	}
 	var plan struct {
-		Domain        string    `json:"domain_sha256"`
-		Donor         string    `json:"donor_member_id"`
-		Format        string    `json:"format"`
-		ReceiptPolicy string    `json:"receipt_policy_sha256"`
-		Starts        time.Time `json:"starts"`
-		Ends          time.Time `json:"ends"`
-		Authors       []author  `json:"authors"`
+		Domain  string                         `json:"domain_sha256"`
+		Donor   string                         `json:"donor_member_id"`
+		Format  string                         `json:"format"`
+		Receipt provider.DataAuthorReceiptPlan `json:"receipt"`
+		Starts  time.Time                      `json:"starts"`
+		Ends    time.Time                      `json:"ends"`
+		Authors []author                       `json:"authors"`
 	}
 	var roster []byte
 	for i := range c.nodes {
 		node := &c.nodes[i]
-		peer := provider.NewPeerPlaneConfig(c.startupConfig(t, i+1))
+		config := c.startupConfig(t, i+1)
+		peer := provider.NewPeerPlaneConfig(config)
 		enrollment, err := provider.ReadDataAuthorEnrollment(peer)
 		if err != nil {
 			t.Fatal("read stopped data author enrollment", i+1, err)
@@ -185,8 +186,10 @@ func (c *currentReceiptCohort) signGenesis(t *testing.T) {
 			roster = raw
 			plan.Domain, plan.Donor, plan.Format = enrollment.DomainSHA256, enrollment.MemberID, "receipt"
 			plan.Starts, plan.Ends = signed.Payload.IssuedAt, signed.Payload.ExpiresAt
-			plan.ReceiptPolicy = hex.EncodeToString(policy)
-		} else if !bytes.Equal(roster, raw) || enrollment.DomainSHA256 != plan.Domain || hex.EncodeToString(policy) != plan.ReceiptPolicy {
+			plan.Receipt = provider.DataAuthorReceiptPlan{Epoch: stopped.ReceiptEpoch, Retention: config.Receipts.Retention.String(),
+				MaxEntries: config.Receipts.MaxEntries, MaxBytes: config.Receipts.MaxBytes}
+		} else if !bytes.Equal(roster, raw) || enrollment.DomainSHA256 != plan.Domain ||
+			stopped.ReceiptEpoch != plan.Receipt.Epoch || !bytes.Equal(policy, c.nodes[0].policy) {
 			t.Fatal("data authors disagree on the initial signed roster or Receipt policy", i+1)
 		}
 		plan.Authors = append(plan.Authors, author{Member: enrollment.MemberID, Origin: stopped.Origin, Key: enrollment.PublicKey})
@@ -206,7 +209,11 @@ func (c *currentReceiptCohort) signGenesis(t *testing.T) {
 	planFile, rosterFile := write("data-plan.json", planRaw), write("data-roster.json", roster)
 	donor := c.nodes[0]
 	proposal := c.dataAuthor(t, donor.env, "propose-genesis", "--target", donor.graph, "--plan", planFile, "--roster", rosterFile)
-	signed, err := provider.SignDataAuthorGenesis(planFile, rosterFile, write("data-proposal.bin", proposal), c.operatorFile)
+	issuance := filepath.Join(filepath.Dir(c.operatorFile), "receipt-issuance")
+	if err := os.Mkdir(issuance, 0700); err != nil {
+		t.Fatal("create independent Receipt issuance directory", err)
+	}
+	signed, err := provider.SignDataAuthorGenesis(planFile, rosterFile, write("data-proposal.bin", proposal), c.operatorFile, issuance)
 	if err != nil {
 		t.Fatal("sign the reviewed stopped Receipt genesis", err)
 	}

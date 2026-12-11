@@ -21,7 +21,10 @@ import urllib.request
 
 from process import Child
 from deadline import Window, watch_deadlines
-from receipt import SCHEMA, check_adopted_genesis, read_author_preparation, sha, strict_json, verify
+from receipt import (
+    GRAPH_ONLY, NANOSECONDS, PROFILE_LIMITS, PROFILE_SCHEMAS, RECEIPT, TOTAL_SECONDS,
+    check_adopted_genesis, check_receipt_app, read_author_preparation, receipt_capability_disabled, sha, strict_json, verify,
+)
 
 
 def write_json(path, value):
@@ -112,17 +115,17 @@ def tracked_build(root, output, source):
                     directory.chmod(0o700)
 
 
-def prepare(root, output, go):
+def prepare(root, output, go, profile=GRAPH_ONLY):
     checked_environment()
     source = snapshot(root)
     if output == root or root in output.parents:
         raise ValueError("preparation must be outside the checkout")
     output.mkdir(mode=0o700, exist_ok=False)
     with tracked_build(root, output, source) as build:
-        return prepare_export(root, output, go, source, build)
+        return prepare_export(root, output, go, source, build, profile)
 
 
-def prepare_export(root, output, go, source, build):
+def prepare_export(root, output, go, source, build, profile=GRAPH_ONLY):
     env = os.environ | {"GOTOOLCHAIN": "local", "GOWORK": str(build / "go.work")}
     settings = strict_json(subprocess.check_output([go, "env", "-json", "GOFLAGS", "GOEXPERIMENT", "GOWORK", "GOTOOLCHAIN", "GOROOT", "GOMODCACHE", "CGO_ENABLED", "GOVERSION"], cwd=build, env=env))
     if settings["GOFLAGS"] or settings["GOEXPERIMENT"] or settings["GOWORK"] != str(build/"go.work") or settings["GOTOOLCHAIN"] != "local":
@@ -150,7 +153,9 @@ def prepare_export(root, output, go, source, build):
         raise ValueError("unmatched pinned Go version")
     if snapshot(root) != source:
         raise ValueError("source changed during build")
-    manifest = {"schema": SCHEMA, "source": source, "target": target, "go_version": info["go_version"], "go_settings": settings, "build_command": command, "child_sha256": sha(child.read_bytes()), "fixture_sha256": sha(fixture.read_bytes()), "go_binary_sha256": sha(Path(go).read_bytes()), "build_logs": {name: sha((output/name).read_bytes()) for name in ("module-integrity.log", "build-child.log", "build-fixture.log", "identity.stdout")}, "owner_lifetimes_started": 0}
+    manifest = {"schema": PROFILE_SCHEMAS[profile], "source": source, "target": target, "go_version": info["go_version"], "go_settings": settings, "build_command": command, "child_sha256": sha(child.read_bytes()), "fixture_sha256": sha(fixture.read_bytes()), "go_binary_sha256": sha(Path(go).read_bytes()), "build_logs": {name: sha((output/name).read_bytes()) for name in ("module-integrity.log", "build-child.log", "build-fixture.log", "identity.stdout")}, "owner_lifetimes_started": 0}
+    if profile == RECEIPT:
+        manifest["profile"] = profile
     write_json(output / "prepared.json", manifest)
     return sha((output / "prepared.json").read_bytes())
 
@@ -170,7 +175,7 @@ def environment():
     return {"system": platform.system(), "kernel": platform.release(), "machine": platform.machine(), "boot_sha256": sha(Path("/proc/sys/kernel/random/boot_id").read_bytes()), "namespace": namespaces.pop(), "offsets_sha256": sha(offsets), "source_sha256": sha(source.read_bytes()), "source_path": "/etc/ntp.conf", "source_read_only": True, "capabilities": [line for line in Path("/proc/self/status").read_text().splitlines() if line.startswith(("Cap", "NoNewPrivs:"))]}
 
 
-def load_prepared(root, directory, digest):
+def load_prepared(root, directory, digest, profile=GRAPH_ONLY):
     checked_environment()
     path = directory / "prepared.json"
     if path.stat().st_size > 8 << 20:
@@ -179,8 +184,9 @@ def load_prepared(root, directory, digest):
     if sha(raw) != digest:
         raise ValueError("untrusted preparation manifest")
     prepared = strict_json(raw, 8 << 20)
-    if prepared.get("schema") != SCHEMA or snapshot(root) != prepared.get("source"):
-        raise ValueError("preparation belongs to another source")
+    if (prepared.get("schema") != PROFILE_SCHEMAS[profile] or prepared.get("profile", GRAPH_ONLY) != profile
+            or snapshot(root) != prepared.get("source")):
+        raise ValueError("preparation belongs to another source or profile")
     for name, key in (("off-child.test", "child_sha256"), ("authfixture", "fixture_sha256")):
         if (directory / name).is_symlink() or sha((directory / name).read_bytes()) != prepared.get(key):
             raise ValueError("prepared executable changed")
@@ -204,10 +210,11 @@ def request(opener, url, deadline, payload):
         return {} if not raw else json.loads(raw)
 
 
-def wire_smoke(fixture, children, deadline):
+def wire_smoke(fixture, children, deadline, profile=GRAPH_ONLY):
     context = ssl.create_default_context(cafile=fixture["ca_file"])
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
     nodes = fixture["nodes"]
+    capabilities = []
     for node in nodes:
         while True:
             try:
@@ -220,6 +227,11 @@ def wire_smoke(fixture, children, deadline):
                     raise TimeoutError("OFF readiness deadline")
             deadline.pause(.05)
         request(opener, node["public_origin"] + "/graph.v1.LanternService/GetServerStatus", deadline, {})
+        if profile == RECEIPT:
+            capability = request(opener, node["public_origin"] + "/graph.v1.LanternService/GetReceiptCapability", deadline, {})
+            if not receipt_capability_disabled(capability):
+                raise ValueError("OFF Receipt capability must be disabled and omit its identity")
+            capabilities.append(capability)
     key = "off-source:" + secrets.token_hex(16)
     request(opener, nodes[0]["public_origin"] + "/graph.v1.LanternService/PutVertex", deadline, {"vertex": {"key": key, "string": "proof"}})
     for node in nodes:
@@ -237,7 +249,10 @@ def wire_smoke(fixture, children, deadline):
         probe = child.receive("probe", deadline)
         if probe.get("ok") is not True:
             raise ValueError(f"private source smoke failed (slot {child.slot}): " + probe.get("error", "probe detail unavailable"))
-    return {"public_off": True, "replication": True, "private": True}
+    wire = {"public_off": True, "replication": True, "private": True}
+    if profile == RECEIPT:
+        wire["public_receipt_capabilities"] = capabilities
+    return wire
 
 
 def provision_authors(command, env, stdout, stderr, deadline):
@@ -271,6 +286,8 @@ def run(root, directory, output, prepared):
     target = ["linux", "arm64" if platform.machine() in ("aarch64", "arm64") else "amd64"]
     if prepared["target"] != target:
         raise ValueError("prepared target differs from selected environment")
+    profile = prepared.get("profile", GRAPH_ONLY)
+    limits = PROFILE_LIMITS[profile]
     output.mkdir(mode=0o700, exist_ok=False)
     # Atomic one-use allocation for these prepared artifacts. Failure consumes
     # the allocation too; the program has no restart/rerun path.
@@ -279,19 +296,22 @@ def run(root, directory, output, prepared):
     children, rows = [], []
     window = Window()
     started = window.started
-    work, deadline = window.limit(89), window.limit(120)
+    work, deadline = window.limit(limits.work), window.limit(TOTAL_SECONDS)
     finished = threading.Event()
-    receipt = {"schema": SCHEMA, "status": "FAIL", "source": prepared["source"], "prepared_sha256": prepared["digest"], "before": before, "children": rows, "wire": {}}
+    receipt = {"schema": PROFILE_SCHEMAS[profile], "status": "FAIL", "source": prepared["source"], "prepared_sha256": prepared["digest"], "before": before, "children": rows, "wire": {}}
+    if profile == RECEIPT:
+        receipt["profile"] = profile
 
     def stop_all():
         for child in list(children):
             try:
                 if child.stop_ns is None:
-                    child.send("stop", window.limit(90).cap(.5))
+                    child.send("stop", window.limit(limits.stop).cap(.5))
             except (OSError, TimeoutError, ValueError):
                 child.terminate()
 
-    actions = ((89, stop_all), (105, lambda: [c.terminate() for c in list(children)]), (115, lambda: [c.terminate(kill=True) for c in list(children)]))
+    actions = ((limits.work, stop_all), (limits.terminate, lambda: [c.terminate() for c in list(children)]),
+               (115, lambda: [c.terminate(kill=True) for c in list(children)]))
     watcher = threading.Thread(target=watch_deadlines, args=(finished, window, actions), daemon=True)
     watcher.start()
     try:
@@ -306,24 +326,38 @@ def run(root, directory, output, prepared):
         material = output / "material"
         command = [str(directory / "authfixture"), "-directory", str(material), "-mode", "off",
                    "-public-ports", public, "-peer-ports", peers,
-                   "-prepare-data-author-startup", str(directory / "off-child.test"), "-ready-timeout", "8s"]
+                   "-prepare-data-author-startup", str(directory / "off-child.test"), "-ready-timeout", f"{limits.fixture_timeout}s"]
+        if profile == RECEIPT:
+            command.append("-receipt")
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("LANTERN_", "CONTROLLED_GOOGLE_", "CONTROLLED_NATIVE_PROVIDER_"))}
+        prep_started, prep_boot_started = window.elapsed()
+        prep_deadline = work.cap(limits.preparation)
         with (output / "provision.log").open("xb") as log, (output / "provision.stderr").open("xb") as errors:
-            provision_authors(command, env=env, stdout=log, stderr=errors, deadline=work.cap(10))
+            provision_authors(command, env=env, stdout=log, stderr=errors, deadline=prep_deadline)
         work.check()
-        fixture, artifacts = read_author_preparation(output, reservations)
+        fixture, artifacts = read_author_preparation(output, reservations, profile)
+        if profile == RECEIPT:
+            prep_deadline.check()
         work.check()
         completed, boot_completed = window.elapsed()
         receipt["author_preparation"] = artifacts | {
             "fixture_sha256": prepared["fixture_sha256"], "completed_ns": completed, "boottime_completed_ns": boot_completed,
         }
+        if profile == RECEIPT:
+            receipt["author_preparation"].update(started_ns=prep_started, boottime_started_ns=prep_boot_started)
         for node, child in zip(fixture["nodes"], children):
             env = node["environment"] | {"LANTERN_AUTH_MODE": "off", "LANTERN_DRAIN_DELAY_SECONDS": "0", "LANTERN_BACKUP_ENABLED": "false", "LANTERN_BACKUP_RESTORE_ON_START": "false"}
             child.send("configure", work.cap(5), environment=[k + "=" + v for k, v in sorted(env.items())])
         for child in children:
             adopted = child.receive("adopted", work.cap(45))
-            check_adopted_genesis(adopted, receipt["author_preparation"])
-        receipt["wire"] = wire_smoke(fixture, children, window.limit(85))
+            if profile == RECEIPT:
+                initial = artifacts["receipt_profile"]["initializers"][child.slot - 1]
+                check_receipt_app(adopted, receipt["author_preparation"], child.slot, initial["qualified_upper_millis"])
+            else:
+                check_adopted_genesis(adopted, receipt["author_preparation"])
+        wire_deadline = window.limit(limits.wire)
+        receipt["wire"] = (wire_smoke(fixture, children, wire_deadline, profile) if profile == RECEIPT
+                           else wire_smoke(fixture, children, wire_deadline))
         stop_all()
         for child in children:
             for event in ("stop_requested", "app_returned", "cleanup_returned", "final"):
@@ -362,7 +396,7 @@ def run(root, directory, output, prepared):
         watcher.join(timeout=1)
         receipt["final_elapsed_ns"] = max(window.elapsed())
         receipt["launch_ledger"] = [{"slot": c.slot, "pid": c.process.pid, "nonce": c.nonce, "exit": c.process.returncode, "killed": c.killed, "launch_ns": c.launch_ns, "stop_ns": c.stop_ns, "final_counters_available": any(r.get("event") == "final" for r in c.records)} for c in children]
-        if receipt["final_elapsed_ns"] > 120_000_000_000 or watcher.is_alive():
+        if receipt["final_elapsed_ns"] > TOTAL_SECONDS * NANOSECONDS or watcher.is_alive():
             receipt["status"] = "FAIL"
         write_json(output / "receipt.json", receipt)
     return receipt
@@ -373,6 +407,7 @@ def main():
     parser.add_argument("action", choices=("prepare", "run", "verify"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--prepared", type=Path, required=True)
+    parser.add_argument("--profile", choices=PROFILE_SCHEMAS, default=GRAPH_ONLY)
     parser.add_argument("--go")
     parser.add_argument("--prepared-sha256")
     parser.add_argument("--evidence", type=Path)
@@ -383,11 +418,11 @@ def main():
     if args.action == "prepare":
         if not args.go or not Path(args.go).is_absolute():
             parser.error("prepare requires the absolute pinned Go executable")
-        print(json.dumps({"prepared_sha256": prepare(root, directory, args.go)}))
+        print(json.dumps({"prepared_sha256": prepare(root, directory, args.go, args.profile)}))
         return
     if not args.prepared_sha256 or not args.evidence:
         parser.error("trusted preparation digest and evidence directory required")
-    prepared = load_prepared(root, directory, args.prepared_sha256)
+    prepared = load_prepared(root, directory, args.prepared_sha256, args.profile)
     if args.action == "run":
         if not args.execute:
             parser.error("run starts the allocated real source owners; explicit --execute required")

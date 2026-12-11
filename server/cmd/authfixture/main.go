@@ -82,7 +82,7 @@ func main() {
 	peerPorts := flag.String("peer-ports", "", "comma-separated private loopback ports; empty disables HA")
 	mode := flag.String("mode", "oidc", "off or oidc")
 	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
-	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed author inputs using an OFF GraphOnly Server binary or the existing Compose fixture's runner")
+	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed author inputs using an OFF Server binary or the existing Compose fixture's runner")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
@@ -93,7 +93,7 @@ func main() {
 	transportProbe := flag.Bool("transport-probe", false, "standalone scoped transport probe with a localhost-only certificate")
 	authorityProvisioner := flag.String("authority-provisioner", "", "optional same-source security test binary for independent original provisioning; otherwise use this checkout")
 	protectedQuery := flag.Bool("protected-query", false, "opt-in standalone OFF/OIDC query preparation with matched verified TLS and a local JWT issuer")
-	receipt := flag.Bool("receipt", false, "enable native receipt WAL for each OIDC node")
+	receipt := flag.Bool("receipt", false, "enable native Receipts for OIDC nodes or an unsupervised three-member OFF author preparation")
 	publicFailure := flag.Bool("failure-report-fd3", false, "also write the bounded supervision failure record to inherited descriptor 3")
 	readyTimeout := flag.Duration("ready-timeout", time.Minute, "bounded verified-TLS production readiness wait")
 	flag.Parse()
@@ -199,8 +199,8 @@ func main() {
 	}
 	if err == nil && *prepareAuthors != "" && (!filepath.IsAbs(*prepareAuthors) || *bootstrapAuthors != "" ||
 		*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "" || *mode != "off" ||
-		*receipt || len(peer) == 0 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute || flag.NArg() != 0) {
-		err = errors.New("prepare-data-author-startup requires an absolute Server binary and a generated unsupervised OFF GraphOnly peer fixture")
+		len(peer) == 0 || *receipt && len(peer) != 3 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute || flag.NArg() != 0) {
+		err = errors.New("prepare-data-author-startup requires an absolute Server binary and an unsupervised OFF peer fixture with three members in Receipt mode")
 	}
 	if err == nil && *compose {
 		if len(public) != 3 || len(peer) != 0 || *serverBinary != "" || *publicMTLS || *overridesFile != "" || flag.NArg() != 0 {
@@ -273,7 +273,11 @@ func main() {
 		}
 	}
 	if err == nil && *receipt {
-		err = addFixtureReceipts(&result, *directory)
+		if *prepareAuthors != "" {
+			err = addFixtureOFFAuthorReceipts(&result)
+		} else {
+			err = addFixtureReceipts(&result, *directory)
+		}
 	}
 	if err == nil && *edgeCreate {
 		err = addFixtureEdgeCreate(&result)

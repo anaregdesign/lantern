@@ -4,10 +4,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from receipt import EVENTS, GENESIS_CERTIFICATE, GENESIS_ROSTER, SCHEMA, read_author_preparation, sha, strict_json, verify
+from receipt import (
+    EVENTS, GENESIS_CERTIFICATE, GENESIS_ROSTER, GRAPH_ONLY, RECEIPT, RECEIPT_SCHEMA, SCHEMA,
+    read_author_preparation, sha, strict_json, verify,
+)
 
 
-def author_preparation_fixture(directory, public_ports, peer_ports):
+def author_preparation_fixture(directory, public_ports, peer_ports, profile=GRAPH_ONLY):
     material = directory / "material"
     custody = material / "author-custody"
     custody.mkdir(parents=True)
@@ -29,7 +32,39 @@ def author_preparation_fixture(directory, public_ports, peer_ports):
                 "LANTERN_PEER_LISTEN_ADDR": f"127.0.0.1:{peer}", "LANTERN_PEER_WORKLOAD_ID": f"spiffe://lantern.fixture/{name}",
             },
         })
-    return json.dumps({"nodes": nodes}).encode()
+    fixture = {"nodes": nodes}
+    if profile == RECEIPT:
+        receipt_fixture(directory, fixture)
+    return json.dumps(fixture).encode()
+
+
+def receipt_fixture(directory, fixture):
+    material = directory / "material"
+    policy = {"epoch": "a1" * 16, "retention": "1h0m0s", "max_entries": 64, "max_bytes": 1048576}
+    counts = {"attempts": 1, "writes": 1, "installations": 1, "in_flight": False, "failed": False, "denied": False}
+    authors = []
+    for index, node in enumerate(fixture["nodes"]):
+        node["environment"].update(LANTERN_RECEIPT_MODE="restart", LANTERN_RECEIPT_EPOCH=policy["epoch"],
+                                   LANTERN_RECEIPT_RETENTION="1h", LANTERN_RECEIPT_MAX_ENTRIES="64", LANTERN_RECEIPT_MAX_BYTES="1048576")
+        origin = f"{index + 1:032x}"
+        authors.append({"origin": origin})
+        initial = {"kind": "receipt_init_time", "origin": origin, "qualified_upper_millis": 1_800_000_000_000 + index,
+                   "counters": counts, "repeat": counts.copy()}
+        (material / f"node-{index}-author-init.log").write_text(json.dumps(initial))
+    (material / "data-author-genesis-plan.json").write_text(json.dumps({"format": RECEIPT, "receipt": policy, "authors": authors}))
+
+
+def receipt_app_fields(stage, slot, event):
+    profile = stage["receipt_profile"]
+    initial = profile["initializers"][slot - 1]
+    fields = {"origin": initial["origin"], "receipt_epoch": profile["epoch"], "receipt_policy_sha256": profile["policy_sha256"],
+              "receipt_high_water_millis": initial["qualified_upper_millis"], "physical_same_pin": True, "native_generation": 1,
+              "native_revision": 1 if event == "adopted" else 2,
+              "author_genesis_certificate_sha256": stage["certificate_sha256"], "author_genesis_roster_sha256": stage["roster_sha256"]}
+    if event == "probe":
+        fields.update(peer_origins=[owner["origin"] for owner in profile["initializers"] if owner != initial],
+                      required_snapshot_format=RECEIPT, public_receipt_capability_disabled=True)
+    return fields
 
 
 class ReceiptTest(unittest.TestCase):
@@ -72,6 +107,107 @@ class ReceiptTest(unittest.TestCase):
 
     def test_complete_final_joined_rows(self):
         self.assertEqual(verify(self.receipt, self.prepared, self.directory), {"owners": 3, "attempts": 3, "writes": 3})
+
+    def receipt_profile(self):
+        log = self.directory / "provision.log"
+        fixture = json.loads(log.read_bytes())
+        receipt_fixture(self.directory, fixture)
+        log.write_text(json.dumps(fixture))
+        _, stage = read_author_preparation(self.directory, self.reservations, RECEIPT)
+        self.prepared.update(profile=RECEIPT, schema=RECEIPT_SCHEMA)
+        self.receipt.update(profile=RECEIPT, schema=RECEIPT_SCHEMA, final_elapsed_ns=3000)
+        self.receipt["wire"]["public_receipt_capabilities"] = [{}, {"enabled": False}, {}]
+        self.receipt["author_preparation"].update(stage, started_ns=145, boottime_started_ns=145)
+        for child in self.receipt["children"]:
+            for event in (child["records"][1], child["records"][2], child["records"][-1]):
+                event.update(receipt_app_fields(stage, child["slot"], event["event"]))
+        self.raw(self.receipt)
+
+    def test_receipt_profile_requires_six_actual_terminal_owners(self):
+        self.receipt_profile()
+        phase = {"owners": 3, "attempts": 3, "writes": 3}
+        self.assertEqual(verify(self.receipt, self.prepared, self.directory),
+                         {"owners": 6, "attempts": 6, "writes": 6, "initialization": phase, "serving": phase})
+
+    def test_receipt_profile_rejects_mismatched_physical_and_wire_evidence(self):
+        self.receipt_profile()
+        cases = {
+            "profile substitution": lambda r: r.pop("profile"),
+            "policy substitution": lambda r: r["children"][0]["records"][1].update(receipt_policy_sha256="a" * 64),
+            "origin substitution": lambda r: r["children"][0]["records"][1].update(origin="b" * 32),
+            "unproved physical cut": lambda r: r["children"][0]["records"][1].update(physical_same_pin=False),
+            "initial HWM regression": lambda r: r["children"][0]["records"][1].update(receipt_high_water_millis=1),
+            "probe HWM regression": lambda r: r["children"][0]["records"][2].update(receipt_high_water_millis=1),
+            "final HWM regression": lambda r: r["children"][0]["records"][-1].update(receipt_high_water_millis=1),
+            "missing replicated revision": lambda r: r["children"][0]["records"][2].update(native_revision=1),
+            "peer format contradiction": lambda r: r["children"][0]["records"][2].update(required_snapshot_format=GRAPH_ONLY),
+            "peer Origin duplication": lambda r: r["children"][0]["records"][2].update(peer_origins=["a" * 32, "a" * 32]),
+            "public capability enabled": lambda r: r["wire"]["public_receipt_capabilities"].__setitem__(0, {"enabled": True}),
+            "public capability leaks identity": lambda r: r["wire"]["public_receipt_capabilities"].__setitem__(0, {"policy": {}}),
+            "public capability missing": lambda r: r["wire"]["public_receipt_capabilities"].pop(),
+            "forged reported totals": lambda r: r.update(totals={"owners": 6, "writes": 1, "attempts": 1}),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                evidence = copy.deepcopy(self.receipt)
+                mutate(evidence)
+                self.raw(evidence)
+                with self.assertRaises(ValueError):
+                    verify(evidence, self.prepared, self.directory)
+
+    def test_receipt_profile_keeps_total_time_and_acquisition_limits(self):
+        self.receipt_profile()
+        # A successful Receipt run can use its own longer prep window. The
+        # identical evidence remains incompatible with the GraphOnly schema.
+        evidence = copy.deepcopy(self.receipt)
+        started_ns, completed_ns = 1_000_000_000, 50_000_000_000
+        evidence.update(elapsed_ns=106_000_000_000, boottime_elapsed_ns=106_000_000_000, final_elapsed_ns=106_000_000_000)
+        evidence["author_preparation"].update(started_ns=started_ns, boottime_started_ns=started_ns,
+                                                completed_ns=completed_ns, boottime_completed_ns=completed_ns)
+        for child, launch in zip(evidence["children"], evidence["launch_ledger"], strict=True):
+            times = [500_000_000, 88_000_000_000, 96_000_000_000, 100_000_000_000, 103_000_000_000, 104_000_000_000, 105_000_000_000]
+            child.update(stop_ns=100_000_000_000, wait_ns=106_000_000_000)
+            launch.update(stop_ns=child["stop_ns"])
+            for record, received in zip(child["records"], times, strict=True):
+                record["received_ns"] = received
+        self.raw(evidence)
+        self.assertEqual(verify(evidence, self.prepared, self.directory)["owners"], 6)
+        with self.assertRaises(ValueError):
+            verify(evidence, self.prepared | {"profile": GRAPH_ONLY, "schema": SCHEMA}, self.directory)
+        cases = {
+            "prep timeout": lambda r: r["author_preparation"].update(completed_ns=53_000_000_001),
+            "suspend in prep": lambda r: r["author_preparation"].update(boottime_completed_ns=53_000_000_001),
+            "wire deadline": lambda r: r["children"][0]["records"][2].update(received_ns=98_000_000_001),
+            "whole deadline": lambda r: r.update(final_elapsed_ns=120_000_000_001),
+            "whole suspend deadline": lambda r: r.update(boottime_elapsed_ns=120_000_000_001),
+            "aggregate time budget": lambda r: [child["records"][-1][field].update(attempts=4, writes=4)
+                                                  for child in r["children"] for field in ("counters", "repeat")],
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                invalid = copy.deepcopy(evidence)
+                mutate(invalid)
+                self.raw(invalid)
+                with self.assertRaises(ValueError):
+                    verify(invalid, self.prepared, self.directory)
+
+    def test_receipt_initializer_logs_are_required_and_fit_serving_allowance(self):
+        self.receipt_profile()
+        log = self.directory / "material/node-0-author-init.log"
+        original = log.read_bytes()
+        initial = json.loads(original)
+        for label, changed in (
+            ("unavailable", {k: v for k, v in initial.items() if k != "counters"}),
+            ("changed origin", initial | {"origin": "f" * 32}),
+            ("no serving allowance", initial | {key: initial[key] | {"attempts": 8, "writes": 8} for key in ("counters", "repeat")}),
+        ):
+            with self.subTest(label):
+                log.write_text(json.dumps(changed))
+                with self.assertRaises(ValueError):
+                    read_author_preparation(self.directory, self.reservations, RECEIPT)
+        log.write_bytes(original + b" ")
+        with self.assertRaises(ValueError):
+            verify(self.receipt, self.prepared, self.directory)
 
     def test_refusal_vectors(self):
         def child(receipt): return receipt["children"][0]

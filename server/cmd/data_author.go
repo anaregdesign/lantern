@@ -81,6 +81,22 @@ func describeDataAuthorEnrollment(args []string, out io.Writer, environment []st
 	return json.NewEncoder(out).Encode(enrollment)
 }
 
+type dataAuthorTimeCounts struct {
+	Attempts      uint64 `json:"attempts"`
+	Writes        uint64 `json:"writes"`
+	Installations uint64 `json:"installations"`
+	InFlight      bool   `json:"in_flight"`
+	Failed        bool   `json:"failed"`
+	Denied        bool   `json:"denied"`
+}
+
+type dataAuthorReceiptInit struct {
+	Kind                 string               `json:"kind"`
+	QualifiedUpperMillis int64                `json:"qualified_upper_millis"`
+	Counters             dataAuthorTimeCounts `json:"counters"`
+	Repeat               dataAuthorTimeCounts `json:"repeat"`
+}
+
 func initDataAuthor(ctx context.Context, args []string, out io.Writer, environment []string) error {
 	flags := flag.NewFlagSet("data-author init", flag.ContinueOnError)
 	flags.SetOutput(out)
@@ -88,7 +104,7 @@ func initDataAuthor(ctx context.Context, args []string, out io.Writer, environme
 	domain := flags.String("domain-sha256", "", "independently retained data workload Domain digest in hex")
 	member := flags.String("member-id", "", "operator-approved 16-byte data workload Member ID in hex")
 	key := flags.String("public-key", "", "operator-approved raw Ed25519 workload public key in hex")
-	jsonOutput := flags.Bool("json", false, "emit the initialized Origin as JSON")
+	jsonOutput := flags.Bool("json", false, "emit the initialized Origin and any Receipt time-owner diagnostics as JSON")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -123,6 +139,7 @@ func initDataAuthor(ctx context.Context, args []string, out io.Writer, environme
 	if err != nil {
 		return err
 	}
+	var receiptInit *dataAuthorReceiptInit
 	if receipt != nil {
 		lease, err := security.OpenWorkloadTime(ctx)
 		if err != nil {
@@ -136,6 +153,10 @@ func initDataAuthor(ctx context.Context, args []string, out io.Writer, environme
 			return errors.New("data-author receipt initialization requires a qualified UTC interval")
 		}
 		receipt.ClockHighWater = upper
+		if *jsonOutput {
+			receiptInit = &dataAuthorReceiptInit{Kind: "receipt_init_time", QualifiedUpperMillis: upper.UnixMilli(),
+				Counters: dataAuthorTimeCounts(lease.TimeAcquisitionCounts()), Repeat: dataAuthorTimeCounts(lease.TimeAcquisitionCounts())}
+		}
 	}
 	node, err := backup.InitializeAuthorGraphStore(ctx, *target, budgets, path, identity, receipt)
 	if err != nil {
@@ -144,7 +165,8 @@ func initDataAuthor(ctx context.Context, args []string, out io.Writer, environme
 	if *jsonOutput {
 		return json.NewEncoder(out).Encode(struct {
 			Origin string `json:"origin"`
-		}{Origin: hex.EncodeToString(node[:])})
+			*dataAuthorReceiptInit
+		}{Origin: hex.EncodeToString(node[:]), dataAuthorReceiptInit: receiptInit})
 	}
 	_, err = fmt.Fprintf(out, "Initialized D4-enrolled Graph with new Origin %x. Author custody is unenrolled until verified selection.\n", node)
 	return err

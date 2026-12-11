@@ -8,21 +8,25 @@ import time
 import unittest
 from unittest.mock import patch
 from unittest.mock import Mock
-from receipt import GENESIS_CERTIFICATE, GENESIS_ROSTER, verify
-from receipt_test import author_preparation_fixture
+from receipt import GENESIS_CERTIFICATE, GENESIS_ROSTER, GRAPH_ONLY, PROFILE_LIMITS, RECEIPT, RECEIPT_SCHEMA, SCHEMA, read_author_preparation, verify
+from receipt_test import author_preparation_fixture, receipt_app_fields
 
 import off_source
 
 
 class SourceSupervisorTest(unittest.TestCase):
     def prepare_author_fixture(self, command, **kwargs):
+        profile = RECEIPT if command[-1] == "-receipt" else GRAPH_ONLY
+        limits = PROFILE_LIMITS[profile]
+        if profile == RECEIPT:
+            command = command[:-1]
         options = dict(zip(command[1::2], command[2::2], strict=True))
         self.assertEqual(options["-mode"], "off")
         self.assertEqual(options["-prepare-data-author-startup"], str(Path(command[0]).with_name("off-child.test")))
-        self.assertEqual(options["-ready-timeout"], "8s")
-        self.assertLessEqual(kwargs["deadline"].remaining(), 10)
+        self.assertEqual(options["-ready-timeout"], f"{limits.fixture_timeout}s")
+        self.assertLessEqual(kwargs["deadline"].remaining(), limits.preparation)
         material = Path(options["-directory"])
-        raw = author_preparation_fixture(material.parent, options["-public-ports"].split(","), options["-peer-ports"].split(","))
+        raw = author_preparation_fixture(material.parent, options["-public-ports"].split(","), options["-peer-ports"].split(","), profile)
         kwargs["stdout"].write(raw)
 
     def test_private_probe_error_is_preserved_with_slot(self):
@@ -168,7 +172,7 @@ for line in sys.stdin:
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             source = {"head": "f" * 40}
-            manifest = {"schema": off_source.SCHEMA, "source": source, "child_sha256": "wrong", "fixture_sha256": "wrong"}
+            manifest = {"schema": SCHEMA, "source": source, "child_sha256": "wrong", "fixture_sha256": "wrong"}
             raw = json.dumps(manifest).encode()
             (directory / "prepared.json").write_bytes(raw)
             (directory / "off-child.test").write_bytes(b"changed")
@@ -177,6 +181,8 @@ for line in sys.stdin:
                     off_source.load_prepared(directory, directory, "untrusted")
                 with self.assertRaises(ValueError):
                     off_source.load_prepared(directory, directory, off_source.sha(raw))
+                with self.assertRaisesRegex(ValueError, "another source or profile"):
+                    off_source.load_prepared(directory, directory, off_source.sha(raw), RECEIPT)
 
     def test_explicit_execution_switch_is_required(self):
         with patch("sys.argv", ["off_source.py", "run", "--root", "/unused", "--prepared", "/unused", "--prepared-sha256", "digest", "--evidence", "/unused"]), patch.object(off_source, "load_prepared", return_value={}), patch.object(off_source, "run") as run:
@@ -221,12 +227,20 @@ for line in sys.stdin:
                 self.assertEqual(len(allocated), 3)
 
     def test_complete_synthetic_cohort_reconciles_all_raw_rows(self):
+        self.assert_complete_synthetic_cohort(GRAPH_ONLY)
+
+    def test_complete_synthetic_receipt_cohort_verifies_six_owned_lifetimes(self):
+        self.assert_complete_synthetic_cohort(RECEIPT)
+
+    def assert_complete_synthetic_cohort(self, profile):
         with tempfile.TemporaryDirectory() as temp:
             parent = Path(temp).resolve()
             root, directory, output = parent / "root", parent / "prepared", parent / "evidence"
             root.mkdir()
             directory.mkdir()
             manifest = {"source": {"head": "a"*40}, "digest": "synthetic", "target": ["linux", "arm64"], "child_sha256": "synthetic", "fixture_sha256": "fixture"}
+            if profile == RECEIPT:
+                manifest.update(profile=RECEIPT, schema=RECEIPT_SCHEMA)
             native = {"system": "Linux", "kernel": "synthetic-unit-fixture", "machine": "aarch64", "boot_sha256": "a"*64, "namespace": "time:[1]", "offsets_sha256": "b"*64, "source_path": "/etc/ntp.conf", "source_sha256": off_source.sha(b"server time.asia.apple.com\n"), "source_read_only": True, "capabilities": ["CapEff:\t0"]}
 
             class SyntheticChild:
@@ -250,6 +264,10 @@ for line in sys.stdin:
                         row.update(mode="off", initializers=1, revision=manifest["source"]["head"], goos="linux", goarch="arm64",
                                    author_genesis_certificate_sha256=off_source.sha(Path(self.configured[GENESIS_CERTIFICATE]).read_bytes()),
                                    author_genesis_roster_sha256=off_source.sha(Path(self.configured[GENESIS_ROSTER]).read_bytes()))
+                    if profile == RECEIPT and event in ("adopted", "probe", "final"):
+                        reservations = [{"public": f"[::]:{1000+slot}", "peer": f"127.0.0.1:{2000+slot}"} for slot in range(1, 4)]
+                        _, stage = read_author_preparation(self.directory, reservations, RECEIPT)
+                        row.update(receipt_app_fields(stage, self.slot, event))
                     if event in ("probe", "app_returned"): row["ok"] = True
                     if event == "final":
                         counts = {"attempts": 1, "writes": 1, "installations": 1, "in_flight": False, "failed": False, "denied": False}
@@ -263,15 +281,44 @@ for line in sys.stdin:
                     (self.directory / f"child-{self.slot}.stderr").write_bytes(b"")
                     return {"slot": self.slot, "pid": self.process.pid, "nonce": self.nonce, "exit": 0, "killed": False, "launch_ns": self.launch_ns, "stop_ns": self.stop_ns, "wait_ns": time.monotonic_ns()-self.started, "binary_sha256": binary_sha256, "records": self.records, "stdout_sha256": off_source.sha(raw), "stderr_sha256": off_source.sha(b"")}
 
-            def wire(fixture, children, deadline):
+            def wire(fixture, children, deadline, observed_profile=GRAPH_ONLY):
+                self.assertEqual(observed_profile, profile)
                 for child in children:
                     child.receive("probe", deadline)
-                return {"public_off": True, "replication": True, "private": True}
+                wire = {"public_off": True, "replication": True, "private": True}
+                if profile == RECEIPT:
+                    wire["public_receipt_capabilities"] = [{}, {}, {}]
+                return wire
 
             with patch.object(off_source, "environment", return_value=native), patch.object(off_source.platform, "machine", return_value="aarch64"), patch.object(off_source, "snapshot", return_value=manifest["source"]), patch.object(off_source, "Child", SyntheticChild), patch.object(off_source, "provision_authors", side_effect=self.prepare_author_fixture), patch.object(off_source, "wire_smoke", side_effect=wire), patch.object(off_source.time, "CLOCK_BOOTTIME", 0, create=True), patch.object(off_source.time, "clock_gettime_ns", side_effect=lambda _: time.monotonic_ns()):
                 result = off_source.run(root, directory, output, manifest)
             self.assertEqual(result["status"], "PASS", result.get("failure"))
-            self.assertEqual(verify(result, manifest, output), {"owners": 3, "attempts": 3, "writes": 3})
+            phase = {"owners": 3, "attempts": 3, "writes": 3}
+            expected = ({"owners": 6, "attempts": 6, "writes": 6, "initialization": phase, "serving": phase}
+                        if profile == RECEIPT else phase)
+            self.assertEqual(verify(result, manifest, output), expected)
+
+    def test_receipt_public_probe_collects_only_disabled_capabilities(self):
+        fixture = {"ca_file": "synthetic-unused", "nodes": [{"public_origin": f"https://node-{i}.invalid"} for i in range(3)]}
+        children = [Mock(slot=i, **{"receive.return_value": {"ok": True}}) for i in range(1, 4)]
+        responses = []
+
+        def request(_opener, url, _deadline, _payload):
+            if url.endswith("/Check"):
+                return {"status": "SERVING_STATUS_SERVING"}
+            if url.endswith("/GetAuthCapabilities"):
+                return {"mode": "AUTH_MODE_OFF", "ready": True, "protocolVersion": 1}
+            if url.endswith("/GetVertex"):
+                return {"vertex": {"string": "proof"}}
+            if url.endswith("/GetReceiptCapability"):
+                responses.append(url)
+            return {}
+
+        deadline = off_source.Window(monotonic=time.monotonic_ns, boottime=time.monotonic_ns).limit(3)
+        with patch.object(off_source.ssl, "create_default_context", return_value=Mock()), patch.object(off_source.urllib.request, "build_opener"), patch.object(off_source, "request", side_effect=request):
+            result = off_source.wire_smoke(fixture, children, deadline, RECEIPT)
+        self.assertEqual(result["public_receipt_capabilities"], [{}, {}, {}])
+        self.assertEqual(len(set(responses)), 3)
 
     def test_public_probe_sends_no_credentials(self):
         opener = Mock()

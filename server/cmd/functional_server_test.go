@@ -23,6 +23,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/cmd/commandenv"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
 	"github.com/anaregdesign/lantern/server/internal/authorcustody"
@@ -325,7 +326,7 @@ func TestOFFQualifiedAppFinalCounterLifecycle(t *testing.T) {
 	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer probeCancel()
-	if err := offSourcePeerProbe(probeCtx, probeIdentity, fixture.Nodes[0].Peer); err != nil {
+	if _, err := offSourcePeerProbe(probeCtx, probeIdentity, fixture.Nodes[0].Peer, pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1); err != nil {
 		t.Fatal("OFF source positive PeerStatus/client guard probe failed on the real private service", err)
 	}
 	cancel()

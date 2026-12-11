@@ -61,7 +61,7 @@ func TestComposeAuthorPreparationRunsRealStoppedDataCommands(t *testing.T) {
 		service := fmt.Sprintf("lantern-%d", i)
 		graph := filepath.Join(root, "graph-"+service, "graph")
 		custody := filepath.Join(root, "author-"+service, "custody.json")
-		state, _, _, err := fixtureInitializedAuthor(t.Context(), graph, custody)
+		state, _, _, err := fixtureInitializedAuthor(t.Context(), graph, custody, nil)
 		if err != nil || !slices.ContainsFunc(signed.Authors, func(author historycoverage.Author) bool {
 			return author.Binding.Origin == state.Origin && author.Binding.Key == state.Key && author.Binding.Member == state.Member
 		}) {
@@ -153,7 +153,7 @@ func TestComposeReceiptAuthorPreparationUsesStoppedNativeProfile(t *testing.T) {
 	for i := range metadata.Nodes {
 		service := fmt.Sprintf("lantern-%d", i)
 		state, _, storedPolicy, err := fixtureInitializedAuthor(t.Context(), filepath.Join(root, "graph-"+service, "graph"),
-			filepath.Join(root, "author-"+service, "custody.json"))
+			filepath.Join(root, "author-"+service, "custody.json"), nil)
 		if err != nil || storedPolicy != policy || !slices.ContainsFunc(signed.Authors, func(author historycoverage.Author) bool {
 			return author.Binding.Origin == state.Origin && author.Binding.Member == state.Member && author.Binding.Key == state.Key
 		}) {

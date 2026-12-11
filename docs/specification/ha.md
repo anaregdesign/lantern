@@ -566,6 +566,18 @@ cohort. Accept up to twelve attempts and twelve writes across the six owners.
 Controlled time evidence records its separate scope and does not qualify the
 configured time source.
 
+The OFF configured-source Receipt qualification uses the normal Server in
+one three-node cohort. Collect three terminal acquisition records from the
+stopped author initializations and three from serving shutdown. The same
+twelve-attempt and twelve-write limits apply. Each stopped initialization
+persists the qualified upper clock bound in its own Receipt ledger. The
+serving cut must keep that Origin, maintain at least that high-water, and
+bind the common signed genesis, roster, Receipt epoch and policy fingerprint.
+Require real public Graph replication and authenticated private peers that
+advertise the Receipt Snapshot format. Public Receipt capability is disabled
+and exposes neither policy nor endpoint. GraphOnly OFF preparation acquires
+no time and keeps the three-serving-owner proof.
+
 ## Verification
 
 - `Lantern.HA.ready_requires_verified_graph_and_workload`, `Lantern.HA.healthy_replication_cannot_replace_oidc_authority`, `Lantern.HA.routing_refuses_excess_lag_or_search_mismatch` and `Lantern.HA.empty_peer_observations_do_not_prove_bootstrap` verify the readiness boundaries.
@@ -610,3 +622,4 @@ configured time source.
 - `Lantern.HA.prepared_genesis_custody_binds_exact_native_target` binds the prepared terminal custody to the exact initial native selection.
 - `Lantern.HA.oidc_receipt_preparation_persists_the_same_qualified_upper_bound` checks the exact Receipt profile and persisted clock from the stopped control owner's qualified interval.
 - `Lantern.HA.configured_receipt_qualification_requires_one_native_cohort_and_six_owners` checks that configured-source evidence binds each ready Receipt peer to one selection and that its six owners meet the aggregate acquisition budgets.
+- `Lantern.HA.off_configured_receipt_qualification_preserves_stopped_origin_and_clock` and `Lantern.HA.off_configured_receipt_qualification_checks_both_wire_surfaces` bind the OFF Receipt initialization, serving cut and wire evidence.

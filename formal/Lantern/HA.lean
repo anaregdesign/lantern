@@ -1439,4 +1439,42 @@ theorem configured_receipt_qualification_requires_one_native_cohort_and_six_owne
   refine ⟨source, distinct, same, ?_, attempts, writes⟩
   simpa [receiptSourceOwnerOrder] using congrArg List.length order
 
+structure OFFConfiguredReceiptMember where
+  native : ReceiptCohortMember
+  initializedOrigin : Nat
+  qualifiedUpperMillis : Nat
+  selectedHighWaterMillis : Nat
+  privateReceiptFormat : Bool
+  publicReceiptDisabled : Bool
+  publicReceiptIdentityExposed : Bool
+
+def canQualifyOFFConfiguredReceiptCohort (configuredSource graphRoundTrip : Bool)
+    (selection : ReceiptCohortSelection) (members : List OFFConfiguredReceiptMember)
+    (owners : List ReceiptSourceOwner) : Prop :=
+  canQualifyConfiguredReceiptCohort configuredSource graphRoundTrip selection (members.map (·.native)) owners ∧
+    ∀ member ∈ members, member.initializedOrigin = member.native.origin ∧
+      0 < member.qualifiedUpperMillis ∧ member.qualifiedUpperMillis ≤ member.selectedHighWaterMillis ∧
+      member.privateReceiptFormat = true ∧ member.publicReceiptDisabled = true ∧
+      member.publicReceiptIdentityExposed = false
+
+theorem off_configured_receipt_qualification_preserves_stopped_origin_and_clock
+    (configuredSource graphRoundTrip : Bool) (selection : ReceiptCohortSelection)
+    (members : List OFFConfiguredReceiptMember) (owners : List ReceiptSourceOwner)
+    (qualified : canQualifyOFFConfiguredReceiptCohort configuredSource graphRoundTrip selection members owners)
+    (member : OFFConfiguredReceiptMember) (included : member ∈ members) :
+    member.initializedOrigin = member.native.origin ∧
+      member.qualifiedUpperMillis ≤ member.selectedHighWaterMillis := by
+  obtain ⟨origin, _, clock, _, _, _⟩ := qualified.2 member included
+  exact ⟨origin, clock⟩
+
+theorem off_configured_receipt_qualification_checks_both_wire_surfaces
+    (configuredSource graphRoundTrip : Bool) (selection : ReceiptCohortSelection)
+    (members : List OFFConfiguredReceiptMember) (owners : List ReceiptSourceOwner)
+    (qualified : canQualifyOFFConfiguredReceiptCohort configuredSource graphRoundTrip selection members owners)
+    (member : OFFConfiguredReceiptMember) (included : member ∈ members) :
+    graphRoundTrip = true ∧ member.privateReceiptFormat = true ∧
+      member.publicReceiptDisabled = true ∧ member.publicReceiptIdentityExposed = false := by
+  obtain ⟨_, _, _, privateFormat, disabled, identity⟩ := qualified.2 member included
+  exact ⟨qualified.1.2.1, privateFormat, disabled, identity⟩
+
 end Lantern.HA

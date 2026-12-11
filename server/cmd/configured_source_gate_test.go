@@ -6,9 +6,13 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -18,7 +22,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/decisiontrace"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/listenerlaunch"
 	"github.com/anaregdesign/lantern/server/provider"
 )
@@ -138,14 +150,71 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 	// Normal serving reloads the independently selected certificate. The parent
 	// compares its actual digests with the signed empty genesis it supplied.
 	genesis := app.runtime.LiveSnapshotCoverage()
-	if genesis == nil || genesis.Epoch() != 1 {
+	if genesis == nil || genesis.Epoch() != 1 || len(genesis.Anchor().Authors) != 3 {
 		t.Fatal("source App did not adopt the explicitly prepared D4 genesis")
 	}
-	certificate, roster := sha256.Sum256(genesis.Bytes()), genesis.ActiveRosterDigest()
+	certificate, roster := genesis.Digest(), genesis.ActiveRosterDigest()
+	selected, err := dataruntime.ReadAuthorCoverageSelection(ctx, app.runtime.GraphStore())
+	if err != nil || sha256.Sum256(selected.Certificate) != certificate || historycoverage.RosterDigest(selected.Roster) != roster {
+		t.Fatal("source App authority differs from its native selected certificate and roster", err)
+	}
+	format, formatName := pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1, "graph-only"
+	var expectedReceipt historycoverage.ReceiptEpochPolicy
+	var publicClient *http.Client
+	var publicOrigin string
+	switch receipt := app.cfg.Receipts; receipt.Mode {
+	case provider.ReceiptModeGraphOnly:
+	case provider.ReceiptModeRestart:
+		format, formatName = pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, "receipt"
+		policy, err := mutationreceipt.New(mutationreceipt.Config{Epoch: receipt.Epoch, Retention: receipt.Retention,
+			MaxEntries: receipt.MaxEntries, MaxBytes: uint64(receipt.MaxBytes)})
+		if err != nil {
+			t.Fatal("source App configured Receipt policy", err)
+		}
+		expectedReceipt = historycoverage.ReceiptEpochPolicy{Epoch: receipt.Epoch, Fingerprint: policy.PolicyFingerprint()}
+		publicClient, publicOrigin, err = offSourcePublicClient(public, app.cfg.PeerPlane.Identity.CAFile)
+		if err != nil {
+			t.Fatal("source public TLS probe setup", err)
+		}
+		defer publicClient.CloseIdleConnections()
+	default:
+		t.Fatal("source child requires the explicitly initialized data profile")
+	}
+	cut, err := historycoverage.EmptyGenesisCut(format, genesis.Cut().HLC.NodeID, expectedReceipt)
+	if err != nil || cut != genesis.Cut() {
+		t.Fatal("source signed genesis does not bind the configured data profile", err)
+	}
+	adopted := map[string]any{"mode": security.Mode(), "revision": offSourceRevision, "goos": runtime.GOOS, "goarch": runtime.GOARCH, "initializers": 1,
+		"author_genesis_certificate_sha256": hex.EncodeToString(certificate[:]), "author_genesis_roster_sha256": hex.EncodeToString(roster[:])}
+	var priorClock int64
+	var localOrigin hlc.NodeID
+	capture := func(ctx context.Context, fields map[string]any) error {
+		if publicClient == nil {
+			return nil
+		}
+		evidence, err := offSourcePhysicalReceipt(ctx, app.runtime.GraphStore(), genesis, expectedReceipt)
+		if err != nil {
+			return err
+		}
+		if evidence.clock < priorClock || localOrigin != (hlc.NodeID{}) && evidence.origin != localOrigin {
+			return fmt.Errorf("source Receipt Origin or clock regressed")
+		}
+		priorClock, localOrigin = evidence.clock, evidence.origin
+		fields["origin"] = hex.EncodeToString(evidence.origin[:])
+		fields["receipt_epoch"] = hex.EncodeToString(evidence.profile.Epoch[:])
+		fields["receipt_policy_sha256"] = hex.EncodeToString(evidence.profile.Fingerprint[:])
+		fields["receipt_high_water_millis"] = evidence.clock
+		fields["physical_same_pin"] = true
+		fields["native_generation"], fields["native_revision"] = evidence.generation, evidence.revision
+		fields["author_genesis_certificate_sha256"], fields["author_genesis_roster_sha256"] = adopted["author_genesis_certificate_sha256"], adopted["author_genesis_roster_sha256"]
+		return nil
+	}
+	if err := capture(ctx, adopted); err != nil {
+		t.Fatal("source App physical adoption evidence", err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- app.Run(ctx) }()
-	emit("adopted", map[string]any{"mode": security.Mode(), "revision": offSourceRevision, "goos": runtime.GOOS, "goarch": runtime.GOARCH, "initializers": 1,
-		"author_genesis_certificate_sha256": hex.EncodeToString(certificate[:]), "author_genesis_roster_sha256": hex.EncodeToString(roster[:])})
+	emit("adopted", adopted)
 	stopped := false
 	for !stopped {
 		command, readErr := listenerlaunch.Read(input)
@@ -157,9 +226,28 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 		switch {
 		case command.Control("probe", nonce):
 			probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-			probeErr := offSourcePrivateProbe(probeCtx, identity)
+			origins, probeErr := offSourcePrivateProbe(probeCtx, identity, format)
+			fields := map[string]any{}
+			if probeErr == nil {
+				var remote []string
+				for _, origin := range origins {
+					if _, found := genesis.Origin(origin); !found || origin == app.runtime.GraphStore().NodeID() {
+						probeErr = fmt.Errorf("private PeerStatus did not report a distinct signed remote Graph Origin")
+						break
+					}
+					remote = append(remote, hex.EncodeToString(origin[:]))
+				}
+				fields["peer_origins"], fields["required_snapshot_format"] = remote, formatName
+			}
+			if probeErr == nil && publicClient != nil {
+				probeErr = offSourcePublicReceiptProbe(probeCtx, publicClient, publicOrigin)
+				if probeErr == nil {
+					fields["public_receipt_capability_disabled"] = true
+					probeErr = capture(probeCtx, fields)
+				}
+			}
 			stop()
-			fields := map[string]any{"ok": probeErr == nil}
+			fields["ok"] = probeErr == nil
 			if probeErr != nil {
 				fields["error"] = probeErr.Error()
 			}
@@ -173,16 +261,76 @@ func TestOFFConfiguredSourceChild(t *testing.T) {
 		}
 	}
 	emit("stop_requested", nil)
+	terminal := map[string]any{}
+	terminalErr := capture(ctx, terminal)
 	cancel()
 	runErr := <-done // App joins workers, then peer/time, security and data.
 	emit("app_returned", map[string]any{"ok": runErr == nil})
 	cleanup() // Preserve the production idempotent Wire listener cleanup too.
 	emit("cleanup_returned", nil)
 	first, second := security.TimeAcquisitionCounts(), security.TimeAcquisitionCounts()
-	emit("final", map[string]any{"mode": security.Mode(), "counters": offSourceCounterFields(first), "repeat": offSourceCounterFields(second), "closed_refused": identity.CheckWorkload(context.Background()) != nil, "app_ok": runErr == nil})
+	terminal["mode"], terminal["counters"], terminal["repeat"] = security.Mode(), offSourceCounterFields(first), offSourceCounterFields(second)
+	terminal["closed_refused"], terminal["app_ok"] = identity.CheckWorkload(context.Background()) != nil, runErr == nil
+	emit("final", terminal)
 	if runErr != nil {
 		t.Fatal("OFF App shutdown failed")
 	}
+	if terminalErr != nil {
+		t.Fatal("source App terminal physical adoption evidence", terminalErr)
+	}
+}
+
+type offSourceReceiptEvidence struct {
+	origin               hlc.NodeID
+	profile              historycoverage.ReceiptEpochPolicy
+	clock                int64
+	generation, revision uint64
+}
+
+func offSourcePhysicalReceipt(ctx context.Context, db *graphstore.DB, coverage *historycoverage.Verified,
+	expected historycoverage.ReceiptEpochPolicy,
+) (offSourceReceiptEvidence, error) {
+	var evidence offSourceReceiptEvidence
+	if db == nil {
+		return evidence, fmt.Errorf("source Receipt App did not own a GraphStore")
+	}
+	err := db.WithReadView(func(view *graphstore.ReadView) error {
+		witness, err := dataruntime.ReadTarpBackupWitness(ctx, db.NodeID(), view.Generation, view.Snapshot, keyspace.Version)
+		if err != nil {
+			return err
+		}
+		profile := historycoverage.ReceiptEpochPolicy{Epoch: witness.ReceiptEpoch, Fingerprint: witness.ReceiptPolicy}
+		author, found := coverage.Origin(witness.NodeID)
+		identity := authorcustody.Identity{Domain: coverage.Anchor().Domain, Member: author.Binding.Member,
+			Origin: author.Binding.Origin, Key: author.Binding.Key}
+		if !found || witness.NodeBinding != identity.Digest() || witness.NodeID == (hlc.NodeID{}) ||
+			witness.Generation != view.Generation || view.Revision == 0 || profile != expected ||
+			witness.ReceiptGeneration == ([16]byte{}) || witness.ReceiptHighWaterMillis <= 0 ||
+			witness.ReceiptCount != 0 || witness.ReceiptRetiredCount != 0 {
+			return fmt.Errorf("physical App cut does not bind the signed Graph Origin and configured Receipt profile")
+		}
+		evidence = offSourceReceiptEvidence{origin: witness.NodeID, profile: profile, clock: witness.ReceiptHighWaterMillis,
+			generation: view.Generation, revision: view.Revision}
+		return nil
+	})
+	return evidence, err
+}
+
+func offSourcePublicClient(address, caFile string) (*http.Client, string, error) {
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, "", err
+	}
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, "", err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, "", fmt.Errorf("invalid source fixture CA")
+	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots}}
+	return &http.Client{Transport: transport}, "https://" + net.JoinHostPort("localhost", port), nil
 }
 
 func offSourceCounterFields(c decisiontrace.AcquisitionCounts) map[string]any {

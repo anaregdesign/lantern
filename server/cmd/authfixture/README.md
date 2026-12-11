@@ -28,6 +28,19 @@ empty Graph, verifies the donor proposal and signs the shared genesis offline.
 Each member receives both genesis file paths and its own custody path. The
 first Server start selects genesis using that Server's workload time owner.
 
+For configured-source qualification of an unsupervised OFF Receipt cohort, add
+`-receipt` to `-mode off -prepare-data-author-startup /absolute/server` and
+supply three public ports and three private peer ports. The fixture generates
+one common Receipt epoch and policy in restart mode and verifies all three
+inputs. It runs normal `data-author init --json` once per node in parallel,
+then signs one exact genesis through offline Receipt issuance. Each private
+`node-0-author-init.log` through
+`node-2-author-init.log` retains the corresponding initializer's complete JSON
+stdout with its final acquisition counters and qualified upper bound. The
+fixture checks the measured Origin and high-water against the stopped native
+cut. The supervisor counts these three initializers together with the three
+first-start App owners for the configured-source budget.
+
 The Compose fixture uses the same first-start handoff for OFF GraphOnly and
 OIDC Receipt. Run `-compose -directory DIR -prepare-data-author-startup
 /absolute/runner` with all three workload volumes stopped and before membership

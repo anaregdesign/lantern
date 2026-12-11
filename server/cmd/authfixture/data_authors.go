@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -22,6 +25,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/envconfig"
 	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"github.com/anaregdesign/lantern/server/internal/oidc"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/provider"
 )
@@ -42,10 +46,66 @@ type fixtureAuthorPlan struct {
 	Authors []fixtureAuthorPlanSlot         `json:"authors"`
 }
 
+const fixtureReceiptSourceMaxAttempts = 12
+
+type fixtureAuthorAcquisitionCounts struct {
+	Attempts      uint64 `json:"attempts"`
+	Writes        uint64 `json:"writes"`
+	Installations uint64 `json:"installations"`
+	InFlight      *bool  `json:"in_flight"`
+	Failed        *bool  `json:"failed"`
+	Denied        *bool  `json:"denied"`
+}
+
+func (c fixtureAuthorAcquisitionCounts) terminal() bool {
+	return c.Attempts <= fixtureReceiptSourceMaxAttempts && 0 < c.Installations && c.Installations <= c.Writes && c.Writes <= c.Attempts &&
+		c.InFlight != nil && !*c.InFlight && c.Failed != nil && !*c.Failed && c.Denied != nil && !*c.Denied
+}
+
+type fixtureAuthorReceiptInit struct {
+	Origin               string                         `json:"origin"`
+	Kind                 string                         `json:"kind"`
+	Counters             fixtureAuthorAcquisitionCounts `json:"counters"`
+	Repeat               fixtureAuthorAcquisitionCounts `json:"repeat"`
+	QualifiedUpperMillis int64                          `json:"qualified_upper_millis"`
+}
+
+type fixtureAuthorInput struct {
+	name        string
+	target      string
+	custody     string
+	environment []string
+	enrollment  provider.DataAuthorEnrollment
+	reviewed    *provider.DataAuthorReceiptPlan
+	policy      historycoverage.ReceiptEpochPolicy
+}
+
+func (input fixtureAuthorInput) initArgs() []string {
+	return []string{"init", "--target", input.target, "--domain-sha256", input.enrollment.DomainSHA256,
+		"--member-id", input.enrollment.MemberID, "--public-key", input.enrollment.PublicKey}
+}
+
+func addFixtureOFFAuthorReceipts(result *fixture) error {
+	if len(result.Nodes) != 3 || len(result.dataMembership.Members) != 3 || result.dataMembership.Domain.AuthMode != "off" {
+		return errors.New("Receipt author preparation requires the complete original three-member OFF workload cohort")
+	}
+	epoch, err := randomID()
+	if err != nil {
+		return err
+	}
+	for i := range result.Nodes {
+		node := &result.Nodes[i]
+		node.Environment[envconfig.AuthMode.Key()] = "off"
+		setFixtureReceiptPolicy(node.Environment, "restart", epoch)
+	}
+	return nil
+}
+
 // initializeFixtureDataAuthors provisions the exact stopped cohort before any
 // Server adopts a public or peer listener. The fixture process owns the
-// operator key. The first serving owner can consume a signed handoff for OFF
-// GraphOnly or for OIDC Receipt after its explicit security initialization.
+// operator key. The first serving owner consumes a shared signed handoff.
+// OFF Receipt initializes its Graph through the stopped native command.
+// OIDC Receipt arrives with its Graph from explicit security initialization.
 func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, directory string, overrides []map[string]string, prepareStartup bool) error {
 	if len(f.dataMembership.Members) == 0 {
 		if prepareStartup {
@@ -60,8 +120,9 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		clear(f.dataOperator)
 		f.dataOperator = nil
 	}()
-	preparedReceipts := prepareStartup && f.dataMembership.Domain.AuthMode == "oidc"
-	if preparedReceipts {
+	oidcReceipt := prepareStartup && f.dataMembership.Domain.AuthMode == "oidc"
+	offReceipt := prepareStartup && f.dataMembership.Domain.AuthMode == "off" && f.Nodes[0].Environment[envconfig.ReceiptMode.Key()] == "restart"
+	if oidcReceipt {
 		for _, node := range f.Nodes {
 			if !node.initialized || node.StartupFile == "" || node.Environment["LANTERN_RECEIPT_MODE"] != "restart" ||
 				!filepath.IsAbs(node.Environment[envconfig.DataAuthorCustodyFile.Key()]) {
@@ -70,17 +131,20 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		}
 	} else if prepareStartup {
 		if f.dataMembership.Domain.AuthMode != "off" || len(overrides) != 0 {
-			return errors.New("prepared first-start authors require the generated OFF data profile")
+			return errors.New("prepared first-start authors require the generated OFF workload cohort")
+		}
+		if offReceipt && len(f.Nodes) != 3 {
+			return errors.New("prepared OFF Receipt authors require a three-member workload cohort")
 		}
 		for _, node := range f.Nodes {
-			mode := node.Environment["LANTERN_RECEIPT_MODE"]
-			if node.StartupFile != "" || mode != "" && mode != "graph-only" {
-				return errors.New("prepared first-start authors require GraphOnly storage")
+			mode := node.Environment[envconfig.ReceiptMode.Key()]
+			if node.StartupFile != "" || node.initialized || offReceipt && mode != "restart" || !offReceipt && mode != "" && mode != "graph-only" {
+				return errors.New("prepared OFF authors require homogeneous uninitialized GraphOnly or restart Receipt nodes")
 			}
 		}
 	}
 	custodyDir := filepath.Join(directory, "author-custody")
-	if !preparedReceipts {
+	if !oidcReceipt {
 		if err := os.Mkdir(custodyDir, 0o700); err != nil {
 			return err
 		}
@@ -88,17 +152,19 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 	manifest := f.dataMembership
 	domain := manifest.Domain.Digest()
 	plan := fixtureAuthorPlan{Domain: fmt.Sprintf("%x", domain), Starts: manifest.IssuedAt, Ends: manifest.ExpiresAt}
-	var receiptPolicy historycoverage.ReceiptEpochPolicy
 	var priorRoster []byte
-	environments := make([][]string, len(f.Nodes))
+	inputs := make([]fixtureAuthorInput, len(f.Nodes))
+	members := make(map[string]bool, len(f.Nodes))
+	targets := make(map[string]bool, len(f.Nodes))
+	custodies := make(map[string]bool, len(f.Nodes))
 	for i := range f.Nodes {
 		node := &f.Nodes[i]
 		target := node.Environment["LANTERN_DATA_DIR"]
 		if !filepath.IsAbs(target) {
 			return errors.New("enrolled fixture requires an absolute native Graph target")
 		}
-		if !preparedReceipts {
-			if mode := node.Environment["LANTERN_RECEIPT_MODE"]; mode != "" && mode != "graph-only" {
+		if !oidcReceipt {
+			if mode := node.Environment[envconfig.ReceiptMode.Key()]; !offReceipt && mode != "" && mode != "graph-only" {
 				return errors.New("OIDC Receipt fixture must enroll its author during explicit security initialization")
 			}
 			node.Environment["LANTERN_NODE_ID"] = ""
@@ -108,7 +174,6 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		if err != nil {
 			return err
 		}
-		environments[i] = environment
 		cfg, err := provider.NewConfig(environment)
 		if err != nil {
 			return fmt.Errorf("fixture workload %s author configuration: %w", node.Name, err)
@@ -130,38 +195,74 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 			}
 			plan.Donor, priorRoster = enrollment.MemberID, roster
 		}
-		if !preparedReceipts {
-			if err := fixtureAuthorCommand(ctx, binary, directory, node.Name+"-author-init", environment, io.Discard,
-				"init", "--target", target, "--domain-sha256", enrollment.DomainSHA256, "--member-id", enrollment.MemberID, "--public-key", enrollment.PublicKey); err != nil {
+		custody := node.Environment[envconfig.DataAuthorCustodyFile.Key()]
+		if members[enrollment.MemberID] || targets[target] || custodies[custody] {
+			return errors.New("prepared authors must have distinct members, Graph targets, and custody files")
+		}
+		members[enrollment.MemberID], targets[target], custodies[custody] = true, true, true
+		input := fixtureAuthorInput{name: node.Name, target: target, custody: custody, environment: environment, enrollment: enrollment}
+		if oidcReceipt || offReceipt {
+			input.reviewed, input.policy, err = fixtureReceiptPlan(environment)
+			if err != nil || i != 0 && input.policy != inputs[0].policy {
+				return errors.Join(errors.New("prepared Receipt authors must share the exact configured policy and epoch"), err)
+			}
+		}
+		if offReceipt {
+			if node.Name != fmt.Sprintf("node-%d", i) || target != filepath.Join(directory, node.Name+"-graph") {
+				return errors.New("OFF Receipt author preparation requires the original generated node locations")
+			}
+			if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+				return errors.Join(errors.New("OFF Receipt author preparation requires new Graph targets"), err)
+			}
+		}
+		inputs[i] = input
+	}
+	var observations []fixtureAuthorReceiptInit
+	if offReceipt {
+		var err error
+		observations, err = initializeFixtureReceiptCohort(ctx, binary, directory, inputs)
+		if err != nil {
+			return err
+		}
+	}
+	var receiptPolicy historycoverage.ReceiptEpochPolicy
+	origins := make(map[hlc.NodeID]bool, len(f.Nodes))
+	for i, input := range inputs {
+		var observed *fixtureAuthorReceiptInit
+		if offReceipt {
+			observed = &observations[i]
+		} else if !oidcReceipt {
+			if err := fixtureAuthorCommand(ctx, binary, directory, input.name+"-author-init", input.environment, io.Discard, input.initArgs()...); err != nil {
 				return err
 			}
 		}
-		identity, format, policy, err := fixtureInitializedAuthor(ctx, target, node.Environment[envconfig.DataAuthorCustodyFile.Key()])
+		identity, format, policy, err := fixtureInitializedAuthor(ctx, input.target, input.custody, observed)
 		if err != nil {
-			return fmt.Errorf("verify fixture workload %s empty author history: %w", node.Name, err)
+			return fmt.Errorf("verify fixture workload %s empty author history: %w", input.name, err)
 		}
-		if preparedReceipts && format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
-			return errors.New("init-security did not select the initialized empty Receipt profile")
+		if (oidcReceipt || offReceipt) && format != pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
+			return errors.New("author initialization did not select the initialized empty Receipt profile")
 		}
-		if identity.Domain != domain || fmt.Sprintf("%x", identity.Member) != enrollment.MemberID || fmt.Sprintf("%x", identity.Key) != enrollment.PublicKey {
+		if origins[identity.Origin] {
+			return errors.New("prepared authors share a Graph Origin")
+		}
+		origins[identity.Origin] = true
+		if identity.Domain != domain || fmt.Sprintf("%x", identity.Member) != input.enrollment.MemberID || fmt.Sprintf("%x", identity.Key) != input.enrollment.PublicKey {
 			return errors.New("fixture author checkpoint differs from its enrolled workload")
 		}
 		formatName := "graph-only"
-		var reviewed *provider.DataAuthorReceiptPlan
 		if format == pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT {
 			formatName = "receipt"
-			var configured historycoverage.ReceiptEpochPolicy
-			reviewed, configured, err = fixtureReceiptPlan(environment)
-			if err != nil || policy != configured {
-				return errors.Join(errors.New("fixture Receipt author differs from its configured policy"), err)
+			if policy != input.policy {
+				return errors.New("fixture Receipt author differs from its configured policy")
 			}
 		}
 		if i == 0 {
-			plan.Format, plan.Receipt, receiptPolicy = formatName, reviewed, policy
+			plan.Format, plan.Receipt, receiptPolicy = formatName, input.reviewed, policy
 		} else if plan.Format != formatName || policy != receiptPolicy {
 			return errors.New("fixture authors must share one native Graph or Receipt profile")
 		}
-		plan.Authors = append(plan.Authors, fixtureAuthorPlanSlot{Member: enrollment.MemberID, Origin: fmt.Sprintf("%x", identity.Origin), Key: enrollment.PublicKey})
+		plan.Authors = append(plan.Authors, fixtureAuthorPlanSlot{Member: input.enrollment.MemberID, Origin: fmt.Sprintf("%x", identity.Origin), Key: input.enrollment.PublicKey})
 	}
 	planPath, err := writeJSON(directory, "data-author-genesis-plan.json", plan)
 	if err != nil {
@@ -172,9 +273,9 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		return err
 	}
 	var proposal bytes.Buffer
-	donor := f.Nodes[0]
-	if err := fixtureAuthorCommand(ctx, binary, directory, donor.Name+"-author-propose", environments[0], &proposal,
-		"propose-genesis", "--target", donor.Environment["LANTERN_DATA_DIR"], "--plan", planPath, "--roster", rosterPath); err != nil {
+	donor := inputs[0]
+	if err := fixtureAuthorCommand(ctx, binary, directory, donor.name+"-author-propose", donor.environment, &proposal,
+		"propose-genesis", "--target", donor.target, "--plan", planPath, "--roster", rosterPath); err != nil {
 		return err
 	}
 	if proposal.Len() == 0 || proposal.Len() > historycoverage.MaxCertificateBytes {
@@ -206,9 +307,9 @@ func initializeFixtureDataAuthors(ctx context.Context, f *fixture, binary, direc
 		}
 		return nil
 	}
-	for i, node := range f.Nodes {
-		if err := fixtureAuthorCommand(ctx, binary, directory, node.Name+"-author-select", environments[i], io.Discard,
-			"activate-genesis", "--target", node.Environment["LANTERN_DATA_DIR"], "--certificate", certificatePath, "--roster", rosterPath); err != nil {
+	for _, input := range inputs {
+		if err := fixtureAuthorCommand(ctx, binary, directory, input.name+"-author-select", input.environment, io.Discard,
+			"activate-genesis", "--target", input.target, "--certificate", certificatePath, "--roster", rosterPath); err != nil {
 			return err
 		}
 	}
@@ -229,7 +330,7 @@ func fixtureReceiptPlan(environment []string) (*provider.DataAuthorReceiptPlan, 
 	return plan, historycoverage.ReceiptEpochPolicy{Epoch: config.Epoch, Fingerprint: ledger.PolicyFingerprint()}, nil
 }
 
-func fixtureInitializedAuthor(ctx context.Context, target, custody string) (_ authorcustody.Identity, _ pb.SnapshotFormat, _ historycoverage.ReceiptEpochPolicy, result error) {
+func fixtureInitializedAuthor(ctx context.Context, target, custody string, observed *fixtureAuthorReceiptInit) (_ authorcustody.Identity, _ pb.SnapshotFormat, _ historycoverage.ReceiptEpochPolicy, result error) {
 	var identity authorcustody.Identity
 	var policy historycoverage.ReceiptEpochPolicy
 	db, err := graphstore.OpenExisting(ctx, target, hlc.NodeID{})
@@ -251,7 +352,83 @@ func fixtureInitializedAuthor(ctx context.Context, target, custody string) (_ au
 		return identity, 0, policy, err
 	}
 	format, policy, err := dataruntime.ReadAuthorGenesisProfile(ctx, db, owner, keyspace.Version)
+	if err == nil && observed != nil {
+		err = db.WithReadView(func(view *graphstore.ReadView) error {
+			cut, err := dataruntime.ReadAuthorCustodyCut(ctx, view, keyspace.Version, false)
+			if err != nil {
+				return err
+			}
+			if observed.Origin != hex.EncodeToString(state.Identity.Origin[:]) || observed.QualifiedUpperMillis != cut.Receipt.HighWaterMillis {
+				return errors.New("Receipt initialization record does not match the native Origin and high-water")
+			}
+			return nil
+		})
+	}
 	return state.Identity, format, policy, err
+}
+
+type fixtureAuthorInitOutput struct{ bytes.Buffer }
+
+func (b *fixtureAuthorInitOutput) Write(raw []byte) (int, error) {
+	if len(raw) > 4096-b.Len() {
+		return 0, errors.New("Receipt author initialization record exceeds its byte limit")
+	}
+	return b.Buffer.Write(raw)
+}
+
+func initializeFixtureReceiptCohort(ctx context.Context, binary, directory string, inputs []fixtureAuthorInput) ([]fixtureAuthorReceiptInit, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	observations := make([]fixtureAuthorReceiptInit, len(inputs))
+	var workers sync.WaitGroup
+	for i, input := range inputs {
+		workers.Go(func() {
+			observed, err := initializeFixtureReceiptAuthor(ctx, binary, directory, input.name, input.environment, input.initArgs())
+			if err != nil {
+				cancel(err)
+				return
+			}
+			observations[i] = observed
+		})
+	}
+	workers.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	// Each first App still needs at least one sample within the same budget.
+	attempts, writes := uint64(len(inputs)), uint64(len(inputs))
+	for _, observed := range observations {
+		attempts += observed.Counters.Attempts
+		writes += observed.Counters.Writes
+	}
+	if attempts > fixtureReceiptSourceMaxAttempts || writes > fixtureReceiptSourceMaxAttempts {
+		return nil, errors.New("OFF Receipt initialization exhausted the first App owners' acquisition allowance")
+	}
+	return observations, nil
+}
+
+func initializeFixtureReceiptAuthor(ctx context.Context, binary, directory, node string, environment, args []string) (fixtureAuthorReceiptInit, error) {
+	step := node + "-author-init"
+	log, err := privatefile.Create(filepath.Join(directory, step+".log"), os.O_WRONLY)
+	if err != nil {
+		return fixtureAuthorReceiptInit{}, err
+	}
+	var output fixtureAuthorInitOutput
+	commandErr := fixtureAuthorCommand(ctx, binary, directory, step+"-stderr", environment, io.MultiWriter(&output, log), append(args, "--json")...)
+	if err := errors.Join(commandErr, log.Sync(), log.Close()); err != nil {
+		return fixtureAuthorReceiptInit{}, err
+	}
+	var observation fixtureAuthorReceiptInit
+	raw := output.Bytes()
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := oidc.ValidateJSON(raw); err != nil || decoder.Decode(&observation) != nil || observation.Kind != "receipt_init_time" ||
+		observation.QualifiedUpperMillis <= 0 || !observation.Counters.terminal() || !observation.Repeat.terminal() ||
+		observation.Counters.Attempts != observation.Repeat.Attempts || observation.Counters.Writes != observation.Repeat.Writes ||
+		observation.Counters.Installations != observation.Repeat.Installations {
+		return fixtureAuthorReceiptInit{}, fmt.Errorf("%s returned an invalid terminal Receipt initialization record", node)
+	}
+	return observation, nil
 }
 
 func fixtureAuthorCommand(ctx context.Context, binary, directory, step string, environment []string, output io.Writer, args ...string) error {
