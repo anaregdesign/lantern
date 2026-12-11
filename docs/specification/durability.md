@@ -13,6 +13,12 @@ owns its own persistent Tarp directory. See the
 [storage engine contract](../specification.md#storage-engine-and-application-authority),
 [#2415] and [#2416].
 
+On reopen, Tarp checks the storage format and opens the selected physical
+state. Lantern interprets the stored rows, validates its application selector,
+checks the replay, Search and authority evidence and controls readiness.
+Lantern owns the entire recovery decision even when Tarp reopens successfully.
+Apply the same division to a copied native image and to compaction.
+
 [#2415]: https://github.com/anaregdesign/lantern/issues/2415
 [#2416]: https://github.com/anaregdesign/lantern/issues/2416
 

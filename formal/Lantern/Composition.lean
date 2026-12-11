@@ -1,5 +1,6 @@
 import Lantern.Durability
 import Lantern.Query
+import Lantern.Storage
 
 namespace Lantern.Composition
 
@@ -52,5 +53,27 @@ theorem opening_cannot_admit_fresh_public_read (physical : Durability.Cut)
     (held : Option Durability.Proposal) (capture : Capture) (charged budget : Nat) (page : List α) :
     release (.opening physical held) capture charged budget page = .error .unavailable := by
   rfl
+
+/-- A certified decode supplies the same Vertex at both observation times. Only
+Lantern's evaluation of the deadline changes while the engine preserves bytes. -/
+theorem expiry_changes_logical_visibility_without_removing_storage_row {S : Type}
+    (engine : S → Storage.Operation → S × Storage.Observation)
+    (visibleRows : S → Option Nat → List (Storage.Bytes × Storage.Bytes))
+    (preserves : ∀ state op view,
+      visibleRows (engine state (Storage.Maintenance.operation op)).1 view =
+        visibleRows state view)
+    (state : S) (steps : List Storage.Maintenance) (pin : Nat)
+    (cut : Query.Cut) (key : Query.Key) (row : Query.Vertex)
+    (physicalRow : Storage.Bytes × Storage.Bytes) (deadline : Nat)
+    (stored : physicalRow ∈ visibleRows state (some pin))
+    (decoded : cut.vertexRow key = some row)
+    (expires : row.expires = some deadline) (before : cut.now < deadline) :
+    cut.vertexAt key = some row ∧
+      ({cut with now := deadline} : Query.Cut).vertexAt key = none ∧
+      physicalRow ∈ visibleRows (Storage.runMaintenance engine state steps) (some pin) := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [Query.Cut.vertexAt, Query.liveAt, decoded, expires, before]
+  · simp [Query.Cut.vertexAt, decoded, expires, Query.deadline_is_not_live]
+  · rwa [Storage.maintenance_preserves_application_input engine visibleRows preserves]
 
 end Lantern.Composition

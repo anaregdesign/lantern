@@ -12,10 +12,11 @@ gRPC over HTTP/2, and gRPC-Web on the supported listener and browser paths.
 Use the configured TLS and authentication profile. Equivalent supported
 encodings yield the same typed outcomes, authorization and absence semantics.
 HTTP success, a transport connection, CORS or reflection cannot grant access.
-Reflection is optional and describes public registered services. Private relay,
-counted Resume, signed Snapshot, physical Backup/Restore and membership or
-quorum control remain on their own authenticated paths. Public `BackupSnapshot`
-and `WatchChanges` have the scoped contracts in [Queries](queries.md).
+Reflection is optional and describes public registered services. Raw Relay
+`Subscribe`, counted Resume, signed Snapshot, physical Backup/Restore and
+membership or quorum control remain on their own authenticated paths. Public
+`BackupSnapshot` and `WatchChanges` have the scoped contracts in
+[Queries](queries.md).
 
 Use standard RPC status and bounded typed details at the protocol boundary.
 Rejected input, unavailable authority or runtime, resource saturation,
