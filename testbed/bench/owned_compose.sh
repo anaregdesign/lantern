@@ -384,8 +384,9 @@ run_owned_compose_author_request() {
       ;;
     *) return 1 ;;
   esac
-  local material="$directory/$member" configuration layout container original state_volume author_volume spool_volume="" receipt author_mounts author_command
-  [[ "$material" == /* && -d "$material" && ! -L "$material" && "$material" != *','* && "$material" != *$'\n'* ]] || return 1
+  local material="$directory/$member" configuration layout container original state_volume author_volume spool_volume="" receipt author_mounts author_command effective_material
+  [[ "$material" == /* && -d "$material" && ! -L "$material" && "$material" != *','* && "$material" != *'"'* &&
+     ! "$material" =~ [[:cntrl:]] ]] || return 1
   configuration="$(docker compose "${author_compose_files[@]}" config --format json)" || return 1
   layout="$(owned_compose_volume_layout "$project" "$owner" <<<"$configuration")" || return 1
   case "$(jq -er '.count' <<<"$layout")" in
@@ -433,7 +434,8 @@ run_owned_compose_author_request() {
         all(.Config.Env[]; startswith("LANTERN_SECURITY_CONFIG_JSON=")|not) end) and
       ([.Config.Env[] | split("=")[0]] | length==(unique|length)) and
       all(.Config.Env[]; (test("^LANTERN_(AUTH_TOKENS|PEERS|PEER_DISCOVERY|NODE_ID)=")|not))) |
-    [.Mounts[] | select(.Destination=="/run/lantern-config" and .Type=="bind" and .RW==false and (.Source|endswith($material))) |
+    [.Mounts[] | select(.Destination=="/run/lantern-config" and .Type=="bind" and .RW==false and
+      (.Source==$material or .Source==("/host_mnt"+$material))) |
       {Destination,Kind:.Type,Name:.Source,RW}] as $read |
     [.Mounts[] | select(.Destination=="/state" or .Destination=="/var/lib/lantern-author") | {Destination,Kind:.Type,Name,RW}] as $write |
     [.Mounts[] | select(.Destination=="/var/lib/lantern-snapshot-spool") | {Destination,Kind:.Type,Name,RW}] as $scratch |
@@ -444,7 +446,10 @@ run_owned_compose_author_request() {
        else $scratch==[{Destination:"/var/lib/lantern-snapshot-spool",Kind:"volume",Name:$spool,RW:true}] end)) |
     $read + ($scratch | map(.RW=false)) + (if $operation=="enrollment" then [] else $write end)
   ' <<<"$original")" || return 1
-  local -a mounts=(--mount "type=bind,source=$material,target=/run/lantern-config,readonly")
+  # Reuse the admitted daemon-side source. Docker Desktop may give the stopped
+  # Compose workload a /host_mnt spelling that direct Docker create preserves.
+  effective_material="$(jq -er '.[] | select(.Destination=="/run/lantern-config") | .Name' <<<"$author_mounts")" || return 1
+  local -a mounts=(--mount "type=bind,source=$effective_material,target=/run/lantern-config,readonly")
   if [[ "$receipt" == false ]]; then
     mounts+=(--mount "type=volume,source=$spool_volume,target=/var/lib/lantern-snapshot-spool,readonly,volume-nocopy")
   fi

@@ -948,6 +948,9 @@ export COMPOSE_PROJECT_NAME=author-fixture
 home="$2"
 material="$home/trust/lantern-0"
 mkdir -p "$material"
+fixture_daemon_source="$material"
+if [[ "$CASE" == desktop-aliased-enrollment || "$CASE" == clone-bind-drift ]]; then fixture_daemon_source="/host_mnt$material"; fi
+if [[ "$CASE" == unrecognized-alias ]]; then fixture_daemon_source="/unknown$material"; fi
 image=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 owner=501:20
 author_compose_files=(-f fixture.yml)
@@ -968,7 +971,7 @@ docker() {
    ;;
   "volume inspect") printf '%s\n' "$COMPOSE_PROJECT_NAME";;
   "inspect --format")
-   jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg image "$image" --arg owner "$owner" --arg material "$material" --arg case "$CASE" --argjson receipt "$receipt" '
+   jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg image "$image" --arg owner "$owner" --arg material "$fixture_daemon_source" --arg case "$CASE" --argjson receipt "$receipt" '
     {Config:{User:$owner,Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":"lantern-0"},Env:([
       "LANTERN_DATA_DIR=/state/graph","LANTERN_DATA_AUTHOR_CUSTODY_FILE=/var/lib/lantern-author/custody.json",
       "LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=/run/lantern-config/data-author-genesis-certificate.bin",
@@ -990,7 +993,7 @@ run_owned_compose_initializer() {
     "$6" == 300 && "$validator" == validate_owned_compose_author_preparer ]] || return 3
  shift 7
  [[ "$*" == *"--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=64"* &&
-    "$*" == *"--mount type=bind,source=$material,target=/run/lantern-config,readonly"* ]]
+    "$*" == *"--mount type=bind,source=$fixture_daemon_source,target=/run/lantern-config,readonly"* ]]
  if [[ "$receipt" == true ]]; then
   [[ "$*" != *"target=/var/lib/lantern-snapshot-spool"* && "$*" != *"target=/etc/ntp.conf"* ]]
  else
@@ -1006,13 +1009,13 @@ run_owned_compose_initializer() {
  {Config:{Entrypoint:["/app/lantern"],Cmd:$code,Env:$original.Config.Env},
   HostConfig:{NetworkMode:"none",ReadonlyRootfs:true,CapDrop:["ALL"],PidsLimit:64,SecurityOpt:["no-new-privileges:true"],
     LogConfig:{Type:"json-file",Config:{"max-size":"1m","max-file":"1"}}},
-  Mounts:[$mounts[] | {Type:.Kind,Name,Source:.Name,Destination,RW:(.RW or ($case=="writer-spool" and .Name=="spool-0"))}]}')"
+  Mounts:[$mounts[] | {Type:.Kind,Name,Source:(if $case=="clone-bind-drift" and .Kind=="bind" then .Name|ltrimstr("/host_mnt") else .Name end),Destination,RW:(.RW or ($case=="writer-spool" and .Name=="spool-0"))}]}')"
  "$validator" || return 1
  echo admitted
 }
 member=lantern-0
 case "$CASE" in
- enrollment) cmd=(data-author enrollment);;
+ enrollment|desktop-aliased-enrollment|unrecognized-alias|clone-bind-drift) cmd=(data-author enrollment);;
  init|receipt-init) cmd=(data-author init --target /state/graph --domain-sha256 "$(printf "%064d" 1)" --member-id "$(printf "%032d" 2)" --public-key "$(printf "%064d" 3)" --json);;
  status|receipt-status) cmd=(data-author status --target /state/graph --json);;
  *) cmd=(data-author propose-genesis --target /state/graph --plan /run/lantern-config/data-author-genesis-plan.json --roster /run/lantern-config/data-author-genesis-roster.json --base64);;
@@ -1025,7 +1028,8 @@ run_owned_compose_author_request "$home/trust" "$COMPOSE_PROJECT_NAME" "$image" 
 		name string
 		pass bool
 	}{
-		{"enrollment", true}, {"init", true}, {"propose", true}, {"missing-base64", false}, {"foreign-donor", false},
+		{"enrollment", true}, {"desktop-aliased-enrollment", true}, {"unrecognized-alias", false}, {"clone-bind-drift", false},
+		{"init", true}, {"propose", true}, {"missing-base64", false}, {"foreign-donor", false},
 		{"app-running", false}, {"writable-config", false}, {"foreign-custody", false}, {"writer-spool", false},
 		{"receipt-status", true}, {"receipt-propose", true}, {"receipt-init", false}, {"status", false},
 	} {

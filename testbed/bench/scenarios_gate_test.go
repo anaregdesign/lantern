@@ -836,10 +836,14 @@ func TestReceiptAdmissionLookupScenarioContract(t *testing.T) {
 			}
 		}
 		mounts := overlay.Services[service].Volumes
-		if len(mounts) != 2 {
-			t.Fatal("protected overlay must preserve exactly its state and backup volumes", service)
+		if len(mounts) != 3 {
+			t.Fatal("protected overlay must preserve exactly its state, backup, and author custody volumes", service)
 		}
-		for target, source := range map[string]string{"/state": fmt.Sprintf("state-%d", index), "/data": fmt.Sprintf("backup-%d", index)} {
+		for target, source := range map[string]string{
+			"/state":                  fmt.Sprintf("state-%d", index),
+			"/data":                   fmt.Sprintf("backup-%d", index),
+			"/var/lib/lantern-author": fmt.Sprintf("author-custody-%d", index),
+		} {
 			matches := 0
 			for _, mount := range mounts {
 				if mount.Type == "volume" && mount.Source == source && mount.Target == target && !mount.ReadOnly && mount.Volume.NoCopy {
