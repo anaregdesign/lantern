@@ -49,6 +49,36 @@ theorem same_opaque_operations_produce_same_storage_observations {S App : Type}
     observe engine initial (compile left) = observe engine initial (compile right) :=
   congrArg (observe engine initial) same
 
+inductive Maintenance where
+  | checkpoint
+  | compact
+
+def Maintenance.operation : Maintenance → Operation
+  | .checkpoint => .checkpoint
+  | .compact => .compact
+
+/-- Only generic physical maintenance operations are issued. Application
+deletes are independent writes through `Operation.batch`. -/
+def runMaintenance {S : Type} (engine : S → Operation → S × Observation) (initial : S) :
+    List Maintenance → S
+  | [] => initial
+  | op :: rest => runMaintenance engine (engine initial op.operation).1 rest
+
+/-- `visibleRows` includes the current view and each existing pinned view.
+The storage contract requires preserving those abstract observations for each
+maintenance step. Physical layout and cache changes are outside that view. -/
+theorem maintenance_preserves_application_input {S : Type}
+    (engine : S → Operation → S × Observation)
+    (visibleRows : S → Option Nat → List (Bytes × Bytes))
+    (preserves : ∀ state op view, visibleRows (engine state (Maintenance.operation op)).1 view =
+      visibleRows state view)
+    (initial : S) (steps : List Maintenance) (view : Option Nat) :
+    visibleRows (runMaintenance engine initial steps) view = visibleRows initial view := by
+  induction steps generalizing initial with
+  | nil => rfl
+  | cons op rest ih =>
+    rw [runMaintenance, ih, preserves]
+
 structure ApplicationCutCheck where
   revision : Nat
   exactInterpretation : Bool

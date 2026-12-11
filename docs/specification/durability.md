@@ -6,7 +6,10 @@ rules. Core owns logical Graph rules and bounded plans. Server admits work and
 owns the final mutation outcome, replication and lifecycle. Physical adapters
 encode ordered rows, select application generations and hold pins. Tarp provides
 opaque durable rows, atomic storage updates, pinned reads, compaction and native
-images. Each node owns its own persistent Tarp directory. See the
+images. Lantern decides which application rows expire or are eligible for
+retirement and issues the corresponding writes. Engine maintenance preserves
+the committed key/value view and the views guaranteed by active pins. Each node
+owns its own persistent Tarp directory. See the
 [storage engine contract](../specification.md#storage-engine-and-application-authority),
 [#2415] and [#2416].
 
