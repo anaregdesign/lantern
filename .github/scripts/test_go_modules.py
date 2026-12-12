@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -153,6 +154,39 @@ sys.exit(1 if f"{module}:{args[0]}" in os.environ['FAILURES'].split(',') else 0)
             records = go_modules.collect(project)
         self.assertEqual(maximum, 2)
         self.assertEqual(len(records), 24)
+
+    def test_root_test_waits_until_the_worker_pool_has_joined(self):
+        phases = []
+        pool = go_modules.ThreadPoolExecutor
+
+        @contextmanager
+        def observe_pool(**kwargs):
+            with pool(**kwargs) as workers:
+                yield workers
+            phases.append(("pool", "joined"))
+
+        def run(command, *, cwd, **kwargs):
+            module = cwd.relative_to(project).as_posix()
+            phases.append((module, command[1]))
+            return subprocess.CompletedProcess(command, int((module, command[1]) == ("pb", "test")))
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            modules = ("pb", ".", "mcp")
+            for module in modules:
+                (project / module).mkdir(exist_ok=True)
+            with patch.object(go_modules, "ThreadPoolExecutor", side_effect=observe_pool), \
+                    patch.object(go_modules.subprocess, "run", side_effect=run), \
+                    patch.object(go_modules, "check_imports", return_value=0):
+                records = go_modules.collect(project, modules)
+
+        self.assertEqual(phases[-2:], [("pool", "joined"), (".", "test")])
+        self.assertCountEqual(phases[:-2], [
+            (module, phase) for module in modules for phase in go_modules.PHASES
+            if (module, phase) != (".", "test")
+        ])
+        self.assertEqual([(record["module"], record["exit"]) for record in records if record["phase"] == "test"],
+                         [("pb", 1), (".", 0), ("mcp", 0)])
 
     def test_selected_go_modules_run_once_with_independent_coverage(self):
         result, records = self.execute("", (".",))
