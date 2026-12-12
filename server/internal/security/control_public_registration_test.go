@@ -253,7 +253,9 @@ func testCurrentRegistrationConcurrentSameIdentity(t *testing.T, stopAfterDurabl
 				got.origin+1, got.result.Progress, got.result.Original != nil, got.err)
 		}
 	}
-	registrationTestRenew(t, owners)
+	// Equal committed receipts can still hide a durable ACCEPT at the next
+	// slot. Resolve any retained Original before asking voters to renew.
+	authorityTestConverge(t, owners)
 	var retained [2][32]byte
 	for i, authority := range authorities {
 		review := proofs[i].Review()
@@ -289,6 +291,7 @@ func testCurrentRegistrationConcurrentSameIdentity(t *testing.T, stopAfterDurabl
 		}
 		authorityTestConvergeContext(t, recovery, owners)
 	}
+	registrationTestRenew(t, owners)
 	var observed [2]CurrentChangeResult
 	applied := 0
 	for i, authority := range authorities {

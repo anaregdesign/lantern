@@ -24,6 +24,13 @@ measured service limits and equal-budget cache comparison.
 The model consumes reviewed evidence records. It does not certify a Go binary,
 the environment or the result encoded in a linked report.
 
+[CapacityFollowup.lean](Lantern/CapacityFollowup.lean) checks the evidence
+conditions for measuring and expanding the service envelope.
+[CIRestoration.lean](Lantern/CIRestoration.lean) checks the required contexts,
+candidate identity and preservation of the main branch protections. Benchmark,
+workflow and ruleset observations are supplied by their respective evidence
+records.
+
 | Specification | Model |
 | --- | --- |
 | [Profile, compatibility and transfer](../docs/specification.md) | [Contract](Lantern/Contract.lean) and [publication/read composition](Lantern/Composition.lean) |

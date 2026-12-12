@@ -521,8 +521,7 @@ GraphCache serves settled headers from that cut and tracks their occupancy
 with a scalar. An accepted writer that needs a temporary bucket transfers
 occupancy to the bucket. Acknowledgement returns a retained header to
 durable-only ownership. A terminal Delete removes the occupancy once.
-Cuts without the certified row indexes and detached images that lack a
-sealed replay proof can use the materialized projection.
+Nonempty startup requires certified durable projections.
 
 The namespaced GraphOnly provider keeps settled Edge D3 barriers and D4
 deadlines in Tarp after certifying Source order and the Edge floor census.
@@ -532,7 +531,9 @@ floor and acknowledge the resulting witness. GraphOnly replay keeps changed
 floors in private scratch. A sealed, normalized native Snapshot can retain
 D3 on disk when its selected Graph and floor witness agree. This includes
 ordered snapshots that supersede an exact accepted Add with elapsed Sources.
-Unqualified detached images use the materialized compatibility projection.
+A detached candidate for the settled durable partition requires its qualified
+selected rebuild or sealed replay proof before it can publish. The
+materialized projection methods are scoped to callers without that partition.
 An equivalent repair check streams the ordered Sources for settled buckets.
 An Edge D3/D4-only managed Snapshot uses the verified durable base in a hidden
 candidate. The attempt owns the base pin through selection or refusal, streams

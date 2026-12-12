@@ -133,6 +133,7 @@ func receiptSnapshotCollectorFixture(
 		ID: id, Group: mutationreceipt.GroupID{0x33}, Count: 1,
 		Kind: mutationreceipt.AddEdge, Digest: mutationreceipt.IntentDigest([]byte("collector")),
 		HasContrib: true, ContribID: mutationreceipt.ContribID{0x34},
+		Resource: mutationreceipt.ResourceIdentity{Key: "tail", Head: "head"},
 	}
 	tx, err := store.Begin(issued)
 	if err != nil {
@@ -198,6 +199,9 @@ func receiptSnapshotCollectorFixture(
 			IntentSha256:   append([]byte(nil), state.Receipts[0].Digest[:]...),
 			DeadlineUnixMs: uint64(state.Receipts[0].DeadlineMillis),
 			OriginalResult: append([]byte(nil), state.Receipts[0].Result...),
+			Resource: &pb.SnapshotReceiptResource{
+				LogicalKey: state.Receipts[0].Resource.Key, LogicalHead: state.Receipts[0].Resource.Head,
+			},
 			Contribution: &pb.SnapshotReceiptContribution{
 				ContributionId: append([]byte(nil), state.Receipts[0].ContribID[:]...),
 			},
@@ -273,8 +277,9 @@ func appendReceiptSnapshotTestRow(
 	}
 	intent := mutationreceipt.Intent{
 		ID: id, Group: mutationreceipt.GroupID{nonce}, Count: 1,
-		Kind:   mutationreceipt.PutVertex,
-		Digest: mutationreceipt.IntentDigest([]byte{nonce}),
+		Kind:     mutationreceipt.PutVertex,
+		Digest:   mutationreceipt.IntentDigest([]byte{nonce}),
+		Resource: mutationreceipt.ResourceIdentity{Key: fmt.Sprintf("vertex-%02x", nonce)},
 	}
 	tx, err := store.Begin(highWater)
 	if err != nil {
@@ -1278,7 +1283,6 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 		{Origin: stamp.NodeID, LastSeq: first.GetLastSeq(), LastHLC: stamp},
 		{Origin: second.NodeID, LastSeq: 2, LastHLC: second},
 	}
-	legacy[1].GetReceipt().Resource = &pb.SnapshotReceiptResource{LogicalKey: "tail", LogicalHead: "head"}
 	legacy[2].GetVertex().Vertex.Key = "data:head"
 	legacy[3].GetVertex().Vertex.Key = "data:tail"
 	edge := legacy[4].GetEdge()

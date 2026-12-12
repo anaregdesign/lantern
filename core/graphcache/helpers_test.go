@@ -276,6 +276,11 @@ type graphOnlyVertexFixture struct {
 
 func newGraphOnlyVertexFixture(t *testing.T) graphOnlyVertexFixture {
 	t.Helper()
+	return openTestGraphOnlyVertexFixture(t, false)
+}
+
+func openTestGraphOnlyVertexFixture(t *testing.T, managed bool) graphOnlyVertexFixture {
+	t.Helper()
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -303,19 +308,32 @@ func newGraphOnlyVertexFixture(t *testing.T) graphOnlyVertexFixture {
 	}
 	graph := NewGraphCacheWithStaging[string, string](time.Hour)
 	EnableStorageKeyPrefixIndex(graph)
+	restore := graph.RestoreGraphOnlyStorageForServing
+	if managed {
+		graph.RetainDanglingEdgeHistory()
+		prepareTestGraphOnlyTopology(t, graph, db, rows)
+		restore = graph.RestoreGraphOnlyStorageWithConnectedOmission
+	}
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		return graph.RestoreGraphOnlyStorageForServing(ctx, rows, view)
+		return restore(ctx, rows, view)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.CompleteStorageRecovery(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if !graph.vertices.Detach(key) {
-		t.Fatal("production startup must still retain a connected descriptor")
+	if managed {
+		completeTestGraphOnlyTopology(t, graph)
+		if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.ResidentEdgeCount() != 0 || graph.vertices.Count() != 0 {
+			t.Fatal("managed startup must keep complete topology and permanent connected Vertices on disk")
+		}
+	} else {
+		if err := graph.CompleteStorageRecovery(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !graph.vertices.Detach(key) {
+			t.Fatal("the projected fixture must start with a connected descriptor")
+		}
 	}
 	old, err := db.Read()
 	if err != nil {
@@ -464,6 +482,42 @@ func recoverTestReceiptTopology(t *testing.T, db *graphstore.DB, rows *graphstor
 		t.Fatal("Receipt header and settled Edge topology did not qualify independently")
 	}
 	return graph
+}
+
+// prepareTestGraphOnlyTopology gives a directly seeded cut the same durable
+// projections as a nonempty managed startup.
+func prepareTestGraphOnlyTopology(t *testing.T, graph *GraphCache[string, string], db *graphstore.DB, rows *graphstore.Rows[string, string]) {
+	t.Helper()
+	ctx := t.Context()
+	if err := rows.EnsureIncomingEdgeIndex(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTopologyStats(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func completeTestGraphOnlyTopology(t *testing.T, graph *GraphCache[string, string]) {
+	t.Helper()
+	ctx := t.Context()
+	if err := graph.CompleteStorageRecovery(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageVertexTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageContributionTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Start the private sparse-header fixture from a complete, acknowledged

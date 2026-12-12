@@ -120,3 +120,70 @@ func TestGraphOnlyPeerDeleteOwnsPermanentConnectedPreimage(t *testing.T) {
 	owner.StorageVerticesPublished(keys)
 	f.checkSelected(t, "", false, floor)
 }
+
+func TestStoredGraphOnlyPeerVertexDeleteRefusalAndSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		expiration time.Time
+	}{
+		{name: "causal", expiration: time.Now().UTC().Add(time.Hour)},
+		{name: "floor-free"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := openTestGraphOnlyVertexFixture(t, true)
+			ctx := t.Context()
+			stamp := hlc.Timestamp{WallNs: 2}
+			keys := StorageKeys[string]{Vertices: []string{f.key, f.key}}
+			expectFloor := graphstore.Floor{}
+			if !tc.expiration.IsZero() {
+				expectFloor = graphstore.Floor{HLC: stamp, Expiration: tc.expiration}
+			}
+			refused := errors.New("definite peer WAL refusal")
+			attempt := func(refusal error) {
+				t.Helper()
+				tx, err := f.graph.BeginStoredGraphOnlyPeerVertexDelete(ctx, keys.Vertices, stamp, tc.expiration)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Abort()
+				if result := tx.Result(); !slices.Equal(result, DeleteOutcomes{{Accepted: true, Existed: true}, {Accepted: true}}) {
+					t.Fatalf("duplicate Delete decisions = %+v", result)
+				}
+				revision := f.db.CommittedRevision()
+				if err := f.db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					return tx.StoreRows(ctx, f.rows, snap, w, gen, keys)
+				}); !errors.Is(err, ErrStoredVertexWriterPreimage) || f.db.CommittedRevision() != revision {
+					t.Fatalf("unapplied Delete writer = %v", err)
+				}
+				tx.ApplyPreparedPeerDelete()
+				expected := f.graph.AppliedTombstoneWitnesses()
+				published, err := f.db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+					if err := tx.StoreRows(ctx, f.rows, snap, w, gen, keys); err != nil {
+						return err
+					}
+					return refusal
+				}, nil, expected)
+				if refusal != nil {
+					if !errors.Is(err, refusal) || f.db.CommittedRevision() != revision {
+						t.Fatalf("refused Delete writer = %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				tx.StorageVerticesPublished(keys)
+				if err := errors.Join(f.graph.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex),
+					f.graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys),
+					tx.StorageVerticesSettled(ctx, keys.Vertices)); err != nil {
+					t.Fatal(err)
+				}
+				tx.Commit()
+			}
+			attempt(refused)
+			f.checkSelected(t, f.before.Value, true, graphstore.Floor{})
+			attempt(nil)
+			f.checkSelected(t, "", false, expectFloor)
+		})
+	}
+}

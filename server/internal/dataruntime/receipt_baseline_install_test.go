@@ -132,9 +132,13 @@ func newReceiptBaselineTestImage(t *testing.T, config ReceiptDatabaseConfig) rec
 	if err != nil {
 		t.Fatal(err)
 	}
+	resource, err := receiptResourceIdentity(config.NamespaceFormat, keyspace.DataPrefix+"baseline-searchable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	intent := mutationreceipt.Intent{
 		ID: id, Group: mutationreceipt.GroupID{0x92}, Count: 1,
-		Kind: mutationreceipt.PutVertex, Digest: mutationreceipt.IntentDigest([]byte("baseline")),
+		Kind: mutationreceipt.PutVertex, Digest: mutationreceipt.IntentDigest([]byte("baseline")), Resource: resource,
 	}
 	tx, err := store.Begin(issued)
 	if err != nil {

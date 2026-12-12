@@ -129,7 +129,7 @@ func TestComposeFixtureIsolatesWorkloadSecretsAndRenewsSameCohort(t *testing.T) 
 				} else if mode == "off" && (node.Environment["LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR"] != composeGraphSnapshotSpoolDirectory || node.Environment["LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES"] != "134217728" || node.Environment["LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES"] != "33554432") {
 					t.Fatal("graph Compose configuration lost explicit container scratch")
 				}
-				if mode == "off" && (strings.HasPrefix(node.PublicOrigin, "https:") || node.Environment["LANTERN_AUTH_MODE"] != "") {
+				if mode == "off" && (strings.HasPrefix(node.PublicOrigin, "https:") || node.Environment["LANTERN_AUTH_MODE"] != "off") {
 					t.Fatal("OFF benchmark changed public auth/transport baseline")
 				}
 			}

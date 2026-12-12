@@ -126,8 +126,15 @@ func testFreshPeerOriginRotation(t *testing.T, withReceipt bool) {
 			t.Fatalf("peer retry Receipt = %v, %v", status, err)
 		}
 	}
+	if got := budget.Observe(); got.AccountedBytes == 0 || got.Refusals != 1 ||
+		recovery.base == base || recovery.base.volume == nil || recovery.rotationCleanup != nil {
+		t.Fatalf("peer retry lost its selected charge or retained the obsolete image: %+v", got)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) {
-		t.Fatalf("peer retry retained overlap: %+v", got)
+		t.Fatalf("closing the runtime retained the selected Origin charge: %+v", got)
 	}
 }
 

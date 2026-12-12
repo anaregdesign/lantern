@@ -5053,10 +5053,14 @@ func checkCertifiedPeerBornExpiredAppend(t *testing.T, receipts bool, newTail st
 			effect, ok := last.Op.(*graphAddEffectEnvelope)
 			want := clocked
 			want.LocalSeq, want.Digest = clocked.LocalSeq+1, witness.Digest
-			if !ok || last.Seq != want.LocalSeq || last.HLC != stamp || witness != want || witness.Digest == clocked.Digest ||
+			want.OriginCount, want.OriginRoot = clocked.OriginCount+1, witness.OriginRoot
+			want.Clock = witness.Clock
+			if !ok || last.Seq != want.LocalSeq || last.HLC != stamp || witness != want ||
+				witness.Digest == clocked.Digest || witness.OriginRoot == clocked.OriginRoot ||
+				witness.Clock.WallNs < stamp.WallNs || witness.Clock.NodeID != witness.NodeID ||
 				!proto.Equal(effect.GraphMutation(), delivery) || !slices.Equal(effect.AcceptedIndexes, accepted) ||
 				requireCommittedOriginSequence(t, svc, origin) != 1 {
-				t.Fatalf("selected Add Relay/Origin/Receipt = %+v/%+v", last, witness)
+				t.Fatalf("selected Add Relay/Origin/Receipt = %+v/%+v, want witness %+v", last, witness, want)
 			}
 			if next := owner.clock.Now(); !stamp.Less(next) {
 				t.Fatalf("local HLC %v did not follow selected peer %v", next, stamp)

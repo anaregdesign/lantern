@@ -90,12 +90,14 @@ func runRestartSentinel(args []string, token string) error {
 	return verifyRestartSentinel(ctx, client, token, *record)
 }
 
-func createRestartSentinel(ctx context.Context, client *http.Client, addresses []string, token, path string) error {
+func createRestartSentinel(ctx context.Context, client *http.Client, addresses []string, token, path string) (result error) {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() {
+		result = errors.Join(result, file.Close())
+	}()
 	endpoints, err := discoverEndpoints(ctx, client, addresses, token, receiptVertexPut)
 	if err != nil {
 		return err
@@ -135,9 +137,9 @@ func verifyRestartSentinel(ctx context.Context, client *http.Client, token, path
 	if err != nil {
 		return err
 	}
-	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, 4097))
-	if err != nil || len(raw) > 4096 {
+	closeErr := file.Close()
+	if err != nil || closeErr != nil || len(raw) > 4096 {
 		return errors.New("restart sentinel evidence is unreadable or oversized")
 	}
 	var proof restartSentinel
@@ -197,7 +199,7 @@ func restartHealth(ctx context.Context, client *http.Client) error {
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	var value struct{ Status string }
 	if response.StatusCode != http.StatusOK || response.ProtoMajor != 2 ||
 		json.NewDecoder(io.LimitReader(response.Body, 1024)).Decode(&value) != nil ||

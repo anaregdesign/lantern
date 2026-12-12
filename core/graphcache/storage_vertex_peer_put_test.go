@@ -139,3 +139,58 @@ func TestGraphOnlyPeerPutChecksPermanentConnectedReplacement(t *testing.T) {
 	}
 	f.checkSelected(t, item.Value, true, graphstore.Floor{})
 }
+
+func TestStoredGraphOnlyPeerVertexPutProjectsOnlySelectedEffects(t *testing.T) {
+	f := openTestGraphOnlyVertexFixture(t, true)
+	ctx := t.Context()
+	equal := func(a, b string) bool { return a == b }
+	keys := StorageKeys[string]{Vertices: []string{f.key}}
+	attempt := func(item VertexItem[string, string], stamp hlc.Timestamp, want PutOutcome, refusal error) {
+		t.Helper()
+		tx, err := f.graph.BeginStoredGraphOnlyPeerVertexPut(ctx, []VertexItem[string, string]{item}, stamp, equal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Abort()
+		if result := tx.Result().Outcomes; !slices.Equal(result, []PutOutcome{want}) {
+			t.Fatalf("peer Put outcomes = %v, want %v", result, want)
+		}
+		revision := f.db.CommittedRevision()
+		tx.ApplyPreparedPeerPut()
+		expected := f.graph.AppliedTombstoneWitnesses()
+		published, err := f.db.UpdateRowsWithTombstoneWitnesses(ctx, func(gen uint64, snap *tarp.Snapshot, w graphstore.Writer) error {
+			if err := tx.StoreRows(ctx, f.rows, snap, w, gen, keys); err != nil {
+				return err
+			}
+			return refusal
+		}, nil, expected)
+		if refusal != nil {
+			if !errors.Is(err, refusal) || f.db.CommittedRevision() != revision {
+				t.Fatalf("refused Put writer = %v", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.StorageVerticesPublished(keys)
+		if err := errors.Join(f.graph.StorageVertexTombstonesPublished(expected.Vertex, published.Vertex),
+			f.graph.StorageEdgeWritePublished(expected.Edge, published.Edge, keys),
+			tx.StorageVerticesSettled(ctx, keys.Vertices)); err != nil {
+			t.Fatal(err)
+		}
+		tx.Commit()
+	}
+	item := VertexItem[string, string]{Key: f.key, Value: "exact peer successor"}
+	stamp := hlc.Timestamp{WallNs: 2}
+	attempt(item, stamp, PutOutcomeAppliedAndLive, errors.New("definite peer WAL refusal"))
+	f.checkSelected(t, f.before.Value, true, graphstore.Floor{})
+	attempt(item, stamp, PutOutcomeAppliedAndLive, nil)
+	f.checkSelected(t, item.Value, true, graphstore.Floor{})
+	old := VertexItem[string, string]{Key: f.key, Value: "older peer effect"}
+	attempt(old, f.before.HLC, PutOutcomeSuperseded, nil)
+	f.checkSelected(t, item.Value, true, graphstore.Floor{})
+	if f.graph.vertices.Count() != 0 {
+		t.Fatal("selected permanent replacement hydrated the connected descriptor")
+	}
+}

@@ -1,6 +1,6 @@
 # Lantern GraphStore specification
 
-Lantern stores typed values under ordered string keys and relates them with directed, weighted Edges. Vertex and Source lifetimes, graph queries and durable recovery are part of that contract. This document and its linked specification pages define the target of [#2415](https://github.com/anaregdesign/lantern/issues/2415) and [#2416](https://github.com/anaregdesign/lantern/issues/2416). Source, examples and earlier design documents describe particular implementations or experiments. Resolve any conflict with the target here and track the implementation gap in the owning Issue. [#2488](https://github.com/anaregdesign/lantern/issues/2488) tracks the specification and its proof gate.
+Lantern stores typed values under ordered string keys and relates them with directed, weighted Edges. Vertex and Source lifetimes, graph queries and durable recovery are part of that contract. This document and its linked specification pages define the GraphStore contract. Source, examples and design records describe implementations and experiments within their stated scopes.
 
 ## Profile and authority
 
@@ -61,7 +61,7 @@ Hold configured memory, workspace budgets and admitted concurrency fixed. Grow G
 
 Grow these state owners together under the same limits. Exercise public serving and a retained predecessor read pin during signed Snapshot installation and continuation replay, then verify cold reopen, Backup and restore of the witnessed cut. Measure overlapping ownership directly. Measurements obtained by scaling one owner at a time cover the individual paths.
 
-The Lean model checks the stated abstract rules and transitions. Go implementation conformance, actual disk write ordering and process memory measurements require runtime evidence at the corresponding production entry points. Follow the [verification guide](../formal/README.md) and the open implementation Issues.
+The Lean model checks the stated abstract rules and transitions. Go implementation conformance, actual disk write ordering and process memory measurements require runtime evidence at the corresponding production entry points.
 
 ## Verification
 

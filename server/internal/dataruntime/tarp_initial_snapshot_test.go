@@ -571,7 +571,8 @@ func TestTarpElapsedVertexWithLiveEdgeSnapshot(t *testing.T) {
 func TestTarpDerivedAggregateSnapshotRetainsExactWireAndRows(t *testing.T) {
 	ctx := t.Context()
 	sourceID, targetID, upstream := hlc.NodeID{1}, hlc.NodeID{2}, hlc.NodeID{3}
-	source, producer := openTarpTestRuntime(t, filepath.Join(t.TempDir(), "source"), 8)
+	source, producer := openTarpTestGraph(t, filepath.Join(t.TempDir(), "source"), 8, sourceID,
+		graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
 	targetDir := filepath.Join(t.TempDir(), "target")
 	openTarget := func() (*ServingRuntime, *Executor) {
 		return openTarpTestGraph(t, targetDir, 8, targetID, graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](0))
@@ -811,8 +812,10 @@ func TestTarpContributionTombstoneSnapshotMergesAndReopens(t *testing.T) {
 	}
 	target, receiver = openTarget()
 	check()
+	revision := target.GraphStore().CommittedRevision()
 	sink.frames[markers[0]], sink.frames[markers[1]] = sink.frames[markers[1]], sink.frames[markers[0]]
-	if result, installed, err := install(); err != nil || installed || result.Graph.EdgeContributionTombstones != 2 {
+	if result, installed, err := install(); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+		installed || result.Header != nil || target.GraphStore().CommittedRevision() != revision {
 		t.Fatalf("unordered Contribution D4 = %+v, direct=%t, err=%v", result, installed, err)
 	}
 	check()
@@ -2594,8 +2597,10 @@ func testTarpNativeSnapshotSupersedesOnlyCoveredWALOnlyAdds(t *testing.T, durabl
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := receiver.ApplyMutation(ctx, original); err != nil {
-		t.Fatal(err)
+	err = receiver.ApplyMutation(ctx, original)
+	if durable && (connect.CodeOf(err) != connect.CodeUnavailable || !errors.Is(err, errUnprovableOriginal)) ||
+		!durable && err != nil {
+		t.Fatalf("covered Add without a retained Original = %v", err)
 	}
 	if got, _ := runtime.log.LastSeq(); got != last+1 {
 		t.Fatalf("covered Add retry appended a second relay record at %d", got)
@@ -4498,8 +4503,9 @@ func TestTarpNativeSnapshotReusesCoveredPermanentAddDescriptors(t *testing.T) {
 			if got, err := readTarpSearchCut(ctx, old.Snapshot, old.Generation); err != nil || got != oldSearch {
 				t.Fatalf("pinned predecessor Search cut = %+v/%v, want %+v", got, err, oldSearch)
 			}
-			if err := receiver.ApplyMutation(ctx, batch); err != nil {
-				t.Fatal(err)
+			if err := receiver.ApplyMutation(ctx, batch); connect.CodeOf(err) != connect.CodeUnavailable ||
+				!errors.Is(err, errUnprovableOriginal) {
+				t.Fatalf("covered Add without a retained Original = %v", err)
 			}
 			if tip, _ := target.log.LastSeq(); tip != last+1 {
 				t.Fatal("covered Add retry advanced the relay")

@@ -1,9 +1,9 @@
 {
-  "docs/specification.md": "70fb43f209356feedc8a41b1f18f4ccac49d6c3a",
+  "docs/specification.md": "237963f93b086a899a132992a5dbef93d1a62772",
   "docs/specification/durability.md": "9c6e5adc529fdd86cf2b06b83af37ce332edd7eb",
   "docs/specification/graph.md": "70a66c120e53de5657c59ecd4416ddf37166f71a",
   "docs/specification/ha.md": "6b15a8441c45792a03b8d9bea6c6baf6ee83e968",
   "docs/specification/queries.md": "ec362a0d5468c52c80c38d0ccff31f16a3d9c38d",
   "docs/specification/security.md": "e554e17a40cf50f6d80a3c5140b03dd888ae073c",
-  "docs/specification/service.md": "68875b1e5f93ec2ebffb1a5b641d79301254a4a7"
+  "docs/specification/service.md": "0e0d885d376e8dd36563602bbbd0964e17619497"
 }

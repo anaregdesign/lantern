@@ -2985,9 +2985,10 @@ jq -e '.qualification==false and .verdict=="pass" and .original_container!=.resu
 				t.Fatalf("OFF restart accepted=%t want=%t result=%v command=%v: %s", fixture.commandErr == nil, accepted, resultErr, fixture.commandErr, fixture.output)
 			}
 			stage := "observed"
-			if name == "new-mount" {
+			switch name {
+			case "new-mount":
 				stage = "created"
-			} else if name == "new-origin" {
+			case "new-origin":
 				stage = "started"
 			}
 			if _, err := os.Stat(filepath.Join(fixture.directory, stage)); err != nil {

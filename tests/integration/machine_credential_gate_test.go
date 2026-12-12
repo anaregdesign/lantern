@@ -349,7 +349,7 @@ func machineCredentialGateHealth(t *testing.T, origin string) {
 		if err != nil {
 			return false, nil
 		}
-		defer response.Body.Close()
+		defer func() { _ = response.Body.Close() }()
 		var body struct{ Status string }
 		if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
 			return false, nil

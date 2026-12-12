@@ -575,11 +575,9 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
-		t.Fatal(err)
-	}
 	graph := NewGraphCacheWithStaging[string, string](0)
 	graph.applicationClock = func() time.Time { return now }
+	prepareTestGraphOnlyTopology(t, graph, db, rows)
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -588,13 +586,10 @@ func TestGraphOnlyDurableEdgeFloorReplayOwnsExactSourceSuffix(t *testing.T) {
 	if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.CompleteStorageRecovery(ctx); err != nil {
-		t.Fatal(err)
+	completeTestGraphOnlyTopology(t, graph)
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.ResidentEdgeCount() != 0 || graph.EdgeCount() != 4 {
+		t.Fatal("managed startup did not retain four durable-only Edge headers")
 	}
-	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx), graph.CertifyStorageContributionTombstones(ctx)); err != nil {
-		t.Fatal(err)
-	}
-	prepareTestUnprojectedEdges(t, graph, old, edited, removed, untouched, aging)
 	if err := graph.BeginStorageGraphSnapshotReplay(ctx); !errors.Is(err, graphstore.ErrGenerationChanged) {
 		t.Fatalf("unqualified mutable replay = %v", err)
 	}
