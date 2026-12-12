@@ -1,4 +1,6 @@
 import Lean
+import Lantern.CIRestoration
+import Lantern.CapacityFollowup
 import Lantern.Composition
 import Lantern.Contract
 import Lantern.Durability

@@ -60,12 +60,13 @@ private partial def specificationFiles (directory : FilePath) (relative : String
 
 run_cmd do
   let root := FilePath.mk (← liftIO (git #["rev-parse", "--show-toplevel"]))
-  let paths := "docs/specification.md" :: (← liftIO
+  let contractPaths := "docs/specification.md" :: (← liftIO
     (specificationFiles (root / "docs" / "specification") "docs/specification"))
+  let paths := contractPaths ++ ["docs/follow-up-acceptance.md"]
   let requirementSections := Lantern.Implementation.requirements.map
     Lantern.Implementation.Requirement.section
   for (path, _) in requirementSections do
-    unless paths.contains path do
+    unless contractPaths.contains path do
       throwError "Implementation requirement refers to missing specification file: {path}"
   let reviewed ← liftIO (reviewedFiles (root / "formal" / "specification.json"))
   for (path, _) in reviewed do
@@ -77,16 +78,17 @@ run_cmd do
     let some expected := reviewed.lookup path
       | throwError "Missing review entry for {path} in formal/specification.json"
     let content ← liftIO (IO.FS.readFile (root / path))
-    let headings := contractHeadings content
-    unless headings.eraseDups == headings do
-      throwError "{path}: duplicate contract heading"
-    let planned := (requirementSections.filter (fun entry => entry.1 == path)).map Prod.snd
-    for heading in headings do
-      unless planned.contains heading do
-        throwError "{path}: heading '{heading}' has no implementation requirement"
-    for heading in planned do
-      unless headings.contains heading do
-        throwError "{path}: the implementation plan refers to missing heading '{heading}'"
+    if contractPaths.contains path then
+      let headings := contractHeadings content
+      unless headings.eraseDups == headings do
+        throwError "{path}: duplicate contract heading"
+      let planned := (requirementSections.filter (fun entry => entry.1 == path)).map Prod.snd
+      for heading in headings do
+        unless planned.contains heading do
+          throwError "{path}: heading '{heading}' has no implementation requirement"
+      for heading in planned do
+        unless headings.contains heading do
+          throwError "{path}: the implementation plan refers to missing heading '{heading}'"
     let references ← match verificationNames content with
       | .ok names => pure names
       | .error reason => throwError "{path}: {reason}"

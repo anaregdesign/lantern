@@ -254,7 +254,8 @@ During the [specification-first transition](../CONTRIBUTING.md#specification-fir
 Force-push and deletion protections remain in effect. `Build & Test`, `Lint`,
 `Proto (buf)` and `govulncheck` keep reporting as advisory source checks. Preserve
 their names and the always-starting Go workflow for restoration of the source
-requirements. Track restoration in [#2489](https://github.com/anaregdesign/lantern/issues/2489).
+requirements. Apply the [restoration acceptance](follow-up-acceptance.md#2489-required-ci-checks)
+in [#2489](https://github.com/anaregdesign/lantern/issues/2489).
 The release lanes retain their current qualification contracts.
 
 Main and PR validate different commits (post-integration source versus the

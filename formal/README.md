@@ -24,6 +24,16 @@ measured service limits and equal-budget cache comparison.
 The model consumes reviewed evidence records. It does not certify a Go binary,
 the environment or the result encoded in a linked report.
 
+[CapacityFollowup.lean](Lantern/CapacityFollowup.lean) and
+[CIRestoration.lean](Lantern/CIRestoration.lean) model the
+[follow-up acceptance](../docs/follow-up-acceptance.md) for
+[#2412](https://github.com/anaregdesign/lantern/issues/2412) and
+[#2489](https://github.com/anaregdesign/lantern/issues/2489).
+`VerifySpecification.lean` also checks the follow-up page's proof references
+and reviewed hash. The follow-up proofs use reviewed benchmark, check and
+ruleset records. Collect those records from the actual runs and live ruleset
+before closing either Issue.
+
 | Specification | Model |
 | --- | --- |
 | [Profile, compatibility and transfer](../docs/specification.md) | [Contract](Lantern/Contract.lean) and [publication/read composition](Lantern/Composition.lean) |

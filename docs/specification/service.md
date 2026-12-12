@@ -228,15 +228,14 @@ evidence. A numeric recovery promise applies only to its qualified scenario.
 | Measured bounds | Run the exact assembled candidate with complete windows, terminal counts, configured limits and phase-specific resource measurements. Historical or single-profile runs only qualify their recorded scope. |
 | Recovery objectives | Verify normal public operations after signed failover, fresh-process reopen and witnessed restore. Record timing and acknowledged loss against the scoped independent ledger, including cases where no qualified recovery was observed. |
 
-The current open qualification is one exact-source production matrix for the
-listed wire/profile boundaries, slow and canceled borrowers through shutdown,
-and counterpart SDK outcomes. The existing [benchmark harness](../../testbed/bench)
-has scenario-specific thresholds. Its throughput and p99 summaries need the
-goodput and outcome accounting above for a production SLO claim. Keep complete
-measurement evidence with [#2412](https://github.com/anaregdesign/lantern/issues/2412)
-and the production cutover tracked by
-[#2415](https://github.com/anaregdesign/lantern/issues/2415) and
-[#2416](https://github.com/anaregdesign/lantern/issues/2416).
+The production cutover Issues record the exact-source qualification and its
+scope for each profile. Use those records when assessing a changed production
+path. The existing [benchmark harness](../../testbed/bench) has scenario-specific
+thresholds. Its throughput and p99 summaries need the goodput and outcome
+accounting above for a production SLO claim. Record expanded measurement scope
+and evidence under the [capacity follow-up acceptance](../follow-up-acceptance.md#2412-capacity-and-performance).
+See [#2415](https://github.com/anaregdesign/lantern/issues/2415) and
+[#2416](https://github.com/anaregdesign/lantern/issues/2416) for the cutover.
 
 ## Verification
 

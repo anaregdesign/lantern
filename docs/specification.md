@@ -61,7 +61,7 @@ Hold configured memory, workspace budgets and admitted concurrency fixed. Grow G
 
 Grow these state owners together under the same limits. Exercise public serving and a retained predecessor read pin during signed Snapshot installation and continuation replay, then verify cold reopen, Backup and restore of the witnessed cut. Measure overlapping ownership directly. Measurements obtained by scaling one owner at a time cover the individual paths.
 
-The Lean model checks the stated abstract rules and transitions. Go implementation conformance, actual disk write ordering and process memory measurements require runtime evidence at the corresponding production entry points. Follow the [verification guide](../formal/README.md) and the open implementation Issues.
+The Lean model checks the stated abstract rules and transitions. Go implementation conformance, actual disk write ordering and process memory measurements require runtime evidence at the corresponding production entry points. The production cutover evidence is recorded in [#2415](https://github.com/anaregdesign/lantern/issues/2415) and [#2416](https://github.com/anaregdesign/lantern/issues/2416). Apply the [capacity follow-up acceptance](follow-up-acceptance.md#2412-capacity-and-performance) to any expanded claim.
 
 ## Verification
 
