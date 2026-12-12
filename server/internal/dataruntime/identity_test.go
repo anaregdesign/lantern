@@ -4,303 +4,26 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
-	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/tarp"
 )
 
 func testIdentityMutation(seq uint64, op *pb.MutationOp) *pb.Mutation {
 	return &pb.Mutation{Seq: seq, Origin: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, Hlc: &pb.HLCTimestamp{NodeId: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}, Op: op}
-}
-
-func TestNativeIdentitySubscribeProjectsCommittedTickets(t *testing.T) {
-	runtime, executor := openNamespacedStoredPrefixRuntime(t, t.TempDir())
-	auth := newSnapshotTailAdmissionFixture(t, 1)
-	ctx, cancel := auth.context(t, 0, 5*time.Second)
-	defer cancel()
-	frames := make(chan *pb.SubscribeResponse)
-	done := make(chan error, 1)
-	sender := subscribeTestSender(func(frame *pb.SubscribeResponse) error {
-		select {
-		case frames <- frame:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
-	go func() {
-		done <- runtime.Replication().Subscribe(ctx, &pb.SubscribeRequest{
-			NamespaceFormat: keyspace.Version, Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true,
-		}, sender)
-	}()
-	next := func() *pb.SubscribeResponse {
-		t.Helper()
-		select {
-		case frame := <-frames:
-			return frame
-		case err := <-done:
-			t.Fatalf("identity stream ended: %v", err)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-		return nil
-	}
-	if frame := next(); frame.GetCheckpoint() == nil {
-		t.Fatalf("identity stream did not publish its initial checkpoint: %v", frame)
-	}
-	if _, err := executor.Public().PutVertex(ctx, &pb.PutVertexRequest{
-		Vertex: &pb.Vertex{Key: "identity", Value: &pb.Vertex_String_{String_: "private payload"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	frame := next()
-	chunk := frame.GetIdentityChunk()
-	if chunk == nil || chunk.GetSeq() != 1 || !chunk.GetIsLast() ||
-		!slices.Equal(chunk.GetVertexKeys(), []string{keyspace.DataPrefix + "identity"}) || frame.GetMutation() != nil {
-		t.Fatalf("identity projection changed at the live ticket: %v", frame)
-	}
-	if views := runtime.GraphStore().StorageObservation().GraphReadViews; views != 0 {
-		t.Fatalf("identity delivery retained %d storage pins", views)
-	}
-	cancel()
-	if err := <-done; connect.CodeOf(err) != connect.CodeCanceled {
-		t.Fatalf("canceled identity stream = %v", err)
-	}
-	resume, cancelResume := auth.context(t, 0, 5*time.Second)
-	defer cancelResume()
-	stop := errors.New("identity replay delivered")
-	id := runtime.clock.NodeID()
-	err := runtime.Replication().Subscribe(resume, &pb.SubscribeRequest{
-		NamespaceFormat: keyspace.Version, Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(id[:]): 1},
-	}, subscribeTestSender(func(replayed *pb.SubscribeResponse) error {
-		if !proto.Equal(replayed, frame) || runtime.GraphStore().StorageObservation().GraphReadViews != 0 {
-			t.Fatalf("historical identity delivery changed its frame or retained a pin: %v", replayed)
-		}
-		return stop
-	}))
-	if !errors.Is(err, stop) {
-		t.Fatalf("identity replay did not deliver: %v", err)
-	}
-}
-
-type interruptibleIdentitySender struct {
-	subscribeTestSender
-	interrupt func()
-}
-
-func (s interruptibleIdentitySender) Interrupt() { s.interrupt() }
-
-func TestNativeIdentitySubscribeInterruptsRetiredSend(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		dropped := make(chan string, 1)
-		const buffer = 1
-		node := hlc.NodeID{7}
-		origin := hex.EncodeToString(node[:])
-		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](time.Hour)
-		rt, err := OpenGraphDatabase(t.Context(), t.TempDir(), node, graph, mutationlog.Options{
-			Capacity: 8, SubscriberBuffer: buffer, OnDrop: func(cause string) { dropped <- cause },
-		}, keyspace.Version)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = rt.Close() })
-		primary, replica := rt.Executor(), rt.Replication()
-		if err := rt.CertifyInstallation(primary, replica); err != nil {
-			t.Fatal(err)
-		}
-		metrics := &changeLifecycleMetrics{}
-		replica.WithMetrics(metrics)
-		queueBytes, err := mutationlog.LiveQueueBytes(buffer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		queue := mutationlog.NewLiveQueueBudget(queueBytes)
-		rt.tarp.peerLiveQueues = queue
-		checkCredits := func(wantQueueFree, wantDecodeFree bool) {
-			t.Helper()
-			release, err := queue.Reserve(queueBytes)
-			if err == nil {
-				defer release()
-				if extra, err := queue.Reserve(queueBytes); err == nil {
-					extra()
-					t.Fatal("signed queue refunded more than once")
-				}
-			}
-			if wantQueueFree && err != nil || !wantQueueFree && !errors.Is(err, mutationlog.ErrLiveQueueBudgetExceeded) {
-				t.Fatalf("signed queue reservation = %v, want available=%t", err, wantQueueFree)
-			}
-			budget := rt.tarp.relayDeliveryBudget
-			free := budget.decoded.TryAcquire(budget.decodedLimit)
-			if free {
-				budget.decoded.Release(budget.decodedLimit)
-			}
-			if fault, pins := rt.tarp.replayReadFault.Load(), rt.GraphStore().StorageObservation().GraphReadViews; free != wantDecodeFree || fault != nil || pins != 0 {
-				t.Fatalf("decoder available=%t, want %t; replay fault=%v, pins=%d", free, wantDecodeFree, fault, pins)
-			}
-		}
-
-		auth := newSnapshotTailAdmissionFixture(t, 1)
-		ctx, cancel := auth.context(t, 0, 10*time.Second)
-		const projection = pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY
-		frames, unwind := make(chan *pb.SubscribeResponse, 1), make(chan struct{})
-		releaseSend := sync.OnceFunc(func() { close(unwind) })
-		transportErr := errors.New("identity transport finished unwinding")
-		interrupts := 0
-		sender := interruptibleIdentitySender{
-			subscribeTestSender: func(frame *pb.SubscribeResponse) error {
-				select {
-				case frames <- frame:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-				if frame.GetIdentityChunk().GetSeq() == 2 {
-					<-unwind
-					return transportErr
-				}
-				return nil
-			},
-			interrupt: func() { interrupts++ },
-		}
-		done := make(chan error, 1)
-		go func() {
-			defer close(done)
-			done <- replica.Subscribe(ctx, &pb.SubscribeRequest{
-				Projection: projection, Bootstrap: true, NamespaceFormat: keyspace.Version,
-			}, sender)
-		}()
-		defer func() { releaseSend(); cancel(); <-done }()
-		next := func() *pb.SubscribeResponse {
-			t.Helper()
-			select {
-			case frame := <-frames:
-				return frame
-			case err := <-done:
-				t.Fatalf("identity stream ended ahead of frame: %v", err)
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			return nil
-		}
-		checkChunk := func(frame *pb.SubscribeResponse, seq uint64, index, first uint32, keys []string, last bool) {
-			t.Helper()
-			chunk := frame.GetIdentityChunk()
-			if chunk == nil || !slices.Equal(chunk.GetOrigin(), node[:]) || chunk.GetSeq() != seq ||
-				chunk.GetChunkIndex() != index || chunk.GetFirstItemIndex() != first || chunk.GetIsLast() != last ||
-				!slices.Equal(chunk.GetVertexKeys(), keys) {
-				t.Fatalf("wrong identity frame for seq=%d chunk=%d items=%d last=%t: got seq=%d chunk=%d items=%d last=%t",
-					seq, index, len(keys), last, chunk.GetSeq(), chunk.GetChunkIndex(), len(chunk.GetVertexKeys()), chunk.GetIsLast())
-			}
-		}
-		put := func(key string) {
-			t.Helper()
-			if _, err := primary.Public().PutVertex(t.Context(), &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: key}}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if frame := next(); frame.GetCheckpoint() == nil || len(frame.GetCheckpoint().GetLastSeqPerOrigin()) != 0 {
-			t.Fatalf("initial frame is not the empty checkpoint: %v", frame)
-		}
-		put("complete")
-		completed := next()
-		checkChunk(completed, 1, 0, 0, []string{keyspace.DataPrefix + "complete"}, true)
-
-		vertices, keys := make([]*pb.Vertex, maxIdentityChunkItems+1), make([]string, maxIdentityChunkItems+1)
-		for i := range vertices {
-			key := "chunk/" + strconv.Itoa(10_000+i)
-			vertices[i] = &pb.Vertex{Key: key}
-			keys[i] = keyspace.DataPrefix + key
-		}
-		if _, err := primary.Public().PutVertices(t.Context(), &pb.PutVerticesRequest{Vertices: vertices}); err != nil {
-			t.Fatal(err)
-		}
-		held := next()
-		checkChunk(held, 2, 0, 0, keys[:maxIdentityChunkItems], false)
-		checkCredits(false, false)
-		queued := []string{"queued/a", "queued/b", "queued/c"}
-		for _, key := range queued { // One forwarder handoff and one buffered Entry cannot hold three writes.
-			put(key)
-		}
-		synctest.Wait()
-		select {
-		case cause := <-dropped:
-			if cause != mutationlog.DropCauseBufferFull {
-				t.Fatalf("native identity stream retired for %s", cause)
-			}
-		default:
-			t.Fatal("commits did not retire the saturated native identity queue")
-		}
-		if interrupts != 1 {
-			t.Errorf("retired native identity Send got %d interrupts before external unwind, want 1", interrupts)
-		}
-		checkCredits(true, false)
-		if metrics.started != 1 || metrics.ended != 0 || ctx.Err() != nil {
-			t.Fatalf("retired queue ended its handler or signed request before Send returned: %+v / %v", metrics, ctx.Err())
-		}
-		t.Logf("buffer_full retired queue; interrupts=%d, handler and decoded borrow still live, no read pin", interrupts)
-
-		releaseSend()
-		err = <-done
-		if transient, detailErr := replicationstatus.IsTransientGap(err); !transient || detailErr != nil || ctx.Err() != nil {
-			t.Errorf("retired native identity Send did not return transient reconnect before request deadline: %v / %v", err, detailErr)
-		}
-		checkCredits(true, true)
-		if metrics.started != 1 || metrics.ended != 1 || metrics.dropped != 1 {
-			t.Fatalf("identity handler did not end once after Send returned: %+v", metrics)
-		}
-		t.Log("unwind returned the decoder credit and balanced the handler without another queue refund")
-
-		resume, cancelResume := auth.context(t, 0, 10*time.Second)
-		defer cancelResume()
-		replayed := 0
-		err = replica.Subscribe(resume, &pb.SubscribeRequest{
-			Projection: projection, NamespaceFormat: keyspace.Version,
-			FromSeqPerOrigin: map[string]uint64{origin: completed.GetIdentityChunk().GetSeq() + 1},
-		}, subscribeTestSender(func(frame *pb.SubscribeResponse) error {
-			switch replayed {
-			case 0:
-				if !proto.Equal(frame, held) {
-					t.Fatal("retry did not begin with the same incomplete identity chunk")
-				}
-			case 1:
-				checkChunk(frame, 2, 1, maxIdentityChunkItems, keys[maxIdentityChunkItems:], true)
-			default:
-				i := replayed - 2
-				if i >= len(queued) {
-					t.Fatal("retry delivered a duplicate identity frame")
-				}
-				checkChunk(frame, uint64(i+3), 0, 0, []string{keyspace.DataPrefix + queued[i]}, true)
-			}
-			replayed++
-			if replayed == 2+len(queued) {
-				cancelResume()
-			}
-			return nil
-		}))
-		if connect.CodeOf(err) != connect.CodeCanceled || replayed != 2+len(queued) {
-			t.Fatalf("resume from the last completed identity position delivered %d frames: %v", replayed, err)
-		}
-		checkCredits(true, true)
-		t.Logf("cursor after seq 1 replayed both seq 2 chunks and the three queued commits (%d frames)", replayed)
-	})
 }
 
 func TestProjectMutationIdentities(t *testing.T) {
@@ -586,22 +309,17 @@ func TestNativeRetainedResumeProof(t *testing.T) {
 		auth := newSnapshotTailAdmissionFixture(t, 1)
 		refuse := func(want connect.Code) {
 			t.Helper()
-			for _, projection := range []pb.SubscribeProjection{
-				pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
-				pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-			} {
-				ctx, cancel := auth.context(t, 0, 5*time.Second)
-				sender := &countingIdentitySender{}
-				err := replica.Subscribe(ctx, &pb.SubscribeRequest{
-					NamespaceFormat: keyspace.Version, Projection: projection,
-					FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(later[:]): uint64(rt.log.Cap()) + 1},
-				}, sender)
-				cancel()
-				if pins := rt.GraphStore().StorageObservation().GraphReadViews; connect.CodeOf(err) != want || sender.sent != 0 || pins != 0 {
-					t.Fatalf("%v: refusal=%v frames=%d pins=%d, want %s without frames or pins", projection, err, sender.sent, pins, want)
-				}
-				t.Logf("PROOF projection=%v refusal=%v frames=0 graph_pins=0", projection, err)
+			ctx, cancel := auth.context(t, 0, 5*time.Second)
+			defer cancel()
+			sender := &countingResumeSender{}
+			err := replica.Subscribe(ctx, &pb.SubscribeRequest{
+				NamespaceFormat:  keyspace.Version,
+				FromSeqPerOrigin: map[string]uint64{hex.EncodeToString(later[:]): uint64(rt.log.Cap()) + 1},
+			}, sender)
+			if pins := rt.GraphStore().StorageObservation().GraphReadViews; connect.CodeOf(err) != want || sender.sent != 0 || pins != 0 {
+				t.Fatalf("refusal=%v frames=%d pins=%d, want %s without frames or pins", err, sender.sent, pins, want)
 			}
+			t.Logf("PROOF refusal=%v frames=0 graph_pins=0", err)
 		}
 		refuse(connect.CodeFailedPrecondition)
 		if err := rt.GraphStore().Update(func(gen uint64, _ *tarp.Snapshot, batch *tarp.WriteBatch) error {
@@ -629,151 +347,11 @@ func TestNativeRetainedResumeProof(t *testing.T) {
 	})
 }
 
-type identityTestOrigins struct{ states []OriginState }
+type countingResumeSender struct{ sent int }
 
-func (o identityTestOrigins) OriginStates() []OriginState { return o.states }
-func (identityTestOrigins) withReplicationSubscribeCut(capture func(<-chan struct{})) error {
-	capture(nil)
-	return nil
-}
-
-type blockedIdentitySender struct {
-	checkpoint chan struct{}
-	blocked    chan struct{}
-	release    chan struct{}
-	first      bool
-}
-
-func (s *blockedIdentitySender) Send(frame *pb.SubscribeResponse) error {
-	if frame.GetCheckpoint() != nil {
-		close(s.checkpoint)
-		return nil
-	}
-	if !s.first {
-		s.first = true
-		close(s.blocked)
-		<-s.release
-	}
-	return nil
-}
-
-func TestIdentitySubscribe_SlowSenderGaps(t *testing.T) {
-	dropped := make(chan string, 1)
-	log := mutationlog.New(mutationlog.Options{
-		Capacity:         8,
-		SubscriberBuffer: 1,
-		OnDrop: func(cause string) {
-			select {
-			case dropped <- cause:
-			default:
-			}
-		},
-	})
-	t.Cleanup(func() { _ = log.Close() })
-	svc := NewReplication(log, nil, nil).WithOriginStates(identityTestOrigins{})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	sender := &blockedIdentitySender{
-		checkpoint: make(chan struct{}),
-		blocked:    make(chan struct{}),
-		release:    make(chan struct{}),
-	}
-	t.Cleanup(func() {
-		select {
-		case <-sender.release:
-		default:
-			close(sender.release)
-		}
-	})
-	done := make(chan error, 1)
-	go func() {
-		done <- svc.Subscribe(ctx, &pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}, sender)
-	}()
-	select {
-	case <-sender.checkpoint:
-	case <-ctx.Done():
-		t.Fatal("identity checkpoint was not sent")
-	}
-	for seq := uint64(1); seq <= 5; seq++ {
-		mutation := testIdentityMutation(seq, &pb.MutationOp{Op: &pb.MutationOp_DeleteVertex{DeleteVertex: &pb.DeleteVertexRequest{Key: "slow"}}})
-		if _, err := log.Append(mutation, hlc.Timestamp{}); err != nil {
-			t.Fatal(err)
-		}
-		if seq == 1 {
-			select {
-			case <-sender.blocked:
-			case <-ctx.Done():
-				t.Fatal("sender never blocked on identity frame")
-			}
-		}
-	}
-	select {
-	case cause := <-dropped:
-		if cause != mutationlog.DropCauseBufferFull {
-			t.Fatalf("drop cause = %s", cause)
-		}
-	case <-ctx.Done():
-		t.Fatal("slow identity subscriber was not dropped")
-	}
-	close(sender.release)
-	select {
-	case err := <-done:
-		if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "gapped") {
-			t.Fatalf("slow identity stream error = %v", err)
-		}
-		if transient, detailErr := replicationstatus.IsTransientGap(err); detailErr != nil || !transient {
-			t.Fatalf("slow identity gap = %v, transient=%t, detailErr=%v", err, transient, detailErr)
-		}
-	case <-ctx.Done():
-		t.Fatal("slow identity stream did not end")
-	}
-}
-
-type countingIdentitySender struct{ sent int }
-
-func (s *countingIdentitySender) Send(*pb.SubscribeResponse) error {
+func (s *countingResumeSender) Send(*pb.SubscribeResponse) error {
 	s.sent++
 	return nil
-}
-
-func TestIdentitySubscribe_OversizeCheckpointFailsBeforeSend(t *testing.T) {
-	states := make([]OriginState, 35_000)
-	for i := range states {
-		states[i].Origin[0] = 1
-		binary.BigEndian.PutUint64(states[i].Origin[8:], uint64(i+1))
-		states[i].LastSeq = 1
-	}
-	log := mutationlog.New(mutationlog.Options{})
-	t.Cleanup(func() { _ = log.Close() })
-	svc := NewReplication(log, nil, nil).WithOriginStates(identityTestOrigins{states: states})
-	sender := &countingIdentitySender{}
-	err := svc.Subscribe(context.Background(), &pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true}, sender)
-	if connect.CodeOf(err) != connect.CodeResourceExhausted || sender.sent != 0 {
-		t.Fatalf("oversize checkpoint = (%v, %d frames), want ResourceExhausted without a frame", err, sender.sent)
-	}
-}
-
-func TestIdentitySubscribePinnedOriginCutRejectsMissingRow(t *testing.T) {
-	rt, executor := openTarpTestRuntime(t, t.TempDir(), 16)
-	ctx := t.Context()
-	_, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "live"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rt.tarp.db.Update(func(gen uint64, _ *tarp.Snapshot, b *tarp.WriteBatch) error {
-		b.Delete(tarpOriginKey(gen, rt.NodeID()))
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sender := &countingIdentitySender{}
-	err = rt.Replication().Subscribe(ctx, &pb.SubscribeRequest{
-		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		Bootstrap:  true,
-	}, sender)
-	if connect.CodeOf(err) != connect.CodeDataLoss || sender.sent != 0 {
-		t.Fatalf("unproved identity checkpoint = (%v, %d frames)", err, sender.sent)
-	}
 }
 
 func BenchmarkProjectMutationIdentities(b *testing.B) {

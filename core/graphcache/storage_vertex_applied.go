@@ -531,7 +531,7 @@ func (c *GraphCache[S, T]) readStoredLogicalEndpointLocked(ctx context.Context, 
 	if c.storage.receiptVertexHeaders {
 		header, err := readVertexHeaderMatching(ctx, rows, view.Snapshot, view.Generation, key, proof.before)
 		if err != nil {
-			return proof, c.storage.fence(err)
+			return proof, c.onlineStorageError(ctx, err)
 		}
 		proof.before.receiptHeader = &header
 	} else if _, err := readVertexPrimaryMatching(rows, view.Snapshot, view.Generation, key, meta, present); err != nil {

@@ -24,38 +24,55 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/search"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type receiptBaselineTestCodec struct {
-	raw      []byte
-	build    func() (*ReceiptBaselineCandidate, error)
-	onEncode func(ReceiptWholeStateCapture)
+// PauseReceiptBaselineBeforeFinalCut lets the external native-wire test apply
+// physical pressure after the fully certified hidden generation is written.
+func PauseReceiptBaselineBeforeFinalCut(runtime *ServingRuntime, pause func() error) func() {
+	previous := runtime.receipt.installFault
+	runtime.receipt.installFault = func(point receiptBaselineInstallFaultPoint) error {
+		if point == receiptBaselineAfterStageBeforeFinalCut {
+			return pause()
+		}
+		return nil
+	}
+	return func() { runtime.receipt.installFault = previous }
 }
 
-func (c *receiptBaselineTestCodec) EncodeCombinedReceiptBaseline(
-	ctx context.Context,
-	capture ReceiptWholeStateCapture,
-) ([]byte, error) {
+// ReceiptRowAtTestCut reads the exact active receipt bytes without advancing the
+// ledger clock. Public status and capability calls advance that clock.
+func ReceiptRowAtTestCut(ctx context.Context, view *graphstore.ReadView, id []byte) ([]byte, error) {
+	return readTarpReceiptValue(ctx, view.Snapshot, append(tarpServiceKey(view.Generation, tarpReceiptRow), id...), tarpstorage.GraphMaxRecordBytes)
+}
+
+type receiptBaselineTestCodec struct {
+	raw       []byte
+	build     func() (*ReceiptBaselineCandidate, error)
+	onCapture func(ReceiptWholeStateCapture)
+}
+
+func (c *receiptBaselineTestCodec) observeCapture(ctx context.Context, capture ReceiptWholeStateCapture) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
-	if c.onEncode != nil {
-		c.onEncode(capture)
+	if c.onCapture != nil {
+		c.onCapture(capture)
 	}
-	return append([]byte(nil), c.raw...), nil
+	return nil
 }
 
 func (c *receiptBaselineTestCodec) DigestCombinedReceiptBaseline(ctx context.Context, capture ReceiptWholeStateCapture) ([32]byte, uint64, error) {
-	raw, err := c.EncodeCombinedReceiptBaseline(ctx, capture)
-	if err != nil {
+	if err := c.observeCapture(ctx, capture); err != nil {
 		return [32]byte{}, 0, err
 	}
-	return sha256.Sum256(raw), uint64(len(raw)), nil
+	return sha256.Sum256(c.raw), uint64(len(c.raw)), nil
 }
 
 func (c *receiptBaselineTestCodec) StageReceiptBaselineCapture(
@@ -66,7 +83,7 @@ func (c *receiptBaselineTestCodec) StageReceiptBaselineCapture(
 	_ time.Duration,
 	_ func(*graphcache.GraphCache[string, *pb.Vertex]) error,
 ) (*ReceiptBaselineCandidate, []*pb.SnapshotResponse, error) {
-	if _, err := c.EncodeCombinedReceiptBaseline(ctx, capture); err != nil {
+	if err := c.observeCapture(ctx, capture); err != nil {
 		return nil, nil, err
 	}
 	candidate, err := c.build()
@@ -373,7 +390,7 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 		config.Now = config.Receipt.ClockHighWater
 		config.BaselineCodec = image.codec
 		var prepared *ReceiptWholeStateCapture
-		image.codec.onEncode = func(capture ReceiptWholeStateCapture) {
+		image.codec.onCapture = func(capture ReceiptWholeStateCapture) {
 			if capture.Receipts.ClockHighWaterMillis == config.Now.UnixMilli() {
 				prepared = &capture
 			}
@@ -403,32 +420,77 @@ func TestInstallReceiptBaselinePristineReceiverClockRebase(t *testing.T) {
 		}
 	})
 
-	t.Run("permits a dense expiry watermark on an otherwise pristine cut", func(t *testing.T) {
+	checkPhysicalEvidence := func(t *testing.T, wantEmpty bool, stageEvidence func(context.Context, ReceiptDatabaseConfig, uint64, *tarp.Snapshot, graphstore.Writer) error) {
+		t.Helper()
 		ctx := t.Context()
 		config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
-		runtime, err := OpenReceiptDatabase(ctx, config, true)
+		config.NamespaceFormat = keyspace.Version
+		config.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+			graphcache.EnableStorageKeyPrefixIndex(graph)
+			return nil
+		}
+		db, err := graphstore.Open(ctx, config.Path, config.NodeID)
 		if err != nil {
 			t.Fatal(err)
 		}
+		graph := graphcache.NewGraphCacheWithStaging[string, *pb.Vertex](config.DefaultTTL)
+		if err := durableRuntimeGraphPolicy(config)(graph); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		stage, err := RestoreNamespacedReceiptStorage(ctx, graph, db)
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		runtime, err := NewTarpReceiptServingRuntime(ctx, graph, db, stage, config, true)
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
 		t.Cleanup(func() { _ = runtime.Close() })
-		db := runtime.GraphStore()
+		check := func(wantEmpty, wantPristine bool) {
+			t.Helper()
+			if err := db.WithReadView(func(view *graphstore.ReadView) error {
+				if empty, err := view.Rows().EmptyGraph(ctx); err != nil || empty != wantEmpty {
+					t.Fatalf("physical Graph empty = %t/%v, want %t", empty, err, wantEmpty)
+				}
+				pristine, err := runtime.Executor().pristineReceiptBaselineReceiver(ctx, runtime.receipt, receiptBaselineInstallObservation{}, view)
+				if err != nil || pristine != wantPristine {
+					t.Fatalf("physical baseline pristine = %t/%v, want %t", pristine, err, wantPristine)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(true, true)
 		if err := db.UpdateRows(ctx, func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return stageEvidence(ctx, config, gen, snap, writer)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		check(wantEmpty, false)
+	}
+	t.Run("refuses an expiry watermark on the namespaced cut", func(t *testing.T) {
+		checkPhysicalEvidence(t, false, func(ctx context.Context, config ReceiptDatabaseConfig, gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
 			return graphstore.StageVertexExpiryWatermark(ctx, snap, writer, gen, config.Now)
-		}); err != nil {
+		})
+	})
+	t.Run("refuses retired D4 on the namespaced cut", func(t *testing.T) {
+		rows, err := diskRows()
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.WithReadView(func(view *graphstore.ReadView) error {
-			if empty, err := view.Rows().EmptyGraph(ctx); err != nil || empty {
-				t.Fatalf("expiry marker was not physically present: %t, %v", empty, err)
-			}
-			pristine, err := runtime.Executor().pristineReceiptBaselineReceiver(ctx, runtime.receipt, receiptBaselineInstallObservation{}, view)
-			if err != nil || !pristine {
-				t.Fatalf("dense compatibility proof = %t, %v", pristine, err)
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
+		checkPhysicalEvidence(t, true, func(ctx context.Context, config ReceiptDatabaseConfig, gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
+			return rows.StageRetiredD4(ctx, snap, writer, gen, []graphstore.FloorExpiry[string]{{
+				Key: graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "data:retired"},
+				Floor: graphstore.Floor{
+					HLC:        hlc.Timestamp{WallNs: config.Now.UnixNano(), NodeID: config.NodeID},
+					Expiration: config.Now,
+				},
+			}})
+		})
 	})
 
 	t.Run("rechecks causal evidence at final publication cut", func(t *testing.T) {
@@ -506,7 +568,7 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		if runtime.receipt.retired != nil || runtime.receipt.committedBaseline == oldDigest || runtime.receipt.generation == oldEndpoint {
 			t.Fatal("install did not publish a new durable receipt identity")
 		}
-		oldTable, err := openTarpReceiptTable(t.Context(), old.Generation, old.Snapshot, config.Receipt)
+		oldTable, err := openTarpReceiptTable(t.Context(), old.Generation, old.Snapshot, config.Receipt, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -530,6 +592,36 @@ func TestInstallReceiptBaselineRetiredStateInvariants(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) || len(got.Epochs) != 2 {
 			t.Fatalf("retired union = %+v, want %+v", got, want)
+		}
+		db := runtime.GraphStore()
+		var selectedGeneration, selectedRevision uint64
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			selectedGeneration, selectedRevision = view.Generation, view.Revision
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		selectedDigest, selectedEndpoint := runtime.receipt.committedBaseline, runtime.receipt.generation
+		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) {
+			t.Fatalf("retired union with its predecessor pinned = %v, want reclamation refusal", err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			if view.Generation != selectedGeneration || view.Revision != selectedRevision {
+				t.Fatalf("refused replacement selected Graph %d/%d, want %d/%d", view.Generation, view.Revision, selectedGeneration, selectedRevision)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.receipt.committedBaseline != selectedDigest || runtime.receipt.generation != selectedEndpoint ||
+			!reflect.DeepEqual(mustReadDurableRetiredState(t, runtime), want) {
+			t.Fatal("refused replacement changed the selected Receipt evidence")
+		}
+		if err := old.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Reclaim(t.Context()); err != nil {
+			t.Fatal(err)
 		}
 		if err := primary.InstallReceiptBaseline(t.Context(), image.capture); err != nil {
 			t.Fatalf("idempotent retired union: %v", err)
@@ -1240,7 +1332,7 @@ func TestInstallReceiptBaselineRejectsChangedActiveWitnessBeforeSelection(t *tes
 	runtime, primary, _ := newActivatedReceiptServiceWithConfig(t, config)
 	endpoint := runtime.receipt.generation
 	encodes := 0
-	image.codec.onEncode = func(capture ReceiptWholeStateCapture) {
+	image.codec.onCapture = func(capture ReceiptWholeStateCapture) {
 		encodes++
 		if encodes == 2 {
 			// Keep the row identity and charged bytes. The staged outcome

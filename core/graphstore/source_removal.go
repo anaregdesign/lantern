@@ -225,7 +225,7 @@ func (r *Rows[K, V]) RetainedExpiredEdgeSourceDigest(
 	if err := r.scanVerifiedEdgeSources(ctx, view.Snapshot, view.Generation, entry.Key, entry.Edge, &fold); err != nil {
 		return ExpiredSourceDigest{}, false, err
 	}
-	if err := r.checkEdgeSourceRetirementCoverage(ctx, view.Snapshot, view.Generation, entry.Key, scan.seen); err != nil {
+	if err := r.checkEdgeSourceRetirementCoverage(ctx, view.Snapshot, view.Generation, entry.Key, scan.seen, nil); err != nil {
 		return ExpiredSourceDigest{}, false, err
 	}
 	return ExpiredSourceDigest(digest.Sum(nil)), retained && !live, ctx.Err()

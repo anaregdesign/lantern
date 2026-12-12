@@ -19,8 +19,8 @@ import (
 type graphSnapshotOriginRequestKey struct{}
 
 // GraphSnapshotOriginSource borrows an authenticated cutoff section for one
-// GraphOnly install. Its rows carry an Origin and sequence. The graph
-// header supplies the cutoff HLC. The install owner consumes all rows and
+// GraphOnly install. Its rows carry a sequence and the exact Origin HLC
+// when available. The install owner consumes all rows and
 // releases this source after graph replay and before making a selection.
 type GraphSnapshotOriginSource struct {
 	ctx        context.Context
@@ -61,18 +61,18 @@ func (s *GraphSnapshotOriginSource) Rows(ctx context.Context) iter.Seq2[snapshot
 }
 
 // Point proves a cutoff or its absence from the same ordered section.
-func (s *GraphSnapshotOriginSource) Point(ctx context.Context, origin hlc.NodeID) (uint64, bool, error) {
+func (s *GraphSnapshotOriginSource) Point(ctx context.Context, origin hlc.NodeID) (snapshotorigin.Row, bool, error) {
 	if err := s.check(ctx); err != nil {
-		return 0, false, err
+		return snapshotorigin.Row{}, false, err
 	}
 	row, found, err := s.spool.Point(ctx, origin)
 	if err != nil {
-		return 0, false, err
+		return snapshotorigin.Row{}, false, err
 	}
 	if err := s.check(ctx); err != nil {
-		return 0, false, err
+		return snapshotorigin.Row{}, false, err
 	}
-	return row.LastSeq, found, nil
+	return row, found, nil
 }
 
 func (s *GraphSnapshotOriginSource) check(ctx context.Context) error {
@@ -106,7 +106,7 @@ func (s *GraphSnapshotOriginSource) append(ctx context.Context, chunk *pb.Snapsh
 	if err := s.spool.Append(ctx, chunk.GetStart(), chunk.GetRows()); err != nil {
 		return graphSnapshotOriginError(err)
 	}
-	s.remaining -= uint64(len(chunk.GetRows()) / snapshotorigin.GraphRowBytes)
+	s.remaining -= uint64(len(chunk.GetRows()) / snapshotorigin.RowBytes)
 	if s.remaining == 0 {
 		return s.seal(ctx)
 	}
@@ -137,10 +137,11 @@ func (s *graphSnapshotStage) admitGraphOrigins(frame *pb.SnapshotResponse) (chun
 			if err := protoschema.RejectUnknownFields(frame.ProtoReflect()); err != nil {
 				return false, snapshotProtocolError("invalid counted GraphOnly Snapshot header: %v", err)
 			}
-			if _, err := snapshotFloorHLC(header.GetCutoffHlc()); err != nil {
+			cutoff, err := snapshotFloorHLC(header.GetCutoffHlc())
+			if err != nil {
 				return false, snapshotProtocolError("invalid counted GraphOnly Snapshot cutoff HLC: %v", err)
 			}
-			return false, s.openGraphOrigins(section)
+			return false, s.openGraphOrigins(section, cutoff)
 		}
 	}
 	if part, ok := frame.GetEntry().(*pb.SnapshotResponse_OriginChunk); ok {
@@ -158,9 +159,9 @@ func (s *graphSnapshotStage) admitGraphOrigins(frame *pb.SnapshotResponse) (chun
 	return false, nil
 }
 
-func (s *graphSnapshotStage) openGraphOrigins(section *pb.SnapshotOriginSection) error {
+func (s *graphSnapshotStage) openGraphOrigins(section *pb.SnapshotOriginSection, cutoff hlc.Timestamp) error {
 	count := section.GetCount()
-	size, ok := snapshotorigin.GraphStorageBytes(count)
+	size, ok := snapshotorigin.StorageBytes(count)
 	if !ok {
 		return graphSnapshotLimitError("Origin scratch bytes")
 	}
@@ -168,7 +169,7 @@ func (s *graphSnapshotStage) openGraphOrigins(section *pb.SnapshotOriginSection)
 	if err != nil {
 		return err
 	}
-	spool, err := snapshotorigin.NewGraphSpoolOn(file, count, section.GetSha256())
+	spool, err := snapshotorigin.NewGraphSpoolOn(file, count, section.GetSha256(), cutoff)
 	if err != nil {
 		return graphSnapshotOriginError(err)
 	}

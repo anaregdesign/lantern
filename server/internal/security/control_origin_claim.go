@@ -105,12 +105,12 @@ func verifyAuthorityCredential(h authorityHistoricalHeader, operation OperationI
 		s := command.Session
 		switch c.Kind {
 		case "code":
-			if s.CredentialProfile() != BrowserCookieProfile || s.CreatedAt.Before(c.Token.Code.ConsumedAt) {
+			if s.Profile != BrowserCookieProfile || s.CreatedAt.Before(c.Token.Code.ConsumedAt) {
 				return false
 			}
 		case "native-login":
 			n := c.Token.Native
-			if s.CredentialProfile() != NativeEndUserProfile || s.ClientProfileID != n.ClientProfileID || s.ServiceOrigin != n.ServiceOrigin || s.CreatedAt.Before(n.ConsumedAt) || command.ReplacesDigest != "" {
+			if s.Profile != NativeEndUserProfile || s.ClientProfileID != n.ClientProfileID || s.ServiceOrigin != n.ServiceOrigin || s.CreatedAt.Before(n.ConsumedAt) || command.ReplacesDigest != "" {
 				return false
 			}
 		default:
@@ -167,10 +167,10 @@ func verifyAuthorityCredential(h authorityHistoricalHeader, operation OperationI
 			return false
 		}
 		if c.Kind == "native-session" {
-			if s.CredentialProfile() != NativeEndUserProfile || c.Origin != [32]byte{} || c.CSRF != [32]byte{} || a.Provenance != NativeEndUserSession || c.Verification != s2cHash("current-native-end-user-session-v1", s) {
+			if s.Profile != NativeEndUserProfile || c.Origin != [32]byte{} || c.CSRF != [32]byte{} || a.Provenance != NativeEndUserSession || c.Verification != s2cHash("current-native-end-user-session-v1", s) {
 				return false
 			}
-		} else if s.CredentialProfile() != BrowserCookieProfile || !validHexDigest(s.CSRFDigest) || c.Origin == [32]byte{} || c.CSRF == [32]byte{} || a.Provenance != BrowserCode || c.Verification != s2cHash("current-native-session-v2", s) {
+		} else if s.Profile != BrowserCookieProfile || !validHexDigest(s.CSRFDigest) || c.Origin == [32]byte{} || c.CSRF == [32]byte{} || a.Provenance != BrowserCode || c.Verification != s2cHash("current-native-session-v2", s) {
 			return false
 		}
 		expires = s.ExpiresAt

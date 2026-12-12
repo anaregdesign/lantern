@@ -206,7 +206,7 @@ func TestSnapshotOriginalAdmissionExpiryDiagnosticsAndVerifiedRepair(t *testing.
 			leaf := &x509.Certificate{URIs: []*url.URL{identity}, RawSubjectPublicKeyInfo: []byte("snapshot test peer"), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
 			member := peerauth.Member{ID: [16]byte{3}, Identity: identity.String(), SPKI: sha256.Sum256(leaf.RawSubjectPublicKeyInfo), Origin: "https://localhost:6381"}
 			domain := peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: [32]byte{2}}
-			manifest := peerauth.Manifest{Version: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), Members: []peerauth.Member{member}}
+			manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), Members: []peerauth.Member{member}}
 			signed, err := peerauth.SignManifest(manifest, private)
 			if err != nil {
 				t.Fatal(err)

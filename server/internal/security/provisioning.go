@@ -30,6 +30,7 @@ type ProvisioningOptions struct {
 	Now, End, CleanupBy time.Time
 	Image               Image
 	Nodes               []ProvisioningNode
+	MachineOperator     [ed25519.PublicKeySize]byte
 }
 
 // ProvisioningNode describes fixed endpoints and private runtime locations.
@@ -103,7 +104,7 @@ func GenerateProvisioning(options ProvisioningOptions) (*ProvisioningBundle, err
 	}
 	defer clear(dataKey)
 	g := currentGenesisDocument{Version: CurrentPublicVersion, Image: options.Image,
-		Execution: provisioningExecution(), Bounds: provisioningBounds(), TimeProfile: sha256.Sum256([]byte(description))}
+		Execution: provisioningExecution(), Bounds: provisioningBounds(), TimeProfile: sha256.Sum256([]byte(description)), MachineOperator: options.MachineOperator}
 	var lineage peerauth.ControlLineage
 	if !provisioningRandom(g.Domain[:], g.Cohort[:], g.Generation[:], g.Fences[:], g.Roots.Genesis[:], lineage.Deployment[:], lineage.Instance[:]) {
 		return nil, ErrProvisioning
@@ -157,7 +158,7 @@ func GenerateProvisioning(options ProvisioningOptions) (*ProvisioningBundle, err
 	}
 	current := CurrentProfile{CurrentPublicVersion, g.Domain, g.Cohort, g.Generation, trust.scope, g.TimeProfile, profile.Digest(), state.configuration.Digest()}
 	domain := peerauth.Domain{Deployment: lineage.Deployment, NamespaceFormat: keyspace.Version, AuthMode: "oidc", SecurityGeneration: g.Generation, TrustDigest: ca.digest, CurrentProfile: current.Binding()}
-	dataManifest := peerauth.Manifest{Version: 1, Domain: domain, IssuedAt: issued, ExpiresAt: expires}
+	dataManifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: issued, ExpiresAt: expires}
 	for _, member := range members {
 		dataManifest.Members = append(dataManifest.Members, member.data)
 	}

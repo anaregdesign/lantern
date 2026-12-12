@@ -653,12 +653,13 @@ func TestOwnedComposeInitializesOnlyFreshMatchingVolumes(t *testing.T) {
 		name  string
 		spool bool
 		count int
-	}{{name: "receipt-six", count: 6}, {name: "graph-nine", spool: true, count: 9}} {
+	}{{name: "receipt-nine", count: 9}, {name: "graph-twelve", spool: true, count: 12}} {
 		t.Run(profile.name, func(t *testing.T) {
 			failures := []string{"none", "local-driver-empty-options", "null-driver-options", "root-user", "existing-project", "name-collision", "foreign-config", "external-volume", "unknown-volume", "unknown-mounted-volume", "foreign-driver", "malformed-driver", "bind-driver-options", "nonempty-driver-options", "array-driver-options", "string-driver-options", "bool-driver-options", "foreign-container", "wrong-user", "wrong-image", "running-container", "foreign-volume", "shared-volume", "missing-volume", "readonly-volume", "unexpected-volume", "swapped-target-volumes", "swapped-service-volumes", "nonempty-volume", "failed-final-volume-listing", "newline-only-entry"}
 			if profile.spool {
 				failures = append(failures, "partial-spool", "missing-spool", "duplicate-spool", "wrong-spool-target", "spool-bind", "spool-copy-enabled", "external-spool", "shared-spool", "runtime-spool-missing", "runtime-spool-target", "runtime-spool-bind", "runtime-spool-readonly", "runtime-spool-swapped")
 			}
+			failures = append(failures, "partial-custody", "shared-custody", "runtime-custody-readonly")
 			for _, failure := range failures {
 				t.Run(failure, func(t *testing.T) {
 					root := t.TempDir()
@@ -704,6 +705,14 @@ func TestOwnedComposeInitializesOnlyFreshMatchingVolumes(t *testing.T) {
 								mounts = append(mounts, mount)
 							}
 							declared[spool] = map[string]any{"name": spool}
+						}
+						custody := fmt.Sprintf("author-custody-%d", i)
+						declared[custody] = map[string]any{"name": custody}
+						if failure != "partial-custody" || i != 2 {
+							if failure == "shared-custody" && i == 2 {
+								custody = "author-custody-0"
+							}
+							mounts = append(mounts, map[string]any{"type": "volume", "source": custody, "target": "/var/lib/lantern-author", "volume": map[string]any{"nocopy": true}})
 						}
 						services[fmt.Sprintf("lantern-%d", i)] = map[string]any{"user": "501:20", "volumes": mounts}
 					}
@@ -810,9 +819,12 @@ docker() {
    if [[ "$failure" == runtime-spool-readonly ]]; then spool_rw=false; fi
   fi
   if [[ "$failure" == runtime-spool-swapped && "$index" -lt 2 ]]; then spool="snapshot-spool-$((1-index))"; fi
-  jq -nc --arg project "$project" --arg user "$user" --arg image "$image" --arg status "$status" --arg service "lantern-$index" --arg state "$state" --arg backup "$backup" --arg spool "$spool" --arg spool_target "$spool_target" --arg spool_type "$spool_type" --argjson with_spool "$TEST_SPOOL" --argjson spool_rw "$spool_rw" --argjson spool_missing "$spool_missing" --argjson missing "$missing" --argjson readonly "$readonly" --argjson extra "$extra" '
+  local custody_rw=true
+  if [[ "$failure" == runtime-custody-readonly && "$index" == 2 ]]; then custody_rw=false; fi
+  jq -nc --arg project "$project" --arg user "$user" --arg image "$image" --arg status "$status" --arg service "lantern-$index" --arg state "$state" --arg backup "$backup" --arg spool "$spool" --arg spool_target "$spool_target" --arg spool_type "$spool_type" --arg custody "author-custody-$index" --argjson custody_rw "$custody_rw" --argjson with_spool "$TEST_SPOOL" --argjson spool_rw "$spool_rw" --argjson spool_missing "$spool_missing" --argjson missing "$missing" --argjson readonly "$readonly" --argjson extra "$extra" '
    {Config:{Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":$service},User:$user},Image:$image,State:{Status:$status},
     Mounts:([{Type:"volume",Destination:"/state",Name:$state,RW:($readonly|not)}]+(if $missing then [] else [{Type:"volume",Destination:"/data",Name:$backup,RW:true}] end)+
+      [{Type:"volume",Destination:"/var/lib/lantern-author",Name:$custody,RW:$custody_rw}]+
       (if $with_spool and ($spool_missing|not) then [{Type:$spool_type,Destination:$spool_target,Name:$spool,RW:$spool_rw}] else [] end)+
       (if $extra then [{Type:"volume",Destination:"/unexpected",Name:"unrequested",RW:true}] else [] end))}'
   return
@@ -885,7 +897,7 @@ fi
 					}
 					if !success {
 						switch failure {
-						case "existing-project", "root-user", "name-collision", "foreign-config", "external-volume", "unknown-volume", "unknown-mounted-volume", "foreign-driver", "malformed-driver", "bind-driver-options", "nonempty-driver-options", "array-driver-options", "string-driver-options", "bool-driver-options", "partial-spool", "missing-spool", "duplicate-spool", "wrong-spool-target", "spool-bind", "spool-copy-enabled", "external-spool", "shared-spool":
+						case "existing-project", "root-user", "name-collision", "foreign-config", "external-volume", "unknown-volume", "unknown-mounted-volume", "foreign-driver", "malformed-driver", "bind-driver-options", "nonempty-driver-options", "array-driver-options", "string-driver-options", "bool-driver-options", "partial-spool", "missing-spool", "duplicate-spool", "wrong-spool-target", "spool-bind", "spool-copy-enabled", "external-spool", "shared-spool", "partial-custody", "shared-custody":
 							if _, err := os.Stat(created); !os.IsNotExist(err) {
 								t.Fatal("unsafe existing project or root identity reached Compose create", err)
 							}
@@ -924,6 +936,148 @@ fi
 		})
 	}
 }
+
+func TestOwnedComposeAuthorRequestsUseOnlyStoppedNode(t *testing.T) {
+	helper, err := filepath.Abs("owned_compose.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const script = `set -euo pipefail
+source "$1"
+export COMPOSE_PROJECT_NAME=author-fixture
+home="$2"
+material="$home/trust/lantern-0"
+mkdir -p "$material"
+fixture_daemon_source="$material"
+if [[ "$CASE" == desktop-aliased-enrollment || "$CASE" == clone-bind-drift ]]; then fixture_daemon_source="/host_mnt$material"; fi
+if [[ "$CASE" == unrecognized-alias ]]; then fixture_daemon_source="/unknown$material"; fi
+image=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+owner=501:20
+author_compose_files=(-f fixture.yml)
+receipt=false
+if [[ "$CASE" == receipt-* ]]; then receipt=true; fi
+config="$(jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg owner "$owner" --arg root "$home" --argjson receipt "$receipt" '
+ [range(3) | tostring as $i | {key:("lantern-"+$i),value:{user:$owner,
+   volumes:(([["/data","backup-"],["/state","state-"],["/var/lib/lantern-author","author-"],["/var/lib/lantern-snapshot-spool","spool-"]] |
+   map(select(($receipt|not) or .[0]!="/var/lib/lantern-snapshot-spool") |
+    {type:"volume",target:.[0],source:(.[1]+$i),volume:{nocopy:true}})) +
+   [{type:"bind",target:"/run/lantern-config",source:($root+"/trust/lantern-"+$i),read_only:true}])}}] as $nodes |
+ {name:$project,services:($nodes|from_entries),
+  volumes:([$nodes[].value.volumes[] | select(.type=="volume") | {key:.source,value:{name:.source}}]|from_entries)}')"
+docker() {
+ case "$1 $2" in
+  "compose -f")
+   if [[ "$4" == config ]]; then printf '%s\n' "$config"; else printf '%064d\n' 1; fi
+   ;;
+  "volume inspect") printf '%s\n' "$COMPOSE_PROJECT_NAME";;
+  "inspect --format")
+   jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg image "$image" --arg owner "$owner" --arg material "$fixture_daemon_source" --arg case "$CASE" --argjson receipt "$receipt" '
+    {Config:{User:$owner,Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":"lantern-0"},Env:([
+      "LANTERN_DATA_DIR=/state/graph","LANTERN_DATA_AUTHOR_CUSTODY_FILE=/var/lib/lantern-author/custody.json",
+      "LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=/run/lantern-config/data-author-genesis-certificate.bin",
+      "LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE=/run/lantern-config/data-author-genesis-roster.json"] +
+      (if $receipt then ["LANTERN_AUTH_MODE=oidc","LANTERN_RECEIPT_MODE=restart","LANTERN_SECURITY_CONFIG_JSON=fixture"] else ["LANTERN_AUTH_MODE=off"] end))},
+    Image:$image,State:{Status:(if $case=="app-running" then "running" else "created" end),Running:($case=="app-running")},
+    Mounts:([{Type:"bind",Source:$material,Destination:"/run/lantern-config",RW:($case=="writable-config")},
+      {Type:"volume",Name:"state-0",Destination:"/state",RW:true},
+      {Type:"volume",Name:(if $case=="foreign-custody" then "author-1" else "author-0" end),Destination:"/var/lib/lantern-author",RW:true}] +
+      (if $receipt then [] else [{Type:"volume",Name:"spool-0",Destination:"/var/lib/lantern-snapshot-spool",RW:true}] end))}'
+   ;;
+  *) return 1;;
+ esac
+}
+run_owned_compose_initializer() {
+ local validator="$7"
+ [[ "$1" == "$COMPOSE_PROJECT_NAME" && "$2" == "$image" && "$3" == "$owner" &&
+    "$4" == compose-author-preparer && "$5" == lantern-0-author-"$operation" &&
+    "$6" == 300 && "$validator" == validate_owned_compose_author_preparer ]] || return 3
+ shift 7
+ [[ "$*" == *"--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=64"* &&
+    "$*" == *"--mount type=bind,source=$fixture_daemon_source,target=/run/lantern-config,readonly"* ]]
+ if [[ "$receipt" == true ]]; then
+  [[ "$*" != *"target=/var/lib/lantern-snapshot-spool"* && "$*" != *"target=/etc/ntp.conf"* ]]
+ else
+  [[ "$*" == *"--mount type=volume,source=spool-0,target=/var/lib/lantern-snapshot-spool,readonly,volume-nocopy"* ]]
+ fi
+ if [[ "$operation" == enrollment ]]; then
+  [[ "$*" != *"target=/state"* && "$*" != *"target=/var/lib/lantern-author"* ]]
+ else
+  [[ "$*" == *"source=state-0,target=/state,volume-nocopy"* &&
+     "$*" == *"source=author-0,target=/var/lib/lantern-author,volume-nocopy"* ]]
+ fi
+ initialized="$(jq -nc --argjson original "$original" --argjson code "$author_command" --argjson mounts "$author_mounts" --arg case "$CASE" '
+ {Config:{Entrypoint:["/app/lantern"],Cmd:$code,Env:$original.Config.Env},
+  HostConfig:{NetworkMode:"none",ReadonlyRootfs:true,CapDrop:["ALL"],PidsLimit:64,SecurityOpt:["no-new-privileges:true"],
+    LogConfig:{Type:"json-file",Config:{"max-size":"1m","max-file":"1"}}},
+  Mounts:[$mounts[] | {Type:.Kind,Name,Source:(if $case=="clone-bind-drift" and .Kind=="bind" then .Name|ltrimstr("/host_mnt") else .Name end),Destination,RW:(.RW or ($case=="writer-spool" and .Name=="spool-0"))}]}')"
+ "$validator" || return 1
+ echo admitted
+}
+member=lantern-0
+case "$CASE" in
+ enrollment|desktop-aliased-enrollment|unrecognized-alias|clone-bind-drift) cmd=(data-author enrollment);;
+ init|receipt-init) cmd=(data-author init --target /state/graph --domain-sha256 "$(printf "%064d" 1)" --member-id "$(printf "%032d" 2)" --public-key "$(printf "%064d" 3)" --json);;
+ status|receipt-status) cmd=(data-author status --target /state/graph --json);;
+ *) cmd=(data-author propose-genesis --target /state/graph --plan /run/lantern-config/data-author-genesis-plan.json --roster /run/lantern-config/data-author-genesis-roster.json --base64);;
+esac
+if [[ "$CASE" == missing-base64 ]]; then unset 'cmd[8]'; fi
+if [[ "$CASE" == foreign-donor ]]; then member=lantern-1; fi
+run_owned_compose_author_request "$home/trust" "$COMPOSE_PROJECT_NAME" "$image" "$owner" "$member" "${cmd[@]}"
+`
+	for _, tc := range []struct {
+		name string
+		pass bool
+	}{
+		{"enrollment", true}, {"desktop-aliased-enrollment", true}, {"unrecognized-alias", false}, {"clone-bind-drift", false},
+		{"init", true}, {"propose", true}, {"missing-base64", false}, {"foreign-donor", false},
+		{"app-running", false}, {"writable-config", false}, {"foreign-custody", false}, {"writer-spool", false},
+		{"receipt-status", true}, {"receipt-propose", true}, {"receipt-init", false}, {"status", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := exec.CommandContext(t.Context(), "bash", "-c", script, "author-fixture", helper, t.TempDir())
+			command.Env = append(os.Environ(), "CASE="+tc.name)
+			output, err := command.CombinedOutput()
+			if (err == nil) != tc.pass || (strings.TrimSpace(string(output)) == "admitted") != tc.pass {
+				t.Fatalf("owned author command: %v\n%s", err, output)
+			}
+		})
+	}
+}
+
+const receiptD4ComposeTestFixtures = `
+d4_receipt_env='{"LANTERN_RECEIPT_MODE":"restart","LANTERN_DATA_DIR":"/state/graph","LANTERN_DATA_AUTHOR_CUSTODY_FILE":"/var/lib/lantern-author/custody.json","LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE":"/run/lantern-config/data-author-genesis-certificate.bin","LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE":"/run/lantern-config/data-author-genesis-roster.json"}'
+fixture_receipt_config() {
+ jq -c --argjson env "$d4_receipt_env" '
+  .services|=with_entries(
+    .key as $service |
+    .value.environment+=$env |
+    .value.volumes+=[{type:"volume",source:("author-"+$service),target:"/var/lib/lantern-author",volume:{nocopy:true}}]) |
+  .volumes+=([.services|keys[] | {key:("author-"+.),value:{name:("author-"+.)}}]|from_entries)
+ '
+}
+fixture_receipt_inspect() {
+ jq -c --argjson env "$d4_receipt_env" --arg role "${1:-app}" '
+  .Config.Labels["com.docker.compose.service"] as $service |
+  ("author-"+$service) as $name |
+  ($env|to_entries|map(.key+"="+.value)) as $settings |
+  .Config.Env=(.Config.Env-$settings+$settings) |
+  if $role=="initializer" then
+    .Config.Env|=map(select((startswith("LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=") or
+      startswith("LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE="))|not))
+  else . end |
+  if (.HostConfig.Mounts|type)=="array" and
+    any(.HostConfig.Mounts[]; .Target=="/state") and
+    all(.HostConfig.Mounts[]; .Target!="/var/lib/lantern-author") then
+     .HostConfig.Mounts += [{Type:"volume",Source:$name,Target:"/var/lib/lantern-author",VolumeOptions:{NoCopy:true}}]
+  else . end |
+  if (.Mounts|type)=="array" and any(.Mounts[]; .Destination=="/state") and
+    all(.Mounts[]; .Destination!="/var/lib/lantern-author") then
+     .Mounts += [{Type:"volume",Name:$name,Source:("/var/lib/docker/volumes/"+$name+"/_data"),
+       Destination:"/var/lib/lantern-author",Driver:"local",Mode:"z",RW:true,Propagation:""}]
+  else . end
+ '
+}
+`
 
 func TestOwnedComposeInitializerCustody(t *testing.T) {
 	helper, err := filepath.Abs("owned_compose.sh")
@@ -1005,7 +1159,7 @@ func TestOwnedComposeInitializerCustody(t *testing.T) {
 				"wrong-init-mount-volume-source", "wrong-init-mount-driver", "wrong-init-mount-propagation",
 				"wrong-init-mount-extra-field", "wrong-init-mount-missing", "wrong-init-mount-extra", "wrong-init-mount-duplicate-target",
 				"wrong-init-poststart-mount-source", "wrong-init-poststart-mount-mode",
-				"wrong-init-env-empty-unset", "wrong-init-env-explicit-value",
+				"wrong-init-env-empty-unset", "wrong-init-env-explicit-value", "wrong-init-env-genesis",
 				"wrong-init-volume-request-missing", "wrong-init-volume-request-extra", "wrong-init-volume-request-duplicate", "wrong-init-volume-request-source", "wrong-init-volume-request-target",
 				"wrong-init-volume-request-copy-missing", "wrong-init-volume-request-copy-false", "wrong-init-volume-request-copy-null", "wrong-init-volume-request-copy-string",
 				"wrong-init-volume-request-driver", "wrong-init-volume-request-subpath", "wrong-init-volume-request-extra-field",
@@ -1047,6 +1201,7 @@ func TestOwnedComposeInitializerCustody(t *testing.T) {
 			t.Run(profile+"/"+failure, func(t *testing.T) {
 				const script = `set -euo pipefail
 source "$1"
+` + receiptD4ComposeTestFixtures + `
 export COMPOSE_PROJECT_NAME=lantern-bench-owned-fixture
 TEST_MAIN_PID=$BASHPID
 TEST_IMAGE="sha256:$(printf 'a%.0s' {1..64})"
@@ -1059,6 +1214,7 @@ for index in 0 1 2; do
    volumes:[{type:"volume",source:("state-"+$service),target:"/state",volume:{nocopy:true}},{type:"volume",source:("backup-"+$service),target:"/data",volume:{nocopy:true}}]} |
   .volumes["state-"+$service]={name:("state-"+$service)} | .volumes["backup-"+$service]={name:("backup-"+$service)}' <<<"$TEST_SECURITY_CONFIG")"
 done
+TEST_SECURITY_CONFIG="$(fixture_receipt_config <<<"$TEST_SECURITY_CONFIG")"
 case "$CASE" in
  wrong-original-config-copy-*)
   TEST_SECURITY_CONFIG="$(jq -c --arg case "$CASE" '
@@ -1092,14 +1248,17 @@ docker() {
    i="${service_value##*-}"
    [[ "$name" == "$COMPOSE_PROJECT_NAME-$service_value-security-init" && "$user_value" == 501:20 && "$network_value" == "$COMPOSE_PROJECT_NAME-default" && "$kind_value" == compose-security-initializer ]] || return 88
    [[ "${#supplied_mounts[@]}" == 2 && "${supplied_mounts[0]}" == "/private/$service_value:/run/lantern-config:ro" &&
-      "${supplied_mounts[1]}" == "/private/$service_value/ntp.conf:/etc/ntp.conf:ro" && "${#supplied_volumes[@]}" == 2 &&
+      "${supplied_mounts[1]}" == "/private/$service_value/ntp.conf:/etc/ntp.conf:ro" && "${#supplied_volumes[@]}" == 3 &&
       "${supplied_volumes[0]}" == "type=volume,source=state-$service_value,target=/state,volume-nocopy" &&
-      "${supplied_volumes[1]}" == "type=volume,source=backup-$service_value,target=/data,volume-nocopy" ]] || return 88
-   [[ "$(cat "$env_file")" == $'LANTERN_AUTH_MODE=oidc\nLANTERN_SECURITY_CONFIG_JSON=current-json-'"$service_value"$'\nLANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER='"$TEST_SUBSCRIBER_BUFFER" ]] || return 88
+      "${supplied_volumes[1]}" == "type=volume,source=backup-$service_value,target=/data,volume-nocopy" &&
+      "${supplied_volumes[2]}" == "type=volume,source=author-$service_value,target=/var/lib/lantern-author,volume-nocopy" ]] || return 88
+   local common_env
+   common_env="$(jq -r 'to_entries[] | select(.key|startswith("LANTERN_DATA_AUTHOR_GENESIS_")|not) | .key+"="+.value' <<<"$d4_receipt_env")"
+   [[ "$(cat "$env_file")" == $'LANTERN_AUTH_MODE=oidc\nLANTERN_SECURITY_CONFIG_JSON=current-json-'"$service_value"$'\nLANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER='"$TEST_SUBSCRIBER_BUFFER"$'\n'"$common_env" ]] || return 88
   else
    [[ "$name" == "$COMPOSE_PROJECT_NAME-volume-init" && "$user_value" == 0:0 && "$kind_value" == compose-volume-initializer ]] || return 88
   fi
-  [[ "$nonce_value" == lantern-owned-init.* && "${@: -2:1}" == "$TEST_IMAGE" || "$PROFILE" == volume ]] || return 88
+  [[ "$nonce_value" == lantern-owned-init.* && "${@: -3:1}" == "$TEST_IMAGE" && "${@: -2}" == "init-security --data-author" || "$PROFILE" == volume ]] || return 88
   printf '%s\n' "$nonce_value" > "$OUTDIR/nonce-$i"
   printf 'created\n' > "$OUTDIR/state-$i"
   printf 'create %s\n' "$i" >> "$OUTDIR/actions"
@@ -1159,7 +1318,7 @@ docker() {
   {Id:((if $initialized then $i+11 else $i+1 end)|tostring|("0"*(64-length)) + .),
    Name:("/"+$project+"-"+$svc+(if $profile=="security" then "-security-init" else "" end)),
    Config:{Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":$svc},Image:$image,User:$user,WorkingDir:"/app",
-    Env:["LANTERN_AUTH_MODE=oidc",("LANTERN_SECURITY_CONFIG_JSON=current-json-"+$svc),("LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER="+$buffer)],Entrypoint:["/app/lantern"],Cmd:["init-security"],Volumes:null},Image:$image,
+    Env:["LANTERN_AUTH_MODE=oidc",("LANTERN_SECURITY_CONFIG_JSON=current-json-"+$svc),("LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER="+$buffer)],Entrypoint:["/app/lantern"],Cmd:["init-security","--data-author"],Volumes:null},Image:$image,
    State:{Status:$state,Running:($state=="running"),ExitCode:0},HostConfig:{NetworkMode:($project+"-default"),
     Binds:[("/private/"+$svc+":/run/lantern-config:ro"),("/private/"+$svc+"/ntp.conf:/etc/ntp.conf:ro")],
     Mounts:[{Type:"volume",Source:("state-"+$svc),Target:"/state",VolumeOptions:{NoCopy:true}},{Type:"volume",Source:("backup-"+$svc),Target:"/data",VolumeOptions:{NoCopy:true}}],VolumesFrom:null,Tmpfs:null},
@@ -1207,9 +1366,9 @@ docker() {
    else . end
   else . end |
   if $initialized then .Config.Labels += {"lantern.owner":("compose-"+$profile+"-initializer"),"com.docker.compose.oneoff":"True","lantern.initializer":$nonce} else . end |
-  if $profile=="volume" then .Config.Entrypoint=["/bin/sh"] | .Config.Cmd=["-c","fixture-script","fixture","501:20","6"] |
+  if $profile=="volume" then .Config.Entrypoint=["/bin/sh"] | .Config.Cmd=["-c","fixture-script","fixture","501:20","9"] |
    .HostConfig={NetworkMode:"none",ReadonlyRootfs:true,CapDrop:["ALL"],CapAdd:$capabilities} |
-   .Mounts=[range(0;6)|{Name:("owned-"+tostring),Destination:("/owned/"+tostring),RW:true,Type:"volume"}] else . end |
+   .Mounts=[range(0;9)|{Name:("owned-"+tostring),Destination:("/owned/"+tostring),RW:true,Type:"volume"}] else . end |
   if $initialized and $i==$fail_index then
    if $case=="wrong-init-image" then .Image="wrong"
    elif $case=="wrong-init-user" then .Config.User="foreign"
@@ -1255,7 +1414,10 @@ docker() {
    .HostConfig.Memory=(if $state=="created" then 0 else 1024 end)
   elif $initialized and $i==$fail_index and $case=="wrong-init-hostconfig-readonly" then
    .HostConfig.ReadonlyRootfs=(if $state=="created" then $profile=="volume" else $profile!="volume" end)
-  else . end'
+  else . end' |
+  if [[ "$PROFILE" == volume ]]; then cat
+  elif [[ "$initialized" == true && ("$CASE" != wrong-init-env-genesis || "$i" != "$fail_index") ]]; then fixture_receipt_inspect initializer
+  else fixture_receipt_inspect; fi
 }
 trap 'printf "old INT\n" >> "$OUTDIR/traps"' INT
 trap 'printf "old TERM\n" >> "$OUTDIR/traps"' TERM
@@ -1288,9 +1450,9 @@ fi
 if [[ "$PROFILE" == security ]]; then
  if initialize_owned_compose_security "$COMPOSE_PROJECT_NAME" "$TEST_IMAGE" 501:20 -f fixture.yml; then result=0; else result=$?; fi
 else
- expected_count=6; volume_runtime_owner=501:20
- expected_mounts="$(jq -nc '[range(0;6)|{Name:("owned-"+tostring),Destination:("/owned/"+tostring),RW:true,Type:"volume"}]')"
- if run_owned_compose_initializer "$COMPOSE_PROJECT_NAME" "$TEST_IMAGE" 0:0 compose-volume-initializer volume-init 300 validate_owned_compose_volume_initializer --network=none --read-only --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_READ_SEARCH --entrypoint /bin/sh "$TEST_IMAGE" -c fixture-script fixture 501:20 6; then result=0; else result=$?; fi
+ expected_count=9; volume_runtime_owner=501:20
+ expected_mounts="$(jq -nc '[range(0;9)|{Name:("owned-"+tostring),Destination:("/owned/"+tostring),RW:true,Type:"volume"}]')"
+ if run_owned_compose_initializer "$COMPOSE_PROJECT_NAME" "$TEST_IMAGE" 0:0 compose-volume-initializer volume-init 300 validate_owned_compose_volume_initializer --network=none --read-only --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_READ_SEARCH --entrypoint /bin/sh "$TEST_IMAGE" -c fixture-script fixture 501:20 9; then result=0; else result=$?; fi
 fi
 [[ "$(trap -p INT)" == *"old INT"* && "$(trap -p TERM)" == *"old TERM"* ]] || exit 95
 exit "$result"
@@ -1386,7 +1548,7 @@ exit "$result"
 					}
 					if oomInitial != "" || strings.HasPrefix(failure, "wrong-init-hostconfig-") ||
 						strings.HasPrefix(failure, "wrong-init-mount") || strings.HasPrefix(failure, "wrong-init-poststart-mount-") ||
-						failure == "wrong-init-env-empty-unset" || failure == "wrong-init-env-explicit-value" {
+						failure == "wrong-init-env-empty-unset" || failure == "wrong-init-env-explicit-value" || failure == "wrong-init-env-genesis" {
 						started := strings.Contains(string(actions), fmt.Sprintf("start %d\n", failed))
 						if started != postStartRefusal {
 							t.Fatalf("configuration refusal happened at the wrong lifecycle boundary: started=%t postStart=%t %s", started, postStartRefusal, actions)
@@ -1437,6 +1599,7 @@ func TestOwnedComposeBindIdentityProof(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			const script = `set -euo pipefail
 source "$1"
+` + receiptD4ComposeTestFixtures + `
 project=lantern-bench-owned-fixture; service=lantern-0; owner=501:20
 export COMPOSE_PROJECT_NAME="$project"
 image="sha256:$(printf 'a%.0s' {1..64})"
@@ -1455,9 +1618,9 @@ original="$(jq -nc --arg project "$project" --arg image "$image" --arg id "$orig
   Mounts:[{Type:"bind",Source:"/declared/private",Destination:"/run/lantern-config",Mode:"ro",RW:false,Propagation:"rprivate"},
    {Type:"bind",Source:"/declared/private/ntp.conf",Destination:"/etc/ntp.conf",Mode:"ro",RW:false,Propagation:"rprivate"},
    {Type:"volume",Name:"state-0",Source:"/var/lib/docker/volumes/state-0/_data",Destination:"/state",Driver:"local",Mode:"z",RW:true,Propagation:""},
-   {Type:"volume",Name:"backup-0",Source:"/var/lib/docker/volumes/backup-0/_data",Destination:"/data",Driver:"local",Mode:"z",RW:true,Propagation:""}]}')"
+   {Type:"volume",Name:"backup-0",Source:"/var/lib/docker/volumes/backup-0/_data",Destination:"/data",Driver:"local",Mode:"z",RW:true,Propagation:""}]}' | fixture_receipt_inspect)"
 initialized="$(jq -c --arg id "$clone_id" --arg case "$CASE" '
- .Id=$id | .Name+="-security-init" | .Config.Cmd=["init-security"] |
+ .Id=$id | .Name+="-security-init" | .Config.Cmd=["init-security","--data-author"] |
  if $case!="exact" then .Mounts[1].Source="/mapped/private/ntp.conf" else . end |
  if $case=="directory-pair" then .Mounts[1].Source="/declared/private/ntp.conf" | .Mounts[0].Source="/mapped/private"
  elif $case=="two-pairs" then .Mounts[0].Source="/mapped/private"
@@ -1471,7 +1634,7 @@ initialized="$(jq -c --arg id "$clone_id" --arg case "$CASE" '
  elif $case=="missing-mount" then del(.Mounts[0])
  elif $case=="extra-mount" then .Mounts+=[.Mounts[0]]
  elif $case=="duplicate-target" then .Mounts[0].Destination="/etc/ntp.conf"
- else . end' <<<"$original")"
+ else . end' <<<"$original" | fixture_receipt_inspect initializer)"
 if [[ "$CASE" == writable-bind ]]; then
  original="$(jq -c '.Mounts[1].RW=true' <<<"$original")"
  initialized="$(jq -c '.Mounts[1].RW=true' <<<"$initialized")"
@@ -1723,6 +1886,7 @@ func TestOwnedComposeMeasurementSecurityMountProfile(t *testing.T) {
 			const script = `set -euo pipefail
 umask 077
 source "$1"
+` + receiptD4ComposeTestFixtures + `
 case_name="$2"
 project=lantern-bench-owned-fixture
 export COMPOSE_PROJECT_NAME="$project"
@@ -1746,7 +1910,7 @@ fixture_configuration="$(jq -nc --arg project "$project" --arg image "$image" --
  {type:"volume",source:("backup-"+($i|tostring)),target:"/data",volume:{nocopy:true}},
  {type:"bind",source:"/private/config",target:"/run/lantern-config",read_only:true},
  {type:"bind",source:"/private/config/ntp.conf",target:"/etc/ntp.conf",read_only:true}]+
- (if $case=="normal" then [] else [{type:"bind",source:(if $case=="wrong-declared-source" and $i==0 then "/foreign/control" else $root+"/"+$s end),target:"/run/lantern-bench-heap",read_only:false,bind:{create_host_path:false,propagation:"rprivate"}}] end))}}]|from_entries)}')"
+ (if $case=="normal" then [] else [{type:"bind",source:(if $case=="wrong-declared-source" and $i==0 then "/foreign/control" else $root+"/"+$s end),target:"/run/lantern-bench-heap",read_only:false,bind:{create_host_path:false,propagation:"rprivate"}}] end))}}]|from_entries)}' | fixture_receipt_config)"
 for index in 0 1 2; do
  jq -nc --arg project "$project" --arg image "$image" --arg owner "$owner" --arg root "$LANTERN_BENCH_HEAP_CONTROL_ROOT" --arg case "$case_name" --argjson i "$index" '
  ("lantern-"+($i|tostring)) as $service |
@@ -1775,7 +1939,7 @@ for index in 0 1 2; do
  elif ($case=="desktop-effective" or $case=="stat-mismatch") and $i==0 then .Mounts[4].Source=("/host_mnt"+.Mounts[4].Source)
  elif $case=="desktop-two-paths" and $i==0 then .HostConfig.Mounts[2].Source=("/observed-a"+.HostConfig.Mounts[2].Source) | .Mounts[4].Source=("/observed-b"+.Mounts[4].Source)
  else . end
- ' > "$OUTDIR/original-$index.json"
+ ' | fixture_receipt_inspect > "$OUTDIR/original-$index.json"
 done
 printf 'complete\n' > "$OUTDIR/fixture-assembled"
 docker() {
@@ -1828,7 +1992,7 @@ run_owned_compose_initializer() {
  local argument; local -a replayed=()
  for argument in "$@"; do [[ "$argument" != --mount=* ]] || replayed+=("${argument#--mount=}"); done
  [[ "$(jq -nc --args '$ARGS.positional' -- "${replayed[@]}")" == "$(jq -c '[.HostConfig.Mounts[]|if .Type=="volume" then "type=volume,source="+.Source+",target="+.Target+",volume-nocopy" else "type=bind,source="+.Source+",target="+.Target+",bind-propagation=rprivate" end]' <<<"$original")" ]] || return 93
- initialized="$(jq -c --arg case "$case_name" '.Id=("8"*63+(.Id[-1:])) | .Name|=sub("-1$";"-security-init") | .Config.Cmd=["init-security"] |
+ initialized="$(jq -c --arg case "$case_name" '.Id=("8"*63+(.Id[-1:])) | .Name|=sub("-1$";"-security-init") | .Config.Cmd=["init-security","--data-author"] |
   .Config.Labels["com.docker.compose.oneoff"]="True" | .Config.Labels["lantern.owner"]="compose-security-initializer" | .Config.Labels["lantern.initializer"]="lantern-owned-init.FIXTURE" |
   if $case=="clone-request-drift" then .HostConfig.Mounts[2].BindOptions.CreateMountpoint=false
   elif $case=="clone-effective-alias" then .Mounts[4].Source="/mapped/control"
@@ -1836,7 +2000,7 @@ run_owned_compose_initializer() {
   elif $case=="clone-volume-copy" then .HostConfig.Mounts[0].VolumeOptions.NoCopy=false
   elif $case=="clone-proved-alias" then .HostConfig.Mounts[2].Source=(.HostConfig.Mounts[2].Source|ltrimstr("/host_mnt")) | .Mounts[4].Source=(.Mounts[4].Source|ltrimstr("/host_mnt"))
   elif $case=="clone-new-alias" then .Mounts[4].Source="/new/unproved/control"
-  elif $case=="heap-and-ro-drift" then .HostConfig.Mounts[2].Source=(.HostConfig.Mounts[2].Source|ltrimstr("/host_mnt")) | .Mounts[4].Source=(.Mounts[4].Source|ltrimstr("/host_mnt")) | .Mounts[0].Source="/other/config" else . end' <<<"$original")"
+  elif $case=="heap-and-ro-drift" then .HostConfig.Mounts[2].Source=(.HostConfig.Mounts[2].Source|ltrimstr("/host_mnt")) | .Mounts[4].Source=(.Mounts[4].Source|ltrimstr("/host_mnt")) | .Mounts[0].Source="/other/config" else . end' <<<"$original" | fixture_receipt_inspect initializer)"
  if [[ "$case_name" == host-directory-replaced && "$init_service" == lantern-0-security-init ]]; then
   mv "$LANTERN_BENCH_HEAP_CONTROL_ROOT/lantern-0" "$OUTDIR/old-control"
   mkdir -m 700 "$LANTERN_BENCH_HEAP_CONTROL_ROOT/lantern-0"
@@ -1928,6 +2092,7 @@ func TestOwnedComposeLocalTimeInitializerRouting(t *testing.T) {
 			const script = `set -euo pipefail
 umask 077
 source "$1"
+` + receiptD4ComposeTestFixtures + `
 source "$2"
 case_name="$3"
 export COMPOSE_PROJECT_NAME=lantern-local-time-fixture
@@ -1943,7 +2108,7 @@ fixture_configuration="$(jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg imag
    {key:$s,value:{image:$image,user:$owner,environment:{LANTERN_AUTH_MODE:"oidc",LANTERN_SECURITY_CONFIG_JSON:"secret-value"},
     volumes:[{type:"volume",source:("state-"+($i|tostring)),target:"/state",volume:{nocopy:true}},
              {type:"volume",source:("backup-"+($i|tostring)),target:"/data",volume:{nocopy:true}}]}}]|from_entries),
-  volumes:([range(0;3)|("state-"+tostring),("backup-"+tostring)]|map({key:.,value:{name:.}})|from_entries)}')"
+  volumes:([range(0;3)|("state-"+tostring),("backup-"+tostring)]|map({key:.,value:{name:.}})|from_entries)}' | fixture_receipt_config)"
 for index in 0 1 2; do
  jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg image "$LOCAL_TIME_IMAGE_ID" --arg owner "$fixture_owner" \
    --arg ip "$LOCAL_TIME_FIXTURE_IP" --arg network "$LOCAL_TIME_NETWORK_NAME" --arg id "$LOCAL_TIME_NETWORK_ID" --arg case "$case_name" --argjson i "$index" '
@@ -1971,7 +2136,7 @@ for index in 0 1 2; do
   elif $case=="wrong-network-mode" then .HostConfig.NetworkMode="bridge"
   elif $case=="foreign-profile" then .Config.Labels["io.lantern.bench-time.profile"]="foreign"
   elif $case=="writable-time-input" then .Mounts[1].RW=true
-  else . end' > "$OUTDIR/original-$index.json"
+  else . end' | fixture_receipt_inspect > "$OUTDIR/original-$index.json"
 done
 printf 'complete\n' > "$OUTDIR/fixture-assembled"
 # Keep only the fake CLI scheduling fast; production custody code and its
@@ -2004,14 +2169,14 @@ docker() {
   clone="$(printf '%064d' "$((i+11))")"
   jq -c --arg id "$clone" --arg name "$name" --arg nonce "$nonce_value" --arg case "$case_name" \
     --argjson hosts "$(jq -nc --args '$ARGS.positional' -- "${hosts[@]}")" --arg profile "${profiles[0]}" '
-   .Id=$id | .Name=("/"+$name) | .Config.Cmd=["init-security"] |
+   .Id=$id | .Name=("/"+$name) | .Config.Cmd=["init-security","--data-author"] |
    .Config.Labels["com.docker.compose.oneoff"]="True" | .Config.Labels["lantern.owner"]="compose-security-initializer" |
    .Config.Labels["lantern.initializer"]=$nonce | .Config.Labels["io.lantern.bench-time.profile"]=$profile |
    .HostConfig.ExtraHosts=$hosts |
    if $case=="clone-missing-map" then .HostConfig.ExtraHosts=[]
    elif $case=="clone-wrong-map" then .HostConfig.ExtraHosts=["time.asia.apple.com:172.23.0.99"]
    elif $case=="clone-extra-network" then .NetworkSettings.Networks.foreign={NetworkID:("d"*64)}
-   else . end' <<<"$original" > "$OUTDIR/clone-$i.json"
+   else . end' <<<"$original" | fixture_receipt_inspect initializer > "$OUTDIR/clone-$i.json"
   printf 'create %s host=%s\n' "$i" "${hosts[0]}" >> "$OUTDIR/actions"
   printf '%s\n' "$clone"
   return
@@ -2144,6 +2309,7 @@ func TestOwnedComposeLocalTimeNTPFileBinding(t *testing.T) {
 			const script = `set -euo pipefail
 umask 077
 source "$1"
+` + receiptD4ComposeTestFixtures + `
 source "$2"
 case_name="$3"
 OUTDIR="$(cd "$OUTDIR" && pwd -P)"
@@ -2178,7 +2344,7 @@ fixture_configuration="$(jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg imag
     {type:"bind",source:($trust+"/"+$s+"/ntp.conf"),target:"/etc/ntp.conf",read_only:true},
     {type:"volume",source:("state-"+($i|tostring)),target:"/state",volume:{nocopy:true}},
     {type:"volume",source:("backup-"+($i|tostring)),target:"/data",volume:{nocopy:true}}]}}]|from_entries),
-  volumes:([range(0;3)|("state-"+tostring),("backup-"+tostring)]|map({key:.,value:{name:.}})|from_entries)}')"
+  volumes:([range(0;3)|("state-"+tostring),("backup-"+tostring)]|map({key:.,value:{name:.}})|from_entries)}' | fixture_receipt_config)"
 for index in 0 1 2; do
  jq -nc --arg project "$COMPOSE_PROJECT_NAME" --arg image "$receipt_image_id" --arg owner "$runtime_owner" \
   --arg trust "$PEER_TLS_DIR" --arg network "$LOCAL_TIME_NETWORK_NAME" --arg network_id "$LOCAL_TIME_NETWORK_ID" \
@@ -2208,7 +2374,7 @@ for index in 0 1 2; do
    elif $case=="original-foreign-image" then .Image="foreign-image"
    elif $case=="original-foreign-project" then .Config.Labels["com.docker.compose.project"]="foreign-project"
    else . end
-  end' > "$OUTDIR/original-$index.json"
+  end' | fixture_receipt_inspect > "$OUTDIR/original-$index.json"
 done
 docker() {
  if [[ "$1" == compose ]]; then
@@ -2318,9 +2484,9 @@ original="$(cat "$OUTDIR/original-1.json")"
 configuration="$fixture_configuration"
 service=lantern-1-security-init
 initialized="$(jq -c --arg project "$COMPOSE_PROJECT_NAME" --arg case "$case_name" --arg alternate "$alternate" '
- .Id=("f"*64) | .Name=("/"+$project+"-lantern-1-security-init") | .Config.Cmd=["init-security"] |
+ .Id=("f"*64) | .Name=("/"+$project+"-lantern-1-security-init") | .Config.Cmd=["init-security","--data-author"] |
  .Config.Labels["com.docker.compose.oneoff"]="True" | .Config.Labels["lantern.owner"]="compose-security-initializer" |
- if $case=="clone-first-alias" or $case=="clone-first-wrong-cid" then .Mounts[1].Source=$alternate else . end' <<<"$original")"
+ if $case=="clone-first-alias" or $case=="clone-first-wrong-cid" then .Mounts[1].Source=$alternate else . end' <<<"$original" | fixture_receipt_inspect initializer)"
 validate_owned_compose_security_initializer
 printf 'native-init\n' >> "$OUTDIR/actions"
 initialized="$(jq -c '.State.Status="exited" | .State.ExitCode=0' <<<"$initialized")"
@@ -2697,6 +2863,137 @@ local_time_validate_relay "$state" < "$OUTDIR/relay-profile.json"
 				}
 			})
 		}
+	}
+}
+
+func TestOwnedComposeLocalTimeOFFRestart(t *testing.T) {
+	helper, err := filepath.Abs("local_time_off_restart.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"same-state", "new-mount", "new-origin", "new-fixture", "no-udp-reply"} {
+		t.Run(name, func(t *testing.T) {
+			script := `set -euo pipefail
+source "${1%/*}/local_time.sh"
+source "$1"
+case_name="$2"
+export LANTERN_BENCH_LOCAL_TIME_MECHANISM=1 LANTERN_BENCH_LOCAL_TIME_RESULT="$OUTDIR/result.json"
+SCENARIO_NAME=search_qualification receipt_driver=0 retained_heap=0 KEEP_UP=0 SKIP_UP=0
+COMPOSE_PROJECT_NAME=owned-off runtime_owner=501:20 COMPOSE_FILES=(-f owned.yml) PEER_TLS_DIR="$OUTDIR"
+receipt_image_id="sha256:$(printf '%064d' 6)" receipt_image_ref="$receipt_image_id"
+receipt_image_commit="$(printf '%040d' 7)" EXPECTED_LANTERN_TREE="$(printf '%040d' 8)"
+fixture_original="$(printf '%064d' 1)" fixture_replacement="$(printf '%064d' 2)" LOCAL_TIME_FIXTURE_ID="$(printf '%064d' 3)"
+receipt_container_ids=("$fixture_original" "$(printf '%064d' 4)" "$(printf '%064d' 5)")
+mkdir "$OUTDIR/time-source-evidence"
+printf 'server time.asia.apple.com\n' > "$OUTDIR/time-source-evidence/ntp.conf"
+printf '{"certificate_sha256":"fixture","roster_sha256":"fixture"}\n' > "$OUTDIR/native_author_genesis.json"
+owned_compose_author_genesis() { cat "$OUTDIR/native_author_genesis.json"; }
+local_time_capture() { [[ "$*" == pre ]]; }
+local_time_assert_route() { jq -e --arg image "$receipt_image_id" '.Image==$image' >/dev/null; }
+local_time_validate_fixture() { [[ "$*" == running ]] && jq -e '.State.Running' >/dev/null; }
+local_time_network() { :; }
+local_time_write_new() { (set -o noclobber; cat > "$1"); }
+local_time_status() {
+ [[ "$*" == "$LOCAL_TIME_FIXTURE_ID status" ]] || return 1
+ local nonce requests responses
+ nonce="$(printf '%064d' 7)"; requests=10; responses=10
+ if [[ -e "$OUTDIR/started" ]]; then
+   touch "$OUTDIR/observed"
+   requests=11; responses=11
+   [[ "$case_name" != new-fixture ]] || nonce="$(printf '%064d' 8)"
+   [[ "$case_name" != no-udp-reply ]] || responses=10
+ fi
+ jq -cn --arg nonce "$nonce" --argjson req "$requests" --argjson res "$responses" \
+   '{schema:1,protocol:"lantern_bench_ntp_fixture_v1",start_nonce:$nonce,pid:1,clock_failure:0,elapsed_ns:$req,requests:$req,responses:$res,invalid:0}'
+}
+authfixture() {
+ [[ "$*" == "-compose -restart-node lantern-0 -directory $OUTDIR" && -e "$OUTDIR/stopped" ]] || return 1
+ touch "$OUTDIR/prepared"
+}
+AUTHFIXTURE=authfixture
+docker() {
+ case "$1" in
+   compose)
+     [[ "$2 $3" == '-f owned.yml' ]] || return 1
+     case "$4 $5" in
+       'ps -q') case "$6" in
+         lantern-0) printf '%s\n' "$fixture_original" ;;
+         lantern-1) printf '%s\n' "${receipt_container_ids[1]}" ;;
+         lantern-2) printf '%s\n' "${receipt_container_ids[2]}" ;;
+         *) return 1 ;;
+       esac ;;
+       'config --format') printf '{"services":{"lantern-0":{}}}\n' ;;
+       'create --force-recreate') [[ "$6 $7 $8 $9" == '--no-build --pull never lantern-0' && -e "$OUTDIR/prepared" ]] && touch "$OUTDIR/created" ;;
+       'ps -aq') [[ "$6" == lantern-0 && -e "$OUTDIR/created" ]] && printf '%s\n' "$fixture_replacement" ;;
+       *) return 1 ;;
+     esac ;;
+   inspect)
+     local id="$4" service=lantern-0 status=running membership=fresh volume=state-0
+     case "$id" in
+       "$fixture_original") if [[ -e "$OUTDIR/stopped" ]]; then status=exited; fi ;;
+       "$fixture_replacement")
+         membership=resume
+         [[ -e "$OUTDIR/started" ]] || status=created
+         [[ "$case_name" != new-mount ]] || volume=unexpected ;;
+       "$LOCAL_TIME_FIXTURE_ID") : ;;
+       "${receipt_container_ids[1]}") service=lantern-1; volume=state-1 ;;
+       "${receipt_container_ids[2]}") service=lantern-2; volume=state-2 ;;
+       *) return 1 ;;
+     esac
+     if [[ "$3" == '{{.State.Running}}' ]]; then [[ "$status" == running ]] && printf 'true\n'; return; fi
+     jq -cn --arg id "$id" --arg image "$receipt_image_id" --arg service "$service" --arg volume "$volume" \
+       --arg status "$status" --arg membership "$membership" --arg user "$runtime_owner" --arg project "$COMPOSE_PROJECT_NAME" '
+       {Id:$id,Image:$image,RestartCount:0,Mounts:[{Name:$volume,Type:"volume",Destination:"/state",RW:true}],
+        Config:{Image:$image,User:$user,Entrypoint:["/app/lantern"],Env:["LANTERN_AUTH_MODE=off","LANTERN_PEER_MEMBERSHIP_MODE="+$membership],
+          Labels:{"com.docker.compose.project":$project,"com.docker.compose.service":$service,"com.docker.compose.oneoff":"False"}},
+        HostConfig:{CpusetCpus:"",PublishAllPorts:false},State:{Status:$status,Running:($status=="running"),ExitCode:0,OOMKilled:false}}' ;;
+   stop) [[ "$*" == "stop --time 45 $fixture_original" ]] && touch "$OUTDIR/stopped" ;;
+   start) [[ "$*" == "start $fixture_replacement" && -e "$OUTDIR/created" ]] && touch "$OUTDIR/started" ;;
+   exec)
+     if [[ "$3 $4" == 'cat /etc/ntp.conf' && "$2" == "$fixture_replacement" ]]; then
+       cat "$OUTDIR/time-source-evidence/ntp.conf"; return
+     fi
+     local url="${!#}" origin="${2:32}"
+     case "$url" in
+       'http://127.0.0.1:6380/grpc.health.v1.Health/Check') printf '{"status":"SERVING"}\n' ;;
+       'http://127.0.0.1:6380/graph.v1.LanternService/GetReplicationStatus')
+         if [[ "$2" == "$fixture_replacement" && "$case_name" != new-origin ]]; then origin="${fixture_original:32}"; fi
+         printf '{"enabled":true,"nodeId":"%s"}\n' "$origin" ;;
+       'http://127.0.0.1:6380/graph.v1.LanternService/PutVertex')
+         [[ "$2" == "$fixture_original" && ! -e "$OUTDIR/stopped" ]] || return 1
+         touch "$OUTDIR/sentinel"
+         printf '{"outcome":"PUT_OUTCOME_APPLIED_AND_LIVE"}\n' ;;
+       'http://127.0.0.1:6380/graph.v1.LanternService/GetVertex')
+         [[ "$2" == "$fixture_replacement" && -e "$OUTDIR/sentinel" ]] || return 1
+         printf '{"vertex":{"key":"off:compose-restart:sentinel","string":"restart-continuity"}}\n' ;;
+       *) return 1 ;;
+     esac ;;
+   *) return 1 ;;
+ esac
+}
+run_local_time_off_restart
+jq -e '.qualification==false and .verdict=="pass" and .original_container!=.resume_container and
+  .sentinel_read_after_restart and (.unaffected_peers|length)==2' "$LANTERN_BENCH_LOCAL_TIME_RESULT" >/dev/null
+`
+			fixture := runOwnedComposeFixture(t, script, []string{helper, name}, nil, 15*time.Second)
+			if !fixture.controlQualified() {
+				t.Fatalf("OFF restart fixture custody failed: %v %s", fixture.controlErr, fixture.output)
+			}
+			_, resultErr := os.Stat(filepath.Join(fixture.directory, "result.json"))
+			accepted := name == "same-state"
+			if (fixture.commandErr == nil) != accepted || (resultErr == nil) != accepted {
+				t.Fatalf("OFF restart accepted=%t want=%t result=%v command=%v: %s", fixture.commandErr == nil, accepted, resultErr, fixture.commandErr, fixture.output)
+			}
+			stage := "observed"
+			if name == "new-mount" {
+				stage = "created"
+			} else if name == "new-origin" {
+				stage = "started"
+			}
+			if _, err := os.Stat(filepath.Join(fixture.directory, stage)); err != nil {
+				t.Fatalf("OFF restart did not reach %s: %v %s", stage, err, fixture.output)
+			}
+		})
 	}
 }
 

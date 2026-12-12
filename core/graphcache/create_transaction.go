@@ -24,16 +24,22 @@ const (
 	CreateOutcomeExpired
 )
 
+// ErrEdgeCreateSourceWork refuses an unbounded Source absence proof before selection.
+var ErrEdgeCreateSourceWork = errors.New("graphcache: Edge Create Source work limit exceeded")
+
+const defaultEdgeCreateSourceWork = 1_000_000
+
 // EdgeCreateTransaction owns aggregate and point-read visibility until the
 // enclosing publication commits or definitely aborts. This local primitive
 // provides no distributed absence proof. While open, its owner must not call
 // any other GraphCache method on this cache.
 type EdgeCreateTransaction[S comparable, T any] struct {
-	cache  *GraphCache[S, T]
-	stage  *stagedEdgeAdd[S, T]
-	dict   stagedVertexDictionaryUndo[S]
-	result []CreateOutcome
-	cut    *storedEdgeCreateCut
+	cache       *GraphCache[S, T]
+	stage       *stagedEdgeAdd[S, T]
+	dict        stagedVertexDictionaryUndo[S]
+	result      []CreateOutcome
+	cut         *storedEdgeCreateCut
+	retirements map[EdgeKey[S]]*graphstore.MaskedEdgeSourceRetirement[S]
 
 	usageCount int
 	usageBytes uint64
@@ -55,18 +61,22 @@ type storedEdgeCreateCut struct {
 // application-time sample under the final graph lock. Any unexpired existing
 // contribution collides, including a zero aggregate. Only Edge buckets and
 // their indexes change; endpoint values, lifetimes and search docs are untouched.
-func (c *GraphCache[S, T]) BeginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp) (*EdgeCreateTransaction[S, T], error) {
-	return c.beginEdgeCreate(items, ts, false)
+// A zero Source work limit uses the finite default for the complete batch.
+func (c *GraphCache[S, T]) BeginEdgeCreate(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, sourceWorkLimit uint64) (*EdgeCreateTransaction[S, T], error) {
+	return c.beginEdgeCreate(ctx, items, ts, sourceWorkLimit, false)
 }
 
 // BeginEdgeCreateReplay restores only previously accepted local effects. TTL
 // expiration, missing endpoints or newer causal floors may suppress visibility;
 // no endpoint is fabricated and a live collision still fails closed.
-func (c *GraphCache[S, T]) BeginEdgeCreateReplay(items []EdgeItem[S], ts hlc.Timestamp) (*EdgeCreateTransaction[S, T], error) {
-	return c.beginEdgeCreate(items, ts, true)
+func (c *GraphCache[S, T]) BeginEdgeCreateReplay(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeCreateTransaction[S, T], error) {
+	return c.beginEdgeCreate(ctx, items, ts, defaultEdgeCreateSourceWork, true)
 }
 
-func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp, replay bool) (*EdgeCreateTransaction[S, T], error) {
+func (c *GraphCache[S, T]) beginEdgeCreate(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp, sourceWorkLimit uint64, replay bool) (*EdgeCreateTransaction[S, T], error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.publicationGate == nil {
 		return nil, errors.New("graphcache: staged Create requires a publication gate")
 	}
@@ -91,6 +101,9 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 	if err := c.StorageError(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	stored := c.readsCertifiedServingEdgeFloorsLocked()
 	if stored {
 		resumeReclaim := c.storage.db.DeferSourceReclaim()
@@ -105,11 +118,20 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		usageCount: c.edgeCausalIdentityCount, usageBytes: c.edgeCausalUsageBytes,
 		highWater: c.edgeCausalHighWater, bytesHigh: c.edgeCausalBytesHighWater, release: release,
 	}
-	ctx := context.Background()
+	if sourceWorkLimit == 0 {
+		sourceWorkLimit = defaultEdgeCreateSourceWork
+	}
+	admitSource := func(int) error {
+		if sourceWorkLimit == 0 {
+			return ErrEdgeCreateSourceWork
+		}
+		sourceWorkLimit--
+		return nil
+	}
 	if stored {
 		err := c.storage.db.WithReadView(func(view *graphstore.ReadView) error {
 			if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
-				return c.storage.fence(err)
+				return c.onlineStorageError(ctx, err)
 			}
 			if err := c.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
 				return err
@@ -122,7 +144,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 				candidate.cut.topologyLineage = view.Lineage()
 				candidate.cut.unprojectedBefore = c.storage.unprojectedEdgeCount
 			}
-			return candidate.planLocked(ctx, view, items, ts, now, replay)
+			return candidate.planLocked(ctx, view, items, ts, now, replay, admitSource)
 		})
 		if err != nil {
 			return nil, err
@@ -131,9 +153,12 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 		if c.edgeBarrierProjectionOmittedLocked() {
 			return nil, errStoredEdgeAddNeedsOwner
 		}
-		if err := candidate.planLocked(ctx, nil, items, ts, now, replay); err != nil {
+		if err := candidate.planLocked(ctx, nil, items, ts, now, replay, admitSource); err != nil {
 			return nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	keys := make([]S, 0, 2*len(candidate.stage.plans))
 	var promoting int
@@ -167,7 +192,7 @@ func (c *GraphCache[S, T]) beginEdgeCreate(items []EdgeItem[S], ts hlc.Timestamp
 	return tx, nil
 }
 
-func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, replay bool) error {
+func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *graphstore.ReadView, items []EdgeItem[S], ts hlc.Timestamp, now time.Time, replay bool, admitSource func(int) error) error {
 	c := tx.cache
 	if view == nil && c.storage != nil && c.storage.omitsPermanentIsolatedVertices {
 		live := make([]EdgeItem[S], 0, len(items))
@@ -210,6 +235,9 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 	created := make(map[EdgeKey[S]]bool, len(items))
 	var growth int
 	for i, item := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !cache.IsLiveAt(item.Expiration, now) {
 			tx.result[i] = CreateOutcomeExpired
 			continue
@@ -226,10 +254,11 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 		before := c.edges.bucket(item.Tail, item.Head)
 		collision := created[key]
 		var causalBefore edgeCausalPreimage
+		var retirement *graphstore.MaskedEdgeSourceRetirement[S]
 		if !collision {
 			if view != nil {
 				var err error
-				causalBefore, collision, err = c.readStoredEdgeCreate(ctx, view, key, before, now)
+				causalBefore, collision, retirement, err = c.readStoredEdgeCreate(ctx, view, key, before, now, ts, admitSource)
 				if err != nil {
 					return err
 				}
@@ -276,6 +305,12 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 			}
 		}
 		plans = append(plans, plan)
+		if retirement != nil {
+			if tx.retirements == nil {
+				tx.retirements = make(map[EdgeKey[S]]*graphstore.MaskedEdgeSourceRetirement[S])
+			}
+			tx.retirements[key] = retirement
+		}
 		created[key] = true
 		tx.result[i] = CreateOutcomeCreatedAndLive
 		if view != nil && !causalBefore.state().hasEdgeCausalIdentity() {
@@ -283,6 +318,11 @@ func (tx *EdgeCreateTransaction[S, T]) planLocked(ctx context.Context, view *gra
 		}
 	}
 	tx.stage.plans = plans
+	if len(tx.retirements) != 0 {
+		if err := view.CheckSourceRetirementCapacity(ctx, len(tx.retirements)); err != nil {
+			return err
+		}
+	}
 	if ts != (hlc.Timestamp{}) {
 		if view != nil {
 			return c.checkEdgeCausalGrowthLocked(growth)
@@ -304,67 +344,64 @@ func createEndpointsLive[S comparable](item EdgeItem[S], check func(S) (bool, er
 	return check(item.Head)
 }
 
-func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], before *weight, now time.Time) (edgeCausalPreimage, bool, error) {
+func (c *GraphCache[S, T]) readStoredEdgeCreate(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S], before *weight,
+	now time.Time, stamp hlc.Timestamp, admitSource func(int) error,
+) (edgeCausalPreimage, bool, *graphstore.MaskedEdgeSourceRetirement[S], error) {
 	if c.storage.hasPendingEdgeFloor(key) || c.storage.pendingEdgeTopology.edits[key].owner != nil ||
 		c.storage.pendingExistingEdgeAppends[key].original.owner != nil || c.storage.hasContributionEdgeDependencyLocked(key) {
-		return edgeCausalPreimage{}, false, errStoredEdgeAddNeedsOwner
+		return edgeCausalPreimage{}, false, nil, errStoredEdgeAddNeedsOwner
 	}
 	applied := c.appliedEdgeHeaderLocked(key, before)
 	if applied.kind == appliedEdgeDirty || applied.kind == appliedEdgeOwnedAbsence {
-		return edgeCausalPreimage{}, false, errStoredEdgeAddNeedsOwner
+		return edgeCausalPreimage{}, false, nil, errStoredEdgeAddNeedsOwner
 	}
 	rows, physical := c.storage.rows, graphstore.EdgeKey[S](key)
 	cut, err := readStoredEdgeCausalPreimage(ctx, rows, view, physical)
 	if err != nil {
-		return edgeCausalPreimage{}, false, c.storage.fence(err)
+		return edgeCausalPreimage{}, false, nil, c.onlineStorageError(ctx, err)
 	}
 	unprojected := applied.kind == appliedEdgeUnprojected && c.usesSettledUnprojectedEdgeHeadersLocked()
 	if unprojected {
 		header, present, err := c.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
 		if err != nil {
 			if errors.Is(err, errStoredEdgeAddNeedsOwner) || errors.Is(err, graphstore.ErrGenerationChanged) {
-				return edgeCausalPreimage{}, false, err
+				return edgeCausalPreimage{}, false, nil, err
 			}
-			return edgeCausalPreimage{}, false, c.storage.fence(err)
+			return edgeCausalPreimage{}, false, nil, c.onlineStorageError(ctx, err)
 		}
 		if !matchesEdgeTopology(cut, header, present) {
-			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create differs from its selected Edge header", graphstore.ErrInvalidRow))
+			return edgeCausalPreimage{}, false, nil, c.storage.fence(fmt.Errorf("%w: Create differs from its selected Edge header", graphstore.ErrInvalidRow))
 		}
 		if !present {
-			return cut, false, nil
+			return cut, false, nil, nil
 		}
-	} else if !applied.agreesWithCommitted(cut.header, cut.present) {
-		return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Edge header differs from the applied topology", graphstore.ErrInvalidRow))
+		collision, plan, err := rows.PlanEdgeCreateSourceReplacement(ctx, view, graphstore.EdgeEntry[S]{Key: physical, Edge: header}, now, stamp, admitSource)
+		if errors.Is(err, ErrEdgeCreateSourceWork) || errors.Is(err, graphstore.ErrSourceRetirementPending) || errors.Is(err, graphstore.ErrGenerationChanged) {
+			return edgeCausalPreimage{}, false, nil, err
+		}
+		if err != nil {
+			return edgeCausalPreimage{}, false, nil, c.onlineStorageError(ctx, err)
+		}
+		return cut, collision, plan, nil
 	}
-	var primary, ordered uint64
-	var collision bool
+	if !applied.agreesWithCommitted(cut.header, cut.present) {
+		return edgeCausalPreimage{}, false, nil, c.storage.fence(fmt.Errorf("%w: Create Edge header differs from the applied topology", graphstore.ErrInvalidRow))
+	}
 	for source, err := range rows.Sources(ctx, view.Snapshot, view.Generation, physical) {
 		if err != nil {
-			return edgeCausalPreimage{}, false, c.storage.fence(err)
+			return edgeCausalPreimage{}, false, nil, c.onlineStorageError(ctx, err)
+		}
+		if err := admitSource(0); err != nil {
+			return edgeCausalPreimage{}, false, nil, err
 		}
 		if !cut.present || source.ID.Ordinal > cut.header.LastOrdinal {
-			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Source disagrees with its Edge header", graphstore.ErrInvalidRow))
+			return edgeCausalPreimage{}, false, nil, c.storage.fence(fmt.Errorf("%w: Create Source disagrees with its Edge header", graphstore.ErrInvalidRow))
 		}
-		primary++
 		if cache.IsLiveAt(source.Source.Expiration, now) {
-			if !unprojected {
-				return cut, true, nil
-			}
-			collision = true
+			return cut, true, nil, nil
 		}
 	}
-	if unprojected {
-		if err := rows.VisitOrderedEdgeSources(ctx, view, physical, cut.header, func(graphstore.SourceID, graphstore.Source) error {
-			ordered++
-			return nil
-		}); err != nil {
-			return edgeCausalPreimage{}, false, c.storage.fence(err)
-		}
-		if primary != ordered {
-			return edgeCausalPreimage{}, false, c.storage.fence(fmt.Errorf("%w: Create Source membership differs from its order index", graphstore.ErrInvalidRow))
-		}
-	}
-	return cut, collision, nil
+	return cut, false, nil, nil
 }
 
 func (tx *EdgeCreateTransaction[S, T]) ownsSettledTopology() bool {
@@ -397,7 +434,9 @@ func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *grap
 		if _, included := scope[plan.key]; !included {
 			return fmt.Errorf("%w: accepted Create Edge is absent from the writer scope", graphstore.ErrInvalidRow)
 		}
-		accepted.Edges = append(accepted.Edges, plan.key)
+		if tx.retirements[plan.key] == nil {
+			accepted.Edges = append(accepted.Edges, plan.key)
+		}
 	}
 	return tx.cache.storage.withBorrowedEdgeFloorCut(ctx, snapshot, generation, func(view *graphstore.ReadView) error {
 		if view.Generation != tx.cut.generation || view.Revision != tx.cut.revision ||
@@ -406,6 +445,16 @@ func (tx *EdgeCreateTransaction[S, T]) StoreRows(ctx context.Context, rows *grap
 		}
 		if err := tx.cache.checkAppliedVertexTombstoneWitness(ctx, view); err != nil {
 			return err
+		}
+		for _, plan := range tx.stage.plans {
+			if retirement := tx.retirements[plan.key]; retirement != nil {
+				before := graphstore.EdgeEntry[S]{Key: plan.key, Edge: plan.causalBefore.header}
+				after := edgeBucketHeader(plan.after)
+				replacement := plan.after.values[0].sourceEntry().Source
+				if err := rows.StageMaskedEdgeSourceRetirement(ctx, batch, before, retirement, &after, &replacement); err != nil {
+					return err
+				}
+			}
 		}
 		return tx.cache.storeRowsWithRemovalsLocked(ctx, rows, snapshot, batch, generation, accepted, removals)
 	})

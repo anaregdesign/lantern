@@ -61,6 +61,9 @@ func subscribeMutationFrame(op mutationlog.MutationOp) (*pb.SubscribeResponse, e
 }
 
 func graphMutationFromLog(op mutationlog.MutationOp) (*pb.Mutation, bool) {
+	// Graph readers and public change projection borrow the application
+	// effect. Only private Subscribe carries the author's portable proof.
+	op, _ = unwrapNativeRelayOriginal(op)
 	frame, err := subscribeMutationFrame(op)
 	if err != nil {
 		return nil, false
@@ -153,7 +156,14 @@ func (s *Executor) validateReplicationFrame(op mutationlog.MutationOp) error {
 	if s.frames != nil {
 		limit = s.frames.maxBytes
 	}
-	if _, err := validateReplicationFrameSize(op, limit); err != nil {
+	size, err := validateReplicationFrameSize(op, 0)
+	if err == nil {
+		if s.authorRelay() != nil {
+			size += nativeRelayProofFrameBytes
+		}
+		err = checkReplicationFrameSize(size, limit)
+	}
+	if err != nil {
 		var sizeErr *replicationFrameSizeError
 		if errors.As(err, &sizeErr) ||
 			errors.Is(err, errReceiptEdgeAddWireCapacity) ||

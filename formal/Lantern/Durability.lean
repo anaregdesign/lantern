@@ -88,6 +88,13 @@ theorem unseenExpiredReceiptCannotExecute (request : ReceiptIdentity) (epoch clo
     classifyReceipt request none epoch clock deadline continuity true = .noLongerProvable := by
   simp [classifyReceipt, expired]
 
+theorem reclaim_expired_retired_receipt_preserves_decision (original : Original)
+    (activeEpoch clock deadline : Nat) (retired : original.identity.epoch ≠ activeEpoch)
+    (expired : deadline ≤ clock) (continuity authorized : Bool) :
+    classifyReceipt original.identity (some (original, deadline)) activeEpoch clock deadline continuity authorized =
+      classifyReceipt original.identity none activeEpoch clock deadline continuity authorized := by
+  cases authorized <;> simp [classifyReceipt, retired, expired]
+
 theorem mutationAuthorityPrecedesReplay (request : ReceiptIdentity)
     (stored : Option (Original × Nat)) (epoch clock deadline : Nat) (continuity : Bool) :
     classifyReceipt request stored epoch clock deadline continuity false = .forbidden := by
@@ -126,6 +133,24 @@ def receiptStatus (readAuthority wholeDomain detail : Bool) (record : Option Byt
 theorem missingReceiptDoesNotDiscloseAbsenceToScopedReader (detail : Bool) :
     receiptStatus true false detail none = .forbidden := by
   rfl
+
+def protectedReceiptStatus (readAuthority wholeDomain detail provenanceVerified : Bool)
+    (record : Option Bytes) : StatusView :=
+  if record.isSome && !provenanceVerified then .forbidden
+  else receiptStatus readAuthority wholeDomain detail record
+
+theorem unprovenReceiptCannotUseWholeDomainGrant (result : Bytes) (detail : Bool) :
+    protectedReceiptStatus true true detail false (some result) = .forbidden := by
+  rfl
+
+def receiptBaselineClock (observed incoming : Nat) (pristine : Bool) : Option Nat :=
+  if observed ≤ incoming then some incoming else if pristine then some observed else none
+
+theorem lowerReceiptBaselineClockRequiresPristine (observed incoming : Nat)
+    (older : incoming < observed) :
+    receiptBaselineClock observed incoming false = none ∧
+      receiptBaselineClock observed incoming true = some observed := by
+  simp [receiptBaselineClock, Nat.not_le.mpr older]
 
 inductive Pool where
   | workspace
@@ -172,6 +197,14 @@ theorem replacementChargesBothWhileBorrowed (limit old replacement : Nat)
   unfold borrowedFits at fits
   omega
 
+def admitFreshVolume (limit owned request : Nat) : Option Nat :=
+  if owned + request ≤ limit then some (owned + request) else none
+
+theorem acceptedRecoveryChargeReducesFreshVolume (limit owned recovery request : Nat)
+    (excess : limit < owned + recovery + request) :
+    admitFreshVolume limit (owned + recovery) request = none := by
+  simp [admitFreshVolume, Nat.not_le.mpr excess]
+
 /-- The input is an abstract sequence of durable page widths. It represents the
 backing store and is not part of the resident workspace. Each page is released
 before loading the next. The result records the peak, not the sum. -/
@@ -211,6 +244,23 @@ structure Proposal where
 
 def Proposal.admitted (p : Proposal) : Prop :=
   p.requiredRecovery ≤ p.retainedRecovery ∧ p.before.revision < p.after.revision
+
+/-- A successful ordinary write uses an admitted native batch or staged input
+on the selected generation. Generation transfer has its own proof. -/
+def selectActiveRows (prior candidate : Cut) (batchFits stagedFits : Bool) : Cut :=
+  if (batchFits || stagedFits) = true ∧ prior.generation = candidate.generation ∧
+      candidate.revision = prior.revision + 1 then candidate else prior
+
+theorem active_write_limit_preserves_predecessor (prior candidate : Cut) :
+    selectActiveRows prior candidate false false = prior := by
+  simp [selectActiveRows]
+
+theorem active_write_never_changes_generation (prior candidate : Cut) (batchFits stagedFits : Bool) :
+    (selectActiveRows prior candidate batchFits stagedFits).generation = prior.generation := by
+  unfold selectActiveRows
+  split
+  next admitted => exact admitted.2.1.symm
+  next => rfl
 
 inductive Phase where
   | serving (cut : Cut)
@@ -400,8 +450,8 @@ theorem tailAdvancesOnlyOnePosition (s next : ResumeState) (responder scope seq 
     exact ⟨allowed, rfl, rfl, by rw [allowed.2.2]⟩
   next => simp at delivered
 
-/-- Old generations are unreadable only once all pins and settled repair/retirement
-owners are gone. Eligible sweeps still use admitted batch work. -/
+/-- Reclaim requires an inactive generation with no remaining borrowers or
+owners. Eligible sweeps still use admitted batch work. -/
 def mayReclaim (generation selected pins ownership : Nat) : Prop :=
   generation ≠ selected ∧ pins = 0 ∧ ownership = 0
 
@@ -410,6 +460,53 @@ theorem pinnedGenerationCannotBeReclaimed (generation selected pins ownership : 
   intro reclaim
   have zero := reclaim.2.1
   omega
+
+structure RetirementState where
+  selected : Nat
+  pins : Nat
+  pending : Nat
+  storageHealthy : Bool
+
+def fenceFailedReclaim (state : RetirementState) : RetirementState :=
+  { state with storageHealthy := false }
+
+theorem reclaimCapacityFailureFencesAndKeepsOwnership (before : RetirementState) :
+    (fenceFailedReclaim before).selected = before.selected ∧
+    (fenceFailedReclaim before).pins = before.pins ∧
+    (fenceFailedReclaim before).pending = before.pending ∧
+    (fenceFailedReclaim before).storageHealthy = false := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+structure LocalAuthorEvidence where
+  sequence : Nat
+  hlc : Nat
+  originalDigest : Nat
+  deriving DecidableEq
+
+structure NativeRelayWitness where
+  tip : Nat
+  firstRetained : Nat
+  localAuthor : Option LocalAuthorEvidence
+
+/-- A remote publication can advance and truncate the Relay. The separately
+selected last local Original survives that change. -/
+def appendRemoteRelay (previous : NativeRelayWitness) (retainFrom : Nat) : NativeRelayWitness :=
+  { previous with tip := previous.tip + 1, firstRetained := max previous.firstRetained retainFrom }
+
+theorem advancing_and_pruning_relay_preserves_local_original (previous : NativeRelayWitness)
+    (retainFrom : Nat) :
+    (appendRemoteRelay previous retainFrom).tip = previous.tip + 1 ∧
+    retainFrom ≤ (appendRemoteRelay previous retainFrom).firstRetained ∧
+    (appendRemoteRelay previous retainFrom).localAuthor = previous.localAuthor := by
+  exact ⟨rfl, Nat.le_max_right _ _, rfl⟩
+
+def couldReopenWitnessedAuthor (acknowledged : LocalAuthorEvidence) (restored : NativeRelayWitness) : Prop :=
+  restored.localAuthor = some acknowledged
+
+theorem unknown_local_original_cannot_resume_author (acknowledged : LocalAuthorEvidence)
+    (restored : NativeRelayWitness) (missing : restored.localAuthor = none) :
+    ¬ couldReopenWitnessedAuthor acknowledged restored := by
+  simp [couldReopenWitnessedAuthor, missing]
 
 structure Backup where
   image : Cut
@@ -437,5 +534,56 @@ theorem underfitBackupLeavesRetentionUnchanged (old : List Backup) (candidate : 
     (required limit retain : Nat) (underfit : limit < required) :
     produceBackup old candidate required limit retain = old := by
   simp [produceBackup, Nat.not_le.mpr underfit]
+
+/-- The restore image is detached while the destination's volume owns its charge.
+The immutable source remains available independently of this staging state. -/
+structure RestoreImage where
+  source : Cut
+  charge : Nat
+  verified : Bool
+
+def admitRestoreImage (source : Cut) (limit owned required : Nat) : Option RestoreImage :=
+  (admitFreshVolume limit owned required).map fun _ => ⟨source, required, false⟩
+
+theorem underfitRestoreDoesNotStage (source : Cut) (limit owned required : Nat)
+    (underfit : limit < owned + required) :
+    admitRestoreImage source limit owned required = none := by
+  simp [admitRestoreImage, admitFreshVolume, Nat.not_le.mpr underfit]
+
+def verifyRestoreImage (stage : RestoreImage) (verifiedCut : Option Cut) : RestoreImage :=
+  { stage with verified := decide (verifiedCut = some stage.source) }
+
+def selectRestoredCut (stage : RestoreImage) (renameCertified : Bool) : Option Cut :=
+  if stage.verified && renameCertified then some stage.source else none
+
+theorem restoreSelectionRequiresExactVerifiedCut (stage : RestoreImage)
+    (verifiedCut : Option Cut) (renameCertified : Bool) (selected : Cut)
+    (published : selectRestoredCut (verifyRestoreImage stage verifiedCut) renameCertified =
+      some selected) : verifiedCut = some selected ∧ renameCertified = true := by
+  by_cases exactCut : verifiedCut = some stage.source <;> cases renameCertified <;>
+    simp [selectRestoredCut, verifyRestoreImage, exactCut] at published ⊢
+  simp [published]
+
+def settleRestoreImage (stage : RestoreImage) (cleaned : Bool) : Option RestoreImage :=
+  if cleaned then none else some stage
+
+theorem uncertainRestoreCleanupKeepsCharge (stage : RestoreImage) :
+    (settleRestoreImage stage false).map RestoreImage.charge = some stage.charge := by
+  rfl
+
+/-- Ordered postings bind the whole group to one count. Exact forward checks
+require every primary to own the posting for its epoch, group and position. -/
+theorem retired_receipt_position_is_unique
+    (groupCount : Nat → Nat → Option Nat)
+    (rowAt : Nat → Nat → Nat → Nat → Option Nat)
+    (epoch group position leftCount rightCount leftID rightID : Nat)
+    (leftGroup : groupCount epoch group = some leftCount)
+    (rightGroup : groupCount epoch group = some rightCount)
+    (leftPosting : rowAt epoch group position leftCount = some leftID)
+    (rightPosting : rowAt epoch group position rightCount = some rightID) :
+    leftID = rightID := by
+  have sameCount : leftCount = rightCount := Option.some.inj (leftGroup.symm.trans rightGroup)
+  subst rightCount
+  exact Option.some.inj (leftPosting.symm.trans rightPosting)
 
 end Lantern.Durability

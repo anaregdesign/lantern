@@ -82,6 +82,12 @@ func currentFixtureTombstoneTTL(physicalServing bool) time.Duration {
 
 func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 	configuredSourceIntegration := os.Getenv("LANTERN_CURRENT_CONFIGURED_SOURCE_INTEGRATION") == "1"
+	controlledReceiptCohort := os.Getenv(currentControlledReceiptCohortEnv) == "1"
+	controlledTimeBuild := strings.HasPrefix(currentSourceMarker, "test-build controlled source:")
+	if configuredSourceIntegration && controlledTimeBuild || controlledReceiptCohort && (!controlledTimeBuild || configuredSourceIntegration) {
+		t.Fatal("configured-source and controlled Receipt cohort runs require their exact build profiles")
+	}
+	enrolledReceiptCohort := configuredSourceIntegration || controlledReceiptCohort
 	adminBrowser := os.Getenv("LANTERN_CURRENT_ADMIN_BROWSER") == "1"
 	adminScenario := currentAdminBrowserLog
 	if adminBrowser {
@@ -94,14 +100,14 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 	// The expanded matrix is additional component evidence only. Ordinary F/Q
 	// and the completed Log browser profile keep their original operation count.
 	expandedOperationalProof := adminBrowser && adminScenario == currentAdminBrowserOperationalSlow
-	if adminBrowser && configuredSourceIntegration {
-		t.Fatal("managed Admin browser proof requires controlled functional validation")
-	}
 	serving, servingErr := nativeFixtureServingFromEnv(os.Getenv)
 	if servingErr != nil {
 		t.Fatal(servingErr)
 	}
 	renewal := os.Getenv("LANTERN_CURRENT_MEMBERSHIP_GATE") == "1"
+	if enrolledReceiptCohort && (serving != nil || adminBrowser || renewal || os.Getenv("LANTERN_NATIVE_LOGIN_GATE") == "1") {
+		t.Fatal("the one enrolled Receipt cohort has its own bounded operation plan")
+	}
 	if os.Getenv("LANTERN_CURRENT_PUBLIC_GATE") != "1" && !renewal {
 		t.Skip("requires configured native time; explicit container gate")
 	}
@@ -109,6 +115,10 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal("canonical isolated fixture directory", err)
+	}
+	var receiptCohort *currentReceiptCohort
+	if enrolledReceiptCohort {
+		receiptCohort = newCurrentReceiptCohort(t)
 	}
 	var command *exec.Cmd
 	if binary := os.Getenv("LANTERN_CURRENT_FIXTURE_EXPORTER"); binary != "" {
@@ -152,7 +162,11 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		restartPublicUsed = true
 		return publicServers[3]
 	}
-	prepareAuthorityWireSecurityMaterial(t, dir)
+	if receiptCohort != nil {
+		prepareAuthorityWireSecurityMaterialWithDataOperator(t, dir, receiptCohort.operatorFile)
+	} else {
+		prepareAuthorityWireSecurityMaterial(t, dir)
+	}
 	if serving != nil {
 		var provision struct {
 			MembershipExpires time.Time `json:"membership_expires_at"`
@@ -192,6 +206,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 	var initializationCounts []decisiontrace.AcquisitionCounts
 	var stops []func()
 	var workerStops []func()
+	var bootstrapStops []func()
 	var exportBoundary atomic.Pointer[currentExportBoundary]
 	transport := &http.Client{Transport: authIngressRoundTripper{h2cClient().Transport}}
 	futureIssuer := f.provider.URL + "/unregistered-after-initialization"
@@ -203,26 +218,52 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		}
 		consumedPublicSlots[slot] = true
 		t.Logf("current_public_adoption node=%d mode=%s slot=%d address=%s", id, mode, slot, s.Listener.Addr())
-		startup, err := provider.NewConfig(os.Environ())
-		if err != nil {
-			t.Fatal("captured operational startup values", id, err)
+		var startup *provider.Config
+		var err error
+		if receiptCohort != nil {
+			startup = receiptCohort.startupConfig(t, id)
+		} else {
+			startup, err = provider.NewConfig(os.Environ())
+			if err != nil {
+				t.Fatal("captured operational startup values", id, err)
+			}
 		}
 		if expandedOperationalProof {
 			// This excluded bootstrap flag builds a real index before any replay;
 			// the eleven selected values retain their original captured sources.
 			startup.Search.Enabled = true
 		}
-		graph := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
-		if expandedOperationalProof {
-			provider.ConfigureGraphCache(graph, startup.Cache, startup.Search)
-		} else {
-			graphcache.EnablePrefixIndex(graph)
-		}
 		receiptConfig := provider.ReceiptConfig{Mode: provider.ReceiptModeGraphOnly}
 		var graphSpool provider.GraphSnapshotSpoolConfig
-		snapshotCache := startup.Cache
+		snapshotCache := provider.NewCacheConfig(startup)
 		var data *service.ServingRuntime
-		if id == 1 {
+		var runtime *provider.SecurityRuntime
+		var closeRuntime func()
+		var preparedPeer *provider.PeerIdentityRuntime
+		var closePreparedPeer func()
+		var securityConfig provider.SecurityConfig
+		capture := decisiontrace.Start(64)
+		if capture == nil {
+			t.Fatal("startup diagnostic capture already owned")
+		}
+		t.Cleanup(capture.Stop)
+		if receiptCohort != nil {
+			receiptConfig = provider.NewReceiptConfig(startup)
+			graphSpool = startup.GraphSnapshotSpool
+			securityConfig = provider.NewSecurityConfig(startup)
+			runtime, closeRuntime, err = provider.PrepareSecurityRuntime(t.Context(), securityConfig)
+			if err != nil {
+				t.Fatal("prepare the one security owner", id, err)
+			}
+			t.Cleanup(closeRuntime)
+			preparedPeer, closePreparedPeer, err = provider.PrepareDataAuthorStartup(t.Context(), snapshotCache, startup.PeerPlane, startup.Backup, runtime.PrepareOIDCPeer)
+			if err != nil || preparedPeer == nil || closePreparedPeer == nil {
+				t.Fatal("first serving must transfer the exact author workload owner", id, err)
+			}
+			closePreparedPeer = sync.OnceFunc(closePreparedPeer)
+			t.Cleanup(closePreparedPeer)
+			data, _, err = provider.NewServingRuntime(receiptConfig, snapshotCache, startup.Search, startup.MutationLog, startup.Replication, startup.Backup, nil)
+		} else if id == 1 {
 			config := durableReceiptWireConfig(filepath.Join(dir, "data-receipts.wal"), hlc.NodeID{byte(id)})
 			config.NamespaceFormat = "namespaced-v1"
 			if expandedOperationalProof {
@@ -244,6 +285,12 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			snapshotCache.DataDir, snapshotCache.TTL = t.TempDir(), config.DefaultTTL
 			data, err = service.OpenReceiptDatabase(t.Context(), config, true)
 		} else {
+			graph := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+			if expandedOperationalProof {
+				provider.ConfigureGraphCache(graph, startup.Cache, startup.Search)
+			} else {
+				graphcache.EnablePrefixIndex(graph)
+			}
 			graphSpool = graphSnapshotSpoolConfig(t)
 			data, err = service.OpenGraphDatabase(t.Context(), filepath.Join(dir, fmt.Sprintf("graph-%d", id)), hlc.NodeID{byte(id)}, graph, mutationlog.Options{Capacity: 64}, "namespaced-v1")
 		}
@@ -252,16 +299,44 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		}
 		dataOwners[id] = data
 		t.Cleanup(func() { _ = data.Close() })
-		securityConfig := loadAuthorityWireSecurityConfig(t, dir, id, f.provider.URL, roots, func(input map[string]any) {
-			if native != nil {
-				native.configureInput(t, input)
-			}
-		})
-		capture := decisiontrace.Start(64)
-		if capture == nil {
-			t.Fatal("startup diagnostic capture already owned")
+		svc := data.Executor().
+			WithScanLimits(service.ScanLimits{
+				ScanDefaultLimit:           startup.Scan.ScanDefaultLimit,
+				ScanMaxLimit:               startup.Scan.ScanMaxLimit,
+				DeleteByPrefixDefaultLimit: startup.Scan.DeleteByPrefixDefaultLimit,
+				DeleteByPrefixMaxLimit:     startup.Scan.DeleteByPrefixMaxLimit,
+			}).
+			WithGraphReadWorkLimit(startup.Scan.GraphReadWorkLimit).
+			WithTraversalTimeout(startup.Traversal.Timeout).
+			WithTraversalLimits(service.TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxPushes: startup.Traversal.MaxPushes, MaxTouchedEdges: startup.Traversal.MaxTouchedEdges}, MaxResults: startup.Traversal.MaxResults})
+		if expandedOperationalProof {
+			svc.WithSearchLimits(service.SearchLimits{Enabled: startup.Search.Enabled, PositionsEnabled: startup.Search.Positions,
+				MaxInFlight: startup.Search.MaxInFlight, CursorTTL: startup.Search.CursorTTL, MaxSessions: startup.Search.MaxSessions,
+				MaxSessionHits: startup.Search.MaxSessionHits, MaxSessionBytes: startup.Search.MaxSessionBytes, AnalysisLimits: startup.Search.AnalysisLimits})
 		}
-		runtime, closeRuntime, err := provider.NewSecurityRuntime(t.Context(), securityConfig, data)
+		svc.WithSearchLimits(capturedOperationalSearchLimits(t, startup.Search, svc.SearchPolicyBaseline()))
+		if id == 1 || receiptCohort != nil {
+			svc.WithTombstoneTTL(currentFixtureTombstoneTTL(physicalServing))
+		}
+		peer := data.Replication()
+		if receiptCohort != nil {
+			peer.WithSearchConfig(svc)
+		}
+		limits := provider.NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20, MaxConcurrentStreams: 16}
+		certified, err := provider.NewRuntimeCertified(data, svc, peer, limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if receiptCohort != nil {
+			err = provider.BindSecurityData(t.Context(), runtime, data)
+		} else {
+			securityConfig = loadAuthorityWireSecurityConfig(t, dir, id, f.provider.URL, roots, func(input map[string]any) {
+				if native != nil {
+					native.configureInput(t, input)
+				}
+			})
+			runtime, closeRuntime, err = provider.NewSecurityRuntime(t.Context(), securityConfig, data)
+		}
 		capture.Stop()
 		observations, dropped := capture.Drain()
 		for _, observation := range observations {
@@ -275,7 +350,9 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if err != nil {
 			t.Fatal("current constructor", id, err)
 		}
-		t.Cleanup(closeRuntime)
+		if receiptCohort == nil {
+			t.Cleanup(closeRuntime)
+		}
 		logOwner := provider.NewServingLogger(provider.ObservabilityConfig{LogLevel: startupLogLevels[id], LogLevelFromEnvironment: true})
 		logger := provider.NewLogger(logOwner).With("fixture_member", id)
 		logging, err := provider.NewManagedLogRuntime(t.Context(), runtime, logOwner)
@@ -290,42 +367,36 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		servingLoggers = append(servingLoggers, logger)
 		runtimes = append(runtimes, runtime)
 		stops = append(stops, closeRuntime)
-		lifecycleGate := readiness.NewGate(startup.Readiness.MaxLag, false, nil)
+		health := provider.NewHealthChecker()
 		var workload *provider.PeerIdentityRuntime
 		var closeWorkload func()
-		if renewal {
+		if receiptCohort != nil {
+			workload, _, err = provider.NewWorkloadPeerIdentity(t.Context(), startup.PeerPlane, runtime, preparedPeer)
+			if err != nil || workload != preparedPeer {
+				t.Fatal("native data workload must borrow the prepared owner", id, err)
+			}
+			if err := provider.CertifyDataAuthorStartup(t.Context(), snapshotCache, workload); err != nil {
+				t.Fatal("live author startup certification", id, err)
+			}
+			closeWorkload = closePreparedPeer
+		} else if renewal {
 			if securityConfig.ProvisionedPeer == nil {
 				t.Fatal("signed data workload input missing")
 			}
 			config := *securityConfig.ProvisionedPeer
 			config.Identity.StateMode = "resume"
 			var closePeer func()
-			workload, closePeer, err = provider.NewWorkloadPeerIdentity(t.Context(), config, runtime)
+			workload, closePeer, err = provider.NewWorkloadPeerIdentity(t.Context(), config, runtime, nil)
 			if err != nil {
 				t.Fatal("native data workload", err)
 			}
 			closeWorkload = sync.OnceFunc(closePeer)
 			t.Cleanup(closeWorkload)
-
 		}
-		svc := data.Executor().
-			WithScanLimits(service.ScanLimits(startup.Scan)).
-			WithTraversalTimeout(startup.Traversal.Timeout).
-			WithTraversalLimits(service.TraversalLimits{WorkBudget: graphcache.PPRWorkBudget{MaxPushes: startup.Traversal.MaxPushes, MaxTouchedEdges: startup.Traversal.MaxTouchedEdges}, MaxResults: startup.Traversal.MaxResults})
-		if expandedOperationalProof {
-			svc.WithSearchLimits(service.SearchLimits{Enabled: startup.Search.Enabled, PositionsEnabled: startup.Search.Positions,
-				MaxInFlight: startup.Search.MaxInFlight, CursorTTL: startup.Search.CursorTTL, MaxSessions: startup.Search.MaxSessions,
-				MaxSessionHits: startup.Search.MaxSessionHits, MaxSessionBytes: startup.Search.MaxSessionBytes, AnalysisLimits: startup.Search.AnalysisLimits})
-		}
-		svc.WithSearchLimits(capturedOperationalSearchLimits(t, startup.Search, svc.SearchPolicyBaseline()))
-		if id == 1 {
-			svc.WithTombstoneTTL(currentFixtureTombstoneTTL(physicalServing))
-		}
-		peer := data.Replication()
-		limits := provider.NetConfig{MaxRecvMsgBytes: 1 << 20, MaxSendMsgBytes: 1 << 20, MaxConcurrentStreams: 16}
-		certified, err := provider.NewRuntimeCertified(data, svc, peer, limits)
-		if err != nil {
-			t.Fatal(err)
+		scheduleResolver := provider.NewWorkloadPeerResolver(workload)
+		lifecycleGate := readiness.NewGate(startup.Readiness.MaxLag, false, nil)
+		if receiptCohort != nil {
+			lifecycleGate = provider.NewServingReadinessGate(startup.Readiness, startup.Peer, scheduleResolver, health, runtime)
 		}
 		backupConfig := startup.Backup
 		backupConfig.Dir, backupConfig.InstanceID = t.TempDir(), "managed-backup-fixture"
@@ -386,7 +457,6 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if err != nil {
 			t.Fatal("actual scheduling peer transport", err)
 		}
-		scheduleResolver := provider.NewWorkloadPeerResolver(workload)
 		installer, err := provider.NewSnapshotInstallerSelection(receiptConfig, graphSpool, startup.PeerPlane, snapshotCache, startup.Search, data, svc, logger, certified)
 		if err != nil {
 			t.Fatal("Snapshot installer selection", err)
@@ -426,6 +496,8 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		owned, cancelOwned := context.WithCancel(t.Context())
 		var lifecycleMu sync.Mutex
 		var joins []<-chan error
+		var closePrivate func()
+		var closeBootstrapSecurity func()
 		stopped := false
 		launchOwned := func(run func(context.Context) error) {
 			lifecycleMu.Lock()
@@ -439,12 +511,29 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			go func() { done <- run(owned) }()
 		}
 		operational.start = sync.OnceFunc(func() {
-			launchOwned(graphPolicy.RunGC)
+			if expandedOperationalProof {
+				launchOwned(graphPolicy.RunGC)
+				launchOwned(producer.Run)
+			}
 			launchOwned(schedulePump.Run)
 			launchOwned(scheduleAnti.Run)
-			launchOwned(producer.Run)
 		})
-		operational.startSecurity = sync.OnceFunc(func() { launchOwned(workers.Run) })
+		operational.startSecurity = sync.OnceFunc(func() {
+			if receiptCohort == nil {
+				launchOwned(workers.Run)
+				return
+			}
+			bootstrap, cancel := context.WithCancel(owned)
+			done := make(chan error, 1)
+			go func() { done <- workers.Run(bootstrap) }()
+			closeBootstrapSecurity = sync.OnceFunc(func() {
+				cancel()
+				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+					t.Error("native startup readiness worker", err)
+				}
+			})
+			bootstrapStops = append(bootstrapStops, closeBootstrapSecurity)
+		})
 		operational.stop = sync.OnceFunc(func() {
 			lifecycleMu.Lock()
 			stopped = true
@@ -456,6 +545,12 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 					t.Error("owned operational fixture worker", err)
 				}
 			}
+			if closeBootstrapSecurity != nil {
+				closeBootstrapSecurity()
+			}
+			if closePrivate != nil {
+				closePrivate()
+			}
 			if closeWorkload != nil {
 				closeWorkload()
 			}
@@ -464,7 +559,15 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		workerStops = append(workerStops, operational.stop)
 		t.Cleanup(operational.stop)
 		rateOwners = append(rateOwners, rateOwner)
-		listener, err := provider.NewPublicLanternListener(s.Listener, limits, provider.TLSConfig{}, provider.ObservabilityConfig{}, provider.CORSConfig{}, svc, runtime, provider.ChangeConfig{Enabled: true, Options: service.ChangeServiceOptions{CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{13}}}, CurrentKeyVersion: 1, Heartbeat: 100 * time.Millisecond}}, validator, rateOwner, nil, nil, slowOwner, provider.NewHealthChecker(), logger, public, rateRecovery)
+		if receiptCohort != nil {
+			var private *provider.PeerPlaneServer
+			private, closePrivate, err = provider.NewPeerPlaneServer(startup.PeerPlane, workload, peer, limits, logger, certified, nil)
+			if err != nil {
+				t.Fatal("native authenticated Receipt peer listener", id, err)
+			}
+			launchOwned(private.Run)
+		}
+		listener, err := provider.NewPublicLanternListener(s.Listener, limits, provider.TLSConfig{}, provider.ObservabilityConfig{}, provider.CORSConfig{}, svc, runtime, provider.ChangeConfig{Enabled: true, Options: service.ChangeServiceOptions{CursorKeys: []service.ChangeCursorKey{{Version: 1, Key: [32]byte{13}}}, CurrentKeyVersion: 1, Heartbeat: 100 * time.Millisecond}}, validator, rateOwner, nil, nil, slowOwner, health, logger, public, rateRecovery)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -494,7 +597,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			transport.Transport = authIngressRoundTripper{tlsTransport}
 			s.StartTLS()
 			s.URL = fmt.Sprintf("https://127.0.0.1:%d", serving.ListenPort)
-		} else if os.Getenv("LANTERN_CURRENT_PUBLIC_SDK4") == "1" {
+		} else if receiptCohort != nil || os.Getenv("LANTERN_CURRENT_PUBLIC_SDK4") == "1" {
 			s.EnableHTTP2 = true
 			ca := configureSDKServerTLS(t, s)
 			raw, err := os.ReadFile(ca)
@@ -536,16 +639,24 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 	// Every fixed member is initialized explicitly with the same required
 	// operator input before any owner serves. All normal starts hard-resume.
 	for id := 1; id <= 3; id++ {
-		config := loadAuthorityWireSecurityConfig(t, dir, id, f.provider.URL, roots, func(input map[string]any) {
-			if native != nil {
-				native.configureInput(t, input)
-			}
-		})
+		var config provider.SecurityConfig
+		initialize := provider.InitializeSecurity
+		if receiptCohort != nil {
+			raw, _ := authorityWireSecurityJSON(t, dir, id, f.provider.URL, roots)
+			config = receiptCohort.initializationConfig(t, dir, id, raw)
+			initialize = provider.InitializeSecurityWithDataAuthor
+		} else {
+			config = loadAuthorityWireSecurityConfig(t, dir, id, f.provider.URL, roots, func(input map[string]any) {
+				if native != nil {
+					native.configureInput(t, input)
+				}
+			})
+		}
 		capture := decisiontrace.Start(64)
 		if capture == nil {
 			t.Fatal("initialization diagnostic capture already owned")
 		}
-		counts, initErr := provider.InitializeSecurity(t.Context(), config)
+		counts, initErr := initialize(t.Context(), config)
 		initializationCounts = append(initializationCounts, counts)
 		capture.Stop()
 		observations, dropped := capture.Drain()
@@ -561,8 +672,17 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			t.Fatal("explicit native initialization", id, initErr)
 		}
 	}
+	if receiptCohort != nil {
+		receiptCohort.signGenesis(t)
+	}
 	for id := 1; id <= 3; id++ {
 		startNode(id, "resume", publicServers[id-1])
+	}
+	if receiptCohort != nil {
+		for _, node := range operationalNodes {
+			node.start()
+			node.startSecurity()
+		}
 	}
 	timeout := 180 * time.Second
 	if serving != nil {
@@ -653,6 +773,19 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		c["iat"] = time.Now().Add(-time.Minute).Unix()
 		c["auth_time"] = time.Now().Add(-time.Hour).Unix()
 	})
+	if receiptCohort != nil {
+		confirmed := t.Run("enrolled Receipt data cohort", func(t *testing.T) {
+			receiptCohort.confirmServing(t, ctx, transport, servers, dataOwners, token)
+		})
+		// Controlled policy assertions advance each resident owner themselves so
+		// they can distinguish committed policy from its pending effect.
+		for _, stop := range bootstrapStops {
+			stop()
+		}
+		if !confirmed {
+			return
+		}
+	}
 	if native != nil {
 		runNativeLoginWireGate(t, ctx, native, servers, controls, token, transport, &exportBoundary, serving)
 		if serving == nil {
@@ -681,7 +814,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 	var principal *pb.GetCurrentPrincipalResponse
 	var ordinaryReview *pb.CurrentSecurityReview
 	runCase := func(name string, body func(*testing.T)) {
-		if configuredSourceIntegration {
+		if enrolledReceiptCohort {
 			switch name {
 			case "public protocols and full binding", "ordinary review apply foreign status", "sdk and typed data response", "reader scoped read and no write grant", "original stop observation remains separate from Apply":
 			default:
@@ -697,7 +830,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			options []connect.ClientOption
 			http    *http.Client
 		}{{"h2-connect-proto", nil, transport}, {"h2-connect-json", []connect.ClientOption{connect.WithProtoJSON()}, transport}, {"h2-grpc", []connect.ClientOption{connect.WithGRPC()}, transport}, {"h2-grpc-web", []connect.ClientOption{connect.WithGRPCWeb()}, transport}, {"http1-connect-json", []connect.ClientOption{connect.WithProtoJSON()}, &http.Client{Transport: authIngressRoundTripper{http1Transport}}}} {
-			if configuredSourceIntegration && mode.name != "h2-connect-proto" {
+			if enrolledReceiptCohort && mode.name != "h2-connect-proto" {
 				continue
 			}
 			t.Run(mode.name, func(t *testing.T) {
@@ -1008,7 +1141,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 				node.startSecurity()
 			}
 		}
-		if !configuredSourceIntegration && operationalAcceptance == nil {
+		if !enrolledReceiptCohort && operationalAcceptance == nil {
 			managedRateGeneration = exerciseCurrentRatePolicy(t, ctx, controls, runtimes, rateOwners, ordinaryToken)
 		}
 	})
@@ -1072,7 +1205,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		if _, e = c.GetVertices(ctx, securityWireRequest(token, &pb.GetVerticesRequest{Keys: []string{"orders:a", "other:denied"}})); connect.CodeOf(e) != connect.CodePermissionDenied {
 			t.Fatal("whole batch authority", e)
 		}
-		if !configuredSourceIntegration {
+		if !enrolledReceiptCohort {
 			t.Run("stored Vertex materialization", func(t *testing.T) {
 				const prefix = "orders:stored-vertex:"
 				expires := timestamppb.New(time.Now().UTC().Add(time.Hour))
@@ -1346,7 +1479,7 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 			currentWireRevokeActiveExport(t, ctx, transport, servers[0].URL, controls[0], token, string(raw), change, &exportBoundary)
 		})
 	}
-	if !configuredSourceIntegration {
+	if !enrolledReceiptCohort {
 		runActiveExport()
 	}
 
@@ -1872,13 +2005,18 @@ func TestCurrentSecurityPublicNativeGate(t *testing.T) {
 		}
 	})
 
-	if configuredSourceIntegration {
+	if receiptCohort != nil {
 		runActiveExport()
 		t.Run("source acquisition budget", func(t *testing.T) {
 			// Stop all owners before recording counters. No lossy trace queue is
 			// used to infer writes and no normal owner is restarted for export.
-			for _, stop := range stops {
-				stop()
+			for i := range receiptCohort.nodes {
+				servers[i].Close()
+				workerStops[i]()
+				if err := dataOwners[i+1].Close(); err != nil {
+					t.Fatal("close the selected Receipt data owner", i+1, err)
+				}
+				stops[i]()
 			}
 			var attempts, writes uint64
 			var acquisitions []struct {

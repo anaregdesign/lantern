@@ -1,14 +1,17 @@
 package replication
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"sync"
+	"sync/atomic"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/lantern/server/internal/peerauth"
 )
 
 // Connect reads the whole envelope before calling the codec. The shared
@@ -32,20 +35,40 @@ type peerMutationWireReceive struct {
 	client     connect.HTTPClient
 	budget     *peerMutationWireBudget
 	frameBytes uint64
+	started    atomic.Bool
+	admission  atomic.Pointer[peerauth.Admission]
 	charge     uint64
 	terminal   bool
 }
 
 func (r *peerMutationWireReceive) Do(req *http.Request) (*http.Response, error) {
+	if !r.started.CompareAndSwap(false, true) {
+		return nil, errors.New("peer mutation response cannot be reused")
+	}
 	response, err := r.client.Do(req)
 	if err != nil || response.StatusCode != http.StatusOK {
 		return response, err
+	}
+	// Capture once while the body is still owned by the workload transport.
+	// Neither decode nor application can extend this response's admission.
+	if admission, ok := peerauth.ResponseAdmission(response); ok {
+		r.admission.Store(admission)
+	}
+	if r.budget == nil {
+		return response, nil
 	}
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err == nil && mediaType == "application/connect+proto" {
 		response.Body = &peerMutationWireBody{ReadCloser: response.Body, receive: r}
 	}
 	return response, nil
+}
+
+func (r *peerMutationWireReceive) applicationContext(ctx context.Context) context.Context {
+	if r == nil {
+		return peerauth.WithResponseAdmission(ctx, nil)
+	}
+	return peerauth.WithResponseAdmission(ctx, r.admission.Load())
 }
 
 func (r *peerMutationWireReceive) reserve(size uint64, compressed, terminal bool) error {

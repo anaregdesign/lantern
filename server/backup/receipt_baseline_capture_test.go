@@ -3,7 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"reflect"
 	"strconv"
@@ -18,13 +18,17 @@ import (
 
 func TestReceiptBaselineCaptureStagingOwnsInputs(t *testing.T) {
 	archive := wholeStateArchiveFixture(t)
+	archive.Receipts.Receipts[0].Resource = mutationreceipt.ResourceIdentity{Key: "sys:public-tail", Head: "data:public-head"}
 	capture := producerCapture(archive)
 	capture.Retired = producerRetiredSnapshot(t, archive.Policy, archive.Receipts.ClockHighWaterMillis, 0x72)
+	capture.Retired.Epochs[0].State.Receipts[0].Resource.Key = "retired:vertex"
 	capture.Graph[1].GetVertex().GetVertex().Value = &pb.Vertex_Bytes{Bytes: []byte("first")}
 	capture.Graph[2].GetVertex().GetVertex().Value = &pb.Vertex_Bytes{Bytes: []byte("other")}
 	wantGraph := proto.CloneOf(capture.Graph[1].GetVertex().GetVertex())
-	wantReceipt := bytes.Clone(capture.Receipts.Receipts[0].Result)
-	wantRetired := bytes.Clone(capture.Retired.Epochs[0].State.Receipts[0].Result)
+	wantReceipts := capture.Receipts
+	wantReceipts.Receipts = append([]mutationreceipt.Receipt(nil), capture.Receipts.Receipts...)
+	wantReceipts.Receipts[0].Result = bytes.Clone(wantReceipts.Receipts[0].Result)
+	wantRetired := capture.Retired.Clone()
 	codec := ReceiptBaselineCodec{}
 	staged, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, dataruntime.BorrowedGraphFrames, archive.Policy, time.Hour, nil)
 	if err != nil {
@@ -33,6 +37,7 @@ func TestReceiptBaselineCaptureStagingOwnsInputs(t *testing.T) {
 	if staged.CutoffLocalSeq != archive.Graph[0].GetHeader().GetCutoffLocalSeq() ||
 		staged.CutoffHLC != archive.Origins[0].LastHLC ||
 		!reflect.DeepEqual(staged.Origins, archive.Origins) ||
+		staged.Policy != archive.Policy ||
 		len(frames) != len(capture.Graph) {
 		t.Fatal("direct staging changed baseline provenance")
 	}
@@ -51,10 +56,10 @@ func TestReceiptBaselineCaptureStagingOwnsInputs(t *testing.T) {
 		t.Fatal("staged graph or publication frames retained caller ownership")
 	}
 	receipts, err := staged.Receipts.Snapshot()
-	if err != nil || !bytes.Equal(receipts.Receipts[0].Result, wantReceipt) {
+	if err != nil || !reflect.DeepEqual(receipts, wantReceipts) {
 		t.Fatalf("staged active receipts changed: %v, %v", receipts, err)
 	}
-	if !bytes.Equal(staged.Retired.Epochs[0].State.Receipts[0].Result, wantRetired) ||
+	if !reflect.DeepEqual(staged.Retired, wantRetired) ||
 		staged.Origins[0].LastSeq == capture.Origins[0].LastSeq {
 		t.Fatal("staged retired receipts or origins retained caller ownership")
 	}
@@ -112,12 +117,11 @@ func TestReceiptBaselineCaptureStagingRejectsMalformedCuts(t *testing.T) {
 			t.Fatal("fixture must use an opaque result")
 		}
 		member.State.Receipts[0].Result = nil
-		want, err := codec.EncodeCombinedReceiptBaseline(t.Context(), capture)
-		if err != nil {
-			t.Fatal(err)
-		}
+		// Golden from the original container encoder with a nil Original.
+		const wantSize = 1149
+		const wantDigest = "8f6de0884e326dde879fea38fc9ca75f539a36f00141679b65d389e90735a551"
 		digest, size, err := codec.DigestCombinedReceiptBaseline(t.Context(), capture)
-		if err != nil || digest != sha256.Sum256(want) || size != uint64(len(want)) {
+		if err != nil || size != wantSize || hex.EncodeToString(digest[:]) != wantDigest {
 			t.Fatalf("nil opaque result changed archive digest: %x, %d, %v", digest, size, err)
 		}
 	})
@@ -234,12 +238,12 @@ func TestSealedReceiptBaselineSourcePreservesCanonicalDigestAndRetryInput(t *tes
 		// stays byte-identical and its replay input must remain readable.
 		retired := producerRetiredSnapshot(t, detached.Policy, detached.Receipts.ClockHighWaterMillis, epoch)
 		streamed.Retired, detached.Retired = retired, retired
-		want, err := codec.EncodeCombinedReceiptBaseline(ctx, detached)
+		wantDigest, wantSize, err := codec.DigestCombinedReceiptBaseline(ctx, detached)
 		if err != nil {
 			t.Fatal(err)
 		}
 		gotDigest, gotSize, err := codec.DigestCombinedReceiptBaseline(ctx, streamed)
-		if err != nil || gotSize != uint64(len(want)) || gotDigest != sha256.Sum256(want) {
+		if err != nil || gotSize != wantSize || gotDigest != wantDigest {
 			t.Fatalf("streamed digest = %x, %d, %v", gotDigest, gotSize, err)
 		}
 	}

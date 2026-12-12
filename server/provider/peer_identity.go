@@ -34,7 +34,13 @@ type PeerIdentityRuntime struct {
 	closeErr     error
 }
 
-func NewPeerIdentityRuntime(config PeerIdentityConfig) (_ *PeerIdentityRuntime, cleanup func(), err error) {
+func NewPeerIdentityRuntime(config PeerIdentityConfig) (*PeerIdentityRuntime, func(), error) {
+	return newPeerIdentityRuntime(config, nil)
+}
+
+// A stopped transfer can borrow only the previously selected cohort. It does
+// not advance the membership checkpoint while trying to acquire an artifact.
+func newPeerIdentityRuntime(config PeerIdentityConfig, selected *peerauth.Cohort) (_ *PeerIdentityRuntime, cleanup func(), err error) {
 	explicit := config.ExpectedDomain != (peerauth.Domain{})
 	if explicit && (config.AuthMode != "oidc" || config.ExpectedOperatorKey == [32]byte{} || len(config.FixedMembers) < 1 || len(config.FixedMembers) > 31) ||
 		!explicit && (config.ExpectedOperatorKey != [32]byte{} || len(config.FixedMembers) != 0) {
@@ -76,6 +82,9 @@ func NewPeerIdentityRuntime(config PeerIdentityConfig) (_ *PeerIdentityRuntime, 
 		return nil, nil, err
 	}
 	if explicit && !slices.Equal(manifest.Members, config.FixedMembers) {
+		return nil, nil, peerauth.ErrMembership
+	}
+	if selected != nil && (config.StateMode != "resume" || manifest.Cohort() != *selected) {
 		return nil, nil, peerauth.ErrMembership
 	}
 	certPEM, err := readSecurityOperatorFile(config.CertFile, false, 64<<10)
@@ -161,7 +170,11 @@ func NewPeerIdentityRuntime(config PeerIdentityConfig) (_ *PeerIdentityRuntime, 
 	} else {
 		store, err = peerauth.ResumeStore(options)
 		if err == nil {
-			err = store.Apply(raw)
+			if selected == nil {
+				err = store.Apply(raw)
+			} else if cohort, liveErr := store.LiveCohort(); liveErr != nil || cohort != *selected {
+				err = errors.Join(peerauth.ErrMembership, liveErr)
+			}
 		}
 	}
 	if err != nil {

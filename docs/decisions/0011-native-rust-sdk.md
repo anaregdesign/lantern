@@ -324,18 +324,18 @@ trusting redundant fields in the rich envelope), never an invented typed reason
 ## Scope and consequences
 
 The [RPC matrix](../rust-sdk-v0.1-contract.md#rpc-coverage-against-the-go-sdk)
-includes every public LanternService RPC, Health Check, and the separate
-replication service. v0.1 ships receipt-less CRUD, bounded unary queries,
+records the v0.1 decision for LanternService, Health Check, and the
+replication surface at that time. v0.1 ships receipt-less CRUD, bounded unary queries,
 read-only status, and Health. The server's receipt capability/status RPCs
 and receipt-bearing mutations remain **post-v0.1**: current direct-online
 Add/conditional/Delete callers cannot claim original-result recovery.
-`BackupSnapshot` and the replication Subscribe/Snapshot/PeerStatus facades
-belong to post-v0.1 #1380. This is an SDK scope decision, **not** a claim
-that Subscribe is unavailable on a singleton: the production singleton
-registers the replication service and supports CDC
-([runbook](../ha-runbook.md#21-single-instance-mode-no-ha)).
-`BackupSnapshot` is a different stream and works on a singleton without
-a replication gate. Static client-side failover, discovery, browser/WASM,
+`BackupSnapshot` and legacy CDC were deferred to post-v0.1 work in #1380.
+The current Rust SDK uses public `WatchChanges` on standalone and HA
+Servers. The stream binds an opaque checkpoint to the responder and scoped
+request. Native peer replication uses separate private authority.
+`BackupSnapshot` authorizes a separate logical export on standalone and HA.
+See the [current stream contracts](../specification/queries.md#exports-change-stream-and-status).
+Static client-side failover, discovery, browser/WASM,
 offline storage, credential persistence, framework adapters, and peer
 administration are separate future decisions.
 

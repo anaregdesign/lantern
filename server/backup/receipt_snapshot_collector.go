@@ -19,11 +19,14 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/graphstore"
+	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
+	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
 )
 
 var errReceiptSnapshotCollect = errors.New("backup: invalid receipt Snapshot stream")
@@ -68,16 +71,18 @@ type ReceiptSnapshotCollectorLimits struct {
 }
 
 // ReceiptSnapshotCollectorConfig describes one unwired collector/stager.
-// TempDir owns only per-call temporary files. ExpectedPolicy and
-// ExpectedRetiredConfig are the local immutable active and aggregate retired
-// policies the candidate must satisfy.
+// TempDir anchors receive scratch. Native canonical files are unnamed on that
+// filesystem; a named creation fallback requires a protected sibling location.
+// ExpectedPolicy and ExpectedRetiredConfig are the local immutable active and
+// aggregate retired policies the candidate must satisfy.
 type ReceiptSnapshotCollectorConfig struct {
-	TempDir               string
-	Limits                ReceiptSnapshotCollectorLimits
-	ExpectedPolicy        mutationreceipt.Config
-	ExpectedRetiredConfig mutationreceipt.RetiredCatalogConfig
-	DefaultTTL            time.Duration
-	ConfigureGraph        func(*graphcache.GraphCache[string, *pb.Vertex]) error
+	TempDir                 string
+	Limits                  ReceiptSnapshotCollectorLimits
+	ExpectedNamespaceFormat string
+	ExpectedPolicy          mutationreceipt.Config
+	ExpectedRetiredConfig   mutationreceipt.RetiredCatalogConfig
+	DefaultTTL              time.Duration
+	ConfigureGraph          func(*graphcache.GraphCache[string, *pb.Vertex]) error
 	// CanonicalSpoolVolumeBudget optionally shares native canonical spool
 	// capacity with other scratch producers. It covers the combined
 	// canonical and counted Origin payload with an allowance for each file.
@@ -91,7 +96,8 @@ type ReceiptSnapshotCollectorConfig struct {
 // It has no reference to a serving graph, Store, origin tracker, HLC, WAL,
 // generation, or subscriber and therefore cannot publish a candidate.
 type ReceiptSnapshotCollector struct {
-	config ReceiptSnapshotCollectorConfig
+	config          ReceiptSnapshotCollectorConfig
+	openNativeSpool func(string, receiptSnapshotSpoolRole) (*os.File, error)
 }
 
 // ReceiptSnapshotCandidateMetadata is safe to inspect before a later atomic
@@ -195,7 +201,7 @@ func NewReceiptSnapshotCollector(config ReceiptSnapshotCollectorConfig) (*Receip
 	if config.DefaultTTL <= 0 {
 		return nil, errors.New("backup: receipt Snapshot collector requires a positive default TTL")
 	}
-	return &ReceiptSnapshotCollector{config: config}, nil
+	return &ReceiptSnapshotCollector{config: config, openNativeSpool: openNativeReceiptSnapshotSpool}, nil
 }
 
 func receiptSnapshotCollectError(format string, args ...any) error {
@@ -212,6 +218,16 @@ func (c *ReceiptSnapshotCollector) Collect(
 	return c.collect(ctx, stream, false)
 }
 
+// VerifyBounded validates an offline artifact through the native disk-backed
+// collector and discards its candidate without acquiring installation authority.
+func (c *ReceiptSnapshotCollector) VerifyBounded(ctx context.Context, stream ReceiptSnapshotStream) error {
+	candidate, err := c.collect(ctx, stream, true)
+	if err != nil {
+		return err
+	}
+	return candidate.Close()
+}
+
 func (c *ReceiptSnapshotCollector) collect(
 	ctx context.Context,
 	stream ReceiptSnapshotStream,
@@ -224,11 +240,20 @@ func (c *ReceiptSnapshotCollector) collect(
 		return nil, receiptSnapshotCollectError("collector or stream is nil")
 	}
 
-	spool, err := os.CreateTemp(c.config.TempDir, ".lantern-receipt-snapshot-*.stream")
+	var spool *os.File
+	var err error
+	if nativeInstall {
+		spool, err = c.openNativeSpool(c.config.TempDir, receiptSnapshotCanonical)
+	} else {
+		spool, err = os.CreateTemp(c.config.TempDir, ".lantern-receipt-snapshot-*.stream")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("backup: create receipt Snapshot spool: %w", err)
 	}
-	spoolPath := spool.Name()
+	var spoolPath string
+	if !nativeInstall {
+		spoolPath = spool.Name()
+	}
 	keepSpool := false
 	var volume *scratch.VolumeLease
 	var vertexIndex *receiptVertexIndex
@@ -252,13 +277,6 @@ func (c *ReceiptSnapshotCollector) collect(
 		}
 	}()
 	if budget := c.config.CanonicalSpoolVolumeBudget; nativeInstall && budget != nil {
-		// The canonical stream is consumed through its open descriptor.
-		// Unlink it before admission so the charge can always follow
-		// the descriptor's lifetime, without a named file leaking it.
-		if err := os.Remove(spoolPath); err != nil {
-			return nil, fmt.Errorf("backup: unlink private receipt Snapshot spool: %w", err)
-		}
-		spoolPath = ""
 		volume, err = budget.Reserve(ctx, spool, c.config.Limits.MaxCanonicalSpoolBytes, 1)
 		if err != nil {
 			return nil, fmt.Errorf("backup: reserve receipt Snapshot spool: %w", err)
@@ -266,7 +284,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	}
 
 	received := sha256.New()
-	var receiptWriter receiptSpoolSectionWriter
+	var receiptWriter, retirementWriter receiptSpoolSectionWriter
 	floorWriters := make(map[graphstore.FloorKind]*receiptSpoolSectionWriter)
 	var retainsDangling, hasSourceParts bool
 	var (
@@ -280,6 +298,10 @@ func (c *ReceiptSnapshotCollector) collect(
 			return nil, err
 		}
 		frame := stream.Msg()
+		if header := frame.GetHeader(); frameCount == 0 && header != nil &&
+			c.config.ExpectedNamespaceFormat != "" && header.GetNamespaceFormat() != c.config.ExpectedNamespaceFormat {
+			return nil, receiptSnapshotCollectError("Snapshot namespace format differs from the receiver")
+		}
 		if err := dataruntime.ValidateReceiptSnapshotFrame(frame); err != nil {
 			return nil, receiptSnapshotCollectError("%v", err)
 		}
@@ -297,7 +319,8 @@ func (c *ReceiptSnapshotCollector) collect(
 		if len(raw) == 0 || uint64(len(raw)) > c.config.Limits.MaxFrameBytes {
 			return nil, receiptSnapshotCollectError("frame exceeds byte limit")
 		}
-		if frame.GetOriginChunk() == nil && frameCount-state.originFrames == c.config.Limits.MaxFrames {
+		if frame.GetOriginChunk() == nil && frame.GetRetiredD4Chunk() == nil &&
+			frameCount-state.originFrames-state.retirementFrames == c.config.Limits.MaxFrames {
 			return nil, receiptSnapshotCollectError("frame count exceeds limit")
 		}
 		if uint64(len(raw)) > c.config.Limits.MaxTransportBytes-transportSize {
@@ -334,6 +357,9 @@ func (c *ReceiptSnapshotCollector) collect(
 		received.Write(raw)
 		if nativeInstall && frame.GetReceipt() != nil {
 			receiptWriter.add(canonicalSpoolSize, size[:], raw)
+		}
+		if frame.GetRetiredD4Chunk() != nil {
+			retirementWriter.add(canonicalSpoolSize, size[:], raw)
 		}
 		if kind := receiptSpoolFloorKind(frame); kind != 0 {
 			w := floorWriters[kind]
@@ -379,7 +405,7 @@ func (c *ReceiptSnapshotCollector) collect(
 	}
 	var digest [sha256.Size]byte
 	received.Sum(digest[:0])
-	bodyStart := 1 + state.originFrames + state.activeReceipts + state.retiredReceipts
+	bodyStart := 1 + state.originFrames + state.retirementFrames + state.activeReceipts + state.retiredReceipts
 	// Replays verify this exact admitted frame count, including the separately
 	// metered Origin frames. Raw offsets still refer to the whole wire spool.
 	spoolLimits := c.config.Limits
@@ -392,6 +418,12 @@ func (c *ReceiptSnapshotCollector) collect(
 		retainsDangling: retainsDangling,
 		hasSourceParts:  hasSourceParts,
 		vertices:        vertexIndex,
+	}
+	if state.retirementVerifier != nil {
+		header := envelope[0].GetHeader()
+		sealed.retirement = &sealedReceiptRetirement{
+			section: header.GetRetiredD4Section(), cutoff: state.retirementCutoff, spool: retirementWriter.seal(),
+		}
 	}
 	for kind, writer := range floorWriters {
 		sealed.floors[kind] = writer.seal()
@@ -408,7 +440,7 @@ func (c *ReceiptSnapshotCollector) collect(
 		)
 	} else {
 		frames := make([]*pb.SnapshotResponse, 0, int(frameCount))
-		err = visitVerifiedReceiptSnapshotSpool(ctx, spool, frameCount, canonicalSpoolSize, digest, c.config.Limits, func(_ uint64, raw []byte) error {
+		err = visitVerifiedReceiptSnapshotSpool(ctx, spool, sealed.full, c.config.Limits, 0, frameCount, func(_ uint64, raw []byte) error {
 			frame, err := decodeReceiptSnapshotSpoolFrame(raw)
 			if err == nil {
 				frames = append(frames, frame)
@@ -537,19 +569,23 @@ func receiptSnapshotFrameBytes(
 }
 
 type receiptSnapshotCollectState struct {
-	sawHeader       bool
-	sawFooter       bool
-	graphStarted    bool
-	activeEpoch     mutationreceipt.Epoch
-	activeReceipts  uint64
-	retiredReceipts uint64
-	originSpool     *snapshotorigin.Spool
-	originScratch   uint64
-	originFrames    uint64
-	originRowsLeft  uint64
-	graphFrames     uint64
-	previousReceipt mutationreceipt.ID
-	havePreviousRow bool
+	sawHeader          bool
+	sawFooter          bool
+	graphStarted       bool
+	activeEpoch        mutationreceipt.Epoch
+	activeReceipts     uint64
+	retiredReceipts    uint64
+	originSpool        *snapshotorigin.Spool
+	originScratch      uint64
+	originFrames       uint64
+	originRowsLeft     uint64
+	retirementVerifier *snapshotretirement.Verifier
+	retirementCutoff   hlc.Timestamp
+	retirementFrames   uint64
+	retirementComplete bool
+	graphFrames        uint64
+	previousReceipt    mutationreceipt.ID
+	havePreviousRow    bool
 
 	remainingRetiredPolicies  []*pb.ReceiptPolicy
 	materializedRetiredEpochs map[mutationreceipt.Epoch]struct{}
@@ -594,10 +630,19 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 		if metadata == nil || metadata.GetActivePolicy() == nil {
 			return receiptSnapshotCollectError("receipt metadata is missing")
 		}
+		if (metadata.GetOriginSection() != nil) != (header.GetRetiredD4Section() != nil) {
+			return receiptSnapshotCollectError("retired D4 section must accompany counted Origins")
+		}
 		if section := metadata.GetOriginSection(); section != nil {
 			if err := c.openReceiptSnapshotOrigins(ctx, header, section, nativeInstall, spoolRemaining, canonical, state); err != nil {
 				return err
 			}
+			cutoff, _ := archiveHLC(header.GetCutoffHlc())
+			verifier, err := snapshotretirement.NewVerifier(header.GetRetiredD4Section(), cutoff)
+			if err != nil {
+				return receiptSnapshotCollectError("%v", err)
+			}
+			state.retirementVerifier, state.retirementCutoff = verifier, cutoff
 		} else if uint64(len(metadata.GetOriginCutoffs())) > c.config.Limits.MaxOrigins {
 			return receiptSnapshotCollectError("origin count exceeds limit")
 		}
@@ -659,6 +704,22 @@ func (c *ReceiptSnapshotCollector) acceptReceiptSnapshotFrame(
 	}
 	if state.originRowsLeft != 0 {
 		return receiptSnapshotCollectError("body or footer before complete Origin section")
+	}
+	if chunk := frame.GetRetiredD4Chunk(); chunk != nil {
+		if state.retirementVerifier == nil || state.retirementComplete {
+			return receiptSnapshotCollectError("retired D4 chunk outside its counted section")
+		}
+		if err := state.retirementVerifier.Append(chunk, nil); err != nil {
+			return receiptSnapshotCollectError("%v", err)
+		}
+		state.retirementFrames++
+		return nil
+	}
+	if state.retirementVerifier != nil && !state.retirementComplete {
+		if err := state.retirementVerifier.Finish(); err != nil {
+			return receiptSnapshotCollectError("%v", err)
+		}
+		state.retirementComplete = true
 	}
 	if frame.GetFooter() != nil {
 		state.sawFooter = true
@@ -729,9 +790,20 @@ func (c *ReceiptSnapshotCollector) openReceiptSnapshotOrigins(
 	if !ok {
 		return receiptSnapshotCollectError("invalid counted Origin cutoff HLC")
 	}
-	spool, err := snapshotorigin.NewEphemeralReceiptSpool(
-		ctx, c.config.TempDir, count, section.GetSha256(), cutoff, c.config.CanonicalSpoolVolumeBudget, canonical,
-	)
+	budget := c.config.CanonicalSpoolVolumeBudget
+	open := func() (*os.File, error) {
+		file, err := c.openNativeSpool(c.config.TempDir, receiptSnapshotCountedOrigins)
+		if err != nil {
+			return nil, err
+		}
+		if budget == nil {
+			if err := privatefile.CheckSameVolume(canonical, file); err != nil {
+				return nil, errors.Join(err, file.Close())
+			}
+		}
+		return file, nil
+	}
+	spool, err := snapshotorigin.NewEphemeralReceiptSpool(ctx, open, count, section.GetSha256(), cutoff, budget, canonical)
 	if err != nil {
 		return fmt.Errorf("%w: open Origin spool: %w", errReceiptSnapshotCollect, err)
 	}
@@ -793,15 +865,17 @@ func writeReceiptSnapshotSpool(file *os.File, chunks ...[]byte) error {
 	return nil
 }
 
-// visitVerifiedReceiptSnapshotSpool checks the complete sealed bytes, including
-// sections that the visitor does not decode. Callers keep visited state private
-// until this returns successfully. The visitor borrows each frame until return.
+const skippedReceiptSpoolChunkBytes = 4 << 10
+
+// visitVerifiedReceiptSnapshotSpool checks the complete sealed section, but the
+// visitor only borrows frames in [start, end). Callers keep visited state private
+// until this returns successfully.
 func visitVerifiedReceiptSnapshotSpool(
 	ctx context.Context,
 	spool io.ReadSeeker,
-	frameCount, spoolBytes uint64,
-	digest [sha256.Size]byte,
+	section receiptSpoolSection,
 	limits ReceiptSnapshotCollectorLimits,
+	start, end uint64,
 	visit func(uint64, []byte) error,
 ) error {
 	if _, err := spool.Seek(0, io.SeekStart); err != nil {
@@ -809,13 +883,14 @@ func visitVerifiedReceiptSnapshotSpool(
 	}
 	hash := sha256.New()
 	reader := io.TeeReader(spool, hash)
-	if frameCount > limits.MaxFrames || spoolBytes > limits.MaxCanonicalSpoolBytes {
+	if start > end || end > section.frames ||
+		section.frames > limits.MaxFrames || section.size > limits.MaxCanonicalSpoolBytes {
 		return receiptSnapshotCollectError("invalid spool dimensions")
 	}
-	var raw []byte
+	var raw, skipped []byte
 	var prefix [4]byte
 	var total uint64
-	for index := range frameCount {
+	for index := range section.frames {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -824,23 +899,39 @@ func visitVerifiedReceiptSnapshotSpool(
 		}
 		size := uint64(binary.BigEndian.Uint32(prefix[:]))
 		if size == 0 || size > limits.MaxFrameBytes ||
-			size+4 > spoolBytes-total {
+			size+4 > section.size-total {
 			return receiptSnapshotCollectError("invalid spooled frame length")
 		}
-		if uint64(cap(raw)) < size {
-			capacity := min(limits.MaxFrameBytes, max(size, 2*uint64(cap(raw))))
-			raw = make([]byte, size, capacity)
-		}
-		raw = raw[:size]
-		if _, err := io.ReadFull(reader, raw); err != nil {
-			return receiptSnapshotCollectError("truncated frame: %v", err)
-		}
-		if err := visit(index, raw); err != nil {
-			return err
+		if index < start || index >= end {
+			if skipped == nil {
+				skipped = make([]byte, skippedReceiptSpoolChunkBytes)
+			}
+			for remaining := size; remaining != 0; {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				chunk := min(remaining, uint64(len(skipped)))
+				if _, err := io.ReadFull(reader, skipped[:chunk]); err != nil {
+					return receiptSnapshotCollectError("truncated frame: %v", err)
+				}
+				remaining -= chunk
+			}
+		} else {
+			if uint64(cap(raw)) < size {
+				capacity := min(limits.MaxFrameBytes, max(size, 2*uint64(cap(raw))))
+				raw = make([]byte, size, capacity)
+			}
+			raw = raw[:size]
+			if _, err := io.ReadFull(reader, raw); err != nil {
+				return receiptSnapshotCollectError("truncated frame: %v", err)
+			}
+			if err := visit(index, raw); err != nil {
+				return err
+			}
 		}
 		total += size + 4
 	}
-	if total != spoolBytes {
+	if total != section.size {
 		return receiptSnapshotCollectError("canonical spool size changed")
 	}
 	var trailing [1]byte
@@ -850,7 +941,7 @@ func visitVerifiedReceiptSnapshotSpool(
 		}
 		return receiptSnapshotCollectError("trailing spool bytes")
 	}
-	if !bytes.Equal(hash.Sum(nil), digest[:]) {
+	if !bytes.Equal(hash.Sum(nil), section.digest[:]) {
 		return receiptSnapshotCollectError("canonical spool changed after validation")
 	}
 	return ctx.Err()
@@ -899,7 +990,7 @@ func (c *ReceiptSnapshotCollector) validateCapturedStage(
 	if err := validateWholeStateArchiveEncoding(ctx, archive); err != nil {
 		return err
 	}
-	wholeState, err := stageDecodedReceiptWholeStateArchive(
+	wholeState, err := stageCapturedReceiptWholeState(
 		ctx,
 		archive,
 		c.config.ExpectedPolicy,

@@ -1,13 +1,30 @@
 package dataruntime
 
 import (
+	"testing"
+
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/authz"
 	"github.com/anaregdesign/lantern/server/internal/security"
-	"testing"
 )
+
+func TestProtectedReceiptRequiresOriginalResourceWithWholeDomainAuthority(t *testing.T) {
+	access := dataAccessFixture(t, []security.PermissionRule{
+		dataAccessRule("read", security.VertexRead, ""),
+		dataAccessRule("write", security.VertexWrite, ""),
+	})
+	if !access.AllowsAll(security.VertexRead) || !access.AllowsAll(security.VertexWrite) || !wholeReceiptAbsence(access) {
+		t.Fatal("fixture lacks whole-domain authority")
+	}
+	for _, kind := range []mutationreceipt.Kind{mutationreceipt.PutVertex, mutationreceipt.AddEdge} {
+		row := mutationreceipt.Receipt{Intent: mutationreceipt.Intent{Kind: kind}}
+		if allowsReceiptMutationResource(access, row) || allowsReceiptResource(access, row) {
+			t.Fatalf("whole-domain grant accepted %v without original resource", kind)
+		}
+	}
+}
 
 func TestReceiptVertexWriteAndDisclosureAreIndependent(t *testing.T) {
 	for _, readable := range []bool{false, true} {

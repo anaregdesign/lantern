@@ -1,8 +1,7 @@
 # Lantern HA runbook
 
-> Status: **Operator-facing runbook**, paired with the design spec
-> [`docs/replication.md`](replication.md). Whenever this document
-> disagrees with the RFC, the RFC wins — file an issue.
+> This runbook applies the [High availability specification](specification/ha.md).
+> See the [replication RFC](replication.md) for protocol details.
 > Tracking issue: [#192](https://github.com/anaregdesign/lantern/issues/192).
 
 This runbook tells operators how to run a Lantern cluster in
@@ -49,10 +48,11 @@ OFF; explicit OIDC still requires original authority provisioning, qualified
 native time, current quorum admission and policy. Public CDC uses Role-scoped `WatchChanges`. Raw peer
 Subscribe/Snapshot is never mounted on this public listener.
 
-Restart reopens the node’s Tarp volume and resumes its committed relay position.
-Graph-only startup can restore a missing volume from a private point. Receipt
-restart requires the existing database or a witnessed final backup restored
-explicitly. Recover native security state through its own procedures.
+Restart reopens the node’s Tarp volume and resumes its committed Relay position.
+Standalone GraphOnly startup can restore a missing volume from a private point.
+Peer startup and Receipt restart require an existing database or a witnessed
+final Backup restored explicitly. Recover native security state through its
+own procedures.
 
 Tarp cleans segments online. Lantern schedules key-ordered compaction after
 substantial changes and a quiet interval. The operator command supports
@@ -67,6 +67,10 @@ from fixed material and current intent. Distinct per-node TLS 1.3/mTLS identitie
 homogeneous mode/domain/generation/namespace are mandatory. DNS locates only
 approved peers. Renew the signed manifest before expiry (at most ten minutes);
 a lost renewal stops serving and peer work after bounded admission expires.
+The signed data manifest carries separate lease and cohort revisions. Renewing
+an unchanged roster advances the lease only. A topology change advances the
+cohort, including removal followed by a return to the earlier roster. The
+current data manifest and checkpoint require the signed cohort revision.
 
 The data pump obtains a certified Snapshot and tails each private Subscribe
 from the responder-local and per-origin cutoffs described in RFC §9. Data-lag
@@ -93,19 +97,105 @@ exits; local native/Compose conformance does not qualify a production deployment
 ### 2.3 Opt-in receipts
 
 `LANTERN_RECEIPT_MODE=graph-only` is the default; it offers no durable
-receipt proof. `fresh` and `restart` require a persistent Tarp directory, explicit
-stable nonzero NodeID and deployment epoch, and immutable positive receipt
-retention/entry/byte policy (see [env.md](env.md)). Only a fully certified
+receipt proof. Receipt requires a persistent Tarp directory, deployment epoch
+and immutable positive retention, entry and byte limits. Standalone Receipt
+requires an explicit stable `LANTERN_NODE_ID` and uses `fresh` for its first
+initialization. Native peer Receipt initializes the ledger while stopped and
+serves with `restart`; it reads its Origin from the enrolled native state. A
+supplied NodeID must match that Origin. Only a fully certified
 runtime with bearer authentication advertises `GetReceiptCapability` and
-three-state status. Its supported server mutation families are optional
-receipt-bearing Vertex Put (including `if_absent`), exact Vertex Delete,
-exact Edge Delete, and Edge Add with one explicit nonzero 24-byte
-`ContribID` per item. Put Edge and prefix Delete are excluded. Online
-Go/Node/Dart opt-in receipt APIs are merged in source. Merged offline
-0.4.0 source implements receipt reconciliation, but its publication and
-final #1399 release gates remain pending.
+three-state status. Read the responder's capability before using a
+receipt-bearing operation. The current [Graph specification](specification/graph.md)
+defines the eligible operation families and their exact results. A receipt Add
+supplies one explicit nonzero 24-byte `ContribID` per item. Edge Put and prefix
+Delete have no receipt contract.
 Receipt startup verifies its stored node identity, epoch and policy. A
 receipt peer requires the receipt-preserving Snapshot format.
+
+### 2.4 Enroll an empty D4 history
+
+Use the stopped-node `data-author` commands for every native data peer,
+including a provisioned one-member OIDC cohort.
+Set each node's absolute `LANTERN_DATA_AUTHOR_CUSTODY_FILE` on an independently
+owned persistent path outside the Graph, Search and Backup trees. Retain the
+entire custody directory, including the checkpoint, its lease and the reserved
+`.author-recovery-*` siblings under their existing names. Use the node's
+current signed workload configuration throughout. For Receipt, initialize with
+the shared durable `restart` configuration and qualified UTC.
+
+1. Run `data-author enrollment` on each stopped workload to read the public identity from its verified roster and local certificate. Review `domain_sha256`, `member_id`, and `public_key`, then pass those values to `data-author init --target PATH --domain-sha256 DIGEST --member-id ID --public-key KEY`. It gives that node a fresh Graph Origin. Run `data-author status --target PATH` to check enrollment and read the initialized Receipt policy fingerprint when applicable.
+2. Review one JSON plan with `domain_sha256`, `donor_member_id`, `format` (`graph-only` or `receipt`), the RFC3339 `starts` and `ends` of the coverage interval, and one `authors` entry per signed roster member. Each entry carries hex `member_id`, `origin`, and raw Ed25519 `public_key`. For Receipt, supply a `receipt` object with the 32-hex-character `epoch`, Go-duration `retention`, and integer `max_entries` and `max_bytes`. Lantern computes the fingerprint from these policy values. For GraphOnly, omit `receipt`.
+3. On the stopped donor, use `data-author propose-genesis --target PATH --plan PLAN --roster ROSTER` and save its binary output as a new proposal file. On the offline operator host, run `data-author sign-genesis --proposal PROPOSAL --plan PLAN --roster ROSTER --operator-key-file KEY_FILE` and save its binary output as the certificate. For Receipt, also supply `--issuance-directory PATH` pointing to a dedicated existing `0700` directory on the offline operator host. The signer durably records the first Receipt epoch and binds its exact policy and donor proposal before signing. Keep the directory and the operator key outside serving mounts and Graph backup or restore destinations. Use the same directory for every subsequent Receipt rotation in this deployment.
+4. While the certificate and workload lease admit activation, run `data-author activate-genesis --target PATH --certificate CERTIFICATE --roster ROSTER` on each stopped node using the same artifacts. An interrupted activation can leave custody in `Selecting` at epoch zero. Repeat `data-author activate-genesis` with the exact artifacts and retain the prepared custody files. Start ordinary serving after the checkpoint reports the matching active epoch.
+
+For an OFF or provisioned OIDC peer, step 4 can run during the first Server start. Set both
+`LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE` and
+`LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE` to the exact signed artifacts after
+stopped Graph initialization and operator signature. The Server uses its one
+existing workload time owner to verify and select genesis before adopting
+listeners. After an interruption, use the same artifact bytes. If workload
+membership already has a selected checkpoint, use its normal `resume` mode.
+Once active, standard restarts use the selected native certificate and custody.
+Omit both artifact settings after activation and retain the files in operator
+custody.
+
+For a new provisioned OIDC Receipt peer, `init-security --data-author` can
+perform step 1. Provide an absolute `LANTERN_DATA_DIR` and independent author
+custody path and set `LANTERN_RECEIPT_MODE=restart` with the selected epoch and
+policy. This initializes the empty ledger using the same qualified workload
+owner as control initialization. Read the generated Origin and policy with
+`data-author status`, complete steps 2 and 3 with the offline operator, then
+pass the signed artifacts to ordinary first startup. The OIDC Server reuses its
+own serving control authority's time lease for selection.
+
+Existing or missing history follows the [D4 reconciliation contract](specification/ha.md#cross-publisher-d4-coverage).
+The empty-history commands apply to newly enrolled Origins.
+
+### 2.5 Select a nonempty D4 successor
+
+Quiesce new Originals and verify that the intended donor covers every
+predecessor's final sequence and HLC. Stop the data authors before issuing
+fences. Retain the predecessor certificate and its exact signed roster.
+Review a successor plan with the genesis plan's fields plus `previous_epoch`,
+`previous_certificate_sha256`, `previous_roster_sha256`, `epoch`, and
+`active_roster_sha256`. The epochs and digests refer to the selected predecessor
+and the reviewed next roster. Preserve the receiver's independent checkpoint.
+
+1. Use `data-author fence --target PATH --plan PLAN --workload-key-file KEY_FILE` on each stopped predecessor with the same reviewed plan. Keep every binary fence and confirm that the reconciled donor contains each exact author point. For an ordinary Receipt successor, the plan's `receipt` policy must match the stopped nodes' current configuration.
+2. On the stopped donor, run `data-author propose-successor --target PATH --plan PLAN --roster ROSTER --artifact ARTIFACT`, supplying `--fence FILE` once per predecessor. The donor writes the artifact to a new path and emits the binary proposal. Use the exact artifact for approval and installation.
+3. On the offline operator host, run `data-author sign-successor --plan PLAN --prior-certificate PRIOR_CERTIFICATE --prior-roster PRIOR_ROSTER --roster ROSTER --artifact ARTIFACT --proposal PROPOSAL --operator-key-file KEY_FILE`, again supplying every `--fence FILE`. Save the binary certificate. Keep the signing key in offline custody.
+4. Use `data-author install-successor --target PATH --certificate CERTIFICATE --roster ROSTER --artifact ARTIFACT` on each stopped continuing author. The local checkpoint and exact selected native state must agree before restarting the node.
+5. To add a new Author to this history, initialize its stopped target with `data-author init` and confirm `phase unenrolled` with `data-author status`. Include its fresh Member, Graph Origin and workload key in the reviewed successor plan and signed active roster. Install the same signed successor and donor artifact using `data-author install-successor --target PATH --certificate CERTIFICATE --roster ROSTER --artifact ARTIFACT --plan PLAN --prior-certificate PRIOR_CERTIFICATE --prior-roster PRIOR_ROSTER`. Use the independently reviewed predecessor certificate and roster from step 3. The new Author must have an empty local native cut and both its Member and Graph Origin must be new to the predecessor cohort.
+6. After interruption in `Selecting`, use `data-author resume-successor --target PATH` to retry the exact staged generation or settle an already selected successor. A mismatch or expired interval requires review of the retained cut before bringing the node back into service. Start the node when `data-author status` reports the selected active successor epoch.
+
+#### Rotate the Receipt deployment epoch
+
+Keep the predecessor cohort and its exact active `restart` Receipt settings for
+fencing and donor preparation. In the reviewed successor plan, put the exact
+predecessor settings in `previous_receipt` and the exact next settings in
+`receipt`. Choose a fresh 32-hex-character `epoch` for the next settings,
+including for a rotation that keeps the policy unchanged. Review both objects
+even when the predecessor has no live Receipts.
+
+1. Before fencing, run `data-author reserve-receipt-epoch --plan PLAN --operator-key-file KEY_FILE --issuance-directory PATH` on the offline operator host. Use the directory retained at Receipt genesis. The reservation consumes the epoch even if the operation is abandoned. Preserve the directory across restarts and Graph restores.
+2. Follow steps 1 and 2 above using the predecessor settings. Every predecessor signs its exact frozen native cut and Receipt high-water alongside both policies. Prepare and retain the exact donor artifact emitted for the rotation.
+3. Follow step 3 above with `--issuance-directory PATH` and `--verification-scratch-dir SCRATCH`. Use an existing private `0700` scratch directory outside issuance custody. The operator verifies the artifact and its Receipt postings within a shared volume budget, then records the exact proposal before signing. `--verification-scratch-bytes` sets that budget and defaults to the artifact limit plus 128 MiB. If a certificate output is lost, repeat signing with the same plan and donor proposal.
+4. Persist the reviewed next `restart` Receipt settings for every continuing node. With those settings, follow step 4 above with `--plan PLAN`. Resume an interrupted selection using the same next settings and retained staged checkpoint. Restart only after custody settles the verified successor.
+
+To transfer the artifact over the private workload plane, first install it
+locally on the designated donor and start that donor on the selected successor.
+Set `LANTERN_DATA_AUTHOR_SNAPSHOT_ARTIFACT_FILE` to the exact private artifact and
+`LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR` to a dedicated pre-existing private
+`0700` directory on the donor. The donor verifies a sealed copy before it opens
+its private listener. The source file and publication spool occupy separate
+space. Shared scratch accounting charges the sealed copy and its metadata.
+Use `--from-peer` in place of `--artifact` on another stopped receiver with the
+active signed workload roster already selected in its membership checkpoint.
+The receiver still uses the certificate and roster from step 3, and a fresh
+Author still supplies the independently reviewed predecessor inputs in step 5.
+Once transfers are complete, omit both publication settings on the donor's
+next start to release the publication configuration. Transfer and selection
+must fit the original response admission and the signed successor interval.
 
 ---
 
@@ -421,12 +511,15 @@ configuration, renewal, browser, diagnostics and fencing contract.
 
 ## 6. Partition behaviour & split-brain
 
-Lantern is **AP**. Both sides of a partition keep accepting reads and
-writes. See RFC §[10](replication.md#10-partition--split-brain-analysis)
-for the full analysis. The operational summary:
+Lantern acknowledges local durable writes and replicates asynchronously.
+A partitioned node can serve while its local graph, workload and applicable
+authority admit the operation. Route traffic only to ready replicas. A node
+can lose readiness from lag or Search configuration mismatch, and serving
+can stop when workload, trusted time or OIDC authority expires.
+See the [High availability specification](specification/ha.md#routing-and-partition-behavior).
 
-`SearchVertices` is also available on both sides, but it is explicitly
-local/eventual: document membership, BM25 statistics, scores, and top-k order
+`SearchVertices` uses the answering node's admitted cut. Document membership,
+BM25 statistics, scores, and top-k order
 can differ until heal. Static SDK failover may therefore change a search
 response. Route user traffic only to ready replicas and wait for lag plus
 search-config signals to converge before comparing exact results.
@@ -621,25 +714,30 @@ security recovery each require their original continuity evidence. See §9.4 and
 
 When anti-entropy repeatedly reports a gap, compare the committed origin
 frontiers and retained history on the affected node and its healthy peers.
-The pump requests a Snapshot when retained replay cannot cover the missing
-prefix. Restarting a pod with its existing volume resumes from its durable cut.
+Pump and anti-entropy request a Snapshot when the donor reports
+`RETAINED_HISTORY_MISSING`. An enrolled receiver verifies the donor's signed
+counted Snapshot and reserved same-responder tail under its current D4
+certificate. Receipt mode additionally verifies its `RECEIPT` baseline and
+preserves the Receipt epoch as the local endpoint generation rotates.
 Inspect the signed peer configuration, Snapshot staging capacity and install
-errors if recovery stalls. Receipt mode requires a verified `RECEIPT` Snapshot
-and a contiguous tail. For a lost or damaged volume, use the
+errors if recovery stalls. Expired or changed D4 coverage requires the
+[stopped all-author workflow](#25-select-a-nonempty-d4-successor).
+
+If startup encounters a pending same-epoch recovery, it settles only the exact
+selected native candidate against the independent custody witness and current
+workload membership. Preserve the native directory and independent checkpoint
+if the receiver remains fenced. For a lost or damaged volume, use the
 [private recovery procedure](backup.md#private-recovery-for-tarp-storage).
 
 ### 9.2 Subscribe ring buffer overflow
 
-Symptom: `lantern_subscribe_dropped_total{reason="gapped"}`
-increments; the server replies `FailedPrecondition` (reason
-`gapped`). A closed live subscriber buffer first reconnects from the
-receiver's committed per-origin cursor; if that history is still retained,
-there is **no** Snapshot. A genuinely evicted origin prefix logs a
-`replication pump: peer transition` with `transition="snapshot_start"
-reason="gapped"` and triggers automatic Snapshot repair. After a verified
-Snapshot, the pump resumes from the later of the header and locally
-committed origin cutoffs; a tail evicted during the install can still
-require another repair.
+When `lantern_subscribe_dropped_total{reason="gapped"}` increments, a closed
+subscriber reconnects from the receiver's committed per-Origin cursor. A
+donor that proves the required prefix was evicted returns
+`RETAINED_HISTORY_MISSING`. The pump then logs `transition="snapshot_start"`
+with `reason="gapped"`. After verified selection, it claims the exact
+reserved tail. A lost reservation requires a fresh catch-up attempt from
+the new selected cut.
 
 Graph-only repair first stages the complete source stream in a private disk
 spool, including its EOF and final status, before opening the live install gate.
@@ -658,6 +756,13 @@ separate writable staging capacity when running with a read-only root filesystem
 Set the spool directory explicitly on a private volume.
 An unconfigured single-node server can start, but Snapshot installation fails
 before receiving source data.
+
+Before the first peer-mode GraphOnly start, follow the
+[stopped enrollment procedure](#24-enroll-an-empty-d4-history) against the
+configured Graph directory. Use the storage owner's identity and the same
+Graph budgets as the Server. Ordinary starts reopen the native directory and
+its independent author checkpoint. See the
+[private recovery procedure](backup.md) for destructive loss.
 
 OIDC graph-only derives `persistence_root/<node>/snapshot-spool` and validates
 its retained finite disk/frame profile from the node identity material. Native
@@ -699,13 +804,15 @@ are not a whole-process heap guarantee and do not by themselves qualify
 configured-source behavior or sustained-load convergence.
 
 Collection and detached validation leave an existing healthy node serving.
-Live replay then refuses public graph reads and writes while incrementally
-merging the verified image; it does not provide whole-image atomic replacement
-or rollback. A replay read, staging Close, storage or original-admission failure
-after Begin leaves partial effects behind the repair fault until a later
-verified repair. All
-owned payload/index files and owner descriptors must close before the original
-admission/context is checked again and verified finish can reopen serving.
+Managed Snapshot installation builds and checks a hidden generation. It
+selects Graph, Origin, Relay and applicable Receipt state together. For an
+enrolled Author, the selector preserves its exact local Origin and Original
+evidence, verifies the original response admission again and synchronizes a
+separate custody reservation with both possible settlement checkpoints on the
+custody filesystem. A refusal before native selection preserves the
+prior cut. An uncertain outcome keeps the affected runtime fenced for exact
+reopen. The installer releases payload and index files before verified finish
+reopens serving.
 
 On Linux/Darwin, active data files are unlinked before writing; process exit
 releases their storage and flock. The next owner may reclaim only exact reserved
@@ -787,16 +894,15 @@ authenticated boundary. Preserve content-free errors and private raw evidence.
 ### 9.4 Total-cluster loss
 
 Restart surviving nodes with their own existing Tarp volumes, node identities and
-configured receipt epochs. If a graph-only volume is lost, restore its private
-recovery point or rebuild from a healthy peer. If all volumes are lost,
-graph-only recovery can recover as far as the surviving backups.
-
-For receipt continuity, each node needs its current volume or a final backup
-taken after accepting traffic and incoming replication stopped. Recover that
-point explicitly using the independently retained node ID and cut SHA-256,
-then start the same node in `restart` mode. A previous scheduled backup can
-omit acknowledged operations. Keep any epoch whose final cut is unknown
-offline. Restore native authority and membership separately.
+configured Receipt epochs. Continued use of a replicated Origin or Receipt
+epoch after destructive loss requires a final backup taken after traffic and
+incoming replication stopped. Recover that point explicitly using the
+independently retained NodeID and cut SHA-256. Start recovered Receipt nodes
+in `restart` mode. A previous scheduled backup can omit acknowledged
+operations. If the final cut is unknown, keep the old Origin and epoch
+offline. Explicitly initialize a new Origin and reconcile it against
+authoritative data before routing to it. Restore native authority and
+membership separately.
 See the [private recovery procedure](backup.md).
 
 ---

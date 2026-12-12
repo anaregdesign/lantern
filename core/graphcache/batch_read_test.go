@@ -476,6 +476,7 @@ func TestVisitStoredConnectedVerticesWithoutColdSlots(t *testing.T) {
 			rows.PutVertex(w, gen, "a", vertex),
 			rows.PutVertex(w, gen, "b", graphstore.Vertex[string]{Value: "neighbor", HLC: stamp}),
 			putTestResetEdge(rows, w, gen, before, graphstore.Edge{HLC: stamp}, graphstore.Source{Weight: 1, HLC: stamp}),
+			rows.MarkSourceOrder(w, gen),
 		)
 	}); err != nil {
 		t.Fatal(err)

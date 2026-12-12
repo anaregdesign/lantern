@@ -23,6 +23,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/privatefile"
 	"github.com/anaregdesign/lantern/server/cmd/commandenv"
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
 )
 
 // fixtureProcess owns a production child and its private diagnostic log.
@@ -65,7 +66,7 @@ func fixtureEnvironment(node fixtureNode, overrides map[string]string) ([]string
 			return nil, errors.New("invalid fixture override")
 		}
 		_, locked := node.Environment[key]
-		if key == "LANTERN_PORT" || strings.HasPrefix(key, "LANTERN_TLS_") || strings.HasPrefix(key, "LANTERN_PEER_") || strings.HasPrefix(key, "LANTERN_SECURITY_") || strings.HasPrefix(key, "LANTERN_OIDC_") || strings.HasPrefix(key, "LANTERN_CDC_") {
+		if key == "LANTERN_PORT" || strings.HasPrefix(key, "LANTERN_TLS_") || strings.HasPrefix(key, "LANTERN_PEER_") || strings.HasPrefix(key, "LANTERN_SECURITY_") || strings.HasPrefix(key, "LANTERN_OIDC_") || strings.HasPrefix(key, "LANTERN_CDC_") || strings.HasPrefix(key, "LANTERN_DATA_AUTHOR_") {
 			locked = true
 		}
 		if locked && key != "LANTERN_METRICS_ADDR" && key != "LANTERN_LOG_LEVEL" {
@@ -106,16 +107,20 @@ func addFixtureReceipts(result *fixture, dir string) error {
 		if env["LANTERN_AUTH_MODE"] != "oidc" {
 			return errors.New("public receipt fixtures require OIDC admission")
 		}
-		delete(env, "LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR")
-		delete(env, "LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES")
-		delete(env, "LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES")
-		env["LANTERN_RECEIPT_MODE"] = "fresh"
-		env["LANTERN_RECEIPT_EPOCH"] = hex.EncodeToString(epoch[:])
-		env["LANTERN_RECEIPT_RETENTION"] = "1h"
-		env["LANTERN_RECEIPT_MAX_ENTRIES"] = "512"
-		env["LANTERN_RECEIPT_MAX_BYTES"] = "4194304"
+		setFixtureReceiptPolicy(env, "fresh", epoch)
 	}
 	return nil
+}
+
+func setFixtureReceiptPolicy(env map[string]string, mode string, epoch [16]byte) {
+	delete(env, "LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR")
+	delete(env, "LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES")
+	delete(env, "LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES")
+	env["LANTERN_RECEIPT_MODE"] = mode
+	env["LANTERN_RECEIPT_EPOCH"] = hex.EncodeToString(epoch[:])
+	env["LANTERN_RECEIPT_RETENTION"] = "1h"
+	env["LANTERN_RECEIPT_MAX_ENTRIES"] = "512"
+	env["LANTERN_RECEIPT_MAX_BYTES"] = "4194304"
 }
 
 // fixtureReadinessPoll owns one complete probe pass and its retained local
@@ -340,29 +345,73 @@ func (p *fixtureReadinessPoll) wait(ctx context.Context) error {
 }
 
 func initializeFixtureNodes(ctx context.Context, result *fixture, binary, dir string, overrides []map[string]string) error {
+	receiptGenesis := len(result.Nodes) != 0 && result.Nodes[0].Environment["LANTERN_RECEIPT_MODE"] == "fresh"
+	graphOnlyGenesis := result.qualifyGraphOnly
+	if graphOnlyGenesis {
+		if err := validateOIDCGraphOnlyFixture(*result, overrides); err != nil {
+			return err
+		}
+	}
+	if receiptGenesis {
+		if len(result.dataMembership.Members) != len(result.Nodes) || result.dataMembership.Domain.AuthMode != "oidc" {
+			return errors.New("first Receipt startup requires the complete original OIDC workload cohort")
+		}
+		for _, node := range result.Nodes {
+			if node.StartupFile == "" || node.initialized || node.Environment["LANTERN_RECEIPT_MODE"] != "fresh" ||
+				!filepath.IsAbs(node.Environment["LANTERN_DATA_DIR"]) {
+				return errors.New("first Receipt startup requires homogeneous uninitialized workloads with native Graph targets")
+			}
+		}
+		custody := filepath.Join(dir, "author-custody")
+		if err := os.Mkdir(custody, 0700); err != nil {
+			return err
+		}
+		for _, node := range result.Nodes {
+			delete(node.Environment, "LANTERN_NODE_ID")
+			node.Environment["LANTERN_RECEIPT_MODE"] = "restart"
+			node.Environment[envconfig.DataAuthorCustodyFile.Key()] = filepath.Join(custody, node.Name+".json")
+		}
+	}
+	args := []string{"init-security"}
+	if receiptGenesis {
+		args = append(args, "--data-author")
+	}
 	// Explicit initialization is a distinct native owner for each original node.
 	// Complete all initializations before opening any serving authority.
-	for i, node := range result.Nodes {
-		if node.StartupFile == "" || node.initialized {
-			continue
-		}
-		env, err := fixtureEnvironment(node, fixtureNodeOverrides(overrides, i))
-		if err != nil {
+	if result.prepareGraphOnly {
+		if err := initializePreparedGraphOnlySecurity(ctx, result, binary, dir); err != nil {
 			return err
 		}
-		log, err := privatefile.Create(filepath.Join(dir, node.Name+"-init.log"), os.O_WRONLY)
-		if err != nil {
-			return err
+	} else {
+		for i := range result.Nodes {
+			if err := initializeFixtureSecurityNode(ctx, &result.Nodes[i], binary, dir, fixtureNodeOverrides(overrides, i), args); err != nil {
+				return err
+			}
 		}
-		command := exec.CommandContext(ctx, binary, "init-security")
-		command.Env, command.Stdout, command.Stderr = env, log, log
-		runErr := command.Run()
-		closeErr := log.Close()
-		if runErr != nil || closeErr != nil {
-			return errors.Join(errors.New("explicit fixture security initialization failed; retain private init log"), runErr, closeErr)
-		}
-		result.Nodes[i].initialized = true
 	}
+	return initializeFixtureDataAuthors(ctx, result, binary, dir, overrides, receiptGenesis || graphOnlyGenesis)
+}
+
+func initializeFixtureSecurityNode(ctx context.Context, node *fixtureNode, binary, dir string, overrides map[string]string, args []string) error {
+	if node.StartupFile == "" || node.initialized {
+		return nil
+	}
+	env, err := fixtureEnvironment(*node, overrides)
+	if err != nil {
+		return err
+	}
+	log, err := privatefile.Create(filepath.Join(dir, node.Name+"-init.log"), os.O_WRONLY)
+	if err != nil {
+		return err
+	}
+	command := exec.CommandContext(ctx, binary, args...)
+	command.Env, command.Stdout, command.Stderr = env, log, log
+	runErr := command.Run()
+	closeErr := log.Close()
+	if runErr != nil || closeErr != nil {
+		return errors.Join(errors.New("explicit fixture security initialization failed; retain private init log"), runErr, closeErr)
+	}
+	node.initialized = true
 	return nil
 }
 
@@ -437,6 +486,11 @@ func serveFixture(ctx context.Context, result fixture, binary, dir, overridesFil
 	if err != nil {
 		return err
 	}
+	if result.graphOnlyFault != nil {
+		if err := result.graphOnlyFault.start(result); err != nil {
+			return err
+		}
+	}
 	for i, node := range result.Nodes {
 		env, err := fixtureEnvironment(node, overrides[i])
 		if err != nil {
@@ -476,7 +530,15 @@ func serveFixture(ctx context.Context, result fixture, binary, dir, overridesFil
 		startup, cancel = context.WithDeadline(ctx, result.launches[0].deadline)
 	}
 	err = waitFixtureReady(startup, result, children)
+	if err == nil && result.graphOnlyGenesis != nil {
+		result.GraphOnlyProof, err = proveOIDCGraphOnlyFixture(startup, result)
+	}
 	cancel()
+	if err == nil && result.graphOnlyFault != nil {
+		fault, stop := context.WithTimeout(ctx, min(readyTimeout, 30*time.Second))
+		result.GraphOnlyFaultProof, err = proveOIDCGraphOnlyFault(fault, result, children)
+		stop()
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -489,7 +551,10 @@ func serveFixture(ctx context.Context, result fixture, binary, dir, overridesFil
 
 	// Also stop the cohort if a child exits after readiness.
 	failure := make(chan struct{}, len(children))
-	for _, child := range children {
+	for i, child := range children {
+		if result.GraphOnlyFaultProof != nil && i == graphFaultFirstDonor {
+			continue // The fault proof joined its orderly departure before publication.
+		}
 		go func() { <-child.done; failure <- struct{}{} }()
 	}
 	select {

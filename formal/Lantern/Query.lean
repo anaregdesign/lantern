@@ -71,6 +71,7 @@ inductive Failure where
   | invalidCursor
   | staleCursor
   | unavailable
+  | indexIncomplete
   | resourceExhausted
   deriving DecidableEq, Repr
 
@@ -236,6 +237,13 @@ theorem different_cut_cannot_hydrate (cut : Cut) (rank : Ranked)
     (mismatch : cut.generation ≠ rank.generation ∨ cut.revision ≠ rank.revision) :
     hydrate cut rank = none := by
   rcases mismatch with mismatch | mismatch <;> simp [hydrate, mismatch]
+
+def foldedPrefixAdmissible (sourceOrder : Bool) (primarySources : Nat) : Bool :=
+  sourceOrder || decide (primarySources = 0)
+
+theorem unmarked_fold_requires_no_primary_sources (primarySources : Nat) :
+    foldedPrefixAdmissible false primarySources = true ↔ primarySources = 0 := by
+  simp [foldedPrefixAdmissible]
 
 /-- Induced traversals and exported edge frames select only live, admitted
 edges from the cut. Prefix filtering may admit the seed as a narrow exception
@@ -447,5 +455,21 @@ theorem exhausted_read_cannot_release_partial_page (charged budget : Nat) (page 
     (exhausted : budget < charged) :
     releasePage true charged budget page = .error .resourceExhausted := by
   simp [releasePage, exhausted]
+
+def releaseSearchPage (graphCertified storageOpened searchCertified : Bool)
+    (charged budget : Nat) (page : List α) : Except Failure (List α) :=
+  if !graphCertified then .error .unavailable
+  else if !(storageOpened && searchCertified) then .error .indexIncomplete
+  else releasePage true charged budget page
+
+theorem derived_outage_preserves_certified_graph_reads
+    (searchCertified : Bool) (charged budget : Nat) (page : List α) (within : charged ≤ budget) :
+    releaseSearchPage true false searchCertified charged budget page = .error .indexIncomplete ∧
+      releasePage true charged budget page = .ok page := by
+  simp [releaseSearchPage, releasePage, Nat.not_lt_of_ge within]
+
+theorem reopened_search_requires_certification (charged budget : Nat) (page : List α) :
+    releaseSearchPage true true false charged budget page = .error .indexIncomplete := by
+  simp [releaseSearchPage]
 
 end Lantern.Query

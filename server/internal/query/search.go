@@ -83,13 +83,22 @@ func (s *Engine[Hit]) SearchVertices(ctx context.Context, in Request, reader Rea
 		var truncated, limited bool
 		var pageErr error
 		if viewErr := reader.ReadPage(func() error {
-			hits, next, truncated, limited, pageErr = s.sessions.page(in.Cursor, requestHash, configFingerprint, int(limit), reserveOutput)
+			hits, next, truncated, limited, pageErr = s.sessions.page(ctx, in.Cursor, requestHash, configFingerprint, int(limit), reserveOutput)
 			return nil
 		}); viewErr != nil {
 			observation.Outcome, observation.Reason = "failed_precondition", "publication_gap"
 			return Page[Hit]{}, viewErr
 		}
 		if pageErr != nil {
+			if errors.Is(pageErr, context.Canceled) || errors.Is(pageErr, context.DeadlineExceeded) {
+				observation.Outcome, observation.Reason = searchContextOutcome(pageErr)
+				return Page[Hit]{}, searchFailure(ContextFailure, pageErr)
+			}
+			var admissionFailure *Failure
+			if errors.As(pageErr, &admissionFailure) && admissionFailure.Kind == AdmissionSaturated {
+				observation.Outcome, observation.Reason = "resource_exhausted", "admission"
+				return Page[Hit]{}, pageErr
+			}
 			if failure := searchResponseAdmissionError(pageErr, &observation); failure != nil {
 				return Page[Hit]{}, failure
 			}

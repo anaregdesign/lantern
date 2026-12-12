@@ -27,6 +27,10 @@ services:
         source: backup-0
         target: /data
         volume: {nocopy: true}
+      - type: volume
+        source: author-custody-0
+        target: /var/lib/lantern-author
+        volume: {nocopy: true}
     ports: !override ["127.0.0.1:${LANTERN_BENCH_PUBLIC_PORT_0:-6380}:6380"]
   lantern-1:
     environment:
@@ -39,6 +43,10 @@ services:
       - type: volume
         source: backup-1
         target: /data
+        volume: {nocopy: true}
+      - type: volume
+        source: author-custody-1
+        target: /var/lib/lantern-author
         volume: {nocopy: true}
     ports: !override ["127.0.0.1:${LANTERN_BENCH_PUBLIC_PORT_1:-6381}:6380"]
   lantern-2:
@@ -53,4 +61,12 @@ services:
         source: backup-2
         target: /data
         volume: {nocopy: true}
+      - type: volume
+        source: author-custody-2
+        target: /var/lib/lantern-author
+        volume: {nocopy: true}
     ports: !override ["127.0.0.1:${LANTERN_BENCH_PUBLIC_PORT_2:-6382}:6380"]
+volumes:
+  author-custody-0: {}
+  author-custody-1: {}
+  author-custody-2: {}

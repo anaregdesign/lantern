@@ -31,6 +31,9 @@ func TestStoredGraphStagingRestoresColdRowsOnAbort(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	c := NewGraphCacheWithStaging[string, string](time.Hour)
 	view, err := db.Read()
 	if err != nil {
@@ -93,6 +96,9 @@ func TestSparsePublishedVertexDropsOnlyPermanentIsolatedDescriptor(t *testing.T)
 		return errors.Join(rows.PutVertex(w, gen, endpoint, graphstore.Vertex[string]{Value: "before"}),
 			putTestResetEdge(rows, w, gen, key, graphstore.Edge{}, graphstore.Source{Weight: 1}))
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	graph := NewGraphCacheWithStaging[string, string](0)

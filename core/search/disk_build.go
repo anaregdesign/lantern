@@ -19,8 +19,11 @@ import (
 
 const (
 	diskBuildBatchBytes = 4 << 20
-	diskBatchCopies     = 3
-	diskBatchOpBytes    = 128
+	// A batch of tiny posting keys can use little DATA space while copying
+	// many B+tree pages. An unpublished base can flush at this row boundary.
+	diskBuildBatchOperations = 512
+	diskBatchCopies          = 3
+	diskBatchOpBytes         = 128
 )
 
 // Base zero is outside the build and enumeration domain.
@@ -146,7 +149,7 @@ func (b *diskBuildBatch) reserve(ctx context.Context, keyBytes, valueBytes int, 
 	size := keyBytes + valueBytes
 	next := b.sizer
 	err := next.Add(uint64(keyBytes), uint64(valueBytes))
-	if b.batch.Len() != 0 && (err != nil || size > diskBuildBatchBytes-b.bytes) {
+	if b.batch.Len() != 0 && (err != nil || size > diskBuildBatchBytes-b.bytes || b.batch.Len() == diskBuildBatchOperations) {
 		if err := b.flush(); err != nil {
 			return err
 		}
@@ -202,8 +205,8 @@ func BuildDiskBaseWithWorkspace(ctx context.Context, db *tarpstorage.SearchDB, b
 	return buildDiskBase(ctx, db, base, source, documents, analyzer, reserve, true, opts)
 }
 
-func newDiskMaintenanceReserve(maxDocumentBytes int, rowAssembly uint64) func(uint64) error {
-	limit := diskMaintenanceWorkspaceLimit(maxDocumentBytes, rowAssembly)
+func newDiskMaintenanceReserve(maxDocumentBytes int, rowAssembly uint64, batchOperations int) func(uint64) error {
+	limit := diskMaintenanceWorkspaceLimit(maxDocumentBytes, rowAssembly, batchOperations)
 	return func(bytes uint64) error {
 		if bytes > limit {
 			return ErrPreparationScratch
@@ -212,12 +215,12 @@ func newDiskMaintenanceReserve(maxDocumentBytes int, rowAssembly uint64) func(ui
 	}
 }
 
-func diskMaintenanceWorkspaceLimit(maxDocumentBytes int, rowAssembly uint64) uint64 {
+func diskMaintenanceWorkspaceLimit(maxDocumentBytes int, rowAssembly uint64, batchOperations int) uint64 {
 	// One production projection has at most source bytes + 1 fields. Use
 	// the existing conservative preparation bound as a ceiling, not a
 	// reservation. The batch can be live through any preparation stage.
 	fixed := uint64(preparationFixedBytes+preparationPerField+
-		diskBatchCopies*diskBuildBatchBytes+diskBatchOpBytes*tarp.MaxWriteBatchEntries) + rowAssembly
+		diskBatchCopies*diskBuildBatchBytes+diskBatchOpBytes*batchOperations) + rowAssembly
 	const perByte = preparationPerInputByte + preparationPerField
 	return fixed + perByte*min(uint64(maxDocumentBytes), (math.MaxUint64-fixed)/perByte)
 }
@@ -235,7 +238,7 @@ func buildDiskBase(ctx context.Context, db *tarpstorage.SearchDB, base uint64, s
 		// The legal logical key and opaque version widths are independent of
 		// searchable text. The reverse key's worst escaping dominates one
 		// document row, and neither backing is live during the other's encode.
-		consumerReserve = newDiskMaintenanceReserve(config.limits.MaxDocumentBytes, diskEscapedKeyWork(2*diskMaxKeyBytes))
+		consumerReserve = newDiskMaintenanceReserve(config.limits.MaxDocumentBytes, diskEscapedKeyWork(2*diskMaxKeyBytes), diskBuildBatchOperations)
 	}
 	readDocuments, reserve := documents.withWorkspace(reserve, consumerReserve)
 	if readDocuments == nil {

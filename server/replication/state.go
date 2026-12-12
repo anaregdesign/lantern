@@ -157,3 +157,9 @@ func (p *Pump) Snapshot() []PeerSnapshot {
 	}
 	return p.tracker.snapshot()
 }
+
+// ForgetPeerObservation drops the scoreboard owned by a retired signed member.
+// The worker's admission slot stays owned until its goroutine drains.
+func (p *Pump) ForgetPeerObservation(peer string) {
+	p.tracker.removePeer(peer)
+}

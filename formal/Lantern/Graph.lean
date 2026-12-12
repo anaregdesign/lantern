@@ -39,6 +39,41 @@ theorem explicit_nil_and_unset_are_distinct : LogicalValue.explicitNil ≠ Logic
   intro h
   cases h
 
+def decodeNilMarker (marker : Bool) : Option LogicalValue :=
+  if marker then some .explicitNil else none
+
+theorem explicit_nil_marker_admission :
+    decodeNilMarker true = some .explicitNil ∧ decodeNilMarker false = none := by
+  exact ⟨rfl, rfl⟩
+
+def vertexValueValid : LogicalValue → Prop
+  | .timestamp seconds nanos =>
+    -62135596800 ≤ seconds.toInt ∧ seconds.toInt ≤ 253402300799 ∧
+      nanos.toNat < 1000000000
+  | .duration seconds nanos =>
+    -315576000000 ≤ seconds.toInt ∧ seconds.toInt ≤ 315576000000 ∧
+      -1000000000 < nanos.toInt ∧ nanos.toInt < 1000000000 ∧
+      (0 < seconds.toInt → 0 ≤ nanos.toInt) ∧ (seconds.toInt < 0 → nanos.toInt ≤ 0)
+  | _ => True
+
+instance (value : LogicalValue) : Decidable (vertexValueValid value) := by
+  cases value <;> unfold vertexValueValid <;> infer_instance
+
+def admitVertexValue (value : LogicalValue) : Option LogicalValue :=
+  if vertexValueValid value then some value else none
+
+theorem admitted_value_is_exact (value accepted : LogicalValue) :
+    admitVertexValue value = some accepted ↔ vertexValueValid value ∧ value = accepted := by
+  by_cases valid : vertexValueValid value <;> simp [admitVertexValue, valid]
+
+theorem invalid_temporal_value_is_refused (seconds : Int64) (timestampNanos : UInt32)
+    (durationNanos : Int32) :
+    (¬ vertexValueValid (.timestamp seconds timestampNanos) →
+      admitVertexValue (.timestamp seconds timestampNanos) = none) ∧
+    (¬ vertexValueValid (.duration seconds durationNanos) →
+      admitVertexValue (.duration seconds durationNanos) = none) := by
+  constructor <;> intro invalid <;> simp [admitVertexValue, invalid]
+
 structure Vertex (Value : Type) where
   value : Value
   deadline : Deadline

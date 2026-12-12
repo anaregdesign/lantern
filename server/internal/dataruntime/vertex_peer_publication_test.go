@@ -1181,6 +1181,74 @@ func TestGraphOnlyPeerVertexPutSupersededRollbackKeepsCommittedCut(t *testing.T)
 	}
 }
 
+func TestGraphOnlyPeerEmptyVertexDeleteRetriesUnappliedOriginal(t *testing.T) {
+	ctx := t.Context()
+	donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+	s := receiver.Executor().WithTombstoneTTL(time.Hour)
+	result, err := donor.Executor().WithTombstoneTTL(time.Hour).Public().DeleteVertices(ctx, &pb.DeleteVerticesRequest{})
+	if err != nil || result.GetDeleted() != 0 || len(result.GetExisted()) != 0 {
+		t.Fatalf("public empty Vertex Delete = %v/%v", result, err)
+	}
+	originals := mustRetainedPayloads(t, donor.log)
+	if len(originals) != 1 {
+		t.Fatalf("donor retained %d entries, want one", len(originals))
+	}
+	original, ok := originals[0].Op.(*graphDeleteEffectEnvelope)
+	if !ok || original.Mutation.GetOp().GetDeleteVertices() == nil ||
+		len(original.Mutation.GetOp().GetDeleteVertices().GetKeys()) != 0 ||
+		original.Mutation.GetTombstoneExpiration() == nil {
+		t.Fatalf("donor did not publish a sequenced empty D4 Delete: %v", originals[0].Op)
+	}
+	peer, mutation := donor.NodeID(), proto.CloneOf(original.Mutation)
+	before := receiver.GraphStore().CommittedRevision()
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse empty Vertex relay")}
+	var usedGraphStage bool
+	write := receiver.tarp.stage
+	receiver.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+		keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+	) error {
+		if len(keys.Vertices) != 0 || len(keys.Edges) != 0 || len(keys.Contributions) != 0 {
+			t.Fatalf("empty relay planned Graph rows: %+v", keys)
+		}
+		usedGraphStage = writer != nil
+		if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+			return err
+		}
+		return refusal
+	}
+	err = s.ApplyMutation(ctx, mutation)
+	receiver.tarp.stage = write
+	if !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable ||
+		receiver.GraphStore().CommittedRevision() != before || receiver.log.Len() != 0 ||
+		requireCommittedOriginSequence(t, s, peer) != 0 {
+		t.Fatalf("refusal changed the selected cut: revision %d (was %d), relay %d, err %v",
+			receiver.GraphStore().CommittedRevision(), before, receiver.log.Len(), err)
+	}
+	pending := s.pendingMutations[peer][1]
+	if !usedGraphStage || s.publicationFaultCount != 0 || pending == nil || pending.applied || pending.faulted ||
+		pending.walOp != nil || !proto.Equal(pending.mutation, mutation) {
+		t.Fatalf("refusal must leave only the immutable unapplied delivery: staged=%t faults=%d pending=%+v",
+			usedGraphStage, s.publicationFaultCount, pending)
+	}
+	for range 2 {
+		if err := s.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := mustRetainedPayloads(t, receiver.log)
+	if len(entries) != 1 || requireCommittedOriginSequence(t, s, peer) != 1 || s.pendingMutations[peer] != nil {
+		t.Fatal("retry and duplicate did not select the Original exactly once")
+	}
+	want, err := encodeGraphDeleteEffectWAL(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := encodeGraphDeleteEffectWAL(entries[0].Op); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("receiver changed the original relay bytes: %v", err)
+	}
+}
+
 func TestGraphOnlyPeerVertexDeleteRetriesUnappliedOriginal(t *testing.T) {
 	for _, mode := range []string{"floor-free", "D4"} {
 		t.Run(mode, func(t *testing.T) {

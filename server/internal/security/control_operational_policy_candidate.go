@@ -16,7 +16,7 @@ func handoffOf(h *s2cHistoricalH) *S1Handoff {
 }
 
 func operationalPolicyChangeForH(h *S1Handoff) (operationalpolicy.Change, operationalpolicy.Group, bool) {
-	if h == nil || h.configured != nil {
+	if h == nil || h.isExactPrefixOperator() {
 		return operationalpolicy.Change{}, "", false
 	}
 	command, err := h.operation.command()

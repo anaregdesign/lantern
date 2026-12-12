@@ -2,7 +2,9 @@ package provider
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -143,6 +145,177 @@ func TestGraphStoreRequiredRestoreNeedsInitializedLanternManifest(t *testing.T) 
 	}
 	if !errors.Is(err, graphstore.ErrInvalidManifest) {
 		t.Fatalf("required restore from an uninitialized Tarp database returned %v", err)
+	}
+}
+
+func TestReplicatedGraphOnlyRequiresExplicitRecovery(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "graph")
+	points := filepath.Join(root, "points")
+	spool := filepath.Join(root, "spool")
+	if err := os.Mkdir(spool, 0700); err != nil {
+		t.Fatal(err)
+	}
+	environment := []string{
+		"LANTERN_AUTH_MODE=off",
+		"LANTERN_STRICT_CONFIG=true",
+		"LANTERN_DATA_DIR=" + dir,
+		"LANTERN_CDC_ENABLED=false",
+		"LANTERN_BACKUP_ENABLED=true",
+		"LANTERN_BACKUP_DIR=" + points,
+		"LANTERN_BACKUP_RESTORE_ON_START=true",
+		"LANTERN_BACKUP_RESTORE_REQUIRED=true",
+	}
+	peerEnvironment := append(append([]string(nil), environment...),
+		"LANTERN_PEER_LISTEN_ADDR=127.0.0.1:6381",
+		"LANTERN_PEER_DEPLOYMENT="+strings.Repeat("01", 16),
+		"LANTERN_PEER_MEMBERSHIP_MODE=resume",
+		"LANTERN_PEER_MEMBERSHIP_FILE="+filepath.Join(root, "peers.json"),
+		"LANTERN_PEER_MEMBERSHIP_STATE_FILE="+filepath.Join(root, "peers.state"),
+		"LANTERN_PEER_OPERATOR_PUBLIC_KEY_FILE="+filepath.Join(root, "operator.pub"),
+		"LANTERN_PEER_WORKLOAD_ID=spiffe://localhost/test",
+		"LANTERN_PEER_CERT_FILE="+filepath.Join(root, "tls.crt"),
+		"LANTERN_PEER_KEY_FILE="+filepath.Join(root, "tls.key"),
+		"LANTERN_PEER_TRUST_CA_FILE="+filepath.Join(root, "ca.crt"),
+		"LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR="+spool,
+		"LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES=134217728",
+		"LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES=33554432",
+	)
+	if _, err := NewConfig(peerEnvironment); !errors.Is(err, errDataAuthorUnbound) {
+		t.Fatalf("a native peer configuration without custody was accepted: %v", err)
+	}
+	peerConfig, err := NewConfig(append(peerEnvironment, "LANTERN_DATA_AUTHOR_CUSTODY_FILE="+filepath.Join(root, "custody")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := NewConfig(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(config *Config) (*dataruntime.ServingRuntime, func(), error) {
+		return NewServingRuntime(config.Receipts, NewCacheConfig(config), config.Search, config.MutationLog, config.Replication, config.Backup, nil)
+	}
+	node, err := backup.InitializeGraphStore(t.Context(), dir, config.Cache.TarpBudgets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configWithNode, err := NewConfig(append(environment, "LANTERN_NODE_ID="+hex.EncodeToString(node[:])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, closeRuntime, err := open(configWithNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRuntime)
+	backupper := backup.NewGraphStore(runtime, config.Backup, nil, nil)
+	point := func(value string) (string, [32]byte) {
+		t.Helper()
+		_, err := runtime.Executor().PutVertex(t.Context(), &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "data:key", Value: &pb.Vertex_String_{String_: value}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := backupper.BackupNow(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(points)
+		if err != nil || len(entries) == 0 {
+			t.Fatal(entries, err)
+		}
+		for i := len(entries) - 1; i >= 0; i-- {
+			if entries[i].IsDir() {
+				path := filepath.Join(points, entries[i].Name())
+				raw, err := os.ReadFile(filepath.Join(path, "cut.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return path, sha256.Sum256(raw)
+			}
+		}
+		t.Fatal("no private recovery point")
+		return "", [32]byte{}
+	}
+	scheduled, _ := point("scheduled")
+	final, digest := point("final")
+	closeRuntime()
+	if err := os.Rename(dir, filepath.Join(root, "fenced")); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("standalone startup shares destination volume budget", func(t *testing.T) {
+		bounded, err := NewConfig(append(environment, "LANTERN_NODE_ID="+hex.EncodeToString(node[:]),
+			"LANTERN_STORAGE_VOLUME_BUDGET_BYTES=1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, closeUnexpected, err := open(bounded)
+		if closeUnexpected != nil {
+			closeUnexpected()
+		}
+		if !errors.Is(err, scratch.ErrVolumeBudget) {
+			t.Fatalf("required restore bypassed the configured volume budget: %v", err)
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused standalone startup published data: %v", err)
+		}
+	})
+	_, closeUnexpected, err := open(peerConfig)
+	if closeUnexpected != nil {
+		closeUnexpected()
+	}
+	if err == nil || !strings.Contains(err.Error(), "independently witnessed final cut") {
+		t.Fatalf("peer startup failed to refuse a scheduled point: %v", err)
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("peer startup published data: %v", err)
+	}
+	if err := backup.RestoreGraphStore(t.Context(), scheduled, dir, config.Backup.InstanceID, node, digest); err == nil {
+		t.Fatal("scheduled point matched the independent final witness")
+	}
+	if err := backup.RestoreGraphStore(t.Context(), final, dir, config.Backup.InstanceID, node, digest); err != nil {
+		t.Fatal(err)
+	}
+	if _, cleanup, err := open(peerConfig); !errors.Is(err, errDataAuthorUnbound) || cleanup != nil {
+		t.Fatalf("peer startup accepted a witnessed Graph without D4 enrollment: %v", err)
+	}
+	reopened, closeReopened, err := open(configWithNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeReopened)
+	if reopened.NodeID() != node || reopened.Executor().LocalSeq(node) != 2 {
+		t.Fatalf("witnessed recovery changed the final local frontier for %x", node)
+	}
+	response, err := reopened.Executor().GetVertex(t.Context(), &pb.GetVertexRequest{Key: "data:key"})
+	if err != nil || response.GetVertex().GetString_() != "final" {
+		t.Fatalf("witnessed recovery returned %v, %v", response, err)
+	}
+	closeReopened()
+	if err := os.Rename(dir, filepath.Join(root, "restored")); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := backup.InitializeGraphStore(t.Context(), dir, config.Cache.TarpBudgets)
+	if err != nil || replacement == node || replacement == (hlc.NodeID{}) {
+		t.Fatalf("explicit replacement gave Origin %x: %v", replacement, err)
+	}
+	_, closeUnexpected, err = open(configWithNode)
+	if closeUnexpected != nil {
+		closeUnexpected()
+	}
+	if !errors.Is(err, graphstore.ErrNodeMismatch) {
+		t.Fatalf("replacement started under previous configured Origin: %v", err)
+	}
+	fresh, closeFresh, err := open(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeFresh)
+	if fresh.NodeID() != replacement || fresh.Executor().LocalSeq(replacement) != 0 {
+		t.Fatalf("new Origin did not open at an empty frontier: %x", fresh.NodeID())
 	}
 }
 

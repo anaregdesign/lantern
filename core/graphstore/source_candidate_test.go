@@ -284,11 +284,11 @@ func TestSourceCandidateAtomicSelectionRepreparesWithExactCensus(t *testing.T) {
 	assertSourceRetirementObservation(t, db, uint64(len(entries)*candidateFixtureSurvivors), candidateBytes)
 	if err := db.WithReadView(func(view *ReadView) error {
 		var seen int
-		for bucket, err := range rows.EdgeBuckets(ctx, view.Snapshot, view.Generation, "") {
+		for bucket, err := range rows.Recovery(view.Rows()).Edges(ctx, time.Time{}) {
 			if err != nil {
 				return err
 			}
-			if len(bucket.Sources) != candidateFixtureSurvivors+1 {
+			if bucket.Retained.Count != candidateFixtureSurvivors+1 {
 				t.Fatalf("logical scan included candidates or lost old Sources: %+v", bucket.EdgeEntry)
 			}
 			seen++

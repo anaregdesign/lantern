@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
@@ -193,26 +194,8 @@ func validateReceiptVertex(vertex *pb.Vertex) error {
 	if err := protoschema.RejectUnknownFields(vertex.ProtoReflect()); err != nil {
 		return fmt.Errorf("vertex Put %w", err)
 	}
-	if protoschema.IsNilPointer(vertex.GetValue()) {
-		return errors.New("vertex Put value has a typed-nil oneof")
-	}
-	switch value := vertex.GetValue().(type) {
-	case *pb.Vertex_String_:
-		if !utf8.ValidString(value.String_) {
-			return errors.New("vertex Put string value must be UTF-8")
-		}
-	case *pb.Vertex_Timestamp:
-		if value.Timestamp == nil || value.Timestamp.CheckValid() != nil {
-			return errors.New("vertex Put timestamp value is invalid")
-		}
-	case *pb.Vertex_Duration:
-		if value.Duration == nil || value.Duration.CheckValid() != nil {
-			return errors.New("vertex Put duration value is invalid")
-		}
-	case *pb.Vertex_Nil:
-		if !value.Nil {
-			return errors.New("vertex Put nil marker must be true")
-		}
+	if err := graphstorage.ValidateVertexValue(vertex); err != nil {
+		return err
 	}
 	if _, err := prototime.CheckedExpiration(vertex.GetExpiration()); err != nil {
 		return fmt.Errorf("vertex Put %w", err)

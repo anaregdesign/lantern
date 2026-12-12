@@ -92,7 +92,7 @@ def fixture(root, expected=None, receipt=True):
         serving.append(row)
         init = copy.deepcopy(row)
         init.update(Id=str(i + 4) * 64, Name=f"/{expected['project']}-{service}-security-init")
-        init["Config"]["Cmd"] = ["init-security"]
+        init["Config"]["Cmd"] = ["init-security", "--data-author"]
         init["Config"]["Image"] = expected["image_id"]
         init["Config"]["Labels"].update({"lantern.owner": "compose-security-initializer", "com.docker.compose.oneoff": "True"})
         init["State"].update(Status="exited", Running=False, Pid=0)

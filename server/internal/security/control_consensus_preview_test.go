@@ -349,7 +349,7 @@ func TestS2CPreviewTerminalReserveAndAggregateRefusal(t *testing.T) {
 		bounds := f.trust.bounds
 		bounds.Capsule.Bytes = uint64(len(s2TestEncode(t, f.genesis.state, f.genesis.roots))) + 100
 		var err error
-		f.trust, err = newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, bounds})
+		f.trust, err = newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: bounds})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +409,7 @@ func TestS2CPreviewExactCapsuleAndPayloadBounds(t *testing.T) {
 		bounds.PayloadBytes = uint64(len(s2TestEncode(t, s, f.genesis.roots)))
 		other := *f
 		var err error
-		other.trust, err = newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, bounds})
+		other.trust, err = newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: bounds})
 		if err != nil {
 			t.Fatal(err)
 		}

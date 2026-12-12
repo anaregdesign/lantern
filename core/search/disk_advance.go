@@ -17,6 +17,16 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+// An advance must retain a complete batch and footer until its sole Apply.
+const diskAdvanceOperations = 1024
+
+const (
+	// WorkDiskAdvancePlanOperations is the fixed admission for planned index edits.
+	WorkDiskAdvancePlanOperations WorkKind = "disk_advance_plan_operations"
+	// WorkDiskAdvanceBatchOperations is the fixed admission for the atomic Apply.
+	WorkDiskAdvanceBatchOperations WorkKind = "disk_advance_batch_operations"
+)
+
 // AdvanceDiskBase materializes a verified source suffix and due TTLs with one
 // atomic Tarp batch. The caller serializes index writers and publishes the
 // returned handle in the same ownership scope used for new Search captures.
@@ -29,16 +39,17 @@ func (idx *DiskIndex) AdvanceDiskBase(ctx context.Context, source DiskSource, ch
 
 // AdvanceDiskBaseWithWorkspace bounds the source quote and uses the rebuild
 // workspace ceiling for preparation, overlay, derived reads and rewrites,
-// plan, and staged writes through footer encoding. A refusal is
+// plan, and staged writes through footer encoding. Planning and staging each
+// enforce the same operation limit, including the footer. A refusal is
 // ErrBudgetExceeded and leaves the existing footer intact so the caller may
-// rebuild. Tarp's internal Apply is separate. Analyzers without a workspace
-// contract use AdvanceDiskBase semantics.
+// rebuild. The workspace covers Search-owned copies before Tarp applies the
+// batch. Analyzers without a workspace contract use AdvanceDiskBase semantics.
 func (idx *DiskIndex) AdvanceDiskBaseWithWorkspace(ctx context.Context, source DiskSource, changes DiskDocumentSource, budget Budget) (*DiskIndex, error) {
 	if _, ok := idx.config.analyzer.(analysis.WorkspaceDocumentAnalyzer); !ok {
 		documents, _ := changes.withWorkspace(nil, nil)
 		return idx.AdvanceDiskBase(ctx, source, documents, budget)
 	}
-	documents, reserve := changes.withWorkspace(nil, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes, 0))
+	documents, reserve := changes.withWorkspace(nil, newDiskMaintenanceReserve(idx.config.limits.MaxDocumentBytes, 0, diskAdvanceOperations))
 	current, err := idx.advanceDiskBase(ctx, source, documents, budget, reserve)
 	if errors.Is(err, ErrPreparationScratch) {
 		return nil, errors.Join(ErrBudgetExceeded, err)
@@ -87,7 +98,14 @@ func (idx *DiskIndex) advanceDiskBase(ctx context.Context, source DiskSource, ch
 
 	p := &diskAdvancePlan{
 		query: q, rows: make(map[string]diskAdvanceRow), terms: make(map[Token]*diskTermRewrite),
-		footer: idx.footer,
+		footer: idx.footer, operations: 1, // Reserve the final footer.
+	}
+	// The new forward rows are generated from these postings only during
+	// publication. Admit them before preparing rewrites or sorting references.
+	for _, term := range q.overlay.terms {
+		if err := p.reserveOperations(len(term.postings)); err != nil {
+			return nil, err
+		}
 	}
 	p.footer.Source, p.footer.Stats = source, q.stats
 	for id := range q.overlay.addedDocs {
@@ -148,6 +166,7 @@ type diskAdvancePlan struct {
 	terms       map[Token]*diskTermRewrite
 	footer      diskFooter
 	bytes       int
+	operations  int
 	stagedBytes uint64
 	inputBytes  uint64 // live input backing not already in the plan or batch
 }
@@ -195,8 +214,19 @@ func (p *diskAdvancePlan) readTermRow(token Token) ([]byte, []byte, error) {
 	return key, value, err
 }
 
-func (p *diskAdvancePlan) reserveRow(key []byte, size int) error {
+func (p *diskAdvancePlan) reserveOperations(count int) error {
 	if err := p.query.work.check(); err != nil {
+		return err
+	}
+	if count > diskAdvanceOperations-p.operations {
+		return &BudgetExceededError{Kind: WorkDiskAdvancePlanOperations, Limit: diskAdvanceOperations}
+	}
+	p.operations += count
+	return nil
+}
+
+func (p *diskAdvancePlan) reserveRow(key []byte, size int) error {
+	if err := p.reserveOperations(1); err != nil {
 		return err
 	}
 	// The plan allowance covers the encoded key and the map's string.
@@ -366,6 +396,10 @@ func (p *diskAdvancePlan) removeDocument(id uint64) error {
 			return err
 		}
 		if err := q.work.visit(WorkDiskReadBytes, int64(len(row.Key)+len(row.Value))); err != nil {
+			return err
+		}
+		// Each old forward row will be deleted from this same pinned cut.
+		if err := p.reserveOperations(1); err != nil {
 			return err
 		}
 		encoded := row.Key[len(prefix):]
@@ -584,6 +618,10 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 	sizer := idx.db.WriteBatchSizer()
 	var payload uint64
 	stage := func(key, value []byte, remove bool) error {
+		operations := batch.Len() + 1
+		if operations > diskAdvanceOperations {
+			return &BudgetExceededError{Kind: WorkDiskAdvanceBatchOperations, Limit: diskAdvanceOperations}
+		}
 		size := uint64(len(key)) + uint64(len(value))
 		if err := sizer.Add(uint64(len(key)), uint64(len(value))); err != nil {
 			return errors.Join(ErrBudgetExceeded, err)
@@ -592,7 +630,7 @@ func (p *diskAdvancePlan) publish(ctx context.Context) (*DiskIndex, error) {
 			if size > math.MaxUint64-payload {
 				return ErrPreparationScratch
 			}
-			next, err := diskBatchWorkspaceBytes(payload+size, batch.Len()+1)
+			next, err := diskBatchWorkspaceBytes(payload+size, operations)
 			if err != nil {
 				return err
 			}

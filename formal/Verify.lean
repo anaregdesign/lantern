@@ -3,7 +3,13 @@ import Lantern.Composition
 import Lantern.Contract
 import Lantern.Durability
 import Lantern.Graph
+import Lantern.HA
+import Lantern.HA.Membership
+import Lantern.Implementation
 import Lantern.Query
+import Lantern.Security
+import Lantern.Service
+import Lantern.Storage
 
 open Lean Elab Command System
 

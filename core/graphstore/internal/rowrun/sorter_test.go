@@ -64,6 +64,40 @@ func TestRowSortSpillsAndRewindsFinalEdits(t *testing.T) {
 	t.Fatal("missing spool corruption error")
 }
 
+func TestRowSortStorageRootSpillsOutsideInventory(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(parent, "graph")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sorter := NewAtStorageRoot(t.Context(), root, 4, nil)
+	t.Cleanup(func() {
+		if err := sorter.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for i := range maxPendingEntries + 1 {
+		if err := sorter.Set(binary.BigEndian.AppendUint32(nil, uint32(i)), nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sorter.Seal(); err != nil || sorter.run == nil {
+		t.Fatalf("did not spill: %v", err)
+	}
+	path := sorter.run.file.Name()
+	if filepath.IsAbs(path) {
+		if filepath.Dir(path) != parent {
+			t.Fatalf("fallback run was not created in the sibling directory: %q", path)
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("fallback has a live name: %v", err)
+		}
+	}
+}
+
 func TestRowSortCanceledRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

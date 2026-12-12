@@ -2,10 +2,13 @@ package security
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestAuthorityHistoricalVersionAndBounds(t *testing.T) {
@@ -112,6 +115,47 @@ func TestAuthorityHistoricalNativeReservationRequired(t *testing.T) {
 	state, outcome, _, err := o.LookupOriginal(h.ID)
 	if err != nil || state != S1Known || outcome == nil {
 		t.Fatal(state, err)
+	}
+}
+
+func TestAuthorityHistoricalBrowserIssueRequiresExplicitProfile(t *testing.T) {
+	f, keys := authorityTestFixture(t, 3)
+	h, operation := authorityTestHeader(t, f)
+	low, _ := h.Time.utcTimes()
+	evidence := h.Credential.Token
+	evidence.Mode, evidence.Profile, evidence.Nonce = "code", "oidc-id", [32]byte{7}
+	evidence.Code = CodeAuthenticationEvidence{Flow: "login", Transaction: [32]byte{8}, Exchange: [32]byte{9}, Nonce: evidence.Nonce, PKCE: [32]byte{10}, CreatedAt: low.Add(-20 * time.Second), ConsumedAt: low.Add(-10 * time.Second), ExpiresAt: low.Add(time.Minute)}
+	h.Authentication.Provenance = BrowserCode
+	h.Credential.Kind = "code"
+	h.Credential.Enrollment, h.Credential.HumanNamespace = [32]byte{}, [32]byte{}
+	h.Credential.DerivedStart = authorityCredentialStart(h.Credential)
+	verification, err := evidence.Commitment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Credential.Verification = verification
+	session := &Session{Profile: BrowserCookieProfile, IssuerConfigRevision: 1, Identity: operation.actor, CSRFDigest: strings.Repeat("b", 64), Digest: strings.Repeat("a", 64), CreatedAt: low, ExpiresAt: low.Add(MaxSessionLifetime)}
+	op, err := NewS1Operation(operation.actor, operation.reviewed, S1Command{Kind: S1IssueSession, Session: session, SessionLineage: h.Lineage}, DefaultPolicyLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.OperationDigest = op.digest
+	explicit := authorityTestSealHeader(t, f, keys[1], h, op)
+	if verified, err := verifyHistoricalH(f.trust, explicit); err != nil || verified.handoff.operation != op {
+		t.Fatal("explicit browser profile lost its signed operation", err)
+	}
+	for _, field := range []string{"", `"profile":"",`} {
+		retired := op
+		retired.canonical = strings.Replace(op.canonical, `"profile":"browser_cookie",`, field, 1)
+		if retired.canonical == op.canonical {
+			t.Fatal("fixture did not encode a retired browser profile")
+		}
+		retired.digest = sha256.Sum256(retired.Encode())
+		h.OperationDigest = retired.digest
+		signed := authorityTestSealHeader(t, f, keys[1], h, retired)
+		if _, err := verifyHistoricalH(f.trust, signed); err == nil {
+			t.Fatal("signed browser issue without an explicit profile was accepted")
+		}
 	}
 }
 

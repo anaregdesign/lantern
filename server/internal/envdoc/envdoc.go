@@ -4,7 +4,7 @@
 // provider.LoadConfig(reader). The reference checks that the resulting keys match the schema:
 // a variable added without a description here, or a description left behind
 // after a variable is removed, fails Render (and with it `go generate` and the
-// generated-code CI check). Retired authentication settings have separate
+// generated-code CI check). Retired authentication and peer settings have separate
 // documentation-only metadata; they are rejected by presence, never parsed.
 // See #847.
 package envdoc
@@ -134,6 +134,13 @@ func Render(specs []envconfig.Spec) (string, error) {
 	sort.Strings(retiredKeys)
 	for _, key := range retiredKeys {
 		fmt.Fprintf(&b, "| `%s` | %s |\n", key, retiredAuthDescriptions[key])
+	}
+	b.WriteString("\n## Retired peer settings\n\n")
+	b.WriteString("Explicit presence of any of these keys fails startup, including an empty\n")
+	b.WriteString("value or a case variant. Use the private workload listener, signed membership\n")
+	b.WriteString("and its workload TLS settings for HA.\n\n")
+	for _, key := range envconfig.RetiredPeerSettingNames() {
+		fmt.Fprintf(&b, "- `%s`\n", key)
 	}
 	return b.String(), nil
 }

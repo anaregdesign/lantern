@@ -76,7 +76,7 @@ func (p currentCredentialProducer) VerifyCurrentCredential(ctx context.Context, 
 	if p.kind == "native-session" {
 		digest, valid := security.NativeCredentialDigest(p.bearer)
 		session, known := snapshot.Session(digest)
-		if !valid || !known || session.CredentialProfile() != security.NativeEndUserProfile {
+		if !valid || !known || session.Profile != security.NativeEndUserProfile {
 			return security.CurrentCredentialFacts{}, oidc.ErrInvalidToken
 		}
 		if _, _, active := snapshot.SessionAccess(digest, high); !active {

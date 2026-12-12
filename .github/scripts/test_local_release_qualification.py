@@ -956,12 +956,14 @@ func main() {
             driver = self.make_driver(Path(temporary))
             row = identity(driver)
             row[7:14] = [IMAGE, "/manual-test-lantern-0-security-init", "compose-security-initializer",
-                         "True", "lantern-owned-init.ABC123", '["/app/lantern"]', '["init-security"]']
+                         "True", "lantern-owned-init.ABC123", '["/app/lantern"]', '["init-security","--data-author"]']
             self.assertTrue(driver.owned_row(row))
             for field in (7, 8, 9, 10, 11, 12, 13):
                 changed = list(row)
                 changed[field] = ""
                 self.assertFalse(driver.owned_row(changed), field)
+            row[13] = '["init-security"]'
+            self.assertFalse(driver.owned_row(row))
 
     def test_root_volume_initializer_requires_scoped_nonce_name_image_and_redacted_command_shape(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -978,6 +980,30 @@ func main() {
                 self.assertFalse(driver.owned_row(changed), field)
             row[13] = "[]"
             self.assertFalse(driver.owned_row(row))
+
+    def test_enrolled_author_preparer_has_fixed_command_and_mount_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            driver = self.make_driver(Path(temporary))
+            row = identity(driver)
+            row[7:13] = [IMAGE, "/manual-test-lantern-0-author-status", "compose-author-preparer",
+                         "True", "lantern-owned-init.ABC123", '["/app/lantern"]']
+            profile = {"Cmd": ["data-author", "status", "--target", "/state/graph", "--json"],
+                       "NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False, "AutoRemove": False,
+                       "CapDrop": ["ALL"], "CapAdd": None, "SecurityOpt": ["no-new-privileges:true"],
+                       "PidsLimit": 64, "PortBindingCount": 0, "VolumesFromCount": 0, "NoTmpfs": True,
+                       "PublishAllPorts": False, "BindCount": 0, "Mounts": [], "HostMounts": []}
+            for kind, target, name in (("bind", "/run/lantern-config", ""), ("volume", "/state", "manual-test_state-0"),
+                                       ("volume", "/var/lib/lantern-author", "manual-test_author-0")):
+                profile["HostMounts"].append({"Type": kind, "Target": target, "ReadOnly": kind == "bind", "NoCopy": kind == "volume"})
+                profile["Mounts"].append({"Type": kind, "Destination": target, "RW": kind == "volume", "Name": name})
+            row[13] = json.dumps(profile)
+            self.assertTrue(driver.owned_row(row))
+            for changed in (dict(profile, Cmd=["data-author", "fence"]), dict(profile, NetworkMode="bridge"),
+                            dict(profile, HostMounts=profile["HostMounts"][:-1]),
+                            dict(profile, Mounts=profile["Mounts"][:-1] + [dict(profile["Mounts"][-1], Name="manual-test_state-0")]),
+                            dict(profile, Mounts=profile["Mounts"][:-1] + [dict(profile["Mounts"][-1], Name="foreign_author-0")])):
+                row[13] = json.dumps(changed)
+                self.assertFalse(driver.owned_row(row), changed)
 
     def test_bind_probe_requires_full_identity_fixed_busybox_command_and_resource_profile(self):
         with tempfile.TemporaryDirectory() as temporary:

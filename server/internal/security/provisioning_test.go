@@ -22,11 +22,20 @@ func TestGenerateProvisioningFixedTopologiesAndSeparateKeys(t *testing.T) {
 	for _, count := range []int{1, 3, 31} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			options := provisioningTestOptions(t, count, "linux")
+			machinePublic, machineKey, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			machinePEM, err := provisioningKeyPEM(machineKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			options.MachineOperator = [32]byte(machinePublic)
 			bundle, err := GenerateProvisioning(options)
 			if err != nil || len(bundle.Nodes) != count {
 				t.Fatal("fixed topology generation failed", err)
 			}
-			publicKeys := make(map[[32]byte]bool, 3*count+3)
+			publicKeys := make(map[[32]byte]bool, 3*count+4)
 			addKey := func(key []byte) {
 				t.Helper()
 				digest := sha256.Sum256(key)
@@ -35,6 +44,7 @@ func TestGenerateProvisioningFixedTopologiesAndSeparateKeys(t *testing.T) {
 				}
 				publicKeys[digest] = true
 			}
+			addKey(machinePublic)
 			for _, raw := range [][]byte{bundle.Operator.CAKeyPEM, bundle.Operator.ControlKeyPEM, bundle.Operator.DataKeyPEM} {
 				block, _ := pem.Decode(raw)
 				key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
@@ -45,7 +55,7 @@ func TestGenerateProvisioningFixedTopologiesAndSeparateKeys(t *testing.T) {
 			}
 			for i, node := range bundle.Nodes {
 				d := provisioningTestDocument(t, node.AuthorityJSON)
-				if d.Participant.Member != uint32(i+1) || len(d.Genesis.Members) != count || len(d.Genesis.Origins) != count ||
+				if d.Genesis.MachineOperator != options.MachineOperator || d.Participant.Member != uint32(i+1) || len(d.Genesis.Members) != count || len(d.Genesis.Origins) != count ||
 					d.Participant.Incarnation != d.Genesis.Origins[i].Incarnation || node.CurrentProfile.Binding() != node.DataDomain.CurrentProfile {
 					t.Fatal("generated node was not enrolled into the exact original topology")
 				}
@@ -74,7 +84,7 @@ func TestGenerateProvisioningFixedTopologiesAndSeparateKeys(t *testing.T) {
 				addKey(pair.PrivateKey.(ed25519.PrivateKey).Public().(ed25519.PublicKey))
 				addKey(ed25519.PrivateKey(d.Identity.VotingKey).Public().(ed25519.PublicKey))
 				addKey(ed25519.PrivateKey(d.OriginKey).Public().(ed25519.PublicKey))
-				for _, secret := range [][]byte{bundle.Operator.CAKeyPEM, bundle.Operator.ControlKeyPEM, bundle.Operator.DataKeyPEM} {
+				for _, secret := range [][]byte{bundle.Operator.CAKeyPEM, bundle.Operator.ControlKeyPEM, bundle.Operator.DataKeyPEM, machinePEM} {
 					if bytes.Contains(node.AuthorityJSON, bytes.TrimSpace(secret)) {
 						t.Fatal("operator signer entered serving authority")
 					}

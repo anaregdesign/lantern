@@ -21,7 +21,7 @@ class PrepareTest(unittest.TestCase):
             self.assertFalse((private / "material/identity").exists())
             self.assertFalse((private / "operator/custody").exists())
             self.assertFalse((private / "state").exists())
-            identities, epochs = set(), set()
+            epochs = set()
             for i in range(3):
                 node = private / f"config/lantern-{i}"
                 config = json.loads((node / "startup.json").read_text())
@@ -30,10 +30,9 @@ class PrepareTest(unittest.TestCase):
                 self.assertEqual(config["node"], f"node-{i + 1}")
                 self.assertNotIn("api_audience", config["issuers"][0])
                 entries = dict(line.split("=", 1) for line in (node / "receipt.env").read_text().splitlines())
-                identities.add(entries["LANTERN_NODE_ID"])
+                self.assertEqual(set(entries), {"LANTERN_RECEIPT_EPOCH"})
                 epochs.add(entries["LANTERN_RECEIPT_EPOCH"])
                 self.assertTrue(all(re.fullmatch(r"[0-9a-f]{32}", value) and int(value, 16) for value in entries.values()))
-            self.assertEqual(len(identities), 3)
             self.assertEqual(len(epochs), 1)
             for entry in private.rglob("*"):
                 self.assertEqual(entry.stat().st_mode & 0o777, 0o700 if entry.is_dir() else 0o600)
@@ -41,7 +40,9 @@ class PrepareTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 PREPARE.prepare(private)
             self.assertEqual((private / "config/lantern-0/receipt.env").read_bytes(), original)
-            self.assertIn(f"LANTERN_HA_PRIVATE_DIRECTORY='{private}'", (private / "compose.env").read_text())
+            compose = (private / "compose.env").read_text()
+            self.assertIn(f"LANTERN_HA_PRIVATE_DIRECTORY='{private}'", compose)
+            self.assertIn("LANTERN_AUTHOR_CUSTODY_ROOT=REPLACE_ABSOLUTE_AUTHOR_CUSTODY_ROOT", compose)
 
     def test_refuses_ambiguous_path_before_output(self):
         with tempfile.TemporaryDirectory() as temporary:

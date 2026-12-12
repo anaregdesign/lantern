@@ -115,10 +115,9 @@ func newApp(
 	// is broken by deferring the binding until after both have been
 	// constructed. Safe to write the field now — the listener has not
 	// started serving yet, so no goroutine can be reading
-	// replicationSnapshotter concurrently. enabled reflects "this server
-	// is wired to talk to peers": static peer list non-empty OR DNS
-	// discovery configured.
-	enabled := peerPlane.ListenAddress != "" || len(pc.Peers) > 0 || pc.Discovery == "dns"
+	// replicationSnapshotter concurrently. The private listener enables
+	// signed peers. Explicit in-process composition can provide its peers.
+	enabled := peerPlane.ListenAddress != "" || len(pc.Peers) > 0
 	svc.WithReplicationStatus(pump, dataruntime.ReplicationStatusInfo{
 		NodeID:  runtime.NodeID(),
 		Enabled: enabled,
@@ -192,6 +191,7 @@ func newLanternService(
 			DeleteByPrefixDefaultLimit: sc.DeleteByPrefixDefaultLimit,
 			DeleteByPrefixMaxLimit:     sc.DeleteByPrefixMaxLimit,
 		}).
+		WithGraphReadWorkLimit(sc.GraphReadWorkLimit).
 		WithSearchLimits(dataruntime.SearchLimits{
 			Enabled:          src.Enabled,
 			PositionsEnabled: src.Positions,
@@ -449,11 +449,20 @@ func runMain() error {
 	if len(os.Args) > 1 && os.Args[1] == "compact-graph-store" {
 		return compactGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
 	}
+	if len(os.Args) > 1 && os.Args[1] == "init-graph-store" {
+		return initGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
+	}
+	if len(os.Args) > 1 && os.Args[1] == "data-author" {
+		return dataAuthor(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "restore-graph-store" {
 		return restoreGraphStore(ctx, os.Args[2:], os.Stdout, commandenv.Capture())
 	}
 	if len(os.Args) > 1 && os.Args[1] == "provision-security" {
 		return provisionSecurity(ctx, os.Args[2:], os.Stdout)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "machine-credential" {
+		return machineCredential(ctx, os.Args[2:], os.Stdout)
 	}
 	if len(os.Args) > 1 && os.Args[1] == "renew-security" {
 		return renewSecurity(ctx, os.Args[2:], os.Stdout)
@@ -462,10 +471,7 @@ func runMain() error {
 		return writeServerHelp(os.Stdout)
 	}
 	if len(os.Args) > 1 && os.Args[1] == "init-security" {
-		if len(os.Args) != 2 {
-			return errors.New("init-security does not accept arguments")
-		}
-		return initializeSecurity(ctx)
+		return initializeSecurity(ctx, os.Args[2:])
 	}
 
 	launch, err := prepareListenerLaunch(ctx, stop)

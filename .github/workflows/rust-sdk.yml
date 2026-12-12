@@ -127,8 +127,6 @@ jobs:
             src/generated/graph.v1.rs \
             src/backup.rs src/backup/format.rs src/backup/tests.rs \
             src/batch.rs src/batch/tests.rs src/contrib.rs src/contrib/tests.rs \
-            src/cdc.rs src/cdc/full.rs src/cdc/identity.rs \
-            src/cdc/identity/tests.rs src/cdc/receipt.rs src/cdc/tests.rs \
             src/crud.rs src/crud/tests.rs src/discovery.rs src/discovery/tests.rs \
             src/error.rs src/lib.rs src/mutation.rs src/paging.rs src/paging/tests.rs \
             src/prefix.rs src/prefix/tests.rs src/scans.rs src/scans/tests.rs \

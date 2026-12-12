@@ -35,12 +35,13 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		putResetForTest(rows, &b, 1, k, Edge{LastOrdinal: 2}, Source{Weight: 1 << 50}),
 		putResetForTest(rows, &b, 1, next, Edge{}, Source{Weight: float32(math.Inf(-1)), DerivedAggregate: true}),
 		putResetForTest(rows, &b, 1, pairCancel, Edge{LastOrdinal: 2}, Source{Weight: 1}),
-		rows.PutSource(&b, 1, pairCancel, SourceID{Ordinal: 2}, Source{Weight: -1}),
+		rows.ReplaceSource(&b, 1, pairCancel, SourceID{Ordinal: 2}, nil, &Source{Weight: -1}),
 		rows.PutEdge(&b, 1, missing, Edge{LastOrdinal: 1}),
-		rows.PutSource(&b, 1, missing, SourceID{Ordinal: 1}, Source{Weight: 5, Expiration: later}),
-		rows.PutSource(&b, 1, k, SourceID{Ordinal: 1}, Source{Weight: -1 << 50}),
-		rows.PutSource(&b, 1, k, SourceID{Ordinal: 2}, Source{Weight: 1, Expiration: now}),
-		rows.PutSource(&b, 1, k, SourceID{ContribID: [24]byte{4}}, Source{HLC: hlc.Timestamp{WallNs: 3}, Weight: 9, Expiration: later}),
+		rows.ReplaceSource(&b, 1, missing, SourceID{Ordinal: 1}, nil, &Source{Weight: 5, Expiration: later}),
+		rows.ReplaceSource(&b, 1, k, SourceID{Ordinal: 1}, nil, &Source{Weight: -1 << 50}),
+		rows.ReplaceSource(&b, 1, k, SourceID{Ordinal: 2}, nil, &Source{Weight: 1, Expiration: now}),
+		rows.ReplaceSource(&b, 1, k, SourceID{ContribID: [24]byte{4}}, nil, &Source{HLC: hlc.Timestamp{WallNs: 3}, Weight: 9, Expiration: later}),
+		rows.MarkSourceOrder(&b, 1),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +55,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	defer snap.Close()
 	view := GenerationRows{&generationCut{snapshot: snap, generation: 1}}
 	var found []FoldedEdge[string]
-	for row, err := range rows.FoldedEdges(t.Context(), view, "a\x00", now) {
+	for row, err := range rows.OrderedFoldedEdges(t.Context(), view, "a\x00", now) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,7 +71,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 		t.Fatalf("point/scan mismatch: %+v, %v", point, err)
 	}
 	var orphan tarp.WriteBatch
-	if err := rows.PutSource(&orphan, 1, EdgeKey[string]{Tail: "0", Head: "x"}, SourceID{Ordinal: 1}, Source{Weight: 7}); err != nil {
+	if err := rows.ReplaceSource(&orphan, 1, EdgeKey[string]{Tail: "0", Head: "x"}, SourceID{Ordinal: 1}, nil, &Source{Weight: 7}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Apply(&orphan); err != nil {
@@ -83,7 +84,7 @@ func TestFoldedEdgesMergesOrderedSources(t *testing.T) {
 	defer latest.Close()
 	latestRows := GenerationRows{&generationCut{snapshot: latest, generation: 1}}
 	var scanErr error
-	for _, err := range rows.FoldedEdges(t.Context(), latestRows, "", now) {
+	for _, err := range rows.OrderedFoldedEdges(t.Context(), latestRows, "", now) {
 		if err == nil {
 			t.Fatal("fold yielded an Edge before rejecting the preceding unowned Source")
 		}

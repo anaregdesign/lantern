@@ -55,7 +55,7 @@ func TestConfiguredEndorsementFixedMajorityAndDistinctMembers(t *testing.T) {
 	// Observers retain their fixed voting identity without an origin signer.
 	f.origins[1].Member = f.origins[0].Member
 	var err error
-	f.trust, err = newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()})
+	f.trust, err = newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()})
 	if err != nil {
 		t.Fatal(err)
 	}

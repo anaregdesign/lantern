@@ -429,12 +429,11 @@ context after waiting. Completion belongs to one admitted attempt; rejected or
 unverified finish never clears its fault.
 
 The certified GraphOnly receiver gives the data runtime a one-use cursor over
-its sealed spool, not a writable graph. Replication owns the wire checks,
-scratch and tail; the Executor owns hidden selection or checked live replay.
-An ineligible image or a decline before hidden replay can pass the same spool
-to the live attempt. That attempt owns Graph effects, Search recovery, Origin
-watermarks and verified finish together. Explicit embedded installers retain
-the writable-applier compatibility path.
+its sealed spool. Replication owns the wire checks, scratch and tail. The
+Executor owns hidden replay, Graph effects, Search recovery, Origin watermarks
+and verified finish together. An ineligible image or a failed receiver proof
+refuses publication before any replay against the selected graph. Explicit
+embedded installers use their own writable applier.
 
 GraphOnly Snapshot stages its origin union by merging the incoming cutoffs
 with ordered origin rows from the reserved active Tarp cut. Two fixed-size
@@ -535,13 +534,11 @@ D3 on disk when its selected Graph and floor witness agree. This includes
 ordered snapshots that supersede an exact accepted Add with elapsed Sources.
 Unqualified detached images use the materialized compatibility projection.
 An equivalent repair check streams the ordered Sources for settled buckets.
-A sealed live replay containing only Edge D3 and D4 can use an entirely
-durable-only base. Its checked admission owns that base; replay does not
-open a separate Vertex pin. It keeps the attempt-owned base pin through
-refusal, streams untouched headers into the replacement and checks changed
-Source bytes against their accepted owner before selecting it. Checked
-mutable replay that includes Vertex effects still uses its typed Vertex pin
-when the backend supplies one.
+An Edge D3/D4-only managed Snapshot uses the verified durable base in a hidden
+candidate. The attempt owns the base pin through selection or refusal, streams
+untouched headers into the replacement and checks changed Source bytes against
+their accepted owner. The sealed body can also carry Vertex effects under the
+same hidden selection.
 
 An exact pending Vertex absence is applied before a bounded Edge prefix scan
 selects its candidates. The original prefix Delete owns its accepted Edge keys
@@ -549,16 +546,18 @@ and floor changes through WAL repair. Where a pending mutation prevents proving
 the ordered candidates, the handler returns a retryable error before applying
 the Delete.
 
-Dense durable Receipt archive capture borrows one certified pin for Graph,
-Receipt and Origin rows. Its Graph frames include retained Edge floors and
-the barriers derived from expired Put rows.
+Native Receipt baseline validation streams Graph, Receipt and Origin records
+from the certified evidence. Graph frames include retained Edge floors and
+barriers from expired Put rows. The canonical digest uses fixed-size receipt
+encoding fragments and keeps exact Original bytes and resource order.
 
-The namespaced Receipt provider certifies the same selected durable Edge
-topology while qualifying its Vertex attachment headers. Graph certification
-precedes the initial Receipt clock write and the relay trim. Ordinary and
-Receipt-backed writes retain only the affected ownership evidence, and a native
-selection can carry the topology witness into the replacement generation while
-admitted readers finish on their old cuts.
+The namespaced Receipt provider certifies the selected Edge topology and Vertex
+attachment headers. Fresh initialization records the first Receipt clock with
+the empty ledger and Relay genesis. Reopen certifies the selected cut before
+persisting any required clock advance. Native startup validates a pinned Relay
+suffix one retained reference at a time. Snapshot selection carries its
+normalized Graph proof into the new generation and transfers the managed slot
+to the predecessor until old read pins and retirement owners drain.
 
 Native anti-entropy can reserve a finite tail before installation. Its token
 binds the admitted peer and the responder's local position at the Snapshot.
@@ -800,7 +799,7 @@ to check at most the first verified document. A retained expired row is
 not an empty cut, and a legal wide Binary row can defer startup without
 reserving a sidecar base.
 
-GraphStore checks the fixed widths of the LGS6 manifest, Vertex expiry
+GraphStore checks the fixed widths of the LGS8 manifest, Vertex expiry
 watermark and each D4 deadline completion marker and revision before using
 them. The selected generation marker must be empty, and the managed
 Snapshot scan admits only empty or one-byte marker values before checking

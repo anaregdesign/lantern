@@ -51,6 +51,38 @@ func TestApplyMutation_UnknownReceiptArmFailsClosed(t *testing.T) {
 	}
 }
 
+func TestApplyMutation_InvalidVertexValueLeavesOriginAndGraphUnchanged(t *testing.T) {
+	origin := hlc.NodeID{0x71}
+	relay := mutationlog.New(mutationlog.Options{Capacity: 8})
+	t.Cleanup(func() { _ = relay.Close() })
+	cache := graphcache.NewGraphCache[string, *pb.Vertex](time.Hour)
+	svc := NewExecutor(cache).WithReplication(relay, hlc.New(hlc.NodeID{0x72}, hlc.Options{}), nil)
+	entry := func(key string, marker bool) *pb.ReplicatedPutVertex {
+		return &pb.ReplicatedPutVertex{Outcome: &pb.ReplicatedPutVertex_Live{Live: &pb.Vertex{
+			Key: key, Value: &pb.Vertex_Nil{Nil: marker},
+		}}}
+	}
+	mutation := &pb.Mutation{Seq: 1, Origin: origin[:], Hlc: newHLC(20, origin)}
+	mutation.Op = &pb.MutationOp{Op: &pb.MutationOp_ReplicatedPutVertices{
+		ReplicatedPutVertices: &pb.ReplicatedPutVertices{
+			Entries: []*pb.ReplicatedPutVertex{entry("first", true), entry("last", false)},
+		},
+	}}
+	if err := svc.ApplyMutation(t.Context(), mutation); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("malformed Vertex apply = %v, want InvalidArgument", err)
+	}
+	if _, live := cache.GetVertex("first"); live || svc.LocalSeq(origin) != 0 || relay.Len() != 0 {
+		t.Fatalf("refused batch changed Graph or advanced Origin/Relay to %d/%d", svc.LocalSeq(origin), relay.Len())
+	}
+	mutation.GetOp().GetReplicatedPutVertices().Entries[1] = entry("last", true)
+	if err := svc.ApplyMutation(t.Context(), mutation); err != nil {
+		t.Fatalf("corrected original: %v", err)
+	}
+	if _, live := cache.GetVertex("last"); !live || svc.LocalSeq(origin) != 1 {
+		t.Fatalf("corrected original did not publish; Origin is %d", svc.LocalSeq(origin))
+	}
+}
+
 func TestApplyMutation_GenericEdgeReceiptContextFailsBeforeQueue(t *testing.T) {
 	for _, tc := range []struct {
 		name string

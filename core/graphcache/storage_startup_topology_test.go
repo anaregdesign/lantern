@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,6 +13,13 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func restoreTestGraphOnlyConnectedStorage(graph *GraphCache[string, string], ctx context.Context, rows *graphstore.Rows[string, string], view *graphstore.ReadView, managed bool) error {
+	if managed {
+		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+	}
+	return graph.restoreConnectedStorage(ctx, rows, view, 0)
+}
+
 func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -22,7 +30,7 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 		normalize          string
 		drift              string
 	}{
-		{name: "provider default"},
+		{name: "embedded topology"},
 		{name: "already normalized", request: true, want: true},
 		{name: "topology not built", request: true, withoutTopology: true},
 		{name: "Source order not built", request: true, withoutSourceOrder: true},
@@ -126,7 +134,15 @@ func TestGraphOnlyStartupQualifiesDurableEdgeTopology(t *testing.T) {
 			if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
 				t.Fatal(err)
 			}
-			if err := graph.restoreGraphOnlyConnectedStorage(ctx, rows, old, tc.request); err != nil {
+			err = restoreTestGraphOnlyConnectedStorage(graph, ctx, rows, old, tc.request)
+			if tc.request && !tc.want {
+				if !errors.Is(err, graphstore.ErrGenerationChanged) || graph.VertexCount() != 0 || graph.edges.count() != 0 ||
+					graph.UsesSettledUnprojectedEdgeHeaders() || reopened.CommittedRevision() != old.Revision {
+					t.Fatalf("uncertified cut materialized graph data or advanced the revision: %v", err)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if graph.UsesSettledUnprojectedEdgeHeaders() || graph.storage.settledEdgeHeaderLineage != 0 {
@@ -319,7 +335,7 @@ func TestStartupExpiryTransfersDurableTopologyAcrossChunks(t *testing.T) {
 	if err := graph.EnableDurableContributionTombstoneRecovery(); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.restoreGraphOnlyConnectedStorage(ctx, rows, old, true); err != nil {
+	if err := graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, old); err != nil {
 		t.Fatal(err)
 	}
 	if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != 1 || graph.storage.startupEdgeFloors.omittedHeaders != count {
@@ -554,7 +570,7 @@ func TestGraphOnlyStartupCertifiesFreshDurableEdgeTopology(t *testing.T) {
 		anotherRevision bool
 	}{
 		{name: "native bootstrap", request: true},
-		{name: "provider default"},
+		{name: "embedded topology"},
 		{name: "graph data in first revision", request: true, nonempty: true},
 		{name: "unexpected subsequent revision", request: true, anotherRevision: true},
 	} {
@@ -580,7 +596,7 @@ func TestGraphOnlyStartupCertifiesFreshDurableEdgeTopology(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := db.WithReadView(func(view *graphstore.ReadView) error {
-					return graph.restoreGraphOnlyConnectedStorage(ctx, rows, view, tc.request)
+					return restoreTestGraphOnlyConnectedStorage(graph, ctx, rows, view, tc.request)
 				}); err != nil {
 					t.Fatal(err)
 				}

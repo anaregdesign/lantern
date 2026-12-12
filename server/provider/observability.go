@@ -68,6 +68,7 @@ func WireDomainMetrics(
 	m *domainmetrics.DomainMetrics,
 ) DomainMetricsWired {
 	m.BindTarpStorageSampler(runtime.TarpStorageObservations)
+	m.BindVertexDecodeCacheSampler(runtime.VertexDecodeCacheStats)
 	m.BindExportWorkSampler(runtime.ExportWorkSample)
 	m.BindSnapshotTailSampler(runtime.Replication().SnapshotTailSample)
 	m.BindOriginRecoveryScratchSampler(runtime.OriginRecoveryScratchBytes)

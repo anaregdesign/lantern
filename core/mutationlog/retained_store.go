@@ -2,6 +2,7 @@ package mutationlog
 
 import (
 	"errors"
+	"fmt"
 	"math"
 )
 
@@ -105,6 +106,23 @@ func (l *Log) RetainedStorageBytes() uint64 {
 	return l.retainedBytes
 }
 
+// LookupRetainedReference reads one immutable durable reference. The caller
+// must bind it to its own certified storage view before resolving the payload.
+func (l *Log) LookupRetainedReference(seq uint64) (Entry, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.retained == nil || l.closed || l.unusableErr != nil || l.size == 0 ||
+		seq < l.firstSeq || seq > l.lastSeq {
+		return Entry{}, false
+	}
+	offset := seq - l.firstSeq
+	if offset >= uint64(l.size) {
+		return Entry{}, false
+	}
+	entry := l.ring[(l.head+int(offset))%l.capacity]
+	return entry, entry.Seq == seq
+}
+
 // RetainedReader resolves immutable references from a single durable cut.
 // Returned entries remain usable after Close releases the storage pin.
 type RetainedReader interface {
@@ -118,6 +136,14 @@ type replayWindow struct {
 	unpin          func()
 	budget         *ReplayBudget
 	referenceBytes uint64
+}
+
+func (l *Log) pinRetainedLocked() (RetainedReader, error) {
+	reader, err := l.retained.Pin()
+	if err == nil {
+		l.replayPins.Add(1)
+	}
+	return reader, err
 }
 
 func (l *Log) replayWindowLocked(from uint64, budget *ReplayBudget) (replayWindow, error) {
@@ -143,12 +169,11 @@ func (l *Log) replayWindowLocked(from uint64, budget *ReplayBudget) (replayWindo
 	if l.retained == nil {
 		return w, nil
 	}
-	reader, err := l.retained.Pin()
+	reader, err := l.pinRetainedLocked()
 	if err != nil {
 		w.close()
 		return replayWindow{}, err
 	}
-	l.replayPins.Add(1)
 	w.reader = reader
 	w.unpin = l.replayPins.Done
 	return w, nil
@@ -199,4 +224,74 @@ func (l *Log) VisitRetained(visit func(Entry) error) error {
 		}
 	}
 	return nil
+}
+
+// ErrRetainedCutChanged reports that an exact stable scan could not finish on
+// the retained cut it pinned.
+var ErrRetainedCutChanged = errors.New("mutationlog: retained cut changed during scan")
+
+// VisitStableRetained verifies one unchanged durable suffix without copying
+// the ring. It borrows one immutable reference at a time; storage reads and
+// callbacks run without the Log mutex. Use VisitRetained instead when the
+// visit must finish on its original cut despite concurrent writes.
+// A failed scan may have visited a prefix, which is not a complete proof.
+// Close waits for the pin, so it must run after the callback returns.
+func (l *Log) VisitStableRetained(visit func(Entry) error) error {
+	if l.retained == nil {
+		return errors.New("mutationlog: stable retained scan requires a retained store")
+	}
+	l.mu.RLock()
+	generation, first, tip, count := l.tailGeneration, l.firstSeq, l.lastSeq, l.size
+	checkLocked := func() error {
+		switch {
+		case l.closed:
+			return ErrClosed
+		case l.unusableErr != nil:
+			return l.unusableErr
+		case l.legacyWALUncertain:
+			return ErrLegacyWALUncertain
+		case l.tailGeneration != generation || l.firstSeq != first || l.lastSeq != tip || l.size != count:
+			return ErrRetainedCutChanged
+		default:
+			return nil
+		}
+	}
+	if err := checkLocked(); err != nil || count == 0 {
+		l.mu.RUnlock()
+		return err
+	}
+	reader, err := l.pinRetainedLocked()
+	l.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	w := replayWindow{reader: reader, unpin: l.replayPins.Done}
+	defer w.close()
+	for i := range count {
+		ref, err := func() (Entry, error) {
+			l.mu.RLock()
+			defer l.mu.RUnlock()
+			if err := checkLocked(); err != nil {
+				return Entry{}, err
+			}
+			ref := l.ring[(l.head+i)%l.capacity]
+			if want := first + uint64(i); ref.Seq != want {
+				return Entry{}, fmt.Errorf("%w: retained seq %d, expected %d", ErrReplaySequence, ref.Seq, want)
+			}
+			return ref, nil
+		}()
+		if err != nil {
+			return err
+		}
+		e, err := w.read(ref)
+		if err != nil {
+			return err
+		}
+		if err = visit(e); err != nil {
+			return err
+		}
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return checkLocked()
 }

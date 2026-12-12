@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"slices"
 	"strings"
@@ -22,8 +21,8 @@ import (
 // receiptWholeStateStage is detached from every serving component. In
 // particular, its Store is not the service-bound Store and its graph is not
 // the cache used by any RPC, replication pump, GC watcher, or metric sampler.
-// A later installer must prove a WAL/clock frontier or rotate the epoch and
-// publish all components under one new serving generation.
+// A later installer must prove the committed cut before selecting a new
+// serving generation.
 type receiptWholeStateStage struct {
 	graph          *graphcache.GraphCache[string, *pb.Vertex]
 	prepareGraph   func(context.Context, *graphstore.Generation) (*graphcache.GraphCache[string, *pb.Vertex], time.Time, error)
@@ -48,32 +47,9 @@ func archiveHLC(stamp *pb.HLCTimestamp) (hlc.Timestamp, bool) {
 	return hlc.Timestamp{WallNs: stamp.GetWallNs(), Logical: stamp.GetLogical(), NodeID: id}, true
 }
 
-// stageReceiptWholeStateArchive validates the complete private archive before
-// creating an isolated graph. configureGraph may enable the same optional
-// indexes and limits as the future serving cache, but must leave this newly
-// constructed cache empty. The identity prefix/head index is always enabled.
-// No caller in the production restore path invokes this prerequisite.
-func stageReceiptWholeStateArchive(
-	ctx context.Context,
-	r io.Reader,
-	expected mutationreceipt.Config,
-	defaultTTL time.Duration,
-	configureGraph func(*graphcache.GraphCache[string, *pb.Vertex]) error,
-) (*receiptWholeStateStage, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r == nil {
-		return nil, wholeStateArchiveError("archive reader is nil")
-	}
-	archive, err := decodeWholeStateArchive(r)
-	if err != nil {
-		return nil, err
-	}
-	return stageDecodedReceiptWholeStateArchive(ctx, archive, expected, defaultTTL, configureGraph)
-}
-
-func stageDecodedReceiptWholeStateArchive(
+// stageCapturedReceiptWholeState takes an already validated capture. It
+// materializes detached evidence or prepares the sealed native Graph replay.
+func stageCapturedReceiptWholeState(
 	ctx context.Context,
 	archive wholeStateArchive,
 	expected mutationreceipt.Config,
@@ -197,8 +173,8 @@ func emptyReceiptStageGraph(graph *graphcache.GraphCache[string, *pb.Vertex]) bo
 }
 
 // replayReceiptArchiveGraph runs only against a fresh, unpublished cache.
-// decodeWholeStateArchive already validated frame shape, order, and cross-frame
-// relationships. Apply failures still fail closed: no partial cache escapes.
+// The caller already validated frame shape, order, and cross-frame
+// relationships; no partial cache escapes if replay fails.
 func replayReceiptArchiveGraph(
 	ctx context.Context,
 	graph *graphcache.GraphCache[string, *pb.Vertex],

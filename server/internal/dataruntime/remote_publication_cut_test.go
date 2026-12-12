@@ -15,9 +15,70 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestNativeCommittedRemoteOriginalEvidence(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	opts := mutationlog.Options{Capacity: 1}
+	rt, s := openByteBoundRelayGraph(t, dir, opts)
+	origin := hlc.NodeID{2}
+	first := observationMutation(origin, 1)
+	first.NamespaceFormat = keyspace.Version
+	first.GetOp().GetPutVertex().GetVertex().Key = keyspace.DataPrefix + "value"
+	first.GetOp().GetPutVertex().GetVertex().Value = &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000001)}
+	altered := proto.CloneOf(first)
+	altered.GetOp().GetPutVertex().GetVertex().Value = &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000002)}
+	if err := s.ApplyMutation(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyReadOnlyDuplicate(t, s, first); err != nil {
+		t.Fatalf("same retained Original was refused: %v", err)
+	}
+	if err := applyReadOnlyDuplicate(t, s, altered); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("a different NaN payload was accepted for the same Original: %v", err)
+	}
+	if err := func() error {
+		s.replicationCutMu.Lock()
+		defer s.replicationCutMu.Unlock()
+		_, err := s.publishRemoteMutation(ctx, altered, nil, nil)
+		return err
+	}(); connect.CodeOf(err) != connect.CodeDataLoss {
+		t.Fatalf("exclusive publication lost the Original check: %v", err)
+	}
+
+	second := proto.CloneOf(first)
+	second.Seq++
+	second.Hlc = newHLC(2, origin)
+	if err := s.ApplyMutation(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyReadOnlyDuplicate(t, s, first); !errors.Is(err, errUnprovableOriginal) {
+		t.Fatalf("the committed Origin frontier attested reclaimed bytes: %v", err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, s = openByteBoundRelayGraph(t, dir, opts)
+	if err := applyReadOnlyDuplicate(t, s, second); err != nil {
+		t.Fatalf("reopen lost the retained Original: %v", err)
+	}
+	assertPublishedRelayStorageBytes(t, rt)
+	future := proto.CloneOf(first)
+	future.Seq = 4
+	future.Hlc = newHLC(4, origin)
+	if err := s.ApplyMutation(ctx, future); err != nil {
+		t.Fatalf("could not queue the future Original: %v", err)
+	}
+	conflict := proto.CloneOf(future)
+	conflict.GetOp().GetPutVertex().GetVertex().Value = altered.GetOp().GetPutVertex().GetVertex().Value
+	if err := s.ApplyMutation(ctx, conflict); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("conflicting future Original was accepted: %v", err)
+	}
+}
 
 // An unrelated reader remains held until Apply returns. Success or validation
 // refusal therefore proves the call did not queue for exclusive publication.
@@ -205,7 +266,7 @@ func TestRemotePublicationCutRevalidatesAfterNonduplicateProbe(t *testing.T) {
 			switch transition {
 			case "committed":
 				svc.replicationCutMu.Lock()
-				_, err := svc.publishRemoteMutation(ctx, m, nil)
+				_, err := svc.publishRemoteMutation(ctx, m, nil, nil)
 				svc.replicationCutMu.Unlock()
 				if err != nil {
 					t.Fatal(err)
@@ -434,7 +495,7 @@ func TestTarpRemotePublicationCutRejectsUnprovedOriginBeforeAcceptance(t *testin
 				t.Fatalf("new mutation = %v, want DataLoss", err)
 			}
 			s.replicationCutMu.Lock()
-			_, err := s.publishRemoteMutation(ctx, next, nil)
+			_, err := s.publishRemoteMutation(ctx, next, nil, nil)
 			s.replicationCutMu.Unlock()
 			if connect.CodeOf(err) != connect.CodeDataLoss {
 				t.Fatalf("exclusive publication = %v, want DataLoss", err)

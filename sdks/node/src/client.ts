@@ -58,7 +58,6 @@ import {
 } from "./gen/graph/v1/graph_pb.js";
 import { LanternChangeService, ChangeProjection } from "./gen/graph/v1/changes_pb.js";
 import { decodeChangeFrame, type WatchChangesOptions, type ChangeFrame } from "./scoped-changes.js";
-import { LanternReplicationService, SubscribeProjection } from "./gen/graph/v1/replication_pb.js";
 
 import {
   BatchError,
@@ -196,12 +195,6 @@ import {
   type RestoreStats,
 } from "./backup.js";
 import { pingHealth, type PingOptions } from "./health.js";
-import {
-  decodeIdentityFrame,
-  IdentityNextCursor,
-  type IdentityFrame,
-  type IdentitySubscribeOptions,
-} from "./changes.js";
 import {
   normalizeReceiptEdgeRefs,
   operationIDIssuedAtUnixMs,
@@ -715,7 +708,6 @@ function advancePageCursor(
 export class Lantern {
   private readonly client: Client<typeof LanternService>;
   private readonly changeClient: Client<typeof LanternChangeService>;
-  private readonly replicationClient: Client<typeof LanternReplicationService>;
   private readonly options: ConnectOptions;
   /**
    * The normalised base URL (`http(s)://host:port`, no trailing slash) the
@@ -732,13 +724,11 @@ export class Lantern {
 
   private constructor(
     client: Client<typeof LanternService>,
-    replicationClient: Client<typeof LanternReplicationService>,
     changeClient: Client<typeof LanternChangeService>,
     options: ConnectOptions,
     baseUrl?: string,
   ) {
     this.client = client;
-    this.replicationClient = replicationClient;
     this.changeClient = changeClient;
     this.options = options;
     this.baseUrl = baseUrl;
@@ -775,7 +765,6 @@ export class Lantern {
   ): Lantern {
     return new Lantern(
       createClient(LanternService, transport),
-      createClient(LanternReplicationService, transport),
       createClient(LanternChangeService, transport),
       {
         batchChunkSize: DEFAULT_BATCH_CHUNK_SIZE,
@@ -2128,77 +2117,6 @@ export class Lantern {
   /** Thin one-item facade over {@link getReceiptStatuses}. */
   async getReceiptStatus(operationId: OperationID, signal?: AbortSignal): Promise<ReceiptStatus> {
     return (await this.getReceiptStatuses([operationId], signal))[0]!;
-  }
-
-  /**
-   * Private workload-only replication identities. Public applications must use watchChanges.
-   * A public bearer/cookie never admits this private protocol; the caller owns
-   * explicit signed workload mTLS transport and domain attestation.
-   *
-   * Bootstrap yields one atomic LAST-sequence checkpoint before live chunks.
-   * Resume uses a per-origin NEXT cursor; the caller must durably apply every
-   * chunk before advancing its origin only after `isLast`. A gap raises
-   * {@link FailedPreconditionError} and requires resident-key revalidation.
-   * Neither a checkpoint nor stream EOF proves cluster-wide freshness.
-   *
-   * The client's default unary timeout is ignored for this long-lived stream.
-   * Pass `timeoutMs` for an explicit stream deadline or `signal` to abort it.
-   */
-  subscribeIdentity(
-    opts: IdentitySubscribeOptions = {},
-    signal?: AbortSignal,
-  ): AsyncIterable<IdentityFrame> {
-    return ownedRpcStream(signal, (owned) => this.readIdentityFrames(opts, owned));
-  }
-
-  private async *readIdentityFrames(
-    opts: IdentitySubscribeOptions,
-    signal: AbortSignal,
-  ): AsyncGenerator<IdentityFrame, void, void> {
-    const cursor = opts.cursor && new IdentityNextCursor(opts.cursor.nextSequences);
-    if (opts.bootstrap && cursor && Object.keys(cursor.nextSequences).length !== 0) {
-      throw new InvalidArgumentError("identity bootstrap requires an empty cursor");
-    }
-    if (
-      opts.timeoutMs !== undefined &&
-      (!Number.isSafeInteger(opts.timeoutMs) || opts.timeoutMs <= 0)
-    ) {
-      throw new InvalidArgumentError("identity stream timeoutMs must be a positive integer");
-    }
-    const request = {
-      fromSeqPerOrigin: { ...cursor?.nextSequences },
-      fromLocalSeq: 0n,
-      projection: SubscribeProjection.IDENTITY_ONLY,
-      bootstrap: opts.bootstrap ?? false,
-    };
-    const callOpts = {
-      signal,
-      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
-    };
-    let checkpointSeen = false;
-    try {
-      for await (const raw of this.replicationClient.subscribe(request, callOpts)) {
-        const frame = decodeIdentityFrame(raw);
-        if (frame.kind === "checkpoint") {
-          if (!opts.bootstrap || checkpointSeen) {
-            throw new LanternError("unexpected identity checkpoint");
-          }
-          checkpointSeen = true;
-        } else if (opts.bootstrap && !checkpointSeen) {
-          throw new LanternError("identity chunk preceded checkpoint");
-        }
-        yield frame;
-      }
-      if (signal.aborted) return;
-      if (opts.bootstrap && !checkpointSeen) {
-        throw new LanternError("identity bootstrap ended without checkpoint");
-      }
-      throw new FailedPreconditionError(
-        "identity stream ended unexpectedly; bootstrap and revalidate resident keys",
-      );
-    } catch (err) {
-      throw wrapConnectError(err);
-    }
   }
 
   /** Public authorized invalidations. No automatic reconnect/retry. Keep a

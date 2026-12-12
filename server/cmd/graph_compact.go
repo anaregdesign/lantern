@@ -9,6 +9,8 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 )
 
 func compactGraphStore(ctx context.Context, args []string, out io.Writer, environment []string) error {
@@ -37,11 +39,48 @@ func compactGraphStore(ctx context.Context, args []string, out io.Writer, enviro
 	if err != nil {
 		return err
 	}
+	owner, err := openGraphCompactionCustody(ctx, db, environment)
+	if err != nil {
+		return errors.Join(err, db.Close())
+	}
 	node := db.NodeID()
 	result, compactErr := db.CompactByKey(ctx)
+	if owner != nil {
+		compactErr = errors.Join(compactErr, owner.Close())
+	}
 	if err := errors.Join(compactErr, db.Close()); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(out, "Compacted graph storage in key order. Node %x, unlinked %d bytes, retired data still pinned %d bytes.\n", node, result.UnlinkedBytes, result.PinnedRetiredDataBytes)
 	return err
+}
+
+// Keep the independent custody lock through compaction. A stopped selector's
+// hidden generation must survive until its prepared checkpoint is settled.
+func openGraphCompactionCustody(ctx context.Context, db *graphstore.DB, environment []string) (*authorcustody.Owner, error) {
+	binding, err := dataruntime.ReadAuthorCustodyEnrollment(ctx, db)
+	if err != nil || binding == ([32]byte{}) {
+		return nil, err
+	}
+	path, err := dataAuthorPath(environment)
+	if err != nil {
+		return nil, err
+	}
+	directory := db.Directory()
+	if err := authorcustody.CheckLocation(path, directory, directory+".search"); err != nil {
+		return nil, err
+	}
+	owner, err := authorcustody.OpenBound(path, binding)
+	if err != nil {
+		return nil, err
+	}
+	state, err := owner.State()
+	if err != nil {
+		return nil, errors.Join(err, owner.Close())
+	}
+	if state.Identity.Origin != db.NodeID() || state.Phase != authorcustody.Active || state.Pending != nil {
+		return nil, errors.Join(fmt.Errorf("compaction requires settled data author custody (phase %s): %w", state.Phase, authorcustody.ErrConflict),
+			owner.Close())
+	}
+	return owner, nil
 }

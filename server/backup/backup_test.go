@@ -11,25 +11,21 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/anaregdesign/lantern/core/graphcache"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
-// fakeService satisfies the backup Service: BackupSnapshot emits a fixed
-// frame list; RestoreVertices / RestoreEdges record what restore replayed.
-func TestBackupperUsesExactExecutorIdentity(t *testing.T) {
-	primary := dataruntime.NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](time.Hour))
-	owner := NewGraphStore(primary, nil, Config{Interval: time.Hour}, nil, nil)
-	var absent *Backupper
-	if !owner.UsesExecutor(primary) || owner.UsesExecutor(nil) || absent.UsesExecutor(primary) {
-		t.Fatal("backup executor identity was not retained")
-	}
-	foreign := dataruntime.NewExecutor(graphcache.NewGraphCache[string, *pb.Vertex](time.Hour))
-	if owner.UsesExecutor(foreign) || NewGraphStore(nil, nil, Config{}, nil, nil).UsesExecutor(primary) {
-		t.Fatal("foreign backup service certified as the mounted executor")
+func TestBackupperWithoutOwnedStoreIsUnavailable(t *testing.T) {
+	primary := new(dataruntime.Executor)
+	for _, owner := range []*Backupper{nil, NewGraphStore(nil, Config{}, nil, nil)} {
+		if owner.UsesExecutor(primary) || !errors.Is(owner.AvailableProduction(), ErrProductionUnavailable) {
+			t.Fatal("backup without a runtime is available for adoption")
+		}
+		if stats, err := owner.BackupNow(t.Context()); stats != (Stats{}) || !errors.Is(err, ErrProductionUnavailable) {
+			t.Fatalf("backup without a runtime = %+v, %v", stats, err)
+		}
 	}
 }
 

@@ -140,7 +140,7 @@ func (s *Executor) ApplySnapshotOriginWatermarks(ctx context.Context, source *re
 		if err != nil {
 			return err
 		}
-		if found && cutoff >= pending.mutation.GetSeq() {
+		if found && cutoff.LastSeq >= pending.mutation.GetSeq() {
 			return fmt.Errorf("snapshot cutoff for local origin %x would skip unpublished seq %d", local, pending.mutation.GetSeq())
 		}
 	}
@@ -155,7 +155,7 @@ func (w *graphSnapshotWatermarks) rows(ctx context.Context) iter.Seq2[snapshotOr
 		}
 		if w.source != nil {
 			for row, err := range w.source.Rows(ctx) {
-				if !yield(snapshotOriginCutoff{origin: row.Origin, seq: row.LastSeq}, err) || err != nil {
+				if !yield(snapshotOriginCutoff{origin: row.Origin, seq: row.LastSeq, stamp: row.LastHLC}, err) || err != nil {
 					return
 				}
 			}
@@ -230,7 +230,15 @@ func (r *tarpRelay) stageGraphOriginUnion(ctx context.Context, target *graphstor
 			index++
 		}
 		if advanced {
-			row.LastSeq, row.LastHLC = incoming.seq, union.stamp
+			row.LastSeq, row.LastHLC = incoming.seq, incoming.stamp
+			if watermarks.source == nil && !r.requiresOriginRecovery() {
+				row.LastHLC = union.stamp
+			}
+		} else if row.LastSeq == incoming.seq && incoming.stamp != (hlc.Timestamp{}) {
+			if row.LastHLC.NodeID == row.Origin && row.LastHLC != incoming.stamp {
+				return errTarpSnapshotCutoffStamp
+			}
+			row.LastHLC = incoming.stamp
 		}
 		if row.LastSeq != 0 {
 			if err := write(row); err != nil {

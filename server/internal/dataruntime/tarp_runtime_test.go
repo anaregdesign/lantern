@@ -36,6 +36,43 @@ func openTarpTestRuntime(t *testing.T, dir string, capacity int) (*ServingRuntim
 	return openTarpTestGraph(t, dir, capacity, hlc.NodeID{1}, graphcache.NewGraphCache[string, *pb.Vertex](0))
 }
 
+func TestNativeRelayStartupVerifiesOriginalIndex(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		corrupt func(uint64, graphstore.Writer, hlc.NodeID)
+	}{
+		{"missing forward", func(gen uint64, batch graphstore.Writer, origin hlc.NodeID) {
+			id := relayOriginalIdentity(origin, 1)
+			batch.Delete(tarpOriginalKey(gen, id[:]))
+		}},
+		{"unowned reverse", func(gen uint64, batch graphstore.Writer, origin hlc.NodeID) {
+			id := relayOriginalIdentity(origin, 2)
+			batch.Put(tarpOriginalPositionKey(gen, 2), id[:])
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			rt, s := openByteBoundRelayGraph(t, t.TempDir(), mutationlog.Options{Capacity: 2})
+			if _, err := s.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "value"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.GraphStore().UpdateServiceRows(ctx, func(gen uint64, _ *tarp.Snapshot, batch graphstore.Writer) error {
+				scenario.corrupt(gen, batch, rt.NodeID())
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := rt.tarp.resume(ctx, func(mutationlog.Entry) error { return nil }, 0)
+			if restored.recovery != nil {
+				restored.recovery.close()
+			}
+			if !errors.Is(err, errInvalidRelayOriginal) {
+				t.Fatalf("startup accepted an invalid Original index: %v", err)
+			}
+		})
+	}
+}
+
 func openTarpTestGraph(t *testing.T, dir string, capacity int, node hlc.NodeID, graph *graphcache.GraphCache[string, *pb.Vertex]) (*ServingRuntime, *Executor) {
 	t.Helper()
 	db, err := graphstore.Open(t.Context(), dir, node)
@@ -171,7 +208,7 @@ func TestTarpRuntimeRejectsMalformedRelayOnFullReopen(t *testing.T) {
 		{"position_gap", "invalid or noncontiguous Tarp relay entry"},
 		{"value_too_wide", "invalid Tarp relay value width"},
 		{"short_value", "invalid Tarp relay value width"},
-		{"body", "unknown version or nonzero reserved header"},
+		{"body", walwire.ErrInvalidRecord.Error()},
 		{"chain", "relay history chain differs"},
 		{"cursor_width", "invalid Tarp relay retirement cursor"},
 	} {
@@ -385,15 +422,15 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 		wrongRoot      bool
 		interleaved    bool
 	}{
-		{name: "missing terminal Origin", mismatch: "more origins than its manifest"},
+		{name: "missing terminal Origin", mismatch: "terminal origin is missing"},
 		{name: "different terminal Origin with the same count", substitute: true, mismatch: "terminal origin is missing"},
 		{name: "Origin before retained suffix", seq: 1, mismatch: "terminal sequence differs"},
-		{name: "Origin after retained suffix", seq: 3, mismatch: "terminal sequence differs"},
+		{name: "Origin after retained suffix", seq: 3, mismatch: "noncontiguous origin sequence"},
 		{name: "different HLC at the same sequence", seq: 2, mismatch: "terminal HLC differs"},
 		{name: "wrong root with a matching terminal", wrongRoot: true, mismatch: "invalid Tarp Origin proof"},
-		{name: "duplicate sequence before recovered ring", relayFault: "duplicate", mismatch: "noncontiguous origin sequence"},
-		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "more origins than its manifest"},
-		{name: "extra interleaved Origin before recovered ring", interleaved: true, relayFault: "other", mismatch: "more origins than its manifest"},
+		{name: "duplicate sequence before recovered ring", relayFault: "duplicate", mismatch: "invalid retained Original reference"},
+		{name: "different Origin before recovered ring", relayFault: "other", mismatch: "terminal origin is missing"},
+		{name: "extra interleaved Origin before recovered ring", interleaved: true, relayFault: "other", mismatch: "terminal origin is missing"},
 		{name: "interleaved sequence gap before recovered ring", interleaved: true, relayFault: "gap", mismatch: "noncontiguous origin sequence"},
 		{name: "interleaved terminal HLC before recovered ring", interleaved: true, relayFault: "stamp", mismatch: "terminal HLC differs"},
 	} {
@@ -451,6 +488,20 @@ func TestTarpResumeJoinsRetainedRelayToCertifiedOrigin(t *testing.T) {
 						wal := raw[sha256.Size:]
 						if i == pos {
 							predecessor, wal = [32]byte(raw[:sha256.Size]), replacement
+							// A duplicate cannot have two unique forward index rows.
+							// The other substitutions preserve the exact index pair
+							// so startup reaches the intended Origin validation.
+							if tc.relayFault != "duplicate" {
+								oldIdentity, err := snap.Get(tarpOriginalPositionKey(gen, i))
+								if err != nil {
+									return err
+								}
+								newIdentity := relayOriginalIdentity(id, seq)
+								if !bytes.Equal(oldIdentity, newIdentity[:]) {
+									batch.Delete(tarpOriginalKey(gen, oldIdentity))
+									stageRelayOriginal(gen, batch, id, seq, i)
+								}
+							}
 						}
 						batch.Put(entryKey, append(predecessor[:], wal...))
 						predecessor = tarpEntryDigest(predecessor, i, wal)
@@ -1174,7 +1225,7 @@ func TestNamespacedTarpOriginRecoveryFullReopen(t *testing.T) {
 	pending := executor.pendingMutations[id][1]
 	if pending == nil || pending.applied || pending.faulted || !proto.Equal(pending.mutation, next) ||
 		rt.tarp.acknowledgedOrigins.Load() != prior || db.CommittedRevision() != revision || owner.base != base ||
-		owner.rotationCleanup.image != nil || rt.OriginRecoveryScratchBytes() != 0 ||
+		owner.rotationCleanup != nil || rt.OriginRecoveryScratchBytes() != 0 ||
 		budget.Observe() != (scratch.VolumeObservation{AccountedBytes: originRotationTestVolumeBytes, Refusals: 1}) {
 		t.Fatal("first rotation refusal changed the cut or retained an image")
 	}
@@ -1184,13 +1235,17 @@ func TestNamespacedTarpOriginRecoveryFullReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	charge := budget.Observe()
 	if tip, _ := rt.log.LastSeq(); tip != prior.tip+1 || db.CommittedRevision() != revision+1 ||
 		owner.base.witness != prior.tarpOriginWitness || len(owner.delta) != 1 || owner.delta[0].Origin != id ||
 		rt.OriginRecoveryScratchBytes() != prior.count*originRecoveryRecordBytes ||
-		budget.Observe() != (scratch.VolumeObservation{Refusals: 1}) {
+		charge.AccountedBytes == 0 || charge.Refusals != 1 || owner.base.volume == nil {
 		t.Fatal("next Origin did not rotate the exact base and select the original once")
 	}
 	reopen("full-above")
+	if got := budget.Observe(); got != (scratch.VolumeObservation{Refusals: 1}) {
+		t.Fatalf("old owner retained its rotation charge across Close: %+v", got)
+	}
 
 	// Keep the real primaries and proof but claim that one fewer row exists.
 	// Startup must not accept extra rows or grow the resident backing.

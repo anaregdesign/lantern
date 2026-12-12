@@ -1,5 +1,5 @@
-# Apply ONCE to new OFF peer state, then CLEAN stop before ordinary up.
-# This creates no trust; the signed membership/certificates are provisioned separately.
+# Apply once to new OFF membership state after all three D4 authors are active.
+# Stop cleanly before switching to the ordinary resume configuration.
 services:
   lantern-0:
     environment: {LANTERN_PEER_MEMBERSHIP_MODE: fresh}

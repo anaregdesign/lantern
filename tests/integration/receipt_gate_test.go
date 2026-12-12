@@ -1359,6 +1359,461 @@ func TestReceiptProviderSignedSnapshotPreservesSparseGraphAndSearch_RealConnectW
 	}
 }
 
+const (
+	managedReceiptChild        = "managed-receipt-snapshot-child"
+	managedReceiptExit         = 71
+	managedReceiptTombstoneTTL = time.Hour
+)
+
+type managedReceiptSelection struct {
+	Witness            service.TarpBackupWitness
+	Expires            time.Time
+	Origin             *pb.OriginState
+	IDs                [][]byte
+	Original           [][]byte
+	Scale              managedScaleShape
+	D4                 managedScaleD4Witness
+	PinnedGeneration   uint64
+	SelectedRowsDigest [32]byte
+}
+
+func TestManagedReceiptSnapshotProcessRecovery_RealConnectWire(t *testing.T) {
+	if n := len(os.Args); n >= 5 && os.Args[n-3] == managedReceiptChild {
+		phase, dir := os.Args[n-2], os.Args[n-1]
+		switch phase {
+		case "install":
+			installManagedReceiptSelection(t, dir, managedScaleShape{})
+		case "restart":
+			restartManagedReceiptSelection(t, dir, "target")
+		default:
+			t.Fatalf("unexpected managed Receipt phase %q", phase)
+		}
+		return
+	}
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"install", "restart"} {
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestManagedReceiptSnapshotProcessRecovery_RealConnectWire$", "-test.v", "--", managedReceiptChild, phase, dir)
+		output, err := cmd.CombinedOutput()
+		if phase == "install" {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != managedReceiptExit {
+				t.Fatalf("installer did not exit at durable selection: %v\n%s", err, output)
+			}
+		} else if err != nil {
+			t.Fatalf("ordinary restart failed: %v\n%s", err, output)
+		}
+		t.Logf("%s: %s", phase, output)
+	}
+}
+
+func managedReceiptConfig(t *testing.T, path string, id hlc.NodeID, mode provider.ReceiptMode) (*provider.Config, service.ReceiptDatabaseConfig) {
+	t.Helper()
+	wire := clusterRecoveryReceiptConfig(path, id)
+	cfg, err := provider.NewConfig([]string{
+		"LANTERN_STRICT_CONFIG=false", "LANTERN_AUTH_MODE=off",
+		"LANTERN_RECEIPT_MODE=" + string(mode), "LANTERN_RECEIPT_RETENTION=1h",
+		"LANTERN_TOMBSTONE_TTL=" + managedReceiptTombstoneTTL.String(), "LANTERN_RECEIPT_MAX_ENTRIES=32", "LANTERN_RECEIPT_MAX_BYTES=1048576",
+		"LANTERN_NODE_ID=" + hex.EncodeToString(id[:]), "LANTERN_RECEIPT_EPOCH=" + hex.EncodeToString(wire.Receipt.Epoch[:]),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire.Receipt.Retention = time.Hour
+	cfg.Cache.DataDir, cfg.Search.Enabled = path, true
+	cfg.MutationLog.Capacity, cfg.MutationLog.SubscriberBuffer = 1, 4
+	wire.ConfigureGraph = func(graph *graphcache.GraphCache[string, *pb.Vertex]) error {
+		provider.ConfigureGraphCache(graph, cfg.Cache, provider.SearchConfig{})
+		return nil
+	}
+	return cfg, wire
+}
+
+func installManagedReceiptSelection(t *testing.T, dir string, shape managedScaleShape) {
+	timeout := 25 * time.Second
+	if shape.GraphRows != 0 {
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	var configs [2]service.ReceiptDatabaseConfig
+	observed, timeOwner := time.Now().Add(2*time.Second), new(byte)
+	f := newPeerSecurityFixture(t, peerSecurityOptions{
+		Now:        func() time.Time { return observed },
+		TimeBounds: func() (time.Time, time.Time, error) { return observed, observed, nil },
+		Time: func() (provider.PeerTimeObservation, error) {
+			return peerWireObservation{timeOwner, observed, observed, 0}, nil
+		},
+		OpenData: func(i int, path string, id hlc.NodeID, _ mutationlog.Options) (*service.ServingRuntime, error) {
+			if i == 1 {
+				path = filepath.Join(dir, "target")
+			}
+			cfg, wire := managedReceiptConfig(t, path, id, provider.ReceiptModeFresh)
+			if shape.GraphRows != 0 {
+				configureManagedScaleBudgets(cfg, shape)
+			}
+			configs[i] = wire
+			runtime, _, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+			if err != nil {
+				return nil, err
+			}
+			runtime.Executor().WithTombstoneTTL(cfg.Replication.TombstoneTTL)
+			return runtime, nil
+		},
+	})
+	source := mountReceiptProtocolWireRuntime(t, f.data[0], configs[0], provider.NetConfig{}, time.Hour, provider.ReceiptModeFresh)
+	target := f.data[1]
+	transport, err := provider.NewWorkloadPeerTransport(f.runtimes[1], provider.NetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var installer *backup.ReceiptSnapshotInstaller
+	if shape.GraphRows == 0 {
+		installer = newDurableReceiptSnapshotInstallerWithTarget(t, configs[1], f.primary[1])
+	} else {
+		installer = newDurableReceiptSnapshotInstallerWithTargetLimits(t, configs[1], f.primary[1], managedScaleSnapshotLimits(shape))
+		seedManagedScaleGraph(t, ctx, source, shape.GraphRows)
+		seedManagedScaleSources(t, ctx, source, shape.SourceRows)
+	}
+	d4 := seedManagedScaleD4(t, ctx, source, shape.VertexD4Rows)
+	peer := graphv1connect.NewLanternReplicationServiceClient(f.runtimes[1].HTTPClient(), f.servers[0].URL,
+		connect.WithReadMaxBytes(1<<20))
+	// The initial cut and refusal cases exercise signed reception independently
+	// of donor tail claims. The final Pump below requests a real coupled tail.
+	transfer := func(cancelAtFooter bool) error {
+		t.Helper()
+		attempt, cancel := context.WithCancel(ctx)
+		defer cancel()
+		wire, err := peer.Snapshot(attempt, connect.NewRequest(&pb.SnapshotRequest{
+			RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT, NamespaceFormat: configs[1].NamespaceFormat,
+			ReceiptOriginSection: true, MaxFrameBytes: shape.frameBytes(),
+		}))
+		if err != nil {
+			return err
+		}
+		defer wire.Close()
+		var stream replication.SnapshotStream = wire
+		if cancelAtFooter {
+			stream = managedReceiptCancelStream{SnapshotStream: wire, cancel: cancel}
+		}
+		_, err = installer.Install(attempt, stream)
+		return err
+	}
+	installWithTail := func() error {
+		t.Helper()
+		attempt := &managedReceiptInstallAttempt{ReceiptSnapshotInstaller: installer, result: make(chan error, 1)}
+		pump := replication.NewPump(replication.Config{
+			NodeID: configs[1].NodeID, NamespaceFormat: configs[1].NamespaceFormat,
+			Peers: []string{f.servers[0].URL}, PeerTransport: transport, BackoffMin: time.Second,
+		}, f.primary[1], replication.NewPeerSnapshotReceiver(attempt))
+		request, stop := context.WithCancel(ctx)
+		defer stop()
+		done := make(chan error, 1)
+		go func() { done <- pump.Run(request) }()
+		select {
+		case err := <-attempt.result:
+			stop()
+			if pumpErr := <-done; pumpErr != nil {
+				t.Fatal(pumpErr)
+			}
+			return err
+		case <-ctx.Done():
+			t.Fatalf("signed managed Snapshot did not reach the installer: %v (%+v)", ctx.Err(), pump.Snapshot())
+			return ctx.Err()
+		}
+	}
+	put := func(key, value string, expiry time.Time, seed byte) []byte {
+		t.Helper()
+		v := &pb.Vertex{Key: key, Value: &pb.Vertex_String_{String_: value}}
+		if !expiry.IsZero() {
+			v.Expiration = timestamppb.New(expiry)
+		}
+		req := &pb.PutVertexRequest{Vertex: v}
+		if seed != 0 {
+			capability := receiptProtocolCapability(t, source)
+			issued := time.UnixMilli(int64(capability.GetServerNowUnixMs())).Add(-time.Second)
+			req.ReceiptContext = receiptProtocolContext(t, capability, seed, 1, issued)
+		}
+		res, err := source.raw.PutVertex(ctx, connect.NewRequest(req))
+		if err != nil || res.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+			t.Fatalf("Put %q = %v, %v", key, res, err)
+		}
+		if req.ReceiptContext != nil {
+			return req.ReceiptContext.GetOperationIds()[0]
+		}
+		return nil
+	}
+	genesis, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorID := put("managed/value", "plum", time.Time{}, 1)
+	put("managed/keep", "permanent", time.Time{}, 0)
+	if err := transfer(false); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := target.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := target.TarpBackupWitness(prior.Snapshot, prior.Generation)
+	if err != nil || before.ReceiptCount != 1 || prior.Generation != genesis.Generation+1 {
+		t.Fatalf("prior selected witness = %+v, %v", before, err)
+	}
+	put("managed/value", "mango", time.Time{}, 0)
+	expiry := time.Now().UTC().Truncate(time.Millisecond).Add(12 * time.Second)
+	lastID := put("managed/expiry", "tangerine", expiry, 2)
+	if err := transfer(false); !errors.Is(err, graphstore.ErrSnapshotReclaimPending) {
+		t.Fatalf("signed replacement while its predecessor is pinned = %v", err)
+	}
+	if err := genesis.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := transfer(true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("signed replacement canceled at the final wire frame = %v", err)
+	}
+	if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		after, err := target.TarpBackupWitness(view.Snapshot, view.Generation)
+		// Search maintenance can independently advance the physical revision
+		// while both attempts leave Graph selection and durable service evidence intact.
+		if err != nil || after != before {
+			return fmt.Errorf("refusal or cancellation changed the selected cut: %+v, %v; want %+v", after, err, before)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	selection := managedReceiptSelection{Expires: expiry, IDs: [][]byte{priorID, lastID}, Scale: shape, D4: d4, PinnedGeneration: prior.Generation}
+	origins, err := source.runtime.Replication().PeerStatus(ctx, &pb.PeerStatusRequest{NamespaceFormat: source.config.NamespaceFormat})
+	if err != nil || len(origins.GetOrigins()) != 1 {
+		t.Fatalf("donor Origin = %v, %v", origins, err)
+	}
+	selection.Origin = origins.GetOrigins()[0]
+	if shape.SourceRows != 0 && selection.Origin.GetLastSeq() != managedScaleHigh/managedScaleBatch+managedScaleLow+4 {
+		t.Fatalf("Source cell changed the donor Origin frontier: %v", selection.Origin)
+	}
+	if shape.VertexD4Rows != 0 && selection.Origin.GetLastSeq() != managedScaleHigh/managedScaleBatch+managedScaleLow+5 {
+		t.Fatalf("Vertex D4 cell changed the donor Origin frontier: %v", selection.Origin)
+	}
+	for _, status := range receiptProtocolStatuses(t, ctx, source, selection.IDs) {
+		raw, err := (proto.MarshalOptions{Deterministic: true}).Marshal(status.GetReceipt())
+		if err != nil || len(raw) == 0 || status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED {
+			t.Fatalf("donor Original = %v, %v", status, err)
+		}
+		selection.Original = append(selection.Original, raw)
+	}
+	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finishScaleSample func()
+	f.primary[1].WithLogger(slog.New(receiptSelectedRebuildObserver{
+		Handler: slog.NewTextHandler(os.Stderr, nil),
+		selected: func() {
+			if finishScaleSample != nil {
+				finishScaleSample()
+			}
+			// This callback runs after the durable selector but before the
+			// checked Graph rebuild and installer acknowledgement.
+			if err := target.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+				w, err := target.TarpBackupWitness(view.Snapshot, view.Generation)
+				if err != nil || w.Generation <= before.Generation || w.LocalSeq != before.LocalSeq+1 ||
+					w.ReceiptGeneration == before.ReceiptGeneration || w.ReceiptCount != 2 ||
+					w.ReceiptBaselineDigest == before.ReceiptBaselineDigest {
+					return fmt.Errorf("post-selector Receipt/Graph witness = %+v, %v", w, err)
+				}
+				old, err := target.TarpBackupWitness(prior.Snapshot, prior.Generation)
+				if err != nil || old != before || target.GraphStore().StorageObservation().GraphSnapshotGenerationReservations != 1 {
+					return fmt.Errorf("selector lost the old pin or managed slot: %+v, %v", old, err)
+				}
+				v, found, err := rows.GetVertex(view.Snapshot, view.Generation, "data:managed/expiry")
+				if err != nil || !found || !v.Expiration.Equal(expiry) {
+					return fmt.Errorf("selected physical expiry = %v, found %t, %v", v.Expiration, found, err)
+				}
+				if shape.GraphRows != 0 {
+					if err := verifyManagedScaleState(ctx, rows, prior, shape, d4); err != nil {
+						return err
+					}
+					if err := verifyManagedScaleState(ctx, rows, view, shape, d4); err != nil {
+						return err
+					}
+					selection.SelectedRowsDigest, err = graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+					if err != nil {
+						return err
+					}
+				}
+				selection.Witness = w
+				return nil
+			}); err != nil {
+				panic(err)
+			}
+			raw, err := json.Marshal(selection)
+			if err != nil {
+				panic(err)
+			}
+			if err := createPrivateTestFile(filepath.Join(dir, "selection.json"), raw); err != nil {
+				panic(err)
+			}
+			fmt.Fprintf(os.Stderr, "selected before ack: graph=%d relay=%d receipts=%d clock=%d\n",
+				selection.Witness.Generation, selection.Witness.LocalSeq, selection.Witness.ReceiptCount, selection.Witness.ReceiptHighWaterMillis)
+			os.Exit(managedReceiptExit)
+		},
+	}))
+	if shape.GraphRows != 0 {
+		finishScaleSample = startManagedScalePhase("signed-snapshot-through-selection", shape)
+	}
+	err = installWithTail()
+	if finishScaleSample != nil {
+		finishScaleSample()
+	}
+	t.Fatalf("installer returned without the required post-selection exit: %v", err)
+}
+
+func restartManagedReceiptSelection(t *testing.T, dir, targetName string) {
+	var before managedReceiptSelection
+	raw, err := os.ReadFile(filepath.Join(dir, "selection.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &before); err != nil {
+		t.Fatal(err)
+	}
+	// Cross the short fixture deadline before opening the selected state.
+	// The subprocess uses real HTTP sockets and the ordinary provider clock.
+	time.Sleep(time.Until(before.Expires.Add(time.Millisecond)))
+	start := time.Now()
+	cfg, wire := managedReceiptConfig(t, filepath.Join(dir, targetName), before.Witness.NodeID, provider.ReceiptModeRestart)
+	finishScaleSample := func() {}
+	if before.Scale.GraphRows != 0 {
+		configureManagedScaleBudgets(cfg, before.Scale)
+		finishScaleSample = startManagedScalePhase("provider-reopen-"+targetName, before.Scale)
+	}
+	runtime, cleanup, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	finishScaleSample()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	rows, err := graphstore.NewRows(tarp.StringCodec{}, tarp.BytesCodec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+		w, err := runtime.TarpBackupWitness(view.Snapshot, view.Generation)
+		if err != nil || w.ReceiptHighWaterMillis < start.UnixMilli() ||
+			w.ReceiptHighWaterMillis <= before.Witness.ReceiptHighWaterMillis {
+			return fmt.Errorf("Receipt clock was not persisted at startup: %+v, %v", w, err)
+		}
+		t.Logf("before first observation: graph=%d relay=%d receipts=%d clock=%d→%d", w.Generation, w.LocalSeq, w.ReceiptCount,
+			before.Witness.ReceiptHighWaterMillis, w.ReceiptHighWaterMillis)
+		w.ReceiptHighWaterMillis = before.Witness.ReceiptHighWaterMillis
+		if w != before.Witness {
+			return fmt.Errorf("ordinary restart reopened a different cut: %+v, want %+v", w, before.Witness)
+		}
+		_, found, err := rows.GetVertex(view.Snapshot, view.Generation, "data:managed/expiry")
+		if found || err != nil {
+			return fmt.Errorf("startup did not physically expire the selected Vertex: found=%t, %v", found, err)
+		}
+		if before.Scale.GraphRows != 0 {
+			return verifyManagedScaleState(t.Context(), rows, view, before.Scale, before.D4)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if retained, _, evicted := runtime.MutationLogStats(); retained != 0 || evicted != before.Witness.LocalSeq {
+		t.Fatalf("normalized Relay reopened with retained=%d evicted=%d; want 0/%d", retained, evicted, before.Witness.LocalSeq)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	origin, err := runtime.Replication().PeerStatus(ctx, &pb.PeerStatusRequest{NamespaceFormat: wire.NamespaceFormat})
+	if err != nil || len(origin.GetOrigins()) != 1 || !proto.Equal(origin.GetOrigins()[0], before.Origin) {
+		t.Fatalf("ordinary restart Origin = %v, %v; want %v", origin, err, before.Origin)
+	}
+	runtime.Executor().WithSearchLimits(productionSearchLimits(true, cfg.Search.Positions))
+	serving := mountReceiptProtocolWireRuntime(t, runtime, wire, provider.NetConfig{}, time.Hour, provider.ReceiptModeRestart)
+	got, err := serving.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "managed/value"}))
+	if err != nil || got.Msg.GetVertex().GetString_() != "mango" {
+		t.Fatalf("first public read of selected Graph = %v, %v", got, err)
+	}
+	if before.Scale.SourceRows != 0 {
+		edge, err := serving.raw.GetEdge(ctx, connect.NewRequest(&pb.GetEdgeRequest{
+			Tail: managedScaleVertexKey(0), Head: managedScaleVertexKey(1),
+		}))
+		if want := managedScaleSourceFold(before.Scale.SourceRows); err != nil || math.Float32bits(edge.Msg.GetEdge().GetWeight()) != math.Float32bits(want) {
+			t.Fatalf("first public Edge fold = %v/%v, want %v", edge, err, want)
+		}
+	}
+	if _, err := serving.raw.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: "managed/expiry"})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("expired Vertex exposed after restart: %v", err)
+	}
+	for i, status := range receiptProtocolStatuses(t, ctx, serving, before.IDs) {
+		payload, err := (proto.MarshalOptions{Deterministic: true}).Marshal(status.GetReceipt())
+		if err != nil || status.GetState() != pb.MutationReceiptState_MUTATION_RECEIPT_STATE_CONFIRMED || !bytes.Equal(payload, before.Original[i]) {
+			t.Fatalf("ordinary restart changed Original %d: %v, %v", i, status, err)
+		}
+	}
+	searchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for stats := runtime.SearchIndexStats(searchCtx); stats.Health != search.IndexHealthy; stats = runtime.SearchIndexStats(searchCtx) {
+		select {
+		case <-tick.C:
+		case <-searchCtx.Done():
+			t.Fatalf("Search did not certify the selected corpus: %+v", stats)
+		}
+	}
+	for _, term := range []string{"plum", "tangerine", "mango"} {
+		response, err := serving.raw.SearchVertices(searchCtx, connect.NewRequest(&pb.SearchVerticesRequest{
+			Query: term, Options: &pb.SearchOptions{MatchMode: pb.MatchMode_MATCH_MODE_ALL},
+			Projection: pb.SearchProjection_SEARCH_PROJECTION_FULL_VERTEX,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hits := response.Msg.GetHits()
+		if term == "mango" && (len(hits) != 1 || hits[0].GetKey() != "managed/value" || hits[0].GetVertex().GetString_() != term) ||
+			term != "mango" && len(hits) != 0 {
+			t.Fatalf("Search %q used the wrong corpus: %v", term, hits)
+		}
+	}
+	if before.Scale.VertexD4Rows != 0 {
+		verifyManagedScaleD4Serving(t, ctx, serving, before, targetName == "restored")
+	}
+}
+
+type managedReceiptInstallAttempt struct {
+	*backup.ReceiptSnapshotInstaller
+	result chan error
+}
+
+func (i *managedReceiptInstallAttempt) Install(ctx context.Context, stream replication.SnapshotStream) (replication.SnapshotInstallResult, error) {
+	result, err := i.ReceiptSnapshotInstaller.Install(ctx, stream)
+	i.result <- err
+	return result, err
+}
+
+type managedReceiptCancelStream struct {
+	replication.SnapshotStream
+	cancel context.CancelFunc
+}
+
+func (s managedReceiptCancelStream) Receive() bool {
+	if !s.SnapshotStream.Receive() {
+		return false
+	}
+	if s.Msg().GetFooter() != nil {
+		s.cancel()
+	}
+	return true
+}
+
 func newDurableReceiptSnapshotInstaller(
 	t *testing.T,
 	config service.ReceiptDatabaseConfig,
@@ -2190,6 +2645,7 @@ func TestDurableReceiptWALRuntime_ThreeReplicaAcceptance(t *testing.T) {
 		"receipt-acceptance/head",
 		time.Now().Add(-5*time.Minute),
 	)
+	wantRelayed := proto.Clone(receiptMutation).(*pb.Mutation)
 	if err := a.svc.ApplyMutation(ctx, receiptMutation); err != nil {
 		t.Fatalf("inject private receipt mutation at A: %v", err)
 	}
@@ -2204,38 +2660,13 @@ func TestDurableReceiptWALRuntime_ThreeReplicaAcceptance(t *testing.T) {
 			length, capacity, evicted)
 	}
 
-	identityCtx, identityCancel := context.WithCancel(ctx)
-	identity, err := newReplicationRawClient(t, b.url).Subscribe(
-		identityCtx,
-		connect.NewRequest(&pb.SubscribeRequest{
-			FromSeqPerOrigin: map[string]uint64{
-				aOrigin:       3,
-				receiptOrigin: 1,
-			},
-			Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		}),
-	)
-	if err != nil {
-		identityCancel()
-		t.Fatal(err)
-	}
-	if !identity.Receive() {
-		identityCancel()
-		_ = identity.Close()
-		t.Fatalf("B receipt-only identity frame: %v", identity.Err())
-	}
-	marker := identity.Msg().GetIdentityChunk()
-	if marker == nil || marker.GetSeq() != 1 ||
-		!bytes.Equal(marker.GetOrigin(), receiptOriginID[:]) ||
-		marker.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_RECEIPT_ONLY ||
-		!marker.GetIsLast() || len(marker.GetVertexKeys())+len(marker.GetEdgeKeys()) != 0 {
-		identityCancel()
-		_ = identity.Close()
-		t.Fatalf("B receipt-only relay marker = %+v", identity.Msg())
-	}
-	identityCancel()
-	if err := identity.Close(); err != nil {
-		t.Fatalf("close B identity stream: %v", err)
+	// B must relay the exact original receipt and its receiver-local lack
+	// of graph effects despite the newer ordinary Delete already installed.
+	relayed := readNativeReceiptRelayMutation(t, ctx, b.url, map[string]uint64{
+		aOrigin: 3, receiptOrigin: 1,
+	})
+	if !proto.Equal(relayed, wantRelayed) {
+		t.Fatalf("B causally rejected receipt Relay = %v, want exact %v", relayed, wantRelayed)
 	}
 
 	if outcome, err := aSDK.PutEdge(
@@ -3071,6 +3502,31 @@ func receiptProtocolStatuses(
 			len(response.Msg.GetStatuses()), len(operationIDs))
 	}
 	return response.Msg.GetStatuses()
+}
+
+func readNativeReceiptRelayMutation(t *testing.T, ctx context.Context, endpoint string, cursor map[string]uint64) *pb.Mutation {
+	t.Helper()
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	stream, err := newReplicationRawClient(t, endpoint).Subscribe(read, connect.NewRequest(&pb.SubscribeRequest{
+		FromSeqPerOrigin: cursor, AcceptReceiptEnvelopes: true,
+	}))
+	if err != nil {
+		t.Fatalf("open binary Receipt Relay: %v", err)
+	}
+	defer func() {
+		if err := stream.Close(); err != nil {
+			t.Errorf("close binary Receipt Relay: %v", err)
+		}
+	}()
+	if !stream.Receive() {
+		t.Fatalf("receive binary Receipt Relay: %v", stream.Err())
+	}
+	mutation := stream.Msg().GetMutation()
+	if mutation == nil {
+		t.Fatalf("binary Receipt Relay returned no mutation: %v", stream.Msg())
+	}
+	return mutation
 }
 
 func requireReceiptDeleteResults(
@@ -4442,37 +4898,22 @@ func TestPublicEdgeDeleteReceipts_ThreeReplicaPartitionAntiEntropy(t *testing.T)
 	requireDeletedEdges("A", a)
 	requireDeletedEdges("B", b)
 
-	identityCtx, stopIdentity := context.WithTimeout(ctx, 2*time.Second)
-	defer stopIdentity()
-	identity, err := newReplicationRawClient(t, b.server.url).Subscribe(
-		identityCtx,
-		connect.NewRequest(&pb.SubscribeRequest{
-			Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-			FromSeqPerOrigin: map[string]uint64{aOrigin: 2},
-		}),
-	)
-	if err != nil {
-		t.Fatalf("B identity-only Subscribe: %v", err)
+	relayed := readNativeReceiptRelayMutation(t, ctx, b.server.url, map[string]uint64{aOrigin: 2})
+	call := relayed.GetOp().GetReplicatedReceiptEdgeDelete()
+	if relayed.GetSeq() != 2 || !bytes.Equal(relayed.GetOrigin(), a.config.NodeID[:]) || call == nil ||
+		!bytes.Equal(call.GetDeploymentEpoch(), aCapability.GetPolicy().GetDeploymentEpoch()) ||
+		!bytes.Equal(call.GetPolicyFingerprint(), aCapability.GetPolicy().GetFingerprint()) ||
+		call.GetTombstoneExpiration().CheckValid() != nil || len(call.GetItems()) != 2 {
+		t.Fatalf("B receipt Relay lost the exact A-origin Delete envelope: %v", relayed)
 	}
-	defer func() { _ = identity.Close() }()
-	if !identity.Receive() {
-		t.Fatalf("B public receipt identity chunk: %v", identity.Err())
-	}
-	chunk := identity.Msg().GetIdentityChunk()
-	// The absent live edge also commits a new tombstone, so CDC names both identities.
-	if chunk == nil ||
-		chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_DELETE_EDGE ||
-		chunk.GetSeq() != 2 ||
-		!bytes.Equal(chunk.GetOrigin(), a.config.NodeID[:]) ||
-		chunk.GetChunkIndex() != 0 || chunk.GetFirstItemIndex() != 0 || !chunk.GetIsLast() ||
-		len(chunk.GetVertexKeys()) != 0 || len(chunk.GetEdgeKeys()) != 2 ||
-		!proto.Equal(chunk.GetEdgeKeys()[0], present) ||
-		!proto.Equal(chunk.GetEdgeKeys()[1], absent) {
-		t.Fatalf("B public receipt identity chunk = %+v, want both committed edge identities", identity.Msg())
-	}
-	stopIdentity()
-	if err := identity.Close(); err != nil {
-		t.Fatalf("close B identity stream: %v", err)
+	// B installs a tombstone for each identity, including the absent Edge.
+	// The retained results are still A's original true and false.
+	for i, key := range []*pb.EdgeKey{present, absent} {
+		item := call.GetItems()[i]
+		if !item.GetCausallyAccepted() || !proto.Equal(item.GetKey(), key) ||
+			!proto.Equal(item.GetReceipt(), aStatuses[i].GetReceipt()) {
+			t.Fatalf("B receipt Relay item[%d] = %v, want floor for %v and original %v", i, item, key, aStatuses[i])
+		}
 	}
 
 	requireExactReceiptCut(t, "C partitioned", waitForReceiptProtocolCut(t, ctx, "C partitioned", c, seedCut, 5*time.Second), seedCut)
@@ -6593,7 +7034,7 @@ func captureInitialMixedWireState(ctx context.Context, wire receiptProtocolWireS
 }
 
 // This proof is deliberately restricted to this fixture's empty initial cut.
-// CaptureForBackup obtains a healthy exclusive committed cut, but does not
+// Capture obtains a healthy exclusive committed cut, but does not
 // expose private admission-reader counts or prove those private locks absent.
 func (s initialMixedWireState) emptyHeader() (*pb.SnapshotHeader, error) {
 	frames := s.cut.WholeState.Graph
@@ -6777,7 +7218,7 @@ func TestInitialMixedWireAdmissionProof(t *testing.T) {
 		}
 		node := hlc.NodeID{0x65}
 
-		// CaptureForBackup returns intermediate graph frames; receipt metadata
+		// Capture returns intermediate graph frames; receipt metadata
 		// is attached only by the later PrepareReceiptSnapshotFrames step.
 		header := &pb.SnapshotHeader{CutoffHlc: &pb.HLCTimestamp{WallNs: highWater * int64(time.Millisecond), NodeId: node[:]},
 			Format: pb.SnapshotFormat_SNAPSHOT_FORMAT_RECEIPT}
@@ -7035,18 +7476,57 @@ func TestGraphMutationGoSDKRealConnectAndRestart(t *testing.T) {
 	if len(capture.WholeState.Receipts.Receipts) != 3 || capture.Seq != 1 || len(capture.WholeState.Origins) != 1 || capture.WholeState.Origins[0].LastSeq != 1 {
 		t.Fatal("incomplete mixed cut")
 	}
-	// Existing V4 whole-state archive validation must accept heterogeneous rows
-	// in one group without changing the Snapshot representation.
-	staged, err := (backup.ReceiptBaselineCodec{}).EncodeCombinedReceiptBaseline(t.Context(), capture.WholeState)
+	// Borrowed Snapshot frames and heterogeneous Originals must survive
+	// native baseline staging as one detached cut.
+	whole := capture.WholeState
+	codec := backup.ReceiptBaselineCodec{}
+	const borrowedGraphFrames = false
+	candidate, frames, err := codec.StageReceiptBaselineCapture(ctx, whole, borrowedGraphFrames, whole.Policy, wire.config.DefaultTTL, wire.config.ConfigureGraph)
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := (backup.ReceiptBaselineCodec{}).StageCombinedReceiptBaseline(t.Context(), staged, capture.WholeState.Policy, wire.config.DefaultTTL, wire.config.ConfigureGraph)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if candidate == nil || candidate.Graph == nil || candidate.Receipts == nil {
+	header := whole.Graph[0].GetHeader()
+	cutoff := header.GetCutoffHlc()
+	if candidate == nil || candidate.Graph == nil || candidate.Receipts == nil ||
+		candidate.Policy != whole.Policy || candidate.NamespaceFormat != header.GetNamespaceFormat() ||
+		candidate.CutoffLocalSeq != capture.Seq || candidate.CutoffHLC.WallNs != cutoff.GetWallNs() ||
+		candidate.CutoffHLC.Logical != cutoff.GetLogical() || !bytes.Equal(candidate.CutoffHLC.NodeID[:], cutoff.GetNodeId()) ||
+		!reflect.DeepEqual(candidate.Origins, whole.Origins) || len(frames) != len(whole.Graph) {
 		t.Fatal("incomplete staged baseline")
+	}
+	for i, frame := range frames {
+		if frame == whole.Graph[i] || !proto.Equal(frame, whole.Graph[i]) {
+			t.Fatalf("staged Snapshot frame %d changed or aliased capture", i)
+		}
+	}
+	active, err := candidate.Receipts.Snapshot()
+	if err != nil || !reflect.DeepEqual(active, whole.Receipts) {
+		t.Fatalf("staging changed mixed Originals: %v", err)
+	}
+	stagedGraph := candidate.Graph.SnapshotReplication()
+	canonicalizeReceiptWireGraph(&stagedGraph)
+	wantGraph := captured.graph
+	if len(stagedGraph.Graph.Vertices) != len(wantGraph.Graph.Vertices) {
+		t.Fatal("staging changed mixed Vertex count")
+	}
+	for i, got := range stagedGraph.Graph.Vertices {
+		want := wantGraph.Graph.Vertices[i]
+		if got.Key != want.Key || !proto.Equal(got.Value, want.Value) || got.HLC != want.HLC || !got.Expiration.Equal(want.Expiration) {
+			t.Fatalf("staging changed mixed Vertex %q", want.Key)
+		}
+	}
+	stagedGraph.Graph.Vertices, wantGraph.Graph.Vertices = nil, nil
+	if !reflect.DeepEqual(stagedGraph, wantGraph) {
+		t.Fatal("staging changed mixed Edge contributions or causal state")
+	}
+	wantDigest, wantSize, err := codec.DigestCombinedReceiptBaseline(ctx, whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole.Graph, whole.Receipts, whole.Origins, whole.Retired = frames, active, candidate.Origins, candidate.Retired
+	digest, size, err := codec.DigestCombinedReceiptBaseline(ctx, whole)
+	if err != nil || digest != wantDigest || size != wantSize {
+		t.Fatalf("staging changed mixed baseline identity: got %x/%d, want %x/%d: %v", digest, size, wantDigest, wantSize, err)
 	}
 	wire.server.srv.Close()
 	if err := wire.runtime.Close(); err != nil {

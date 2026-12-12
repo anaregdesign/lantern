@@ -74,6 +74,23 @@ func CheckSnapshotAdmission(ctx context.Context) error {
 	return checkSnapshotContext(ctx)
 }
 
+func snapshotTailClaimContext(ctx context.Context) (context.Context, error) {
+	if err := CheckSnapshotAdmission(ctx); err != nil {
+		return ctx, err
+	}
+	owner, _ := ctx.Value(snapshotAdmissionContextKey{}).(*snapshotResponseAdmission)
+	if owner == nil {
+		return ctx, peerauth.ErrMembership
+	}
+	owner.mu.Lock()
+	admission := owner.admission
+	owner.mu.Unlock()
+	if admission == nil {
+		return ctx, peerauth.ErrMembership
+	}
+	return peerauth.WithExpectedResponsePeer(ctx, admission), nil
+}
+
 // checkSnapshotContext intentionally uses the install caller's context. The
 // workload body closes and cancels its internal transport context at EOF, but
 // its captured Admission still checks the same original native/absolute budget.

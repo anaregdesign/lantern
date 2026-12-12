@@ -16,13 +16,57 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	tarpstorage "github.com/anaregdesign/lantern/core/storage/tarp"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
+	"github.com/anaregdesign/lantern/server/internal/authorcustody"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/envconfig"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestCompactGraphStorePreservesUnsettledEnrolledSnapshot(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	target, custody := filepath.Join(root, "graph"), filepath.Join(root, "author")
+	identity := authorcustody.Identity{Domain: [32]byte{1}, Member: [16]byte{2}, Key: [32]byte{3}}
+	node, err := backup.InitializeAuthorGraphStore(ctx, target, tarpstorage.Budgets{}, custody, identity, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := graphstore.OpenExisting(ctx, target, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := db.BeginSnapshotGenerationContext(ctx)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	staged.Abort()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--target", target}
+	var output bytes.Buffer
+	if err := compactGraphStore(ctx, args, &output, nil); err == nil || output.Len() != 0 {
+		t.Fatalf("compaction without custody = %q, %v", output.String(), err)
+	}
+	environment := []string{envconfig.DataAuthorCustodyFile.Key() + "=" + custody}
+	if err := compactGraphStore(ctx, args, &output, environment); !errors.Is(err, authorcustody.ErrConflict) || output.Len() != 0 {
+		t.Fatalf("compaction with unsettled custody = %q, %v", output.String(), err)
+	}
+	db, err = graphstore.OpenExisting(ctx, target, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if got := db.StorageObservation().GraphSnapshotGenerationReservations; got != 1 {
+		t.Fatalf("hidden Snapshot reservations after refusal = %d, want 1", got)
+	}
+}
 
 func TestCompactGraphStoreRequiresExistingNode(t *testing.T) {
 	ctx := t.Context()

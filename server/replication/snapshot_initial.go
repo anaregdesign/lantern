@@ -5,7 +5,6 @@ import (
 	"context"
 	"io"
 	"math"
-	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -22,17 +21,8 @@ type InitialGraphSnapshotTarget interface {
 	InstallInitialGraphSnapshot(context.Context, *InitialGraphSnapshotSource) (installed bool, searchIndexErr, err error)
 }
 
-// GraphSnapshotTarget owns a certified runtime's checked live replay when
-// the sealed image cannot take the initial install. A live attempt cannot
-// decline or publish without completing replay on the original authority.
-type GraphSnapshotTarget interface {
-	InitialGraphSnapshotTarget
-	InstallLiveGraphSnapshot(context.Context, *InitialGraphSnapshotSource) (searchIndexErr, err error)
-}
-
 // InitialGraphSnapshotSource is the one-use replay of a sealed, validated
-// GraphOnly image. A hidden target may decline before replay; a certified
-// live target then borrows the same spool via a new cursor.
+// GraphOnly image into a hidden generation.
 type InitialGraphSnapshotSource struct {
 	stage              *graphSnapshotStage
 	header             *pb.SnapshotHeader
@@ -44,35 +34,6 @@ type InitialGraphSnapshotSource struct {
 	wireOrderMerge     bool
 	started            bool
 	complete           bool
-	liveEffects        *atomic.Bool
-}
-
-// LiveGraphSnapshotPhase names local diagnostic boundaries in checked replay.
-type LiveGraphSnapshotPhase string
-
-const (
-	LiveGraphSnapshotReplay        LiveGraphSnapshotPhase = "live_replay"
-	LiveGraphSnapshotSearchRebuild LiveGraphSnapshotPhase = "index_rebuild"
-	LiveGraphSnapshotWatermarks    LiveGraphSnapshotPhase = "watermarks"
-	LiveGraphSnapshotFinish        LiveGraphSnapshotPhase = "verified_finish"
-)
-
-// RecordLivePhase keeps receiver diagnostics on the borrowed source. Visiting
-// a Graph effect or attempting the Origin handoff makes a failed attempt
-// ineligible for the no-write retry; diagnostic admission alone does not.
-func (s *InitialGraphSnapshotSource) RecordLivePhase(phase LiveGraphSnapshotPhase) {
-	if s == nil || s.stage == nil || s.liveEffects == nil {
-		return
-	}
-	if phase == LiveGraphSnapshotWatermarks {
-		s.liveEffects.Store(true)
-	}
-	if diagnostic := s.stage.diagnostic; diagnostic != nil {
-		if phase == LiveGraphSnapshotReplay {
-			diagnostic.liveStarted = true
-		}
-		diagnostic.enter(string(phase))
-	}
 }
 
 // Header returns a detached copy of the validated publication cutoffs.
@@ -127,16 +88,6 @@ func (s *InitialGraphSnapshotSource) Check() error {
 		return snapshotProtocolError("initial graph source is not sealed")
 	}
 	return checkSnapshotContext(s.stage.ctx)
-}
-
-// CheckLive binds the sealed cursor to the checked install's scope and
-// first-effect witness; a hidden cursor cannot be used for live publication.
-func (s *InitialGraphSnapshotSource) CheckLive(ctx context.Context) error {
-	if s == nil || s.liveEffects == nil || ctx.Value(snapshotReplayKey{}) != s.liveEffects ||
-		SnapshotReplayEdgeFloorsOnly(ctx) != s.graph.edgesOnlyFloors() {
-		return snapshotProtocolError("live graph source does not match the install attempt")
-	}
-	return s.Check()
 }
 
 // ContainsProtectedSources reports whether matches accepts the required number
@@ -206,11 +157,7 @@ func (s *InitialGraphSnapshotSource) Replay(
 	if err := s.Check(); err != nil {
 		return err
 	}
-	var first uint64
-	if s.liveEffects != nil {
-		first = 1 // The sealed header was read before live admission.
-	}
-	if s.started || s.stage.index != first || s.stage.file == nil ||
+	if s.started || s.stage.index != 0 || s.stage.file == nil ||
 		vertexBarrier == nil || edgeBarrier == nil || vertexTombstone == nil || edgeTombstone == nil ||
 		contributionTombstone == nil || vertex == nil || edge == nil {
 		return snapshotProtocolError("invalid initial graph replay")
@@ -220,16 +167,6 @@ func (s *InitialGraphSnapshotSource) Replay(
 	for stage.Receive() {
 		if stage.diagnostic != nil {
 			stage.diagnostic.liveFramesRead++
-		}
-		if s.liveEffects != nil {
-			if err := s.Check(); err != nil {
-				return err
-			}
-			switch stage.Msg().GetEntry().(type) {
-			case *pb.SnapshotResponse_Header, *pb.SnapshotResponse_Footer:
-			default:
-				s.liveEffects.Store(true)
-			}
 		}
 		switch e := stage.Msg().GetEntry().(type) {
 		case *pb.SnapshotResponse_Header, *pb.SnapshotResponse_Footer:
@@ -345,11 +282,6 @@ func (s *InitialGraphSnapshotSource) walkEdgeParts(edge *pb.SnapshotEdge, visit 
 		}
 		if stage.diagnostic != nil {
 			stage.diagnostic.liveFramesRead++
-		}
-		if s.liveEffects != nil {
-			if err := s.Check(); err != nil {
-				return err
-			}
 		}
 		edge = stage.Msg().GetEdge()
 	}

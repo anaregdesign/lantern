@@ -22,6 +22,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/streamcancel"
 
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
@@ -179,8 +180,7 @@ func (h *lanternReplicationServiceConnect) Subscribe(ctx context.Context, req *c
 	if h.svc == nil {
 		return connect.NewError(connect.CodeUnavailable, errReplicationDisabled)
 	}
-	if req.Msg.GetProjection() != pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY &&
-		!binaryProtobufContentType(req.Header().Get("Content-Type")) {
+	if !binaryProtobufContentType(req.Header().Get("Content-Type")) {
 		return connect.NewError(connect.CodeInvalidArgument,
 			errors.New("full-mutation Subscribe requires binary protobuf encoding; JSON and unknown codecs are unsupported"))
 	}
@@ -195,7 +195,10 @@ type replicationHeaderSender struct {
 	ctx context.Context
 }
 
-func (s replicationHeaderSender) FlushHeaders() error { return s.Send(nil) }
+func (s replicationHeaderSender) FlushHeaders() error {
+	s.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
+	return s.Send(nil)
+}
 
 func (s replicationHeaderSender) Interrupt() { streamcancel.Interrupt(s.ctx) }
 

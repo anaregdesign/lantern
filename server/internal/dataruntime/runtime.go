@@ -33,12 +33,15 @@ type ServingRuntime struct {
 	receipt         *receiptServingRuntime
 	owner           io.Closer
 	namespaceFormat string
+	managedGraph    bool
 	frames          *certifiedReplicationFrames
 	exportWork      exportWorkAdmission
 	closed          atomic.Bool
 	close           sync.Once
 	closeErr        error
 	graphPolicy     atomic.Pointer[GraphPolicyOwner]
+
+	vertexDecodeCache *vertexDecodeCache
 }
 
 // All three serving surfaces receive the same proof after retained frames and
@@ -68,6 +71,7 @@ type receiptServingRuntime struct {
 	backupSource            *ReceiptWholeStateSource
 	publicExecutor          atomic.Pointer[Executor]
 	noLongerProvableLookups atomic.Uint64
+	retiredPrune            tarpRetiredReceiptPruneCursor // guarded by store.WithClock
 
 	requiresSelectedSnapshotGraph bool
 }
@@ -85,6 +89,7 @@ type ReceiptDatabaseConfig struct {
 	NodeID          hlc.NodeID
 	Now             time.Time
 	BaselineCodec   ReceiptBaselineArchiveCodec
+	AuthorCustody   *AuthorCustodyRuntime
 
 	// Zero disables the sort-run limit for new local mixed writes.
 	MixedRowRunScratchBytes uint64
@@ -295,14 +300,46 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 	replication *Replication,
 	maxSendBytes int,
 ) error {
+	return r.certifyInstallation(primary, replication, maxSendBytes, false)
+}
+
+// CertifyStartupInstallation is the managed composition barrier. Neither
+// surface may admit mutations while it runs. Initial namespaced Tarp
+// certification can therefore verify the stable retained suffix in place.
+func (r *ServingRuntime) CertifyStartupInstallation(
+	primary *Executor,
+	replication *Replication,
+	maxSendBytes int,
+) error {
+	return r.certifyInstallation(primary, replication, maxSendBytes, true)
+}
+
+// RequireManagedGraphProjection binds the Server provider's durable writer
+// contract before it hands the runtime to any borrower.
+func (r *ServingRuntime) RequireManagedGraphProjection() {
+	r.managedGraph = true
+}
+
+func (r *ServingRuntime) certifyInstallation(
+	primary *Executor,
+	replication *Replication,
+	maxSendBytes int,
+	startup bool,
+) error {
 	if !r.ownsSurfaces(primary, replication) {
 		return errors.New("service: runtime installation requires both surfaces from the same live serving runtime")
+	}
+	if r.tarp != nil && r.tarp.author != nil && r.tarp.author.stopped != nil {
+		return errors.New("service: stopped author selection cannot install listeners")
 	}
 	if maxSendBytes < 0 {
 		return errors.New("service: replication send limit must be zero (unlimited) or positive")
 	}
 	if r.namespaceFormat != "" && !r.graph.RetainsDanglingEdgeHistory() {
 		return errors.New("service: private runtime lacks retained Edge history policy")
+	}
+	if r.managedGraph && (r.tarp == nil || r.namespaceFormat == "" || !r.graph.UsesSettledUnprojectedEdgeHeaders()) {
+		return errors.New("service: managed GraphStore lacks the certified durable projection")
 	}
 	if r.receipt == nil {
 		if primary.ledger != nil || primary.receipts != nil {
@@ -317,7 +354,11 @@ func (r *ServingRuntime) CertifyInstallationWithReplicationSendLimit(
 	if r.frames != nil && (r.frames.maxBytes != maxSendBytes || primary.frames != r.frames || replication.frames != r.frames) {
 		return errors.New("service: replication send limit differs from the certified serving runtime")
 	}
-	if err := r.log.VisitRetained(func(entry mutationlog.Entry) error {
+	visitRetained := r.log.VisitRetained
+	if startup && r.frames == nil && r.tarp != nil && r.namespaceFormat != "" {
+		visitRetained = r.log.VisitStableRetained
+	}
+	if err := visitRetained(func(entry mutationlog.Entry) error {
 		if _, err := validateReplicationFrameSize(entry.Op, maxSendBytes); err != nil {
 			return fmt.Errorf(
 				"service: retained replication frame at local log seq %d is not streamable: %w",
@@ -424,6 +465,7 @@ func (r *ServingRuntime) Close() error {
 	}
 	r.close.Do(func() {
 		r.closed.Store(true)
+		r.vertexDecodeCache.close()
 		if r.tarp != nil {
 			r.tarp.snapshotOrigins.close()
 			r.tarp.uncertainOrigins.close()
@@ -436,6 +478,9 @@ func (r *ServingRuntime) Close() error {
 		}
 		if r.tarp != nil && r.tarp.searchRefresh != nil {
 			r.closeErr = errors.Join(r.closeErr, r.tarp.searchRefresh.closeDerived())
+		}
+		if r.tarp != nil && r.tarp.author != nil {
+			r.closeErr = errors.Join(r.closeErr, r.tarp.author.Owner.Close())
 		}
 	})
 	return r.closeErr

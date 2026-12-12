@@ -36,7 +36,7 @@ func TestRetiredBaselineSpoolReplaysSealedEpochs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = spool.close() })
+	t.Cleanup(func() { _ = spool.Close() })
 
 	replay := func() error {
 		var members []mutationreceipt.RetiredEpochSnapshot
@@ -81,7 +81,7 @@ func TestRetiredBaselineSpoolReplaysSealedEpochs(t *testing.T) {
 		t.Fatalf("altered Original passed the terminal check: %v", err)
 	}
 	file := spool.file
-	if err := spool.close(); err != nil {
+	if err := spool.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) || budget.Observe().AccountedBytes != 0 {

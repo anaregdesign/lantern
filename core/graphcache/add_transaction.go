@@ -3,6 +3,7 @@ package graphcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -128,7 +129,8 @@ func (c *GraphCache[S, T]) TryStoredEdgeAppendWithScopedRepair(ctx context.Conte
 // TryStoredEdgeAppendOnNewBuckets stages an implicit Append to new buckets
 // when their endpoints are live or absent on the same selected cut. The
 // caller proves the scope is independent of pending publication owners.
-// A Receipt cut with a detached Reset also requires cold slots for live rows.
+// A Receipt cut with a detached Reset also requires cold slots for live rows
+// and refuses existing buckets before staging.
 func (c *GraphCache[S, T]) TryStoredEdgeAppendOnNewBuckets(ctx context.Context, items []EdgeItem[S], ts hlc.Timestamp) (*EdgeAddTransaction[S, T], error) {
 	if len(items) == 0 {
 		return nil, nil
@@ -437,6 +439,21 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 			err = errors.Join(err, store.fence(closeErr))
 		}
 	}()
+	var detachedEndpoints map[S]storedVertexPhysicalRow
+	var vertexPreimages map[S]storedVertexBefore
+	if detached {
+		detachedEndpoints = make(map[S]storedVertexPhysicalRow, len(endpoints))
+		for _, endpoint := range endpoints {
+			detachedEndpoints[endpoint] = storedVertexPhysicalRow{}
+		}
+		if store.detachedResetTouches(func(key S) bool {
+			_, found := detachedEndpoints[key]
+			return found
+		}) {
+			return nil
+		}
+		vertexPreimages = make(map[S]storedVertexBefore, len(endpoints))
+	}
 	checked := make(map[graphstore.EdgeKey[S]]struct{}, len(items))
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
@@ -454,24 +471,12 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 			return store.fence(err)
 		}
 		if present {
+			if detached && store.receiptVertexHeaders {
+				return s.cache.checkExistingAppendWhileResetDetachedLocked(ctx, view, EdgeKey[S](key))
+			}
 			return nil
 		}
 		checked[key] = struct{}{}
-	}
-	var detachedEndpoints map[S]storedVertexPhysicalRow
-	var vertexPreimages map[S]storedVertexBefore
-	if detached {
-		detachedEndpoints = make(map[S]storedVertexPhysicalRow, len(endpoints))
-		for _, endpoint := range endpoints {
-			detachedEndpoints[endpoint] = storedVertexPhysicalRow{}
-		}
-		if store.detachedResetTouches(func(key S) bool {
-			_, found := detachedEndpoints[key]
-			return found
-		}) {
-			return nil
-		}
-		vertexPreimages = make(map[S]storedVertexBefore, len(endpoints))
 	}
 	for _, endpoint := range endpoints {
 		if err := ctx.Err(); err != nil {
@@ -506,6 +511,43 @@ func (s *stagedEdgeAdd[S, T]) planNewStoredEdgeAppend(ctx context.Context, items
 		s.storedAppend.ordinaryRepairEndpoints = detachedEndpoints
 	}
 	return err
+}
+
+const detachedResetAddSourceProbeLimit = 256
+
+// Diagnose corruption in a bounded Source prefix before returning the Reset wait.
+func (c *GraphCache[S, T]) checkExistingAppendWhileResetDetachedLocked(ctx context.Context, view *graphstore.ReadView, key EdgeKey[S]) error {
+	if err := c.StorageError(); err != nil {
+		return err
+	}
+	if err := c.storage.checkAppliedEdgeTombstoneCut(ctx, view); err != nil {
+		return c.onlineStorageError(ctx, err)
+	}
+	header, present, err := c.readSettledUnprojectedEdgeHeaderLocked(ctx, view, key)
+	if errors.Is(err, errStoredEdgeAddNeedsOwner) {
+		return ErrStoredEdgeAddAwaitingReset
+	}
+	if err != nil {
+		return c.onlineStorageError(ctx, err)
+	}
+	if !present {
+		return c.storage.fence(fmt.Errorf("%w: selected Edge disappeared on its pinned cut", graphstore.ErrInvalidRow))
+	}
+	remaining := detachedResetAddSourceProbeLimit
+	err = c.storage.rows.VisitOrderedEdgeSources(ctx, view, graphstore.EdgeKey[S](key), header, func(graphstore.SourceID, graphstore.Source) error {
+		remaining--
+		if remaining == 0 {
+			return ErrStoredEdgeAddAwaitingReset
+		}
+		return nil
+	})
+	if err != nil && err != ErrStoredEdgeAddAwaitingReset {
+		return c.onlineStorageError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return ErrStoredEdgeAddAwaitingReset
 }
 
 // Prove the selected Vertex before borrowing its liveness or replacing its

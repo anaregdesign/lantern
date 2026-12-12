@@ -11,6 +11,7 @@ x-node-environment: &node-environment
   LANTERN_DRAIN_DELAY_SECONDS: "5"
   LANTERN_RECEIPT_MODE: restart
   LANTERN_DATA_DIR: /state/graph
+  LANTERN_DATA_AUTHOR_CUSTODY_FILE: /var/lib/lantern-author/custody.json
   LANTERN_RECEIPT_RETENTION: 1h
   LANTERN_RECEIPT_MAX_ENTRIES: "32768"
   LANTERN_RECEIPT_MAX_BYTES: "16777216"
@@ -105,6 +106,7 @@ services:
       - {type: bind, source: "${LANTERN_HA_PRIVATE_DIRECTORY:-/FAKE_PRIVATE_DIRECTORY}/config/lantern-0", target: /input, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_PRIVATE_DIRECTORY:-/FAKE_PRIVATE_DIRECTORY}/material/identity/nodes/node-1", target: /material/identity/nodes/node-1, read_only: true, bind: {create_host_path: false}}
       - {type: volume, source: node-0-state, target: /state, volume: {nocopy: true}}
+      - {type: bind, source: "${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-0", target: /var/lib/lantern-author, bind: {create_host_path: false}}
   lantern-1: &lantern-1
     <<: *node
     hostname: lantern-1
@@ -114,6 +116,7 @@ services:
       - {type: bind, source: "${LANTERN_HA_PRIVATE_DIRECTORY:-/FAKE_PRIVATE_DIRECTORY}/config/lantern-1", target: /input, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_PRIVATE_DIRECTORY:-/FAKE_PRIVATE_DIRECTORY}/material/identity/nodes/node-2", target: /material/identity/nodes/node-2, read_only: true, bind: {create_host_path: false}}
       - {type: volume, source: node-1-state, target: /state, volume: {nocopy: true}}
+      - {type: bind, source: "${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-1", target: /var/lib/lantern-author, bind: {create_host_path: false}}
   lantern-2: &lantern-2
     <<: *node
     hostname: lantern-2
@@ -123,6 +126,7 @@ services:
       - {type: bind, source: "${LANTERN_HA_PRIVATE_DIRECTORY:-/FAKE_PRIVATE_DIRECTORY}/config/lantern-2", target: /input, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_PRIVATE_DIRECTORY:-/FAKE_PRIVATE_DIRECTORY}/material/identity/nodes/node-3", target: /material/identity/nodes/node-3, read_only: true, bind: {create_host_path: false}}
       - {type: volume, source: node-2-state, target: /state, volume: {nocopy: true}}
+      - {type: bind, source: "${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-2", target: /var/lib/lantern-author, bind: {create_host_path: false}}
 
   init-node-0:
     <<: *lantern-0

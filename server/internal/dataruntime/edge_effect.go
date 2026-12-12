@@ -75,6 +75,9 @@ func (s *Executor) publishLocalEdgeAdd(ctx context.Context, m *pb.Mutation, item
 		}
 		return results, nil
 	}
+	if s.requiresNativeGraphStage() {
+		return nil, connect.NewError(connect.CodeUnavailable, errReceiptEdgeAddPreimage)
+	}
 	if err := s.checkFallbackGraphAddOverlap(items); err != nil {
 		return nil, err
 	}
@@ -105,7 +108,8 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		return nil, nil, rpcwire.ContextError(err)
 	}
 	if len(items) == 0 {
-		return nil, nil, nil
+		results, err := s.tryPublishEmptyStoredEdgeAdd(ctx, m, ts, local)
+		return results, nil, err
 	}
 	if local {
 		if err := s.checkOwnedVertexAbsenceEdgeEndpoints(m); err != nil {
@@ -169,9 +173,14 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 		stage, err = graph.TryStoredEdgeAppend(ctx, items, ts, admission)
 	}
 	if err != nil {
-		if overPending && receiptTopology && (errors.Is(err, graphcache.ErrStoredVertexPutPreimage) ||
-			errors.Is(err, graphcache.ErrStoredVertexAbsencePending) || errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints)) {
-			return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(errReceiptEdgeAddPreimage, err))
+		if receiptTopology {
+			if fault := graph.StorageError(); fault != nil && errors.Is(err, fault) {
+				s.markReceiptCommitFaultLocked()
+			} else if overPending && (err == graphcache.ErrStoredEdgeAddAwaitingReset ||
+				errors.Is(err, graphcache.ErrStoredVertexPutPreimage) || errors.Is(err, graphcache.ErrStoredVertexAbsencePending) ||
+				errors.Is(err, graphcache.ErrStoredEdgeAddNeedsStagedEndpoints)) {
+				return nil, nil, connect.NewError(connect.CodeUnavailable, errors.Join(errReceiptEdgeAddPreimage, err))
+			}
 		}
 		return nil, nil, writeError(err)
 	}
@@ -247,6 +256,31 @@ func (s *Executor) tryPublishStoredEdgeAppend(
 	}
 	stage.Commit()
 	return nil, effect, rpcErr
+}
+
+func (s *Executor) tryPublishEmptyStoredEdgeAdd(ctx context.Context, m *pb.Mutation, ts hlc.Timestamp, local bool) (graphcache.EdgeAddOutcomes, error) {
+	if m.GetOp().GetAddEdges() == nil {
+		return nil, nil
+	}
+	graph := s.storedEdgeGraphLocked()
+	if graph == nil {
+		graph = s.dirtyGraphOnlyStoredEdgeGraphLocked()
+	}
+	if !s.hasCertifiedGraphOnlyVertexOwner(graph) {
+		return nil, nil
+	}
+	effect, err := buildGraphAddEffectEnvelope(m, nil, local)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("staged Edge Add evidence: %w", err))
+	}
+	// An empty Add still advances Origin and Relay, but owns no Graph preimage.
+	s.receiptOriginCutMu.Lock()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	if err := publication.publishStagedGraph(ctx, effect, ts, emptyGraphRows{}, nil, nil); err != nil {
+		return nil, err
+	}
+	return graphcache.EdgeAddOutcomes{}, nil
 }
 
 // The serving cut stabilizes the pending owner's scope. A nil endpoint set
@@ -329,6 +363,9 @@ func (s *Executor) commitReplicatedStoredAdd(ctx context.Context, pending *pendi
 	}
 	if err == nil {
 		err = rpcwire.ContextError(ctx.Err())
+	}
+	if err == nil && s.requiresNativeGraphStage() && s.runtime.ReceiptsEnabled() {
+		return "", connect.NewError(connect.CodeUnavailable, errReceiptEdgeAddPreimage)
 	}
 	return "", err
 }
@@ -561,8 +598,14 @@ func (s *Executor) commitReplicatedStoredEdgePuts(ctx context.Context, pending *
 	retainAfterRefusal := s.runtime.namespaceFormat != keyspace.Version || !graph.UsesSettledUnprojectedEdgeHeaders()
 	m := pending.mutation
 	name, items, err := replicatedEdgePutItems(m.GetOp())
-	if err != nil || len(items) == 0 {
+	if err != nil {
 		return "", err
+	}
+	if len(items) == 0 {
+		if s.requiresNativeGraphStage() {
+			return s.publishEmptyPeerPut(ctx, m, name)
+		}
+		return "", nil
 	}
 	publication := stagedPublication{service: s}
 	defer publication.leave()

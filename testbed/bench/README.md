@@ -11,6 +11,34 @@ uses matched standalone OFF/OIDC verified TLS, local JWT/Role admission and
 Search/BFS/PPR/Community contracts for #1612. It does not run through the release
 sweep or qualify final performance, provider login or #1608 admission integration.
 
+The standalone GraphOnly service envelope uses the shipping OFF Server and
+the same connected-ring topology, fixed hot set, and storage budgets at 4,096
+and 32,768 Vertices. It measures exact point reads and ordered key pages with
+Search disabled. The gate prints the Server source and binary digest,
+scheduled producer windows, terminal outcomes, observed goodput and p99,
+resource samples, flow-controlled Backup overload, and intact restart probes.
+Run it on the exact reviewed source with declared CPU, memory and filesystem
+limits. Build the normal Server CLI and the gate binary before entering a
+fixed-memory measurement container. Set
+`LANTERN_TEST_NATIVE_SERVICE_ENVELOPE_BINARY` to that Server executable and
+run the test binary from `server/cmd` in the same clean checkout.
+
+```sh
+LANTERN_TEST_NATIVE_SERVICE_ENVELOPE=1 go test ./server/cmd \
+  -run '^TestStandaloneGraphOnlyServiceEnvelope$' -count=1 -v
+```
+
+Run the decoded Vertex cache comparison after functional cutover on the same
+reviewed source. Both arms allocate 44 MiB for Graph cache workspaces. Tarp
+alone gets 40 MiB for values and 4 MiB for B+tree. The second arm moves 4 MiB
+of the value budget to the Lantern decoded LRU, keeps the B+tree budget, and
+replays the same trace of hot and rotating cold keys.
+
+```sh
+LANTERN_TEST_NATIVE_DECODE_CACHE_COMPARISON=1 go test ./server/cmd \
+  -run '^TestStandaloneGraphOnlyDecodedCacheComparison$' -count=1 -v
+```
+
 > **PR CI does not run the wall-clock scenarios.** The default PR pipeline
 > runs their schema/contract tests, but not a Compose load run. On a root
 > `vX.Y.Z` tag, however, `docker-publish.yml` runs the short
@@ -268,6 +296,40 @@ canonical16 and short Search contain no such scenario. The bounded mechanism's
 negative restart reads the new process's actual native-time refusal, rather than
 inferring refusal from a relay connection failure.
 
+To check a healthy ordinary restart with the source still running, select the
+OFF/GraphOnly `search_qualification` topology and enable the local mechanism.
+Run from the repository root with the full commit, tree and immutable ID of the
+already built normal Server image and choose an unused Compose project and a new
+file under a physical absolute directory.
+
+```bash
+COMPOSE_PROJECT_NAME=lantern-off-restart \
+LANTERN_IMAGE="$image_id" EXPECTED_LANTERN_IMAGE_ID="$image_id" \
+EXPECTED_LANTERN_COMMIT="$commit" EXPECTED_LANTERN_TREE="$tree" \
+LANTERN_BENCH_LOCAL_TIME_MECHANISM=1 \
+LANTERN_BENCH_LOCAL_TIME_RESULT=/private/tmp/lantern-off-restart.json \
+bash testbed/bench/run.sh search_qualification
+```
+
+This controlled diagnostic stops and recreates only `lantern-0` in resume mode.
+It checks the existing mounts, the same native Origin, strict public Health,
+the value written before shutdown and continued responses from the same UDP
+fixture. The post-restart public Connect checks run on the replacement
+container's loopback because the host relay pins the original addresses. The
+result carries `qualification: false` and the harness exits before Search load.
+The OIDC `receipt_admission_lookup` mechanism independently checks a cold resume
+after source loss.
+
+For a healthy OIDC Receipt restart, use the same image and source pins with a
+fresh project and a new result file. Select the protected topology with
+`LEAK_GATE_ONLY=1 LANTERN_BENCH_CPUSET=0-3 LANTERN_BENCH_LOCAL_TIME_MECHANISM=2`
+and run `bash testbed/bench/run.sh receipt_admission_lookup`. The harness creates
+one Receipt-backed Vertex before shutdown. After restart it verifies the same
+Receipt endpoint generation, policy, confirmed original Receipt and Vertex.
+The host client still verifies the fixture CA, `localhost` name and HTTP/2 over
+TLS. The replacement connection forwards only TLS bytes to its literal
+container loopback. The source stays up and the diagnostic exits before load.
+
 Formal load runs require explicit `LANTERN_BENCH_CPUSET=0-3` and at least five
 Docker CPUs: all three Servers share CPUs 0–3; the fixture (0.25 CPU, 64 MiB,
 64 PIDs) and relay (1 CPU, 512 MiB, 128 PIDs) use CPU 4. The
@@ -289,8 +351,10 @@ not carry into the new exact-source matrix.
 
 This is performance evidence with controlled UTC, not external time-source
 qualification. The independent normal-build configured-source-integration gate
-retains its single three-member cohort, six init/resume acquisitions, schema 3,
-SDK4, native 15s checks and final export revocation. Its aggregate <=12 attempts
+uses one three-member enrolled Receipt cohort, six init/resume acquisitions,
+schema 3, SDK4, native 15s checks and final export revocation. The receipt
+verifies three distinct Graph Origins with one selected certificate, roster,
+Receipt epoch and policy. Its aggregate <=12 attempts
 and <=12 writes are checked after owners stop: they are PASS-admission limits,
 not a physical send quota for a failed run. Required PR, main, release and chosen
 environment gates remain separate. Public OIDC acceptance is not implicitly
@@ -314,20 +378,30 @@ host publisher and serving processes can read the same owner-only authority
 inputs after atomic renewal. Every original authority input remains mode 0600;
 operator signing keys stay outside Server mounts. After proving its fresh named
 project absent, the driver creates its containers and validates every distinct
-state/backup volume against its project labels. Receipt cohorts retain exactly
-six such volumes. Their receipt overlay sets `nocopy: true` on each state/backup
-mount so native clone creation preserves the initializer's selected UID/GID
-instead of copying the image user's directory metadata. Graph-only cohorts additionally select
-[`compose.graph-snapshot.yml`](compose.graph-snapshot.yml), with three new
-per-node named staging volumes at `/var/lib/lantern-snapshot-spool`, for exactly
-nine owned volumes. Their `nocopy: true` prevents the image user's private
-directory from being copied into the host-UID fixture. One network-free
-initializer changes only those new empty volume directories to the selected
-UID/GID and mode 0700. Unexpected existing contents or identity/label drift
-refuses setup and retains the project for review. The runtime user, dedicated
-staging mounts and private directory metadata are checked before/after traffic
-and recorded with image provenance. The released image's non-root default and
-all production file, time, quorum, durability and authorization checks remain.
+state, backup and author custody volume against its project labels. Receipt
+cohorts require nine volumes. Their overlay sets `nocopy: true` for the state,
+backup and independent author custody mounts to preserve their selected UID/GID.
+OFF GraphOnly cohorts
+select [`compose.graph-snapshot.yml`](compose.graph-snapshot.yml). Each node adds
+a named Snapshot spool at `/var/lib/lantern-snapshot-spool` and a separate
+Author custody volume at `/var/lib/lantern-author`, for exactly twelve owned
+volumes. The network-free ownership initializer prepares the empty directories
+for the selected UID/GID and mode 0700. Unexpected contents or ownership drift
+refuses setup and retains the named project for review.
+
+Stopped D4 preparation uses the same immutable image as serving. OFF enrollment
+and Graph initialization are networkless. OIDC Receipt runs `init-security
+--data-author` with its declared time source, then reads each stopped Receipt ledger's
+Origin, epoch and policy without opening a time owner. The donor proposal is
+networkless in both profiles. Each command sees its own node configuration and
+required volumes. The OFF Snapshot spool is read-only during preparation.
+The host fixture signs and publishes the same certificate and immutable roster
+to all three read-only configuration mounts before renewal starts. First App
+startup selects genesis with the workload time owner used for serving. The
+benchmark retains the certificate and roster digests in
+`native_author_genesis.json` and checks those digests and private custody mounts
+before and after traffic. Ordinary renewal keeps the same workload roster
+current; the signed author interval remains finite.
 
 Run the eight scenarios and four receipt pairs on one recorded ARM or x86
 host. The local driver holds the benchmark lock and permits ordinary use of
@@ -656,9 +730,9 @@ allowance and a 32 MiB frame limit through the three
 server or operator deployment defaults. The allowance includes payload, indexes,
 sort/merge workspace and charged metadata; it does not reserve filesystem space
 or bound decoded-frame/whole-process memory. Quota or disk errors fail closed.
-Receipt fixtures omit those settings and the graph staging overlay, preserving
-their six existing state/backup volumes. No existing state, backup, runtime or
-temporary directory is selected as staging storage.
+Receipt fixtures omit those settings and the graph staging overlay. Each node
+owns state, backup and independent author custody on separate volumes. The
+GraphOnly spool is dedicated staging storage.
 
 An owned operator helper renews the same membership every two minutes. Each
 successor preserves the domain/member identities and increments its version;

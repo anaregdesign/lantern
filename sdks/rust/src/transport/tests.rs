@@ -11,9 +11,8 @@ use std::{
 
 use super::*;
 use crate::{
-    AddInput, BackupFormat, CdcCursor, ContribId, EdgeContributionRef, EdgeInput, PutOutcome,
-    RestoreOptions, RpcErrorKind, SearchDetails, SearchErrorReason, Vertex, VertexInput,
-    VertexValue,
+    AddInput, BackupFormat, ContribId, EdgeContributionRef, EdgeInput, PutOutcome, RestoreOptions,
+    RpcErrorKind, SearchDetails, SearchErrorReason, Vertex, VertexInput, VertexValue,
     generated::graph::v1::{
         AddEdgeRequest, AddEdgesRequest, DeleteEdgeContributionsRequest, DeleteEdgesRequest,
         DeleteVertexRequest, DeleteVerticesRequest, EdgeContributionKey, EdgeKey,
@@ -509,30 +508,39 @@ impl TokenProvider for PendingToken {
 
 #[tokio::test]
 async fn stream_budgets_cover_pending_auth_before_the_first_frame() {
+    use crate::WatchChangesOptions;
+
     let client = controlled_client(RetryPolicy::Disabled, Some(Arc::new(PendingToken)));
+    let options = || WatchChangesOptions {
+        prefix: "rust:pending-auth:".into(),
+        bootstrap: true,
+        ..Default::default()
+    };
     assert!(matches!(
         client
-            .bootstrap_identities(StreamOptions::default().with_idle(Duration::ZERO))
+            .watch_changes(
+                options(),
+                StreamOptions::default().with_idle(Duration::ZERO)
+            )
             .await,
         Err(LanternError::InvalidConfig(_))
     ));
-    let mut idle = client
-        .bootstrap_identities(StreamOptions::default().with_idle(Duration::from_millis(20)))
-        .await
-        .unwrap();
     assert!(matches!(
-        idle.next_event().await,
+        client
+            .watch_changes(
+                options(),
+                StreamOptions::default().with_idle(Duration::from_millis(20))
+            )
+            .await,
         Err(LanternError::StreamIdleTimeout)
     ));
-    let mut lifetime = client
-        .subscribe_full_mutations(
-            CdcCursor::new(),
-            StreamOptions::default().with_lifetime(Duration::from_millis(20)),
-        )
-        .await
-        .unwrap();
     assert!(matches!(
-        lifetime.next_mutation().await,
+        client
+            .watch_changes(
+                options(),
+                StreamOptions::default().with_lifetime(Duration::from_millis(20))
+            )
+            .await,
         Err(LanternError::DeadlineExceeded)
     ));
 }

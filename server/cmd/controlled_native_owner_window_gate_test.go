@@ -991,7 +991,7 @@ func TestControlledNativeProviderNativeLeaseMonitor(t *testing.T) {
 					case "foreign members":
 						members := slices.Clone(authority.Members)
 						members[0].SPKI[0]++
-						raw, err := peerauth.SignManifest(peerauth.Manifest{Version: 3, Domain: authority.Domain, IssuedAt: published, ExpiresAt: published.Add(peerauth.MaxMembershipLifetime), Members: members}, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{72}, ed25519.SeedSize)))
+						raw, err := peerauth.SignManifest(peerauth.Manifest{Version: 3, CohortRevision: 2, Domain: authority.Domain, IssuedAt: published, ExpiresAt: published.Add(peerauth.MaxMembershipLifetime), Members: members}, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{72}, ed25519.SeedSize)))
 						if err != nil {
 							t.Fatal(err)
 						}

@@ -16,6 +16,7 @@ x-renewing-node: &renewing-node
     LANTERN_METRICS_ADDR: "127.0.0.1:9090"
     LANTERN_DRAIN_DELAY_SECONDS: "5"
     LANTERN_BACKUP_DIR: /state/backup
+    LANTERN_DATA_AUTHOR_CUSTODY_FILE: /var/lib/lantern-author/custody.json
   healthcheck:
     test: [CMD, wget, -qO-, "http://127.0.0.1:9090/readyz"]
     interval: 5s
@@ -48,6 +49,10 @@ services:
         source: ${LANTERN_MEMBERSHIP_ROOT:?}/node-0/state
         target: /state
         bind: {create_host_path: false}
+      - type: bind
+        source: ${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-0
+        target: /var/lib/lantern-author
+        bind: {create_host_path: false}
   lantern-1:
     <<: *renewing-node
     hostname: lantern-1
@@ -72,6 +77,10 @@ services:
         source: ${LANTERN_MEMBERSHIP_ROOT:?}/node-1/state
         target: /state
         bind: {create_host_path: false}
+      - type: bind
+        source: ${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-1
+        target: /var/lib/lantern-author
+        bind: {create_host_path: false}
   lantern-2:
     <<: *renewing-node
     hostname: lantern-2
@@ -95,4 +104,8 @@ services:
       - type: bind
         source: ${LANTERN_MEMBERSHIP_ROOT:?}/node-2/state
         target: /state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-2
+        target: /var/lib/lantern-author
         bind: {create_host_path: false}

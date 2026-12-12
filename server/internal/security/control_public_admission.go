@@ -50,13 +50,14 @@ func (p CurrentProfile) Binding() string {
 // signer, arbitrary clock, decoded H constructor, journal handle or ready bool.
 // Only the production constructor attaches an owned current origin to it.
 type CurrentAuthority struct {
-	manifest     string // Canonical input retained from custody-revalidated provisioning.
-	origin       *authorityOriginOwner
-	observations currentPublicObservations
-	custody      *currentCustody
-	closeOnce    sync.Once
-	closeErr     error
-	closeOrderly bool
+	manifest       string // Canonical input retained from custody-revalidated provisioning.
+	origin         *authorityOriginOwner
+	observations   currentPublicObservations
+	custody        *currentCustody
+	machineControl *machineSocket
+	closeOnce      sync.Once
+	closeErr       error
+	closeOrderly   bool
 }
 
 type currentPublicAdmission struct {
@@ -160,7 +161,7 @@ func (o *CurrentAuthority) Admit(ctx context.Context, producer CurrentCredential
 		authTime = c.claim.Session.AuthTime
 	}
 	return &Admission{identity: c.actor, authTime: authTime, expiresAt: c.claim.AdmissionDeadline,
-		browser: c.claim.Session != nil && c.claim.Session.CredentialProfile() == BrowserCookieProfile, access: access, authentication: c.authentication, current: current}, nil
+		browser: c.claim.Session != nil && c.claim.Session.Profile == BrowserCookieProfile, access: access, authentication: c.authentication, current: current}, nil
 }
 
 func (a *currentPublicAdmission) check(ctx context.Context) error {

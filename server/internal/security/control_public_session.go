@@ -85,7 +85,7 @@ func (o *CurrentAuthority) PrepareSession(ctx context.Context, a *Admission, pro
 	if low.Before(consumed) || !high.Before(expires) {
 		return CurrentReview{}, Session{}, ErrPermissionDenied
 	}
-	s := Session{CSRFDigest: csrf, IssuerConfigRevision: e.ConfigRevision, Digest: digest, Identity: a.Identity(), CreatedAt: low, ExpiresAt: expires, AuthTime: e.AuthTime.Time(), VerifiedEmail: e.VerifiedEmail}
+	s := Session{Profile: BrowserCookieProfile, CSRFDigest: csrf, IssuerConfigRevision: e.ConfigRevision, Digest: digest, Identity: a.Identity(), CreatedAt: low, ExpiresAt: expires, AuthTime: e.AuthTime.Time(), VerifiedEmail: e.VerifiedEmail}
 	if e.Mode == "native-login" {
 		if csrf != "" || replaces != "" {
 			return CurrentReview{}, Session{}, ErrPermissionDenied
@@ -107,10 +107,10 @@ func (o *CurrentAuthority) ConfirmIssuedSession(ctx context.Context, a *Admissio
 		return ErrPermissionDenied
 	}
 	if e.Mode == "native-login" {
-		if s.CredentialProfile() != NativeEndUserProfile || s.ClientProfileID != e.Native.ClientProfileID || s.ServiceOrigin != e.Native.ServiceOrigin {
+		if s.Profile != NativeEndUserProfile || s.ClientProfileID != e.Native.ClientProfileID || s.ServiceOrigin != e.Native.ServiceOrigin {
 			return ErrPermissionDenied
 		}
-	} else if s.CredentialProfile() != BrowserCookieProfile {
+	} else if s.Profile != BrowserCookieProfile {
 		return ErrPermissionDenied
 	}
 	return nil

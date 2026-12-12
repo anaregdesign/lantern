@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/lantern/server/decisiontrace"
@@ -42,6 +43,7 @@ type SecurityRuntime struct {
 	config             SecurityConfig
 	now                func() time.Time
 	closeOnce          sync.Once
+	closed             atomic.Bool
 	closeErr           error
 	closeOrderly       bool
 
@@ -50,39 +52,63 @@ type SecurityRuntime struct {
 	rateRecovery         *rateRecoveryRuntime
 }
 
-func NewSecurityRuntime(ctx context.Context, config SecurityConfig, data *dataruntime.ServingRuntime) (result *SecurityRuntime, cleanup func(), err error) {
+func NewSecurityRuntime(ctx context.Context, config SecurityConfig, data *dataruntime.ServingRuntime) (*SecurityRuntime, func(), error) {
+	runtime, cleanup, err := PrepareSecurityRuntime(ctx, config)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := BindSecurityData(ctx, runtime, data); err != nil {
+		return nil, nil, err
+	}
+	return runtime, cleanup, nil
+}
+
+// PrepareSecurityRuntime captures the one security owner for this App without
+// opening listeners or acquiring time. Normal composition binds its data cut
+// once the startup checks complete.
+func PrepareSecurityRuntime(ctx context.Context, config SecurityConfig) (*SecurityRuntime, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 	if err := validateSecurityConfig(config); err != nil {
 		return nil, nil, err
 	}
-	runtime := &SecurityRuntime{mode: config.Mode, data: data, config: config, now: time.Now}
+	runtime := &SecurityRuntime{mode: config.Mode, config: config, now: time.Now}
 	runtime.config.TrustedProxyIPs = slices.Clone(config.TrustedProxyIPs)
-	cleanup = func() { _ = runtime.Close() }
+	return runtime, func() { _ = runtime.Close() }, nil
+}
+
+// BindSecurityData completes construction using the exact certified data
+// runtime. A first-start OIDC author can already share this owner's authority.
+func BindSecurityData(ctx context.Context, r *SecurityRuntime, data *dataruntime.ServingRuntime) (err error) {
+	if r == nil || r.closed.Load() || r.authentication != nil || r.data != nil || r.control != nil {
+		return errors.New("security runtime data binding requires a fresh runtime")
+	}
 	defer func() {
-		if result == nil {
-			err = errors.Join(err, runtime.Close())
+		if err != nil {
+			err = errors.Join(err, r.Close())
 		}
 	}()
-	if config.Mode == "off" {
-		runtime.composeAuthentication()
-		runtime.control, err = securitytransport.NewSecurityConnectHandler(securitytransport.SecurityServiceOptions{Ready: runtime.Ready})
-		if err != nil {
-			return nil, nil, err
-		}
-		return runtime, cleanup, err
-	}
-	if data == nil || data.DataNamespaceFormat() != keyspace.Version {
-		return nil, nil, errors.New("OIDC requires the certified data namespace boundary")
-	}
-	if err := runtime.openAuthority(ctx); err != nil {
-		return nil, nil, err
-	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return err
 	}
-	return runtime, cleanup, nil
+	if r.mode == "off" {
+		r.data = data
+		r.composeAuthentication()
+		r.control, err = securitytransport.NewSecurityConnectHandler(securitytransport.SecurityServiceOptions{Ready: r.Ready})
+		return err
+	}
+	if r.mode != "oidc" || data == nil || data.DataNamespaceFormat() != keyspace.Version {
+		return errors.New("OIDC requires the certified data namespace boundary")
+	}
+	r.data = data
+	if err := r.openAuthority(ctx); err != nil {
+		return err
+	}
+	if err := r.bindAuthority(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // Close is abort cleanup. A partially constructed or failed runtime must never
@@ -100,6 +126,7 @@ func (r *SecurityRuntime) finish(orderly bool) error {
 	}
 	var failure any
 	r.closeOnce.Do(func() {
+		r.closed.Store(true)
 		closeOne := func(close func() error) {
 			defer func() {
 				if value := recover(); value != nil {

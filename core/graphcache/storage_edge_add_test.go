@@ -2434,7 +2434,7 @@ func testFirstEdgeResolvesOmittedFiniteEndpoint(t *testing.T, lane string, impli
 	switch lane {
 	case "create":
 		item.ContribID = ContribID{}
-		stage, err := graph.BeginEdgeCreate([]EdgeItem[string]{item}, stamp)
+		stage, err := graph.BeginEdgeCreate(t.Context(), []EdgeItem[string]{item}, stamp, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -43,7 +43,7 @@ func (w *serviceRowWriter) accepts(key []byte) bool {
 	if w.err != nil {
 		return false
 	}
-	if len(key) < 10 || key[0] != 'S' || binary.BigEndian.Uint64(key[1:9]) != w.generation || key[9] >= startupExpiryCutoffFamily {
+	if len(key) < 10 || key[0] != 'S' || binary.BigEndian.Uint64(key[1:9]) != w.generation || (key[9] >= startupExpiryCutoffFamily || key[9] == retiredD4Family) {
 		w.err = fmt.Errorf("%w: key outside active application service rows", ErrInvalidRow)
 		return false
 	}

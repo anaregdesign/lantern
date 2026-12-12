@@ -836,10 +836,14 @@ func TestReceiptAdmissionLookupScenarioContract(t *testing.T) {
 			}
 		}
 		mounts := overlay.Services[service].Volumes
-		if len(mounts) != 2 {
-			t.Fatal("protected overlay must preserve exactly its state and backup volumes", service)
+		if len(mounts) != 3 {
+			t.Fatal("protected overlay must preserve exactly its state, backup, and author custody volumes", service)
 		}
-		for target, source := range map[string]string{"/state": fmt.Sprintf("state-%d", index), "/data": fmt.Sprintf("backup-%d", index)} {
+		for target, source := range map[string]string{
+			"/state":                  fmt.Sprintf("state-%d", index),
+			"/data":                   fmt.Sprintf("backup-%d", index),
+			"/var/lib/lantern-author": fmt.Sprintf("author-custody-%d", index),
+		} {
 			matches := 0
 			for _, mount := range mounts {
 				if mount.Type == "volume" && mount.Source == source && mount.Target == target && !mount.ReadOnly && mount.Volume.NoCopy {
@@ -1171,11 +1175,15 @@ func TestReceiptBenchTLSPeerPreflightFailsClosed(t *testing.T) {
 		{name: "retired bearer config", wantErr: "missing or mismatched native settings"},
 		{name: "missing RPC receive cap", wantErr: "missing or mismatched receipt RPC message caps"},
 		{name: "changed RPC send cap", wantErr: "missing or mismatched receipt RPC message caps", postFailure: true},
+		{name: "changed Receipt policy", wantErr: "missing or mismatched native settings", postFailure: true},
 		{name: "invalid live TLS identity", wantErr: "TLS identity/provenance verification failed"},
 		{name: "changed live TLS identity", wantErr: "TLS identity/provenance verification failed", postFailure: true},
 		{name: "receipt with unexpected graph spool", wantErr: "unexpectedly mounts a graph Snapshot spool"},
 		{name: "graph spool verified before and after load", graph: true},
 		{name: "graph missing overlay", graph: true, wantErr: "wrong graph/receipt volume set"},
+		{name: "graph replaced custody mount", graph: true, wantErr: "mismatched author custody mount"},
+		{name: "graph changed signed roster", graph: true, wantErr: "cannot verify the pinned author genesis artifacts", postFailure: true},
+		{name: "receipt changed signed roster", wantErr: "cannot verify the pinned author genesis artifacts", postFailure: true},
 		{name: "graph missing spool mount", graph: true, wantErr: "mismatched graph Snapshot spool mount"},
 		{name: "graph wrong spool name", graph: true, wantErr: "mismatched graph Snapshot spool mount"},
 		{name: "graph bind spool", graph: true, wantErr: "mismatched graph Snapshot spool mount"},
@@ -1195,12 +1203,18 @@ func TestReceiptBenchTLSPeerPreflightFailsClosed(t *testing.T) {
 			services, volumes := map[string]any{}, map[string]any{}
 			for index := range 3 {
 				environment := map[string]string{"LANTERN_AUTH_MODE": "oidc", "LANTERN_PEER_WORKLOAD_ID": fmt.Sprintf("spiffe://fixture/node-%d", index)}
+				environment["LANTERN_DATA_AUTHOR_CUSTODY_FILE"] = "/var/lib/lantern-author/custody.json"
+				environment["LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE"] = "/run/lantern-config/data-author-genesis-certificate.bin"
+				environment["LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE"] = "/run/lantern-config/data-author-genesis-roster.json"
 				mounts := []any{}
 				for _, directory := range []struct{ name, target string }{{"state", "/state"}, {"backup", "/data"}} {
 					name := fmt.Sprintf("%s-%d", directory.name, index)
 					mounts = append(mounts, map[string]any{"type": "volume", "source": name, "target": directory.target})
 					volumes[name] = map[string]any{"name": name}
 				}
+				custody := fmt.Sprintf("author-custody-%d", index)
+				mounts = append(mounts, map[string]any{"type": "volume", "source": custody, "target": "/var/lib/lantern-author", "volume": map[string]any{"nocopy": true}})
+				volumes[custody] = map[string]any{"name": custody}
 				if tc.graph {
 					environment["LANTERN_AUTH_MODE"] = "off"
 					environment["LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR"] = "/var/lib/lantern-snapshot-spool"
@@ -1209,6 +1223,9 @@ func TestReceiptBenchTLSPeerPreflightFailsClosed(t *testing.T) {
 						mounts = append(mounts, map[string]any{"type": "volume", "source": name, "target": "/var/lib/lantern-snapshot-spool", "volume": map[string]any{"nocopy": true}})
 						volumes[name] = map[string]any{"name": name}
 					}
+				} else {
+					environment["LANTERN_RECEIPT_MODE"] = "restart"
+					environment["LANTERN_RECEIPT_MAX_BYTES"] = "1048576"
 				}
 				nodes = append(nodes, map[string]any{"name": fmt.Sprintf("node-%d", index), "environment": environment})
 				services[fmt.Sprintf("lantern-%d", index)] = map[string]any{"user": "501:20", "volumes": mounts}
@@ -1249,6 +1266,10 @@ docker() {
   return
  fi
  if [[ "$1" == exec ]]; then
+  if [[ "$3" == /bin/sh && "${@: -1}" == /var/lib/lantern-author ]]; then
+   printf '%s\n' "$runtime_owner:700" "$runtime_owner:600"
+   return
+  fi
   [[ "$3" == /bin/sh && "${@: -1}" == /var/lib/lantern-snapshot-spool ]] || return 87
   local metadata="$runtime_owner:700"
   if [[ "$2" == container-lantern-1 ]]; then
@@ -1273,6 +1294,8 @@ docker() {
   if [[ "$CASE" == "foreign declared time source" && "$index" == 1 ]]; then time_source="$PEER_TLS_DIR/lantern-0/ntp.conf"; fi
   if [[ "$CASE" == "changed declared time source" && "$index" == 1 && "$postflight" == 1 ]]; then time_rw=true; fi
   local spool_name="snapshot-spool-$index" spool_type=volume spool_rw=true with_spool="$TEST_GRAPH"
+  local custody_name="author-custody-$index"
+  if [[ "$CASE" == "graph replaced custody mount" && "$index" == 1 ]]; then custody_name=author-custody-0; fi
   if [[ "$CASE" == "receipt with unexpected graph spool" ]]; then with_spool=true; fi
   if [[ "$index" == 1 ]]; then
    if [[ "$CASE" == "graph missing spool mount" ]]; then with_spool=false; fi
@@ -1281,21 +1304,27 @@ docker() {
    if [[ "$CASE" == "graph read-only spool" ]]; then spool_rw=false; fi
   fi
   jq -nc --arg source "$source" --argjson rw "$rw" --arg time_source "$time_source" --argjson time_rw "$time_rw" \
-    --arg spool_name "$spool_name" --arg spool_type "$spool_type" --argjson spool_rw "$spool_rw" --argjson with_spool "$with_spool" '
+    --arg spool_name "$spool_name" --arg spool_type "$spool_type" --argjson spool_rw "$spool_rw" --argjson with_spool "$with_spool" \
+    --arg custody_name "$custody_name" '
     [{Type:"bind",Destination:"/run/lantern-config",RW:$rw,Source:$source}] +
     (if $time_source=="" then [] else [{Type:"bind",Destination:"/etc/ntp.conf",RW:$time_rw,Source:$time_source}] end) +
+    [{Type:"volume",Destination:"/var/lib/lantern-author",Name:$custody_name,RW:true}] +
     (if $with_spool then [{Type:$spool_type,Destination:"/var/lib/lantern-snapshot-spool",Name:$spool_name,RW:$spool_rw}] else [] end)'
   ;;
  '{{json .Config.Env}}')
-  local identity="spiffe://fixture/node-$index" legacy="" recv=4194304 send=4194304
+  local identity="spiffe://fixture/node-$index" legacy="" recv=4194304 send=4194304 receipt_bytes=1048576
   if [[ "$CASE" == "wrong workload identity" && "$index" == 1 ]]; then identity="spiffe://unrelated/node-1"; fi
   if [[ "$CASE" == "retired bearer config" && "$index" == 1 ]]; then legacy="LANTERN_AUTH_TOKENS=fixture-only"; fi
   if [[ "$CASE" == "missing RPC receive cap" && "$index" == 1 ]]; then recv=""; fi
   if [[ "$CASE" == "changed RPC send cap" && "$index" == 1 && "$postflight" == 1 ]]; then send=16777216; fi
-  jq -nc --arg identity "$identity" --arg legacy "$legacy" --argjson graph "$TEST_GRAPH" --arg recv "$recv" --arg send "$send" '
-    ["LANTERN_AUTH_MODE="+(if $graph then "off" else "oidc" end),"LANTERN_PEER_WORKLOAD_ID="+$identity] +
+  if [[ "$CASE" == "changed Receipt policy" && "$index" == 1 && "$postflight" == 1 ]]; then receipt_bytes=2097152; fi
+  jq -nc --arg identity "$identity" --arg legacy "$legacy" --argjson graph "$TEST_GRAPH" --arg recv "$recv" --arg send "$send" --arg receipt_bytes "$receipt_bytes" '
+    ["LANTERN_AUTH_MODE="+(if $graph then "off" else "oidc" end),"LANTERN_PEER_WORKLOAD_ID="+$identity,
+     "LANTERN_DATA_AUTHOR_CUSTODY_FILE=/var/lib/lantern-author/custody.json",
+     "LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE=/run/lantern-config/data-author-genesis-certificate.bin",
+     "LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE=/run/lantern-config/data-author-genesis-roster.json"] +
     (if $graph then ["LANTERN_METRICS_ADDR=:9090","LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR=/var/lib/lantern-snapshot-spool"]
-     else ["LANTERN_MAX_SEND_MSG_BYTES="+$send] +
+     else ["LANTERN_MAX_SEND_MSG_BYTES="+$send,"LANTERN_RECEIPT_MODE=restart","LANTERN_RECEIPT_MAX_BYTES="+$receipt_bytes] +
           (if $recv == "" then [] else ["LANTERN_MAX_RECV_MSG_BYTES="+$recv] end) end) +
     (if $legacy=="" then [] else [$legacy] end)'
   ;;
@@ -1310,15 +1339,24 @@ go() {
  printf '{"ca_sha256":"fixture"}\n' > "$out"
 }
 ` + receiptTLSShellFunction(t) + `
+for index in 0 1 2; do
+ material="$PEER_TLS_DIR/lantern-$index"
+ mkdir "$material"
+ printf 'synthetic certificate\n' > "$material/data-author-genesis-certificate.bin"
+ printf 'synthetic roster\n' > "$material/data-author-genesis-roster.json"
+done
+owned_compose_author_genesis "$PEER_TLS_DIR" > "$OUTDIR/native_author_genesis.json"
 if [[ "$receipt_driver" == 0 ]]; then
  verify_native_workload_settings
  printf '%s\n' "${native_spool_provenance[@]}" | jq -s . > "$OUTDIR/tls_pre.json"
  postflight=1
+ if [[ "$CASE" == "graph changed signed roster" ]]; then printf 'changed\n' > "$material/data-author-genesis-roster.json"; fi
  verify_native_workload_settings
  printf '%s\n' "${native_spool_provenance[@]}" | jq -s . > "$OUTDIR/tls_post.json"
 else
  verify_receipt_peer_tls "$OUTDIR/tls_pre.json"
  postflight=1
+ if [[ "$CASE" == "receipt changed signed roster" ]]; then printf 'changed\n' > "$material/data-author-genesis-roster.json"; fi
  verify_receipt_peer_tls "$OUTDIR/tls_post.json" "$OUTDIR/tls_pre.json"
 fi
 `
@@ -1650,6 +1688,7 @@ func TestBenchFreshComposeRejectsExistingProjectBeforeLifecycle(t *testing.T) {
 		{name: "absent", wantOwn: true},
 		{name: "absent OFF", wantOwn: true},
 		{name: "initialization failure", wantCode: 37, wantOwn: true},
+		{name: "author preparation failure", wantCode: 37, wantOwn: true},
 		{name: "container", wantCode: 37},
 		{name: "volume", wantCode: 37},
 		{name: "network", wantCode: 37},
@@ -1671,6 +1710,9 @@ retained_heap=0
 if [[ "$CASE" == "absent OFF" ]]; then receipt_driver=0; fi
 receipt_image_id=fixture
 runtime_owner=501:20
+NATIVE_WORK_DIR="$OUTDIR"
+HERE="$OUTDIR"
+AUTHFIXTURE=fixture_authfixture
 prod_pids=()
 sub_pids=()
 SKIP_UP=0
@@ -1695,19 +1737,20 @@ local_time_start_relay() {
  fi
 }
 local_time_capture_failure() {
- [[ "$CASE" == "initialization failure" && -d "$1" && "$(cat "$OUTDIR/local-time-actions")" == prepare ]] || return 90
+ [[ ("$CASE" == "initialization failure" || "$CASE" == "author preparation failure") &&
+    -d "$1" && "$(cat "$OUTDIR/local-time-actions")" == prepare ]] || return 90
  printf 'terminal\n' >> "$OUTDIR/local-time-actions"
 }
 local_time_stop() {
  [[ "$COMPOSE_STARTED" == 1 && "$LOCAL_TIME_FIXTURE_ID" == owned-fixture ]] || return 90
- if [[ "$CASE" == "initialization failure" ]]; then
+ if [[ "$CASE" == "initialization failure" || "$CASE" == "author preparation failure" ]]; then
   [[ "$(cat "$OUTDIR/local-time-actions")" == $'prepare\nterminal' ]] || return 90
  else
   [[ "$(cat "$OUTDIR/local-time-actions")" == $'prepare\nrelay' ]] || return 90
  fi
  printf 'stop\n' >> "$OUTDIR/local-time-actions"
 }
-owned_compose_volume_layout() { printf '{"count":%s}\n' "$((receipt_driver == 1 ? 6 : 9))"; }
+owned_compose_volume_layout() { printf '{"count":%s}\n' "$((receipt_driver == 1 ? 9 : 12))"; }
 initialize_owned_compose_volumes() {
  [[ "$COMPOSE_STARTED" == 1 && "$KEEP_UP" == 1 ]] || return 88
  printf 'initialize\n' >> "$OUTDIR/actions"
@@ -1716,6 +1759,19 @@ initialize_owned_compose_security() {
  [[ "$receipt_driver" == 1 && "$COMPOSE_STARTED" == 1 && "$KEEP_UP" == 1 ]] || return 88
  printf 'security initialize\n' >> "$OUTDIR/actions"
  [[ "$CASE" != "initialization failure" ]]
+}
+write_owned_compose_author_launcher() { printf 'fixture-author-runner\n'; }
+owned_compose_author_genesis() { printf '{"certificate_sha256":"fixture","roster_sha256":"fixture"}\n'; }
+fixture_authfixture() {
+ if [[ "$*" == *" -prepare-data-author-startup fixture-author-runner "* ]]; then
+  [[ "$COMPOSE_STARTED" == 1 && "$KEEP_UP" == 1 ]] || return 88
+  printf 'author genesis\n' >> "$OUTDIR/actions"
+  [[ "$CASE" != "author preparation failure" ]]
+ elif [[ "$*" == *" -renew "* ]]; then
+  [[ -f "$OUTDIR/native_author_genesis.json" ]] || return 88
+ else
+  return 89
+ fi
 }
 docker() {
  local family
@@ -1745,14 +1801,14 @@ cleanup() {
 			if command.ProcessState == nil || command.ProcessState.ExitCode() != tc.wantCode {
 				t.Fatalf("fresh startup exit=%v err=%v output=%s, want %d", command.ProcessState, err, output, tc.wantCode)
 			}
-			if tc.wantCode != 0 && tc.name != "initialization failure" && !strings.Contains(string(output), "already present or its absence cannot be verified") {
+			if tc.wantCode != 0 && !tc.wantOwn && !strings.Contains(string(output), "already present or its absence cannot be verified") {
 				t.Fatalf("existing project was not refused at absence boundary: %s", output)
 			}
 			timeActions, timeErr := os.ReadFile(filepath.Join(outDir, "local-time-actions"))
 			if tc.wantOwn || tc.name == "skip startup" {
 				wantTime := "prepare\nrelay\nstop\n"
 				switch tc.name {
-				case "initialization failure":
+				case "initialization failure", "author preparation failure":
 					wantTime = "prepare\nterminal\nstop\n"
 				case "skip startup":
 					wantTime = "relay-skip\n"
@@ -1765,15 +1821,17 @@ cleanup() {
 			}
 			actions, readErr := os.ReadFile(filepath.Join(outDir, "actions"))
 			if tc.wantOwn {
-				want := "initialize\nsecurity initialize\nup\ndown\n"
+				want := "initialize\nsecurity initialize\nauthor genesis\nup\ndown\n"
 				switch tc.name {
 				case "absent OFF":
-					want = "initialize\nup\ndown\n"
+					want = "initialize\nauthor genesis\nup\ndown\n"
 				case "initialization failure":
 					want = "initialize\nsecurity initialize\n"
-					if !strings.Contains(string(output), "no serving started") {
-						t.Fatalf("initialization failure did not stop before serving: %s", output)
-					}
+				case "author preparation failure":
+					want = "initialize\nsecurity initialize\nauthor genesis\n"
+				}
+				if tc.wantCode != 0 && !strings.Contains(string(output), "no serving started") {
+					t.Fatalf("preparation failure did not stop before serving: %s", output)
 				}
 				if readErr != nil || string(actions) != want {
 					t.Fatalf("fresh owned lifecycle=%q err=%v", actions, readErr)

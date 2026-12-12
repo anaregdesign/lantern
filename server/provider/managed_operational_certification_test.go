@@ -39,9 +39,9 @@ func operationalPublicTestRequest(t *testing.T, manager *ManagedOperationalRunti
 	return request
 }
 
-func operationalPublicTestBackup(t *testing.T, manager *ManagedOperationalRuntime, primary *dataruntime.Executor, config *Config) managedBackupCertified {
+func operationalPublicTestBackup(t *testing.T, manager *ManagedOperationalRuntime, config *Config) managedBackupCertified {
 	t.Helper()
-	owner := backup.NewGraphStore(primary, manager.runtime.data.GraphStore(), config.Backup, nil, nil)
+	owner := backup.NewGraphStore(manager.runtime.data, config.Backup, nil, nil)
 	marker, err := NewManagedBackupRuntime(t.Context(), manager, owner)
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func operationalPublicTestCertificationWithConfig(t *testing.T, runtime *Securit
 	}
 	rate := operationalPublicTestRate(t, manager, cfg.RateLimit)
 	request := operationalPublicTestRequest(t, manager, primary, cfg)
-	backupMarker := operationalPublicTestBackup(t, manager, primary, cfg)
+	backupMarker := operationalPublicTestBackup(t, manager, cfg)
 	capacityMarker := operationalPublicTestCapacity(t, manager, primary, cfg)
 	lifecycleMarker := operationalPublicTestLifecycle(t, manager, cfg)
 	searchMarker := operationalPublicTestSearch(t, manager, primary)
@@ -160,7 +160,7 @@ func TestManagedOperationalCertificationRefusesMissingPreparedOwner(t *testing.T
 	}
 	rate := operationalPublicTestRate(t, manager, cfg.RateLimit)
 	request := operationalPublicTestRequest(t, manager, primary, cfg)
-	backupMarker := operationalPublicTestBackup(t, manager, primary, cfg)
+	backupMarker := operationalPublicTestBackup(t, manager, cfg)
 	capacityMarker := operationalPublicTestCapacity(t, manager, primary, cfg)
 	lifecycleMarker := operationalPublicTestLifecycle(t, manager, cfg)
 	searchMarker := operationalPublicTestSearch(t, manager, primary)
@@ -189,7 +189,7 @@ func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 	}
 	rate := operationalPublicTestRate(t, manager, cfg.RateLimit)
 	request := operationalPublicTestRequest(t, manager, primary, cfg)
-	backupMarker := operationalPublicTestBackup(t, manager, primary, cfg)
+	backupMarker := operationalPublicTestBackup(t, manager, cfg)
 	capacityMarker := operationalPublicTestCapacity(t, manager, primary, cfg)
 	lifecycleMarker := operationalPublicTestLifecycle(t, manager, cfg)
 	searchMarker := operationalPublicTestSearch(t, manager, primary)
@@ -279,7 +279,7 @@ func TestManagedOperationalCertificationRequiresExactOwners(t *testing.T) {
 		"manager":       func(c *managedBackupCertified) { c.manager = &ManagedOperationalRuntime{} },
 		"missing owner": func(c *managedBackupCertified) { c.owner = nil },
 		"foreign owner": func(c *managedBackupCertified) {
-			c.owner = backup.NewGraphStore(foreign, runtime.data.GraphStore(), cfg.Backup, nil, nil)
+			c.owner = backup.NewGraphStore(securityDataFixture(t), cfg.Backup, nil, nil)
 		},
 		"missing adapter": func(c *managedBackupCertified) { c.adapter = nil },
 		"foreign adapter": func(c *managedBackupCertified) { c.adapter = &managedBackupRuntime{owner: c.owner} },
@@ -424,7 +424,7 @@ func TestManagedOperationalCertificationKeepsInvalidRateAvailableForRepair(t *te
 			}
 			rate := operationalPublicTestRate(t, manager, cfg.RateLimit)
 			request := operationalPublicTestRequest(t, manager, primary, cfg)
-			backupMarker := operationalPublicTestBackup(t, manager, primary, cfg)
+			backupMarker := operationalPublicTestBackup(t, manager, cfg)
 			capacityMarker := operationalPublicTestCapacity(t, manager, primary, cfg)
 			lifecycleMarker := operationalPublicTestLifecycle(t, manager, cfg)
 			searchMarker := operationalPublicTestSearch(t, manager, primary)

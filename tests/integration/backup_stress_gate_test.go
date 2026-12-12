@@ -130,7 +130,7 @@ func TestPeriodicBackupStress(t *testing.T) {
 	sdk := newConnectClientFor(t, srv.url)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	backupper := backup.NewGraphStore(svc, rt.GraphStore(), backup.Config{
+	backupper := backup.NewGraphStore(rt, backup.Config{
 		Enabled: true, Dir: t.TempDir(), Interval: interval, Retain: 1, InstanceID: "stress",
 	}, nil, logger)
 	ctx, cancel := context.WithCancel(context.Background())

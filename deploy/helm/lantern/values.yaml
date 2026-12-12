@@ -143,6 +143,15 @@ peerPlane:
   operatorKeySecret: ""       # operator.pub; public verification key only
   identitySecret: ""          # <pod-name>.crt / <pod-name>.key / ca.pem
 
+# Each native data peer uses a distinct operator-prepared claim. This class
+# must use storage independent of the runtime and Backup volumes. The chart
+# mounts the claim only on the Server and uses an exclusive ReadWriteOncePod
+# claim with the fixed /var/lib/lantern-author/custody.json file.
+authorCustody:
+  persistence:
+    storageClass: ""
+    size: 1Gi
+
 runtimeState:
   dir: /var/lib/lantern/runtime
   persistence:
@@ -163,15 +172,11 @@ antiEntropy:
 cache:
   defaultTtlSeconds: 3600
 
-# Snapshot durability (#770, #779): periodic whole-graph dumps to a mounted
-# volume + restore-on-startup. ENABLED by default — the stable durability
-# baseline. In this 2-replica profile restore runs on each pod as a BASELINE:
-# peer bootstrap then overlays it via HLC (newer peer state wins per key, so
-# replicas take priority), while a whole-cluster cold start recovers from the
-# dumps instead of coming up empty. It is also the single-instance
-# (replicaCount=1) rolling-update insurance, where restore-on-start re-seeds
-# the graph on boot. Each pod writes its own dumps (LANTERN_BACKUP_INSTANCE_ID
-# = pod name). persistence below renders a per-pod ReadWriteOnce PVC using
+# Periodic private recovery points on a mounted volume. Standalone GraphOnly
+# can restore its newest point on startup. Replicated nodes reopen their own
+# Graph stores and require explicit witnessed recovery after destructive loss.
+# Each pod writes its own points (LANTERN_BACKUP_INSTANCE_ID = pod name).
+# persistence below renders a per-pod ReadWriteOnce PVC using
 # the cluster's default StorageClass unless storageClass is set explicitly.
 # For a shared dump volume instead, point persistence.existingClaim at a
 # pre-provisioned RWX claim; set enabled: false to opt out.
@@ -192,9 +197,8 @@ backup:
     accessModes: ["ReadWriteOnce"]
     size: 1Gi
 
-# Startup/liveness/readiness probes. The metrics listener starts only after a
-# restore-on-start backup has been loaded, so startup gets its own budget and
-# suppresses liveness/readiness until the restore is complete.
+# Startup/liveness/readiness probes. The metrics listener starts after the
+# Graph store has opened and been certified.
 probes:
   startup:
     initialDelaySeconds: 60

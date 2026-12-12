@@ -295,6 +295,7 @@ func TestReceiveResumeUploadRechecksMembershipAtSeal(t *testing.T) {
 		received++
 		if received == 4 {
 			fixture.manifest.Version++
+			fixture.manifest.CohortRevision++
 			fixture.manifest.Members = fixture.manifest.Members[1:]
 			signed, err := peerauth.SignManifest(fixture.manifest, fixture.key)
 			if err != nil {

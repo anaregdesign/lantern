@@ -19,7 +19,8 @@ var errBackupAdmissionRequired = errors.New("graphstore: budgeted backup require
 // Backup copies this node's native Tarp image into a new destination. Admit
 // receives the exact encoded size before copy and owns any reservation
 // through publication or cleanup. It may be nil only without a volume budget.
-// Bind borrows the exact validated image cut; writes can proceed throughout.
+// Bind borrows a read pin for the exact image cut before copy. Writes can
+// proceed during admission, binding and copy.
 func (db *DB) Backup(ctx context.Context, destination string, admit func(uint64) error, bind func(generation, revision uint64, s *tarp.Snapshot) error) (info tarp.BackupInfo, err error) {
 	if err := ctx.Err(); err != nil {
 		return tarp.BackupInfo{}, err
@@ -37,38 +38,47 @@ func (db *DB) Backup(ctx context.Context, destination string, admit func(uint64)
 		return tarp.BackupInfo{}, errBackupAdmissionRequired
 	}
 	db.interruptKeyOrder()
-	db.mu.Unlock()
-
+	// Both captures run under the GraphStore writer gate. Tarp maintenance
+	// preserves their user sequence and committed byte view.
 	prepared, err := db.raw.PrepareBackup(ctx)
 	if err != nil {
+		db.mu.Unlock()
 		return tarp.BackupInfo{}, err
 	}
+	snap, pinErr := db.raw.Snapshot()
+	db.mu.Unlock()
 	defer func() {
 		if closeErr := prepared.Close(); closeErr != nil {
 			info = tarp.BackupInfo{}
 			err = errors.Join(err, closeErr)
 		}
 	}()
+	if pinErr != nil {
+		return tarp.BackupInfo{}, pinErr
+	}
+	defer snap.Close()
 	if admit != nil {
 		if err := admit(prepared.EncodedBytes()); err != nil {
 			return tarp.BackupInfo{}, err
 		}
 	}
 
-	var sequence uint64
-	inspect := func(s *tarp.Snapshot) error {
-		head, err := readManifest(ctx, s)
-		if err != nil {
-			return err
-		}
-		if head.node != db.node {
-			db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
-			return ErrInvalidManifest
-		}
-		sequence = s.Sequence()
-		return bind(head.active, head.revision, s)
+	head, err := readManifest(ctx, snap)
+	if err != nil {
+		return tarp.BackupInfo{}, err
 	}
-	if err := prepared.CopyTo(ctx, destination, inspect); err != nil {
+	if head.node != db.node {
+		db.fault.CompareAndSwap(nil, &admissionFailure{ErrInvalidManifest})
+		return tarp.BackupInfo{}, ErrInvalidManifest
+	}
+	if err := bind(head.active, head.revision, snap); err != nil {
+		return tarp.BackupInfo{}, err
+	}
+	sequence := snap.Sequence()
+	if err := snap.Close(); err != nil {
+		return tarp.BackupInfo{}, err
+	}
+	if err := prepared.CopyTo(ctx, destination, nil); err != nil {
 		return tarp.BackupInfo{}, err
 	}
 	info, err = tarp.VerifyBackup(ctx, destination)
@@ -101,6 +111,23 @@ func RestoreWithBudgets(ctx context.Context, source, destination string, budgets
 // attachments and selected Edge Source counts on the same cut. Length
 // framing and ordered keys make the digest independent of Tarp compaction.
 func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([32]byte, error) {
+	return selectedStateDigest(ctx, generation, snap, nil)
+}
+
+// StateDigestWithInsertedServiceRow computes the same ordered digest if one
+// absent opaque service key were inserted into this exact pinned cut.
+func StateDigestWithInsertedServiceRow(ctx context.Context, generation uint64, snap *tarp.Snapshot, key, value []byte) ([32]byte, error) {
+	prefix := ServicePrefix(generation)
+	if !bytes.HasPrefix(key, prefix) || len(key) <= len(prefix) || key[len(prefix)] >= edgeFloorCensusFamily {
+		return [32]byte{}, ErrInvalidRow
+	}
+	if _, err := rowSize(generation, key, value); err != nil {
+		return [32]byte{}, err
+	}
+	return selectedStateDigest(ctx, generation, snap, &tarp.Entry{Key: key, Value: value})
+}
+
+func selectedStateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot, inserted *tarp.Entry) ([32]byte, error) {
 	head, err := readManifest(ctx, snap)
 	if err != nil {
 		return [32]byte{}, err
@@ -108,6 +135,14 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 	if head.active != generation {
 		return [32]byte{}, ErrInvalidManifest
 	}
+	return stateDigest(ctx, snap, head, inserted)
+}
+
+// The selector can also supply the exact manifest it is about to commit.
+// Selection only changes manifest and reservation records, which are outside
+// the row streams. The inherited Source ledger is interpreted by this head.
+func stateDigest(ctx context.Context, snap *tarp.Snapshot, head manifest, inserted *tarp.Entry) ([32]byte, error) {
+	generation := head.active
 	debt, err := readSourceRetirementLedger(ctx, snap, head)
 	if err != nil {
 		return [32]byte{}, err
@@ -125,7 +160,8 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 		retired.ledger = debt
 	}
 	h := sha256.New()
-	h.Write([]byte("Lantern graph state v3"))
+	h.Write([]byte("Lantern graph state v4"))
+	h.Write(head.nodeBinding[:])
 	var lengths [16]byte
 	binary.BigEndian.PutUint64(lengths[:8], head.sourceRetirement)
 	h.Write(lengths[:8])
@@ -158,7 +194,19 @@ func StateDigest(ctx context.Context, generation uint64, snap *tarp.Snapshot) ([
 		if err != nil {
 			return [32]byte{}, err
 		}
+		if inserted != nil {
+			switch bytes.Compare(inserted.Key, row.Key) {
+			case 0:
+				return [32]byte{}, fmt.Errorf("%w: prospective service row already exists", ErrInvalidRow)
+			case -1:
+				hashRow(*inserted)
+				inserted = nil
+			}
+		}
 		hashRow(row)
+	}
+	if inserted != nil {
+		hashRow(*inserted)
 	}
 	if err := census.finish(); err != nil {
 		return [32]byte{}, err

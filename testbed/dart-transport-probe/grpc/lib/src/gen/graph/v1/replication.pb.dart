@@ -2522,6 +2522,7 @@ class Mutation extends $pb.GeneratedMessage {
     MutationOp? op,
     $2.Timestamp? tombstoneExpiration,
     $core.String? namespaceFormat,
+    $core.List<$core.int>? d4OriginalProof,
   }) {
     final result = create();
     if (seq != null) result.seq = seq;
@@ -2531,6 +2532,7 @@ class Mutation extends $pb.GeneratedMessage {
     if (tombstoneExpiration != null)
       result.tombstoneExpiration = tombstoneExpiration;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
+    if (d4OriginalProof != null) result.d4OriginalProof = d4OriginalProof;
     return result;
   }
 
@@ -2558,6 +2560,8 @@ class Mutation extends $pb.GeneratedMessage {
     ..aOM<$2.Timestamp>(5, _omitFieldNames ? '' : 'tombstoneExpiration',
         subBuilder: $2.Timestamp.create)
     ..aOS(6, _omitFieldNames ? '' : 'namespaceFormat')
+    ..a<$core.List<$core.int>>(
+        7, _omitFieldNames ? '' : 'd4OriginalProof', $pb.PbFieldType.OY)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2646,6 +2650,17 @@ class Mutation extends $pb.GeneratedMessage {
   $core.bool hasNamespaceFormat() => $_has(5);
   @$pb.TagNumber(6)
   void clearNamespaceFormat() => $_clearField(6);
+
+  /// Canonical D4 proof signed by the originating workload. Each relay
+  /// preserves these bytes independently of its TLS identity and projection.
+  @$pb.TagNumber(7)
+  $core.List<$core.int> get d4OriginalProof => $_getN(6);
+  @$pb.TagNumber(7)
+  set d4OriginalProof($core.List<$core.int> value) => $_setBytes(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasD4OriginalProof() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearD4OriginalProof() => $_clearField(7);
 }
 
 /// SubscribeRequest opens a stream of replicated mutations starting at
@@ -3442,9 +3457,10 @@ class SnapshotOriginSection extends $pb.GeneratedMessage {
 }
 
 /// Origin rows are strictly ordered by their raw identity across all chunks.
-/// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
-/// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
-/// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+/// Each row contains the 16-byte Origin, uint64 sequence, int64 HLC wall
+/// nanoseconds, uint32 HLC logical counter and 16-byte HLC NodeID. The HLC
+/// NodeID equals the Origin. A GRAPH_ONLY_V1 row with a sequence-only
+/// recovery point uses all zero bytes for the HLC. RECEIPT requires an HLC.
 /// Integers are big-endian.
 class SnapshotOriginChunk extends $pb.GeneratedMessage {
   factory SnapshotOriginChunk({
@@ -3514,6 +3530,149 @@ class SnapshotOriginChunk extends $pb.GeneratedMessage {
   void clearRows() => $_clearField(2);
 }
 
+/// Native counted Snapshots include an exact bounded D4 retirement section
+/// after the Origin section. SHA-256 covers the concatenated canonical rows.
+class SnapshotRetiredD4Section extends $pb.GeneratedMessage {
+  factory SnapshotRetiredD4Section({
+    $fixnum.Int64? count,
+    $core.List<$core.int>? sha256,
+  }) {
+    final result = create();
+    if (count != null) result.count = count;
+    if (sha256 != null) result.sha256 = sha256;
+    return result;
+  }
+
+  SnapshotRetiredD4Section._();
+
+  factory SnapshotRetiredD4Section.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory SnapshotRetiredD4Section.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SnapshotRetiredD4Section',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'count', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$core.List<$core.int>>(
+        2, _omitFieldNames ? '' : 'sha256', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotRetiredD4Section clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotRetiredD4Section copyWith(
+          void Function(SnapshotRetiredD4Section) updates) =>
+      super.copyWith((message) => updates(message as SnapshotRetiredD4Section))
+          as SnapshotRetiredD4Section;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static SnapshotRetiredD4Section create() => SnapshotRetiredD4Section._();
+  @$core.override
+  SnapshotRetiredD4Section createEmptyInstance() => create();
+  @$core.pragma('dart2js:noInline')
+  static SnapshotRetiredD4Section getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SnapshotRetiredD4Section>(create);
+  static SnapshotRetiredD4Section? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $fixnum.Int64 get count => $_getI64(0);
+  @$pb.TagNumber(1)
+  set count($fixnum.Int64 value) => $_setInt64(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasCount() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearCount() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.List<$core.int> get sha256 => $_getN(1);
+  @$pb.TagNumber(2)
+  set sha256($core.List<$core.int> value) => $_setBytes(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSha256() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSha256() => $_clearField(2);
+}
+
+/// Rows are ordered by family and bucket. Each row has a one-byte floor family,
+/// a big-endian uint16 bucket, and the retired HLC as int64 wall ns, uint32
+/// logical counter, and 16-byte Graph Origin. All integers are big-endian.
+class SnapshotRetiredD4Chunk extends $pb.GeneratedMessage {
+  factory SnapshotRetiredD4Chunk({
+    $fixnum.Int64? start,
+    $core.List<$core.int>? rows,
+  }) {
+    final result = create();
+    if (start != null) result.start = start;
+    if (rows != null) result.rows = rows;
+    return result;
+  }
+
+  SnapshotRetiredD4Chunk._();
+
+  factory SnapshotRetiredD4Chunk.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromBuffer(data, registry);
+  factory SnapshotRetiredD4Chunk.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      create()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SnapshotRetiredD4Chunk',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
+      createEmptyInstance: create)
+    ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'start', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..a<$core.List<$core.int>>(
+        2, _omitFieldNames ? '' : 'rows', $pb.PbFieldType.OY)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotRetiredD4Chunk clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SnapshotRetiredD4Chunk copyWith(
+          void Function(SnapshotRetiredD4Chunk) updates) =>
+      super.copyWith((message) => updates(message as SnapshotRetiredD4Chunk))
+          as SnapshotRetiredD4Chunk;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  static SnapshotRetiredD4Chunk create() => SnapshotRetiredD4Chunk._();
+  @$core.override
+  SnapshotRetiredD4Chunk createEmptyInstance() => create();
+  @$core.pragma('dart2js:noInline')
+  static SnapshotRetiredD4Chunk getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SnapshotRetiredD4Chunk>(create);
+  static SnapshotRetiredD4Chunk? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $fixnum.Int64 get start => $_getI64(0);
+  @$pb.TagNumber(1)
+  set start($fixnum.Int64 value) => $_setInt64(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasStart() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearStart() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.List<$core.int> get rows => $_getN(1);
+  @$pb.TagNumber(2)
+  set rows($core.List<$core.int> value) => $_setBytes(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasRows() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearRows() => $_clearField(2);
+}
+
 /// SnapshotHeader is always the FIRST SnapshotResponse on the wire. It
 /// freezes the per-origin watermark and the snapshot-open HLC the server
 /// used to materialise the snapshot.
@@ -3544,6 +3703,7 @@ class SnapshotHeader extends $pb.GeneratedMessage {
     SnapshotFormat? format,
     SnapshotReceiptMetadata? receiptMetadata,
     SnapshotOriginSection? graphOriginSection,
+    SnapshotRetiredD4Section? retiredD4Section,
     $core.String? namespaceFormat,
   }) {
     final result = create();
@@ -3555,6 +3715,7 @@ class SnapshotHeader extends $pb.GeneratedMessage {
     if (receiptMetadata != null) result.receiptMetadata = receiptMetadata;
     if (graphOriginSection != null)
       result.graphOriginSection = graphOriginSection;
+    if (retiredD4Section != null) result.retiredD4Section = retiredD4Section;
     if (namespaceFormat != null) result.namespaceFormat = namespaceFormat;
     return result;
   }
@@ -3589,6 +3750,9 @@ class SnapshotHeader extends $pb.GeneratedMessage {
         subBuilder: SnapshotReceiptMetadata.create)
     ..aOM<SnapshotOriginSection>(6, _omitFieldNames ? '' : 'graphOriginSection',
         subBuilder: SnapshotOriginSection.create)
+    ..aOM<SnapshotRetiredD4Section>(
+        7, _omitFieldNames ? '' : 'retiredD4Section',
+        subBuilder: SnapshotRetiredD4Section.create)
     ..aOS(20, _omitFieldNames ? '' : 'namespaceFormat')
     ..hasRequiredFields = false;
 
@@ -3675,12 +3839,25 @@ class SnapshotHeader extends $pb.GeneratedMessage {
   @$pb.TagNumber(6)
   SnapshotOriginSection ensureGraphOriginSection() => $_ensure(5);
 
+  /// Required with a counted Origin section in either native format, including
+  /// when the selected cut contains no retired D4 rows.
+  @$pb.TagNumber(7)
+  SnapshotRetiredD4Section get retiredD4Section => $_getN(6);
+  @$pb.TagNumber(7)
+  set retiredD4Section(SnapshotRetiredD4Section value) => $_setField(7, value);
+  @$pb.TagNumber(7)
+  $core.bool hasRetiredD4Section() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearRetiredD4Section() => $_clearField(7);
+  @$pb.TagNumber(7)
+  SnapshotRetiredD4Section ensureRetiredD4Section() => $_ensure(6);
+
   @$pb.TagNumber(20)
-  $core.String get namespaceFormat => $_getSZ(6);
+  $core.String get namespaceFormat => $_getSZ(7);
   @$pb.TagNumber(20)
-  set namespaceFormat($core.String value) => $_setString(6, value);
+  set namespaceFormat($core.String value) => $_setString(7, value);
   @$pb.TagNumber(20)
-  $core.bool hasNamespaceFormat() => $_has(6);
+  $core.bool hasNamespaceFormat() => $_has(7);
   @$pb.TagNumber(20)
   void clearNamespaceFormat() => $_clearField(20);
 }
@@ -5126,6 +5303,7 @@ enum SnapshotResponse_Entry {
   receipt,
   edgeContributionTombstone,
   originChunk,
+  retiredD4Chunk,
   notSet
 }
 
@@ -5151,6 +5329,7 @@ class SnapshotResponse extends $pb.GeneratedMessage {
     SnapshotReceipt? receipt,
     SnapshotEdgeContributionTombstone? edgeContributionTombstone,
     SnapshotOriginChunk? originChunk,
+    SnapshotRetiredD4Chunk? retiredD4Chunk,
   }) {
     final result = create();
     if (header != null) result.header = header;
@@ -5166,6 +5345,7 @@ class SnapshotResponse extends $pb.GeneratedMessage {
     if (edgeContributionTombstone != null)
       result.edgeContributionTombstone = edgeContributionTombstone;
     if (originChunk != null) result.originChunk = originChunk;
+    if (retiredD4Chunk != null) result.retiredD4Chunk = retiredD4Chunk;
     return result;
   }
 
@@ -5191,13 +5371,14 @@ class SnapshotResponse extends $pb.GeneratedMessage {
     9: SnapshotResponse_Entry.receipt,
     10: SnapshotResponse_Entry.edgeContributionTombstone,
     11: SnapshotResponse_Entry.originChunk,
+    12: SnapshotResponse_Entry.retiredD4Chunk,
     0: SnapshotResponse_Entry.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
       _omitMessageNames ? '' : 'SnapshotResponse',
       package: const $pb.PackageName(_omitMessageNames ? '' : 'graph.v1'),
       createEmptyInstance: create)
-    ..oo(0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    ..oo(0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
     ..aOM<SnapshotHeader>(1, _omitFieldNames ? '' : 'header',
         subBuilder: SnapshotHeader.create)
     ..aOM<SnapshotVertex>(2, _omitFieldNames ? '' : 'vertex',
@@ -5223,6 +5404,8 @@ class SnapshotResponse extends $pb.GeneratedMessage {
         subBuilder: SnapshotEdgeContributionTombstone.create)
     ..aOM<SnapshotOriginChunk>(11, _omitFieldNames ? '' : 'originChunk',
         subBuilder: SnapshotOriginChunk.create)
+    ..aOM<SnapshotRetiredD4Chunk>(12, _omitFieldNames ? '' : 'retiredD4Chunk',
+        subBuilder: SnapshotRetiredD4Chunk.create)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -5255,6 +5438,7 @@ class SnapshotResponse extends $pb.GeneratedMessage {
   @$pb.TagNumber(9)
   @$pb.TagNumber(10)
   @$pb.TagNumber(11)
+  @$pb.TagNumber(12)
   SnapshotResponse_Entry whichEntry() =>
       _SnapshotResponse_EntryByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(1)
@@ -5268,6 +5452,7 @@ class SnapshotResponse extends $pb.GeneratedMessage {
   @$pb.TagNumber(9)
   @$pb.TagNumber(10)
   @$pb.TagNumber(11)
+  @$pb.TagNumber(12)
   void clearEntry() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -5394,6 +5579,17 @@ class SnapshotResponse extends $pb.GeneratedMessage {
   void clearOriginChunk() => $_clearField(11);
   @$pb.TagNumber(11)
   SnapshotOriginChunk ensureOriginChunk() => $_ensure(10);
+
+  @$pb.TagNumber(12)
+  SnapshotRetiredD4Chunk get retiredD4Chunk => $_getN(11);
+  @$pb.TagNumber(12)
+  set retiredD4Chunk(SnapshotRetiredD4Chunk value) => $_setField(12, value);
+  @$pb.TagNumber(12)
+  $core.bool hasRetiredD4Chunk() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearRetiredD4Chunk() => $_clearField(12);
+  @$pb.TagNumber(12)
+  SnapshotRetiredD4Chunk ensureRetiredD4Chunk() => $_ensure(11);
 }
 
 enum PeerStatusRequest_OriginScope { responderOriginOnly, origin, notSet }

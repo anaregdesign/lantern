@@ -32,6 +32,9 @@ type CacheConfig struct {
 	// authenticated reopens made with the same configuration.
 	StorageVolumeBudget *scratch.VolumeBudget
 	namespaceFormat     string
+	authorCustodyFile   string
+	authorGenesis       dataAuthorGenesisStartup
+	authorStartup       *dataAuthorStartup
 }
 
 // TLSConfig groups the all-or-nothing TLS / mTLS material.
@@ -100,7 +103,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		return nil, err
 	}
 	peer := loadPeerConfig(reader)
-	peerPlane, err := loadPeerPlaneConfig(reader, securityConfig, peer)
+	peerPlane, err := loadPeerPlaneConfig(reader, securityConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +113,14 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	}
 	receipts := loadReceiptConfig(reader)
 	graphSnapshotSpool, err := selectGraphSnapshotSpoolForSecurity(reader, securityConfig, receipts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	authorCustodyFile, err := ReadDataAuthorCustodyFile(reader)
+	if err != nil {
+		return nil, err
+	}
+	authorGenesis, err := readDataAuthorGenesisStartup(reader, peerPlane, authorCustodyFile)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +138,7 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		},
 		RateLimit:     operational.RateLimit,
 		Observability: operational.Observability,
-		Cache:         CacheConfig{CacheSettings: operational.Cache, namespaceFormat: keyspace.Version},
+		Cache:         CacheConfig{CacheSettings: operational.Cache, namespaceFormat: keyspace.Version, authorCustodyFile: authorCustodyFile, authorGenesis: authorGenesis},
 		Shutdown:      operational.Shutdown,
 		Validation:    operational.Validation,
 		Traversal:     operational.Traversal,
@@ -137,12 +148,16 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 		Search:        operational.Search,
 		MutationLog:   loadMutationLogConfig(reader),
 		Receipts:      receipts,
-		Replication:   loadReplicationConfig(reader),
+		Replication:   loadReplicationConfig(reader, peerPlane),
 		Readiness:     loadReadinessConfig(reader),
 		Peer:          peer,
 		AntiEntropy:   loadAntiEntropyConfig(reader),
 		CORS:          loadCORSConfig(reader),
 		Backup:        loadBackupConfig(reader),
+	}
+	cfg.PeerPlane.authorArtifact, err = loadAuthorSnapshotPublicationConfig(reader, cfg)
+	if err != nil {
+		return nil, err
 	}
 	if len(securityConfig.AuthorityJSON) != 0 {
 		cfg.TLS.CertPEM = securityConfig.TLS.CertPEM
@@ -163,8 +178,17 @@ func LoadConfig(reader *envconfig.Reader) (*Config, error) {
 	if err := cfg.MutationLog.validateRetainedBytes(); err != nil {
 		return nil, err
 	}
+	if err := validateDataAuthorProfile(cfg.Replication, cfg.Receipts.Mode, authorCustodyFile); err != nil {
+		return nil, err
+	}
 	if err := validateReceiptConfig(cfg.Receipts, cfg.Backup, cfg.Replication); err != nil {
 		return nil, err
+	}
+	if cfg.Cache.authorGenesis.certificateFile != "" {
+		cfg.Cache.authorGenesis.origin = cfg.Replication.NodeID
+		if err := cfg.Cache.authorGenesis.setProfile(cfg.Receipts); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateGraphSnapshotSpoolConfig(cfg.GraphSnapshotSpool, cfg.Receipts.Mode, cfg.PeerPlane); err != nil {
 		return nil, err
@@ -185,9 +209,15 @@ func NewNetConfig(c *Config) NetConfig                     { return c.Net }
 func NewTLSConfig(c *Config) TLSConfig                     { return c.TLS }
 func NewRateLimitConfig(c *Config) RateLimitConfig         { return c.RateLimit }
 func NewObservabilityConfig(c *Config) ObservabilityConfig { return c.Observability }
-func NewCacheConfig(c *Config) CacheConfig                 { return c.Cache }
-func NewShutdownConfig(c *Config) ShutdownConfig           { return c.Shutdown }
-func NewValidationLimits(c *Config) ValidationLimits       { return c.Validation }
-func NewTraversalConfig(c *Config) TraversalConfig         { return c.Traversal }
-func NewScanConfig(c *Config) ScanConfig                   { return c.Scan }
-func NewSearchConfig(c *Config) SearchConfig               { return c.Search }
+func NewCacheConfig(c *Config) CacheConfig {
+	cache := c.Cache
+	if cache.authorCustodyFile != "" {
+		cache.authorStartup = &dataAuthorStartup{identityConfig: c.PeerPlane.Identity}
+	}
+	return cache
+}
+func NewShutdownConfig(c *Config) ShutdownConfig     { return c.Shutdown }
+func NewValidationLimits(c *Config) ValidationLimits { return c.Validation }
+func NewTraversalConfig(c *Config) TraversalConfig   { return c.Traversal }
+func NewScanConfig(c *Config) ScanConfig             { return c.Scan }
+func NewSearchConfig(c *Config) SearchConfig         { return c.Search }

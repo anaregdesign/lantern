@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"os"
 	"os/exec"
@@ -123,7 +122,5 @@ func provisionFixtureAuthority(ctx context.Context, f *fixture, directory, expor
 			return err
 		}
 	}
-	clear(f.dataOperator)
-	f.dataOperator = ed25519.PrivateKey(nil)
 	return nil
 }

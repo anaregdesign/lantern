@@ -181,7 +181,7 @@ func TestCurrentAuthorityGenuineProducerGate(t *testing.T) {
 	csrfBytes[0] = 1
 	csrf := base64.RawURLEncoding.EncodeToString(csrfBytes)
 	digest := func(raw string) string { d := sha256.Sum256([]byte(raw)); return hex.EncodeToString(d[:]) }
-	session := security.Session{CSRFDigest: digest(csrf), IssuerConfigRevision: 1, Digest: digest(cookie), Identity: security.Identity{Kind: security.OIDCPrincipal, Issuer: issuer.URL, Subject: "admin"}, CreatedAt: g.Now().UTC(), ExpiresAt: g.Now().Add(30 * time.Minute).UTC(), AuthTime: authTime.UTC()}
+	session := security.Session{Profile: security.BrowserCookieProfile, CSRFDigest: digest(csrf), IssuerConfigRevision: 1, Digest: digest(cookie), Identity: security.Identity{Kind: security.OIDCPrincipal, Issuer: issuer.URL, Subject: "admin"}, CreatedAt: g.Now().UTC(), ExpiresAt: g.Now().Add(30 * time.Minute).UTC(), AuthTime: authTime.UTC()}
 	g.AwaitLower(session.CreatedAt)
 	issue := security.S1Command{Kind: security.S1IssueSession, Session: &session, SessionLineage: 1}
 	sr, err := g.Prepare(ordinary, issue)

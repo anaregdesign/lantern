@@ -25,6 +25,7 @@ import (
 type tarpReceiptTable struct {
 	gen                uint64
 	snap               *tarp.Snapshot
+	requireResource    bool
 	cut                tarpReceiptCut
 	active             tarpReceiptPolicy
 	retiredPolicyCount uint64
@@ -66,11 +67,17 @@ func (t *tarpReceiptTable) retiredPolicy(ctx context.Context, epoch mutationrece
 	return policy, nil
 }
 
-func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, active mutationreceipt.Config) (*tarpReceiptTable, error) {
-	cut, err := readTarpReceiptCut(snap, gen)
+func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, active mutationreceipt.Config, requireResource bool) (*tarpReceiptTable, error) {
+	cut, err := readTarpReceiptCutContext(ctx, snap, gen)
 	if err != nil {
 		return nil, err
 	}
+	return openTarpReceiptTableAtCut(ctx, gen, snap, active, cut, requireResource)
+}
+
+func openTarpReceiptTableAtCut(ctx context.Context, gen uint64, snap *tarp.Snapshot, active mutationreceipt.Config,
+	cut tarpReceiptCut, requireResource bool,
+) (*tarpReceiptTable, error) {
 	validator, err := mutationreceipt.New(active)
 	if err != nil {
 		return nil, err
@@ -78,7 +85,10 @@ func openTarpReceiptTable(ctx context.Context, gen uint64, snap *tarp.Snapshot, 
 	if cut.epoch != active.Epoch || cut.policy != validator.PolicyFingerprint() {
 		return nil, errors.New("incompatible active Tarp receipt policy")
 	}
-	t := &tarpReceiptTable{gen: gen, snap: snap, cut: cut, active: tarpReceiptPolicy{Config: active, fingerprint: cut.policy}}
+	t := &tarpReceiptTable{
+		gen: gen, snap: snap, cut: cut, requireResource: requireResource,
+		active: tarpReceiptPolicy{Config: active, fingerprint: cut.policy},
+	}
 	lower, upper := tarp.PrefixRange(tarpServiceKey(gen, tarpRetiredPolicy))
 	for row, err := range snap.ScanRange(ctx, lower, upper) {
 		if err != nil {
@@ -143,6 +153,7 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 	}
 	physical := t.policyWitness
 	live := tarpReceiptCut{epoch: t.cut.epoch, policy: t.cut.policy, highWater: highWater}
+	relationships := tarpRetiredReceiptRelationshipVerifier{snap: t.snap, gen: t.gen}
 	nextA, closeA := iter.Pull2(t.records(ctx, tarpReceiptRow))
 	defer closeA()
 	nextB, closeB := iter.Pull2(t.records(ctx, tarpRetiredRow))
@@ -164,6 +175,9 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 		if err != nil {
 			return tarpActiveReceiptWitness{}, err
 		}
+		if t.requireResource && rec.Resource.Key == "" {
+			return tarpActiveReceiptWitness{}, errUnprovenReceiptResource
+		}
 		epoch := receiptSnapshotReceiptEpoch(rec.ID)
 		if record.retired == (epoch == t.cut.epoch) {
 			return tarpActiveReceiptWitness{}, errors.New("receipt outside its committed epoch")
@@ -184,6 +198,12 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 				retiredEntries = 0
 			}
 			policy = retiredPolicy
+			if err := mutationreceipt.ValidateStoredActiveReceiptRow(policy.Config, t.cut.highWater, rec); err != nil {
+				return tarpActiveReceiptWitness{}, errors.Join(mutationreceipt.ErrInvalidRetiredCatalogSnapshot, err)
+			}
+			if err := relationships.check(ctx, epoch, rec); err != nil {
+				return tarpActiveReceiptWitness{}, err
+			}
 			physical.addRetired(tarpRetiredRow, record.key, record.raw)
 			if isLive {
 				if retiredEntries == policy.MaxEntries {
@@ -234,7 +254,7 @@ func (t *tarpReceiptTable) scanAt(ctx context.Context, highWater int64, checkAct
 	if physical.digest != t.cut.digest || physical.retiredCount != t.cut.retiredCount || physical.retiredDigest != t.cut.retiredDigest {
 		return tarpActiveReceiptWitness{}, errors.New("receipt ledger differs from committed witness")
 	}
-	if err := ctx.Err(); err != nil {
+	if err := relationships.finish(ctx); err != nil {
 		return tarpActiveReceiptWitness{}, err
 	}
 	return live.activeWitness(), nil
@@ -261,13 +281,33 @@ func (t *tarpReceiptTable) scanCertified(ctx context.Context, visit func(tarpRec
 	return indexes.finish(ctx)
 }
 
-func (t *tarpReceiptTable) validateStartupRows(ctx context.Context, retired *mutationreceipt.RetiredSnapshotValidator) error {
+func (t *tarpReceiptTable) certifyLedger(ctx context.Context) error {
+	policy := t.active.Config
+	if t.cut.count > uint64(policy.MaxEntries) || t.cut.bytes > policy.MaxBytes {
+		return mutationreceipt.ErrCapacity
+	}
+	if err := verifyTarpReceiptDeadlines(ctx, t.gen, t.snap, policy, t.cut, nil); err != nil {
+		return err
+	}
+	retired := retiredBaselineInput{active: t.active.Config, highWater: t.cut.highWater}
 	return t.scanCertified(ctx, func(policy tarpReceiptPolicy, receipt mutationreceipt.Receipt) error {
 		if policy.Epoch != t.cut.epoch {
-			return retired.Add(tarpRetiredEpochPolicy(policy.Config), receipt)
+			return retired.check(retiredBaselineRecord{receipt, tarpRetiredEpochPolicy(policy.Config), policy.fingerprint})
 		}
 		return nil
 	})
+}
+
+func sealTarpReceiptLedger(ctx context.Context, target *graphstore.Generation, policy mutationreceipt.Config, cut tarpReceiptCut,
+	requireResource bool,
+) (graphstore.GenerationServiceSeal, error) {
+	return target.SealServiceRows(ctx, func(view *graphstore.ReadView, staged graphstore.GenerationRows) error {
+		table, err := openTarpReceiptTableAtCut(ctx, staged.ID(), view.Snapshot, policy, cut, requireResource)
+		if err != nil {
+			return err
+		}
+		return table.certifyLedger(ctx)
+	}, tarpReceiptLedgerFamilies[:]...)
 }
 
 func (t *tarpReceiptTable) capture(ctx context.Context) (mutationreceipt.Snapshot, mutationreceipt.RetiredCatalogSnapshot, error) {
@@ -342,7 +382,7 @@ func (r *tarpRelay) pinReceiptTable(ctx context.Context, runtime *receiptServing
 	if err != nil {
 		return nil, nil, tarpReceiptIdentity{}, err
 	}
-	table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy)
+	table, err := openTarpReceiptTable(ctx, view.Generation, view.Snapshot, runtime.policy, r.namespace != "")
 	if err == nil {
 		var identity tarpReceiptIdentity
 		identity, err = certifiedTarpReceiptIdentity(view, table.cut, runtime, highWater)

@@ -299,7 +299,7 @@ def _ntp_created(value, network, expected, service, initial):
          and value["Image"] == expected["image_id"] and value["Config"]["User"] == expected["runtime_user"]
          and value["Config"]["Entrypoint"] == ["/app/lantern"],
          "time source created target identity differs")
-    need(value["Config"]["Cmd"] == ["init-security"] if initial else value["Config"]["Cmd"] in (None, []),
+    need(value["Config"]["Cmd"] == ["init-security", "--data-author"] if initial else value["Config"]["Cmd"] in (None, []),
          "time source created command differs")
     need(not initial or value["Config"]["Image"] == expected["image_id"], "time source initializer image differs")
     need(value["State"]["Status"] == "created" and value["State"]["Running"] is False and value["State"]["Pid"] == 0
@@ -492,7 +492,7 @@ def _target(value, network, expected, service, initial=False):
     if initial:
         need(value["State"]["Status"] == "exited" and value["State"]["Pid"] == 0
              and value["Config"]["Image"] == expected["image_id"]
-             and value["Config"]["Cmd"] == ["init-security"]
+             and value["Config"]["Cmd"] == ["init-security", "--data-author"]
              and value["Name"] == f"/{labels['com.docker.compose.project']}-{service}-security-init",
              "time source initializer is not a completed native initializer")
     else:

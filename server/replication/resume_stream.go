@@ -98,7 +98,8 @@ func (r *capturedResume) next(ctx context.Context, origin hlc.NodeID) (uint64, e
 type mutationReceiveStream interface {
 	// The frame stays owned by the stream through consume. Keep transport
 	// and consumer errors distinct for publication and Snapshot recovery.
-	receiveMutation(consume func(*pb.Mutation) error) (receiveErr, consumeErr error)
+	receiveMutation(ctx context.Context, consume func(context.Context, *pb.Mutation) error) (receiveErr, consumeErr error)
+	ResponseHeader() http.Header
 	close() error
 }
 
@@ -109,22 +110,22 @@ type nativeMutationStream struct {
 	wire  *peerMutationWireReceive
 }
 
-func (s nativeMutationStream) receiveMutation(consume func(*pb.Mutation) error) (error, error) {
+func (s nativeMutationStream) receiveMutation(ctx context.Context, consume func(context.Context, *pb.Mutation) error) (error, error) {
 	response, err := s.Receive()
 	s.wire.release()
 	if err != nil {
 		return peerMutationReceiveError(s.ctx, err), nil
 	}
-	return consumePeerMutation(response, s.codec, consume)
+	return consumePeerMutation(response, s.codec, s.wire.applicationContext(ctx), consume)
 }
 
-func consumePeerMutation(response *pb.SubscribeWithResumeResponse, codec *peerMutationCodec, consume func(*pb.Mutation) error) (error, error) {
+func consumePeerMutation(response *pb.SubscribeWithResumeResponse, codec *peerMutationCodec, ctx context.Context, consume func(context.Context, *pb.Mutation) error) (error, error) {
 	defer codec.release()
 	defer response.Reset()
 	if response.GetMutation() == nil || len(response.ProtoReflect().GetUnknown()) != 0 {
 		return connect.NewError(connect.CodeDataLoss, errors.New("invalid private full-mutation response")), nil
 	}
-	return nil, consume(response.GetMutation())
+	return nil, consume(ctx, response.GetMutation())
 }
 
 func (s nativeMutationStream) close() error {
@@ -138,13 +139,8 @@ func (t *nativeResumeTransport) open(ctx context.Context, baseURL, namespace str
 		codec = &peerMutationCodec{budget: t.activeMutationFrames}
 		opts = append(opts, connect.WithCodec(codec))
 	}
-	var httpClient connect.HTTPClient = t.client
-	var wire *peerMutationWireReceive
-	if t.mutationWire != nil {
-		wire = &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.responseBytes)}
-		httpClient = wire
-	}
-	client := graphv1connect.NewLanternNativeResumeServiceClient(httpClient, baseURL, opts...)
+	wire := &peerMutationWireReceive{client: t.client, budget: t.mutationWire, frameBytes: uint64(t.responseBytes)}
+	client := graphv1connect.NewLanternNativeResumeServiceClient(wire, baseURL, opts...)
 	stream := nativeMutationStream{BidiStreamForClient: client.SubscribeWithResume(ctx), ctx: ctx, codec: codec, wire: wire}
 	err := sendNativeResume(ctx, stream.Send, resume, namespace, acceptReceipts, exclude)
 	if err == nil {
@@ -153,7 +149,7 @@ func (t *nativeResumeTransport) open(ctx context.Context, baseURL, namespace str
 	if errors.Is(err, io.EOF) {
 		// The peer may refuse before accepting a frame. Read its typed status
 		// and details before closing the response side.
-		err, _ = stream.receiveMutation(func(*pb.Mutation) error { return nil })
+		err, _ = stream.receiveMutation(ctx, func(context.Context, *pb.Mutation) error { return nil })
 		if err == nil || errors.Is(err, io.EOF) {
 			err = connect.NewError(connect.CodeUnavailable, errors.New("peer closed before consuming native Resume"))
 		}

@@ -127,10 +127,10 @@ func (p retainedPrefix) check(origin hlc.NodeID, last, want uint64) error {
 		return nil
 	}
 	if p.gap != 0 {
-		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d, retained seq %d", origin[:], p.next, p.gap))
+		return replicationstatus.RetainedHistoryMissing(fmt.Errorf("gapped: origin %x needs seq %d, retained seq %d", origin[:], p.next, p.gap))
 	}
 	if p.next != last+1 {
-		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: origin %x needs seq %d through %d", origin[:], p.next, last))
+		return replicationstatus.RetainedHistoryMissing(fmt.Errorf("gapped: origin %x needs seq %d through %d", origin[:], p.next, last))
 	}
 	return nil
 }
@@ -189,7 +189,7 @@ func (p *nativeRetainedResumeProof) resume(ctx context.Context, cursor map[strin
 	}
 	switch {
 	case p.needed > p.available:
-		return 0, connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: origin history is not fully retained"))
+		return 0, replicationstatus.RetainedHistoryMissing(errors.New("gapped: origin history is not fully retained"))
 	case p.exhausted != (hlc.NodeID{}):
 		return 0, retainedResumeExhausted(p.exhausted)
 	case p.needed < p.available:
@@ -230,145 +230,6 @@ func cursorNext(cursor map[string]uint64, origin string) uint64 {
 		return next
 	}
 	return 1
-}
-
-// subscribeIdentity registers the tail and captures the checkpoint or proves
-// retained vector history under one executor publication cut. This remains a
-// single deployment-wide stream, protected by the replication service auth.
-func (s *Replication) subscribeIdentity(ctx context.Context, req *pb.SubscribeRequest, stream Sender[pb.SubscribeResponse]) error {
-	if req.GetFromLocalSeq() != 0 {
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("identity projection uses only the per-origin cursor"))
-	}
-	if req.GetBootstrap() && len(req.GetFromSeqPerOrigin()) != 0 {
-		return connect.NewError(connect.CodeInvalidArgument, errors.New("identity bootstrap requires an empty cursor"))
-	}
-	cursor, err := parseOriginCursor(req.GetFromSeqPerOrigin())
-	if err != nil {
-		return err
-	}
-	cut, ok := s.origins.(subscribeCutProvider)
-	if !ok {
-		return connect.NewError(connect.CodeUnavailable, errors.New("identity subscription requires a publication-cut provider"))
-	}
-	var (
-		faultCh      <-chan struct{}
-		subscription *mutationlog.Subscription
-		openErr      error
-		checkpoint   map[string]uint64
-	)
-	cutErr := cut.withReplicationSubscribeCut(func(generation <-chan struct{}) {
-		faultCh = generation
-		lastLocal, _ := s.log.LastSeq()
-		if lastLocal == math.MaxUint64 {
-			openErr = connect.NewError(connect.CodeResourceExhausted, errors.New("replica-local log sequence exhausted"))
-			return
-		}
-		fromLocal := lastLocal + 1
-		if req.GetBootstrap() {
-			checkpoint = make(map[string]uint64)
-			openErr = visitOriginsAtCut(ctx, s.origins, func(state OriginState) error {
-				// Every origin key is 32 bytes on the wire. Stop before an
-				// oversized checkpoint can allocate the whole vector.
-				if len(checkpoint) == maxIdentityFrameBytes/32 {
-					return identityCheckpointTooLarge()
-				}
-				checkpoint[hex.EncodeToString(state.Origin[:])] = state.LastSeq
-				return nil
-			})
-		} else {
-			fromLocal, openErr = s.retainedResumeStartAtCut(ctx, cursor, fromLocal)
-		}
-		if openErr != nil {
-			return
-		}
-		subscription, openErr = s.subscribeOrdinary(ctx, fromLocal, cursor)
-	})
-	if cutErr != nil {
-		s.metrics.OnSubscribeDropped("gapped")
-		return cutErr
-	}
-	if openErr != nil {
-		if connect.CodeOf(openErr) == connect.CodeFailedPrecondition || errors.Is(openErr, mutationlog.ErrGapped) {
-			s.metrics.OnSubscribeDropped("gapped")
-		}
-		if errors.Is(openErr, mutationlog.ErrGapped) {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("gapped: retained log changed while opening identity subscription: %w", openErr))
-		}
-		return openErr
-	}
-	defer func() { _ = subscription.Close() }()
-	s.metrics.OnSubscribeStarted()
-	defer s.metrics.OnSubscribeEnded()
-	send := stream.Send
-	if s.signedSubscriptionRelay(ctx) != nil {
-		delivery := newReplicationDelivery(ctx, stream, subscription, faultCh)
-		defer delivery.Close()
-		send = delivery.Send
-	}
-	if req.GetBootstrap() {
-		frame := &pb.SubscribeResponse{Event: &pb.SubscribeResponse_Checkpoint{Checkpoint: &pb.IdentityCheckpoint{LastSeqPerOrigin: checkpoint}}}
-		if proto.Size(frame) > maxIdentityFrameBytes {
-			return identityCheckpointTooLarge()
-		}
-		if err := send(frame); err != nil {
-			s.metrics.OnSubscribeDropped("send_failed")
-			return err
-		}
-	}
-	sendEntry := func(entry mutationlog.Entry) error {
-		m, ok := graphMutationFromLog(entry.Op)
-		if !ok {
-			return connect.NewError(connect.CodeInternal, fmt.Errorf("identity subscription found non-Mutation log entry %d", entry.Seq))
-		}
-		origin := hex.EncodeToString(m.GetOrigin())
-		if !req.GetBootstrap() && m.GetSeq() < cursorNext(cursor, origin) {
-			return nil
-		}
-		err := projectMutationIdentities(m, func(frame *pb.SubscribeResponse) error {
-			select {
-			case <-faultCh:
-				return publicationGapError()
-			default:
-			}
-			return send(frame)
-		})
-		if err != nil {
-			if connect.CodeOf(err) == connect.CodeFailedPrecondition {
-				s.metrics.OnSubscribeDropped("gapped")
-			} else {
-				s.metrics.OnSubscribeDropped("send_failed")
-			}
-			return err
-		}
-		return nil
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return rpcwire.ContextError(ctx.Err())
-		case <-faultCh:
-			s.metrics.OnSubscribeDropped("gapped")
-			return publicationGapError()
-		case entry, open := <-subscription.Entries():
-			select {
-			case <-faultCh:
-				s.metrics.OnSubscribeDropped("gapped")
-				return publicationGapError()
-			default:
-			}
-			if !open {
-				if pressure := replayBudgetRPCError(subscription.Err()); pressure != nil {
-					return pressure
-				}
-				s.metrics.OnSubscribeDropped("gapped")
-				return replicationstatus.TransientGap(replicationstatus.ReasonSubscriberStreamClosed,
-					errors.New("gapped: identity subscriber stream closed; reconnect from committed cursor"))
-			}
-			if err := s.runtime.withRelayTicket(ctx, subscription, entry, replicationDeliveryReadError, sendEntry); err != nil {
-				return err
-			}
-		}
-	}
 }
 
 // identityProjector streams one mutation as bounded, value-free identity
@@ -691,8 +552,4 @@ func projectMutationIdentities(m *pb.Mutation, send func(*pb.SubscribeResponse) 
 		return err
 	}
 	return p.flush(true)
-}
-
-func identityCheckpointTooLarge() error {
-	return connect.NewError(connect.CodeResourceExhausted, errors.New("identity checkpoint exceeds 1 MiB frame cap"))
 }

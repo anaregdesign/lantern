@@ -39,7 +39,8 @@ Complete [security-config.json.example](security-config.json.example) privately:
 - `nodes`: fixed one-to-31-node topology, each with `name`, exact HTTPS
   `control_origin`/`data_origin` ports and matching
   `control_listen`/`data_listen` addresses. `node` selects the local named entry;
-  it can be omitted only when the list has exactly one entry.
+  it can be omitted only when the list has exactly one entry. The optional
+  `machine_operator_socket` selects a private local socket for that node.
 - `initial_admin`: exact verified `issuer` and `subject`. Fresh provisioning
   requires an enabled browser profile for its login and operation reauthentication.
   On resume this is only the original identity assertion, never a regrant.
@@ -110,6 +111,75 @@ again. Missing JSON, material, partial/altered/copied state or trust/target
 mismatch fails closed; it never falls back to a stored configuration, fresh
 initialization or regenerated trust. Preserve successful CLEAN shutdown on every
 normal stop/restart. Fixed membership is not live standalone-to-cluster expansion.
+
+### Manage a named machine credential
+
+Generate the dedicated signing key in offline operator custody before cohort
+provisioning. The command writes the private key to a new private file and
+emits only the public key. Transfer the public PEM to the provisioning host and
+include `--machine-operator-public-key /absolute/private/machine-signing-public.pem`
+in the `provision-security` invocation. The fixed cohort pins that public key.
+Keep the private key offline, separate from membership publisher material.
+Place the public PEM in a private directory on the provisioning host with
+mode 0600 and the provisioning user's ownership.
+
+```sh
+umask 077
+lantern machine-credential keygen \
+  --key-output /absolute/private/offline/machine-signing-key.pem \
+  > /absolute/private/machine-signing-public.pem
+```
+
+Use ordinary Security management to enroll an active named machine Principal
+and assign the Roles required by its workload. The machine credential workflow
+changes only the selected credential bindings.
+
+Set `machine_operator_socket` on the selected node to a short absolute path in an
+existing 0700 directory owned by the Server user. Use a canonical path with
+each symbolic link resolved. Normal serving creates a 0600 Unix socket. Invoke
+`review`, `apply` and `status` as that same local user. After an unclean stop,
+verify the previous owner is gone before removing its leftover socket. Keep
+the directory accessible only to the Server user.
+
+On that node, save the exact current review under private file permissions.
+
+```sh
+umask 077
+lantern machine-credential review --socket /absolute/private/run/machine.sock \
+  > /absolute/private/review.json
+```
+
+Transfer the review to offline operator custody. Sign the intended Principal
+and validity interval. The new raw credential is written once to the chosen
+private custody file. The signed change contains the replacement digest.
+
+```sh
+umask 077
+lantern machine-credential sign --review /absolute/private/review.json \
+  --operator-key /absolute/private/offline/machine-signing-key.pem \
+  --machine workload-service --valid-for 24h --authorize-for 10m \
+  --secret-output /absolute/private/workload.token > /absolute/private/change.json
+```
+
+Transfer the signed change to the reviewed node and submit it.
+
+```sh
+lantern machine-credential apply --socket /absolute/private/run/machine.sock \
+  --change /absolute/private/change.json
+```
+
+After confirmation, deliver only the raw credential through the intended
+workload's secret manager. The workload uses it as an HTTPS Bearer credential.
+For an uncertain result, query `machine-credential status` with the same
+socket and change file. Retain the original signed change and replacement
+until the selected outcome is known. Applying the same retained change
+can complete a previously sealed action without creating another effect.
+
+Rotate by taking a fresh review, adding `--previous` with the selected
+credential's digest and specifying a new replacement. Revoke with a fresh
+review and `--previous` alone. Rotation retires the predecessor and installs
+the replacement in one certified state. The signed change becomes stale if
+the reviewed native prefix advances before its selection.
 
 ### Change configured Issuers later
 

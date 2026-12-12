@@ -52,7 +52,7 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	}
 	svc := rt.Executor()
 	cfg := Config{NamespaceFormat: keyspace.Version, Dir: t.TempDir(), InstanceID: "nodeA", Interval: time.Hour, Retain: 2, RestoreOnStart: true, RestoreRequired: true}
-	b := NewGraphStore(svc, db, cfg, nil, nil)
+	b := NewGraphStore(rt, cfg, nil, nil)
 	put := func(value string) {
 		t.Helper()
 		_, err := svc.PutVertices(ctx, &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "data:key", Value: &pb.Vertex_String_{String_: value}}}})
@@ -80,6 +80,16 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	put("first")
 	old, firstHash := point()
 	put("second")
+	remote := hlc.NodeID{8}
+	if err := svc.ApplyMutation(ctx, &pb.Mutation{
+		Seq: 1, Origin: remote[:], NamespaceFormat: keyspace.Version,
+		Hlc: &pb.HLCTimestamp{WallNs: time.Now().UnixNano(), NodeId: remote[:]},
+		Op: &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{
+			Vertex: &pb.Vertex{Key: "data:remote"},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	newest, newHash := point()
 	if _, err = b.PreviewRetention(ctx, 1); err != nil {
 		t.Fatal(err)
@@ -90,6 +100,9 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "restored")
 	if err = RestoreGraphStore(ctx, old, target, cfg.InstanceID, node, newHash); err == nil {
 		t.Fatal("wrong independent digest accepted")
+	}
+	if err = RestoreGraphStore(ctx, newest, target, cfg.InstanceID, hlc.NodeID{}, newHash); err == nil {
+		t.Fatal("restore accepted a missing independent node ID")
 	}
 	if err = RestoreGraphStore(ctx, newest, target, cfg.InstanceID, hlc.NodeID{8}, newHash); !errors.Is(err, graphstore.ErrNodeMismatch) {
 		t.Fatal(err)
@@ -109,8 +122,10 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	if err != nil || !ok || row.Value.GetString_() != "second" {
 		t.Fatalf("restored vertex %+v ok=%v err=%v", row, ok, err)
 	}
-	w, err := dataruntime.ReadTarpBackupWitness(node, v.Generation, v.Snapshot, cfg.NamespaceFormat)
-	if err != nil || w.LocalSeq != 2 {
+	w, err := dataruntime.ReadTarpBackupWitness(ctx, node, v.Generation, v.Snapshot, cfg.NamespaceFormat)
+	if err != nil || w.LocalSeq != 3 || w.Author.Origin != node || w.Author.LastSeq != 2 ||
+		w.Author.LastHLC.NodeID != node || w.Author.LastHLC.WallNs <= 0 || w.OriginCount != 2 ||
+		w.OriginRoot == ([32]byte{}) || w.LocalOriginalDigest == ([32]byte{}) {
 		t.Fatal(w, err)
 	}
 	v.Close()
@@ -167,6 +182,70 @@ func TestGraphStoreRecoveryPoint(t *testing.T) {
 	if err != nil || !preview.Complete || preview.ValidBackups != 2 || preview.PruneBackups != 1 || preview.PruneBytes == 0 {
 		t.Fatalf("preview %+v, %v", preview, err)
 	}
+}
+
+func TestGraphStoreRecoveryPointUsesOwnedRuntime(t *testing.T) {
+	ctx := t.Context()
+	open := func(node hlc.NodeID, value string) (*dataruntime.ServingRuntime, dataruntime.TarpBackupWitness, [sha256.Size]byte) {
+		t.Helper()
+		graph := graphcache.NewGraphCache[string, *pb.Vertex](0)
+		rt, err := dataruntime.OpenGraphDatabase(ctx, filepath.Join(t.TempDir(), "graph"), node, graph, mutationlog.Options{Capacity: 8}, keyspace.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rt.Close() })
+		primary := rt.Executor()
+		if err := rt.CertifyInstallation(primary, rt.Replication()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := primary.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+			Key: "data:source", Value: &pb.Vertex_String_{String_: value},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		var cut dataruntime.TarpBackupWitness
+		var rows [sha256.Size]byte
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			cut, err = rt.TarpBackupWitness(view.Snapshot, view.Generation)
+			if err == nil {
+				rows, err = graphstore.StateDigest(ctx, view.Generation, view.Snapshot)
+			}
+			return err
+		}); err != nil || cut.LocalSeq != 1 {
+			t.Fatalf("source node %x has Relay tip %d, err=%v", node, cut.LocalSeq, err)
+		}
+		return rt, cut, rows
+	}
+
+	source, want, wantRows := open(hlc.NodeID{0x71}, "primary value")
+	foreign, otherCut, otherRows := open(hlc.NodeID{0x72}, "foreign value")
+	if wantRows == otherRows {
+		t.Fatal("fixture did not commit distinct cuts")
+	}
+	cfg := Config{Dir: t.TempDir(), InstanceID: "owner", NamespaceFormat: keyspace.Version, Interval: time.Hour, Retain: 1}
+	owner := NewGraphStore(source, cfg, nil, nil)
+	if !owner.UsesExecutor(source.Executor()) || owner.UsesExecutor(foreign.Executor()) ||
+		owner.UsesExecutor(dataruntime.NewExecutor(source.GraphCache())) {
+		t.Fatal("physical producer did not retain the exact executor")
+	}
+	if err := owner.AvailableProduction(); err != nil {
+		t.Fatalf("disabled owner unavailable for adoption: %v", err)
+	}
+	stats, err := owner.BackupNow(ctx)
+	if err != nil || stats.PointID == 0 || stats.Members != 2 {
+		t.Fatalf("manual backup = %+v, %v", stats, err)
+	}
+	dir := filepath.Join(cfg.Dir, graphPointPrefix(cfg.InstanceID)+graphPointID(stats.PointID))
+	point, _, _, err := loadGraphPoint(ctx, dir, cfg.InstanceID, stats.PointID, cfg.NamespaceFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if point.Application != want || point.Rows != wantRows {
+		t.Fatalf("verified recovery point captured foreign cut=%t (node=%x, Relay tip=%d, rows=%x); want node=%x, Relay tip=%d, rows=%x",
+			point.Application == otherCut && point.Rows == otherRows, point.Application.NodeID, point.Application.LocalSeq, point.Rows,
+			want.NodeID, want.LocalSeq, wantRows)
+	}
+	t.Logf("verified physical point binds node %x at Relay tip %d and rows %x, not foreign node %x", want.NodeID, want.LocalSeq, wantRows, otherCut.NodeID)
 }
 
 func TestGraphStoreUnlimitedRetentionAdvancesPastHighestCanonicalPoint(t *testing.T) {
@@ -537,7 +616,7 @@ func TestGraphStoreRetentionSpillSharesImageVolume(t *testing.T) {
 		if err := rt.GraphStore().SetVolumeBudget(budget); err != nil {
 			t.Fatal(err)
 		}
-		b := NewGraphStore(rt.Executor(), rt.GraphStore(), cfg, nil, nil)
+		b := NewGraphStore(rt, cfg, nil, nil)
 		b.now = func() time.Time { return time.Unix(0, 1) }
 		return b, rt.Close
 	}
@@ -839,7 +918,7 @@ func TestGraphStoreRecoveryPointPreservesVertexDeleteFloor(t *testing.T) {
 		t.Fatalf("local Delete = %v, err=%v", deleted, err)
 	}
 	floor, revision := readFloor(source)
-	if _, err := NewGraphStore(svc, source, cfg, nil, nil).BackupNow(ctx); err != nil {
+	if _, err := NewGraphStore(donor, cfg, nil, nil).BackupNow(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.PutVertex(ctx, put); err != nil {

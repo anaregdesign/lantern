@@ -92,7 +92,7 @@ func decodeConfiguredOperation(op OperationIdentity) (*ConfiguredTrust, error) {
 }
 
 func (h *S1Handoff) configuredDigest() [32]byte {
-	if h == nil || h.configured == nil || h.configured.desired == nil || h.authorization != nil {
+	if h == nil || h.configured == nil || h.configured.desired == nil || h.authorization != nil || h.machine != nil {
 		return [32]byte{}
 	}
 	return s1Digest("configured-trust-handoff-v1", struct {
@@ -106,7 +106,7 @@ func (h *S1Handoff) configuredDigest() [32]byte {
 }
 
 func (h *S1Handoff) validConfigured(scope SemanticCut) bool {
-	if h == nil || h.configured == nil || h.authorization != nil || !h.id.valid() || h.id.Domain != scope.Domain || h.id.Cohort != scope.Cohort || h.origin == [32]byte{} || h.serial == 0 || h.operation.reviewed.Domain != scope.Domain || h.operation.reviewed.Cohort != scope.Cohort || h.configured.predecessor == [32]byte{} || h.configured.capability == [32]byte{} {
+	if h == nil || h.configured == nil || h.authorization != nil || h.machine != nil || !h.id.valid() || h.id.Domain != scope.Domain || h.id.Cohort != scope.Cohort || h.origin == [32]byte{} || h.serial == 0 || h.operation.reviewed.Domain != scope.Domain || h.operation.reviewed.Cohort != scope.Cohort || h.configured.predecessor == [32]byte{} || h.configured.capability == [32]byte{} {
 		return false
 	}
 	desired, err := decodeConfiguredOperation(h.operation)
@@ -193,9 +193,10 @@ func verifyConfiguredTrustH(t *s2cTrust, raw []byte) (*s2cHistoricalH, error) {
 // value conclusively makes it inapplicable. Release only volatile pending
 // credit after authenticated DRAINED; retain signed origin bytes and native
 // history. Ordinary person change outcomes retain their existing semantics.
-func (o *s2cParticipant) discardStaleConfiguredPendingLocked() {
+func (o *s2cParticipant) discardStaleExactPrefixPendingLocked() {
 	for digest, h := range o.pending {
-		if h.handoff.configured != nil && h.handoff.configured.slot < o.replayState.slot {
+		if h.handoff.configured != nil && h.handoff.configured.slot < o.replayState.slot ||
+			h.handoff.machine != nil && h.handoff.machine.witness.Change.Slot < o.replayState.slot {
 			o.pendingBytes -= uint64(len(h.raw))
 			delete(o.pending, digest)
 		}

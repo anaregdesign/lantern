@@ -34,6 +34,65 @@ import (
 
 type failOncePublicationWAL struct{ writes int }
 
+func TestNativePeerEmptyPutSelectsRelayAndOriginTogether(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   *pb.MutationOp
+	}{
+		{"Vertices", &pb.MutationOp{Op: &pb.MutationOp_PutVertices{PutVertices: &pb.PutVerticesRequest{}}}},
+		{"Edges", &pb.MutationOp{Op: &pb.MutationOp_PutEdges{PutEdges: &pb.PutEdgesRequest{}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+			executor := runtime.Executor()
+			peer := hlc.NodeID{2}
+			stamp := runtime.clock.Now()
+			stamp.NodeID = peer
+			original := &pb.Mutation{
+				NamespaceFormat: keyspace.Version, Origin: peer[:], Seq: 1,
+				Hlc: prototime.EncodeHLC(stamp), Op: tc.op,
+			}
+			refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse empty peer Put")}
+			write := runtime.tarp.stage
+			staged := false
+			runtime.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+				keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+			) error {
+				if _, ok := writer.(emptyGraphRows); !ok {
+					t.Fatalf("empty Put must have an explicit empty Graph plan, got %T", writer)
+				}
+				if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+					return err
+				}
+				staged = true
+				return refusal
+			}
+			before := runtime.GraphStore().CommittedRevision()
+			err := executor.ApplyMutation(t.Context(), original)
+			runtime.tarp.stage = write
+			pending := executor.pendingMutations[peer][1]
+			if !errors.Is(err, refusal) || !staged || pending == nil || pending.applied || pending.faulted ||
+				runtime.GraphStore().CommittedRevision() != before || runtime.log.Len() != 0 ||
+				requireCommittedOriginSequence(t, executor, peer) != 0 {
+				t.Fatalf("empty Put refusal changed the selected cut: staged=%t, pending=%+v, err=%v", staged, pending, err)
+			}
+			for range 2 {
+				if err := executor.ApplyMutation(t.Context(), original); err != nil {
+					t.Fatal(err)
+				}
+			}
+			entries := mustRetainedPayloads(t, runtime.log)
+			if len(entries) != 1 || requireCommittedOriginSequence(t, executor, peer) != 1 || len(executor.pendingMutations[peer]) != 0 {
+				t.Fatal("retry and duplicate did not select exactly one empty Put")
+			}
+			entry, ok := entries[0].Op.(*graphPutEffectEnvelope)
+			if !ok || !proto.Equal(entry.GraphMutation(), original) || len(entry.Accepted) != 0 {
+				t.Fatalf("empty Put changed its Original: %+v", entries[0].Op)
+			}
+		})
+	}
+}
+
 func (w *failOncePublicationWAL) Write(mutationlog.Entry) error {
 	w.writes++
 	if w.writes == 1 {

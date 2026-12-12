@@ -89,9 +89,25 @@ func TestImageUnknownAuthenticationTimeAndOldReaderBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored, err := DecodeImage(snapshot.image, DefaultPolicyLimits())
-	if err != nil || !restored.Image().Sessions[0].AuthTime.IsZero() {
-		t.Fatal("unknown evidence changed after canonical recovery", err)
+	if err != nil || !restored.Image().Sessions[0].AuthTime.IsZero() || restored.Image().Sessions[0].Profile != BrowserCookieProfile {
+		t.Fatal("browser profile or unknown evidence changed after canonical recovery", err)
 	}
+	legacy := strings.Replace(string(snapshot.image), `"profile":"browser_cookie",`, "", 1)
+	if legacy == string(snapshot.image) {
+		t.Fatal("fixture omitted the explicit profile")
+	}
+	if _, err := DecodeImage([]byte(legacy), DefaultPolicyLimits()); !errors.Is(err, ErrInvalidImage) {
+		t.Fatal("missing session profile was not refused on recovery", err)
+	}
+	image.Sessions[0].Profile = ""
+	encoded, err := json.Marshal(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeImage(encoded, DefaultPolicyLimits()); !errors.Is(err, ErrInvalidImage) {
+		t.Fatal("empty session profile was not refused on recovery", err)
+	}
+	image.Sessions[0].Profile = BrowserCookieProfile
 	for _, retiredVersion := range []int{1, 2} {
 		image.Version = retiredVersion
 		encoded, _ := json.Marshal(image)

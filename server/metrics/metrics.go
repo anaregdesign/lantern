@@ -117,6 +117,7 @@ type ReceiptSampler func() ReceiptSample
 type DomainMetrics struct {
 	publication         *publicationMeasurements
 	tarpStorage         *tarpStorageCollector
+	vertexDecodeCache   *vertexDecodeCacheCollector
 	peerMutationReceive *peerMutationReceiveCollector
 	exportWork          *exportWorkCollector
 	snapshotTail        *snapshotTailCollector
@@ -500,6 +501,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 
 	m := &DomainMetrics{
 		tarpStorage:         newTarpStorageCollector(),
+		vertexDecodeCache:   newVertexDecodeCacheCollector(),
 		peerMutationReceive: newPeerMutationReceiveCollector(),
 		exportWork:          newExportWorkCollector(),
 		snapshotTail:        newSnapshotTailCollector(),
@@ -856,7 +858,7 @@ func New(reg prometheus.Registerer, opts Options) *DomainMetrics {
 		sampleInterval: opts.SampleInterval,
 	}
 
-	reg.MustRegister(m.tarpStorage, m.peerMutationReceive, m.exportWork, m.snapshotTail,
+	reg.MustRegister(m.tarpStorage, m.vertexDecodeCache, m.peerMutationReceive, m.exportWork, m.snapshotTail,
 		m.vertices, m.edges, m.expirations, m.gcDuration, m.gcEdgeBacklog, m.buildInfo,
 		m.mutationLogEntries, m.mutationLogCapacity, m.subscribeActive, m.subscribeDropped, m.changesActive, m.changesDropped,
 		m.pubsubQueueDepth, m.pubsubDropped, m.pubsubDispatchDuration,

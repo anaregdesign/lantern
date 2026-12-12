@@ -3,6 +3,7 @@ package backup
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"os"
 	"strings"
 	"testing"
 
@@ -53,7 +54,7 @@ func TestWholeStateArchiveCountedOriginHeaderKeepsV4Digest(t *testing.T) {
 		t.Fatal(err)
 	}
 	codec := ReceiptBaselineCodec{}
-	want, err := codec.EncodeCombinedReceiptBaseline(ctx, detached)
+	wantDigest, wantSize, err := codec.DigestCombinedReceiptBaseline(ctx, detached)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +69,9 @@ func TestWholeStateArchiveCountedOriginHeaderKeepsV4Digest(t *testing.T) {
 		t.Helper()
 		digest := sha256.Sum256(raw)
 		count := uint64(len(raw) / snapshotorigin.RowBytes)
-		s, err := snapshotorigin.NewSpool(dir, count, digest[:], cutoff)
+		s, err := snapshotorigin.NewEphemeralReceiptSpool(ctx, func() (*os.File, error) {
+			return openNativeReceiptSnapshotSpool(dir, receiptSnapshotCountedOrigins)
+		}, count, digest[:], cutoff, nil, legacy.spool)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,8 +105,8 @@ func TestWholeStateArchiveCountedOriginHeaderKeepsV4Digest(t *testing.T) {
 		t.Fatal("counted receiver retained a cutoff map or detached frontier")
 	}
 	digest, size, err := codec.DigestCombinedReceiptBaseline(ctx, streamed)
-	if err != nil || digest != sha256.Sum256(want) || size != uint64(len(want)) {
-		t.Fatalf("counted digest/size differs from canonical LANTARCH: %x/%d/%v, want %x/%d", digest, size, err, sha256.Sum256(want), len(want))
+	if err != nil || digest != wantDigest || size != wantSize {
+		t.Fatalf("counted digest/size differs from canonical LANTARCH: %x/%d/%v, want %x/%d", digest, size, err, wantDigest, wantSize)
 	}
 
 	for name, edit := range map[string]func([2]*pb.SnapshotResponse){

@@ -33,6 +33,12 @@ type PeerIdentityConfig struct {
 	Time                func() (peerauth.TimeObservation, error)
 }
 
+// fixedSingleton uses immutable, provisioned membership. An empty observed
+// roster or a dynamic roster currently containing one member proves nothing.
+func (c PeerIdentityConfig) fixedSingleton() bool {
+	return c.AuthMode == "oidc" && len(c.FixedMembers) == 1 && c.FixedMembers[0].Identity == c.SelfIdentity
+}
+
 // PeerTimeObservation is the narrow trusted-composition observation port.
 // Production obtains it only from its owned or borrowed native-time view.
 type PeerTimeObservation = peerauth.TimeObservation

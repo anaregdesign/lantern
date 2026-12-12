@@ -31,8 +31,8 @@ type Observation struct {
 	GraphRetiredPinnedGenerations uint64
 	// Age of the oldest uninterrupted pin among retired graph generations.
 	GraphOldestRetiredPinAge time.Duration
-	// GraphSnapshotGenerationReservations is 1 while the acknowledged managed
-	// Graph Snapshot reservation is held by a staging or abandoned generation.
+	// GraphSnapshotGenerationReservations is 1 while a managed Graph Snapshot
+	// owns a staged, abandoned, or replaced generation pending logical reclaim.
 	GraphSnapshotGenerationReservations uint64
 	// Remaining Source pairs and encoded key/value bytes in the same
 	// acknowledged retirement descriptor.

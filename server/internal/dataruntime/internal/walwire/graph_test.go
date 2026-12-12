@@ -8,6 +8,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -266,5 +267,28 @@ func TestGraphEncodedSizeMatchesMarshalUTF8(t *testing.T) {
 				t.Fatalf("invalid field marshal/size/encode = %v/%v/%v, size %d/%d", marshalErr, sizeErr, encodeErr, size, len(raw))
 			}
 		})
+	}
+}
+
+func TestGraphOriginalProofRejectedWithinWALBody(t *testing.T) {
+	origin := hlc.NodeID{1}
+	proof := bytes.Repeat([]byte{1}, historycoverage.OriginalProofBytes)
+	m := &pb.Mutation{Seq: 1, Origin: origin[:], Hlc: &pb.HLCTimestamp{WallNs: 1, NodeId: origin[:]},
+		Op:              &pb.MutationOp{Op: &pb.MutationOp_PutVertex{PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "data:v"}}}},
+		D4OriginalProof: proof}
+	if _, err := EncodeGraph(m, ValidateGraphShape); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("proof was encoded in the WAL Graph body: %v", err)
+	}
+	m.D4OriginalProof = nil
+	body, err := EncodeGraph(m, ValidateGraphShape)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range [][]byte{nil, proof[1:], proof} {
+		withProof := protowire.AppendBytes(protowire.AppendTag(bytes.Clone(body), 7, protowire.BytesType), payload)
+		binary.BigEndian.PutUint32(withProof[:4], uint32(len(withProof)-GraphHeaderSize))
+		if decoded, err := DecodeGraph(withProof, false, ValidateGraphShape); !errors.Is(err, ErrInvalidRecord) || decoded != nil {
+			t.Fatalf("proof field width %d was accepted in a WAL body: %v, %v", len(payload), decoded, err)
+		}
 	}
 }

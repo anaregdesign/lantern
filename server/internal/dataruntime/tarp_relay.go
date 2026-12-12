@@ -31,9 +31,10 @@ const (
 	tarpRelayEntry    byte = 2
 	tarpRelayOrigin   byte = 3
 
-	tarpRelayReceiptOffset = 105 + tarpOriginProofRefLen
-	tarpRelayManifestBytes = tarpRelayReceiptOffset + 1
-	tarpOriginValueBytes   = 8 + 12 + len(hlc.NodeID{})
+	tarpRelayReceiptOffset  = 105 + tarpOriginProofRefLen
+	tarpRelayOriginalOffset = tarpRelayReceiptOffset + 1
+	tarpRelayManifestBytes  = tarpRelayOriginalOffset + 8 + sha256.Size
+	tarpOriginValueBytes    = 8 + 12 + len(hlc.NodeID{})
 )
 
 var errInvalidTarpRelayManifestWidth = errors.New("invalid Tarp relay manifest width")
@@ -41,6 +42,7 @@ var errInvalidTarpRelayManifestWidth = errors.New("invalid Tarp relay manifest w
 // The log mutex serializes Write and publication. Keep no additional copy of
 // the graph, receipt outcomes, or relay payloads in this owner.
 type tarpRelay struct {
+	author              *AuthorCustodyRuntime
 	replayReadFault     atomic.Pointer[error]
 	ordinaryReplay      *mutationlog.ReplayBudget
 	reclaimPending      atomic.Pointer[byte]
@@ -73,6 +75,7 @@ type tarpRelayCut struct {
 	floor                hlc.Timestamp
 	digest               [sha256.Size]byte
 	originProof          tarpOriginProofRef
+	localOriginal        tarpLocalOriginal
 }
 
 // Only startup certification and post-ring publication own this evidence.
@@ -86,7 +89,12 @@ type tarpOriginWitness struct {
 // released with it. Local authors need no per-origin state to stamp a frame.
 type tarpAcknowledgedOrigins struct {
 	tarpOriginWitness
-	localSeq uint64
+	localSeq      uint64
+	localOriginal tarpLocalOriginal
+}
+
+func (w *tarpAcknowledgedOrigins) matches(cut tarpRelayCut) bool {
+	return w != nil && w.tarpOriginWitness == cut.originWitness() && w.localOriginal == cut.localOriginal
 }
 
 func (cut tarpRelayCut) originWitness() tarpOriginWitness {
@@ -99,8 +107,7 @@ func (cut tarpRelayCut) originWitness() tarpOriginWitness {
 func (r *tarpRelay) requiresOriginRecovery() bool { return r.namespace != "" }
 
 func (r *tarpRelay) acknowledgesOrigins(cut tarpRelayCut) bool {
-	witness := r.acknowledgedOrigins.Load()
-	return witness != nil && witness.tarpOriginWitness == cut.originWitness()
+	return r.acknowledgedOrigins.Load().matches(cut)
 }
 
 func tarpServiceKey(gen uint64, family byte) []byte {
@@ -133,17 +140,22 @@ func decodeTarpClock(raw []byte, id hlc.NodeID) (hlc.Timestamp, error) {
 
 func (cut tarpRelayCut) encode(ns string) []byte {
 	binding := sha256.Sum256([]byte(ns))
-	raw := append([]byte("LNRR2"), binding[:]...)
+	raw := make([]byte, 0, tarpRelayManifestBytes)
+	raw = append(raw, "LNRR4"...)
+	raw = append(raw, binding[:]...)
 	raw = binary.BigEndian.AppendUint64(raw, cut.first)
 	raw = binary.BigEndian.AppendUint64(raw, cut.last)
 	raw = binary.BigEndian.AppendUint64(raw, cut.origins)
 	raw = encodeTarpClock(raw, cut.floor)
 	raw = append(raw, cut.digest[:]...)
 	raw = cut.originProof.appendTo(raw)
+	var receiptProfile byte
 	if cut.receipts {
-		return append(raw, 1)
+		receiptProfile = 1
 	}
-	return append(raw, 0)
+	raw = append(raw, receiptProfile)
+	raw = binary.BigEndian.AppendUint64(raw, cut.localOriginal.seq)
+	return append(raw, cut.localOriginal.digest[:]...)
 }
 
 func (r *tarpRelay) readCut(snap *tarp.Snapshot, gen uint64) (tarpRelayCut, error) {
@@ -180,7 +192,7 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 		return cut, err
 	}
 	binding := sha256.Sum256([]byte(namespace))
-	if raw[tarpRelayReceiptOffset] > 1 || string(raw[:5]) != "LNRR2" || !bytes.Equal(raw[5:37], binding[:]) {
+	if raw[tarpRelayReceiptOffset] > 1 || string(raw[:5]) != "LNRR4" || !bytes.Equal(raw[5:37], binding[:]) {
 		return cut, errors.New("invalid Tarp relay manifest or namespace binding")
 	}
 	cut.first = binary.BigEndian.Uint64(raw[37:])
@@ -196,6 +208,11 @@ func decodeTarpRelayCut(raw []byte, namespace string, node hlc.NodeID) (tarpRela
 	if err != nil || (cut.origins == 0) != cut.originProof.empty() {
 		return tarpRelayCut{}, errInvalidTarpOriginProof
 	}
+	cut.localOriginal.seq = binary.BigEndian.Uint64(raw[tarpRelayOriginalOffset:])
+	copy(cut.localOriginal.digest[:], raw[tarpRelayOriginalOffset+8:])
+	if (cut.localOriginal.seq == 0) != (cut.localOriginal.digest == ([sha256.Size]byte{})) {
+		return tarpRelayCut{}, errInvalidTarpLocalOriginal
+	}
 	return cut, nil
 }
 
@@ -204,7 +221,7 @@ func readTarpOrigin(raw []byte, id hlc.NodeID) (OriginState, error) {
 		return OriginState{}, errors.New("invalid persisted origin position")
 	}
 	ts, err := decodeTarpClock(raw[8:20], hlc.NodeID(raw[20:]))
-	if err != nil || ts.WallNs == 0 || ts.NodeID == (hlc.NodeID{}) {
+	if err != nil || ts != (hlc.Timestamp{}) && (ts.WallNs == 0 || ts.NodeID == (hlc.NodeID{})) {
 		return OriginState{}, errors.New("invalid persisted origin HLC")
 	}
 	return OriginState{Origin: id, LastSeq: binary.BigEndian.Uint64(raw), LastHLC: ts}, nil
@@ -242,6 +259,11 @@ func (r *tarpRelay) writeWithApplyWindow(
 	entry mutationlog.Entry, staged graphcache.StorageRowWriter[string, *pb.Vertex], window graphstore.RowApplyWindow, prepared *tarpAcknowledgedOrigins, scratchBytes uint64, plan mutationlog.RetentionPlanner,
 ) (mutationlog.MutationOp, error) {
 	abort := func(e error) error { return &mutationlog.DefiniteWALAbort{Cause: e} }
+	var carrier *nativeRelayOriginal
+	entry.Op, carrier = unwrapNativeRelayOriginal(entry.Op)
+	if (r.author == nil) != (carrier == nil) {
+		return nil, abort(errAuthorHistoryProof)
+	}
 	var contributionDelete *graphcache.AppliedContributionDeletes[string, *pb.Vertex]
 	addOwner, _ := staged.(*graphcache.StoredEdgeAddOwner[string, *pb.Vertex])
 	var resetOwner graphcache.StoredEdgeResetBatch[string, *pb.Vertex]
@@ -303,7 +325,13 @@ func (r *tarpRelay) writeWithApplyWindow(
 	if plan == nil && r.retainedByteLimit != 0 {
 		return nil, abort(errors.New("byte-bounded relay requires the published suffix planner"))
 	}
-	record, err := encodeRelayRecord(entry.Op, sha256.Size)
+	var record []byte
+	var err error
+	if carrier == nil {
+		record, err = encodeRelayRecord(entry.Op, sha256.Size)
+	} else {
+		record, err = encodeRelayRecordWithProofSpace(entry.Op, sha256.Size)
+	}
 	if err != nil {
 		return nil, abort(err)
 	}
@@ -374,6 +402,27 @@ func (r *tarpRelay) writeWithApplyWindow(
 		}
 	}
 	id := hlc.NodeID(m.GetOrigin())
+	var recordOriginal tarpLocalOriginal
+	if id == r.db.NodeID() || carrier != nil {
+		recordOriginal, err = tarpLocalOriginalForRecord(entry.Op, raw, m)
+		if err != nil {
+			return nil, abort(err)
+		}
+	}
+	if carrier != nil {
+		if err := r.sealRelayProof(id, m, recordOriginal.digest, carrier); err != nil {
+			return nil, abort(err)
+		}
+		record, err = appendTarpRelayProof(record, sha256.Size, carrier.proof[:])
+		if err != nil {
+			return nil, abort(err)
+		}
+		raw = record[sha256.Size:]
+	}
+	authorWrite, err := r.localAuthorWrite(id, recordOriginal, m)
+	if err != nil {
+		return nil, abort(err)
+	}
 	// Graph-only live relay applies the skew clamp. Receipt-certified
 	// publication instead restores the exact accepted HLC floor. Keep the
 	// same contract across process restart for each profile.
@@ -407,7 +456,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			return errors.New("noncontiguous local Tarp relay position")
 		}
 		key := tarpEntryKey(gen, entry.Seq)
-		rowBytes := relayRecordBytes(key, record)
+		rowBytes := r.retainedRelayBytes(key, record)
 		nextFirst := cut.first
 		if plan != nil {
 			retention, err := plan(rowBytes)
@@ -426,7 +475,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 			return err
 		}
 		acknowledged := r.acknowledgedOrigins.Load()
-		if acknowledged == nil || acknowledged.tarpOriginWitness != cut.originWitness() {
+		if !acknowledged.matches(cut) {
 			return errInvalidTarpOriginProof
 		}
 		previous, originPath, err := traceTarpOriginProof(context.Background(), snap, gen, cut.originProof, id)
@@ -439,6 +488,7 @@ func (r *tarpRelay) writeWithApplyWindow(
 				return errInvalidTarpOriginProof
 			}
 			localSeq = m.GetSeq()
+			cut.localOriginal = recordOriginal
 		}
 		if previous.LastSeq == 0 {
 			if m.GetSeq() != 1 {
@@ -448,9 +498,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 		} else if previous.LastSeq == math.MaxUint64 || m.GetSeq() != previous.LastSeq+1 {
 			return errors.New("noncontiguous Tarp origin position")
 		}
+		var plannedReceipt *tarpReceiptCut
 		if meta, ok := receiptWALEnvelopeInfo(entry.Op); ok {
-			if err := r.stageReceipts(gen, snap, batch, meta); err != nil {
+			ledger, err := r.stageReceipts(gen, snap, batch, meta)
+			if err != nil {
 				return err
+			}
+			if authorWrite != nil {
+				plannedReceipt = &ledger
 			}
 		}
 		// UpdateRows may stage the postimage twice on this same pinned cut.
@@ -511,13 +566,22 @@ func (r *tarpRelay) writeWithApplyWindow(
 		cut.originProof = originPath.stage(batch, gen, id, encodeTarpOrigin(m.GetSeq(), entry.HLC))
 		copy(record[:sha256.Size], cut.digest[:])
 		batch.Put(key, record)
+		if r.requiresOriginRecovery() {
+			stageRelayOriginal(gen, batch, id, m.GetSeq(), entry.Seq)
+		}
 		cut.digest = publication
 		reference = relayOrigin{Origin: id, Seq: m.GetSeq(), Digest: cut.digest, bytes: rowBytes}
 		cut.last = entry.Seq
-		retiring = stageRelayReclaim(gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
+		retiring, err = r.stageRelayReclaim(context.Background(), snap, gen, batch, physicalFirst, cut.first, nextFirst, relayReclaimPerAppend)
+		if err != nil {
+			return err
+		}
 		cut.first = nextFirst
 		batch.Put(tarpServiceKey(gen, tarpRelayManifest), cut.encode(r.namespace))
-		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq}
+		nextOrigins = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: localSeq, localOriginal: cut.localOriginal}
+		if authorWrite != nil {
+			authorWrite.plannedRelay, authorWrite.plannedReceipt = cut, plannedReceipt
+		}
 		return nil
 	}
 	ctx := context.Background()
@@ -526,6 +590,14 @@ func (r *tarpRelay) writeWithApplyWindow(
 	update := func() error {
 		var err error
 		switch {
+		case authorWrite != nil:
+			hooks := graphstore.RowWriteHooks{Check: authorWrite.check, Acknowledge: authorWrite.acknowledge}
+			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, hooks)
+		case carrier != nil:
+			check := func(graphstore.RowWriteCut, graphstore.RowWriteCut, *tarp.Snapshot) error {
+				return carrier.remote.check(ctx, r.author.Coverage)
+			}
+			publishedD4, err = r.db.UpdateRowsChecked(ctx, prepare, window, expectedD4, scratchBytes, graphstore.RowWriteHooks{Check: check})
 		case scratchBytes != 0:
 			publishedD4, err = r.db.UpdateRowsWithScratchBudget(ctx, prepare, window, expectedD4, scratchBytes)
 		case expectedD4.Certified():
@@ -545,15 +617,31 @@ func (r *tarpRelay) writeWithApplyWindow(
 			// The first attempt definitively refused the physical input.
 			// Keep the staged graph outcome, exact relay entry and Receipt
 			// transaction while moving the survivors out of the batch.
+			if authorWrite != nil && authorWrite.begun {
+				if abortErr := authorWrite.abortDefinite(); abortErr != nil {
+					return nil, abort(errors.Join(err, abortErr))
+				}
+			}
 			promoted, promotionErr := source.PromoteSourceRetirement(ctx)
 			if promotionErr != nil {
-				err = promotionErr
+				err = errors.Join(err, promotionErr)
 			} else if promoted {
 				err = update()
 			}
 		}
 	}
+	if authorWrite != nil {
+		err = authorWrite.finish(err)
+		// The custody handoff can fail after the exact native cut committed.
+		// Preserve that distinct result for the log fence and restart.
+		if _, interrupted := err.(*mutationlog.CommittedWALInterruption); interrupted {
+			return nil, err
+		}
+	}
 	if err == nil {
+		if carrier != nil {
+			carrier.remote = nil
+		}
 		interrupt := func(operation string, cause error) error {
 			return &mutationlog.CommittedWALInterruption{Cause: fmt.Errorf("%s: %w", operation, cause)}
 		}

@@ -358,10 +358,14 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	}
 
 	originHex := hex.EncodeToString(peerNID[:])
+	if status.scopedDuplicate {
+		reportError("peerstatus_duplicate_origin")
+		return
+	}
 	if !status.scopedFound {
 		if observe != nil && status.originsEmpty {
 			// A successful native self-point response proves absence.
-			a.observeCaughtUp(observe, addr, originHex)
+			a.setObservedLag(observe, addr, originHex, 0)
 		}
 		return
 	}
@@ -387,7 +391,7 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 	if localSeq >= target {
 		// The live Pump may have caught up since the last probe. Clear
 		// its old observed lag even if anti-entropy did not replay.
-		a.observeCaughtUp(observe, addr, originHex)
+		a.setObservedLag(observe, addr, originHex, 0)
 		return
 	}
 	gap := target - localSeq
@@ -417,6 +421,17 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		reportError("catchup_failed")
 		return
 	}
+	verified, _, err := localOriginSequence(ctx, a.local, peerNID)
+	if err != nil {
+		log.Warn("anti-entropy: post-replay local origin cut unavailable", slog.Any("err", err))
+		reportError("local_origin_unavailable")
+		return
+	}
+	if verified < target {
+		// A clean EOF or a completed replay window can leave history for the next tick.
+		a.setObservedLag(observe, addr, originHex, target-verified)
+		return
+	}
 	a.observeLag(observe, addr, originHex, 0, func() {
 		a.cfg.Metrics.OnAntiEntropyCaughtUp(addr, originHex, applied)
 	})
@@ -425,11 +440,10 @@ func (a *AntiEntropy) tickPeer(ctx context.Context, addr string) {
 		slog.Uint64("target_seq", target))
 }
 
-func (a *AntiEntropy) observeCaughtUp(observe PeerObservation, addr, origin string) {
-	a.observeLag(observe, addr, origin, 0, func() {
-		// A zero from a probe is not an anti-entropy replay outcome.
+func (a *AntiEntropy) setObservedLag(observe PeerObservation, addr, origin string, gap uint64) {
+	a.observeLag(observe, addr, origin, gap, func() {
 		if metrics, ok := a.cfg.Metrics.(interface{ SetReplicationLag(string, string, uint64) }); ok {
-			metrics.SetReplicationLag(addr, origin, 0)
+			metrics.SetReplicationLag(addr, origin, gap)
 		}
 	})
 }
@@ -460,7 +474,7 @@ func (a *AntiEntropy) pumpAdvancing(addr string, localSeq uint64) bool {
 
 // catchUp opens a bounded Subscribe stream and applies mutations
 // until the local tracker for peerNID has reached or exceeded
-// target. FailedPrecondition triggers a Snapshot install (which itself
+// target. A proved retained history gap triggers a Snapshot install (which itself
 // advances the selected format's publication cut) after which catchUp returns
 // — the next tick will re-probe.
 //
@@ -505,14 +519,11 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID
 		})
 	}
 	if err != nil {
-		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
-			transient, classifyErr := replicationstatus.IsTransientGap(err)
-			if classifyErr != nil {
-				return 0, classifyErr
-			}
-			if transient {
-				return 0, err
-			}
+		missing, classifyErr := replicationstatus.IsRetainedHistoryMissing(err)
+		if classifyErr != nil {
+			return 0, classifyErr
+		}
+		if missing {
 			return 0, a.snapshotAfterGap(ctx, addr, err)
 		}
 		return 0, err
@@ -523,14 +534,14 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID
 	for {
 		before := applied
 		var applyErr error
-		recvErr, applyErr = stream.receiveMutation(func(mu *pb.Mutation) error {
+		recvErr, applyErr = stream.receiveMutation(ctx, func(applyCtx context.Context, mu *pb.Mutation) error {
 			if mu == nil {
 				return nil
 			}
 			if err := validateDataMutation(mu, a.cfg.NamespaceFormat); err != nil {
 				return err
 			}
-			if err := a.apply.ApplyMutation(ctx, mu); err != nil {
+			if err := a.apply.ApplyMutation(applyCtx, mu); err != nil {
 				return err
 			}
 			applied++
@@ -552,14 +563,11 @@ func (a *AntiEntropy) catchUp(ctx context.Context, addr, baseURL string, peerNID
 	if errors.Is(recvErr, io.EOF) {
 		return applied, nil
 	}
-	if connect.CodeOf(recvErr) == connect.CodeFailedPrecondition {
-		transient, classifyErr := replicationstatus.IsTransientGap(recvErr)
-		if classifyErr != nil {
-			return applied, classifyErr
-		}
-		if transient {
-			return applied, recvErr
-		}
+	missing, classifyErr := replicationstatus.IsRetainedHistoryMissing(recvErr)
+	if classifyErr != nil {
+		return applied, classifyErr
+	}
+	if missing {
 		return applied, a.snapshotAfterGap(ctx, addr, recvErr)
 	}
 	// Deadline-exceeded from the subscribe timeout is expected
@@ -599,7 +607,7 @@ func (a *AntiEntropy) snapshotAfterGap(ctx context.Context, addr string, reason 
 }
 
 // snapshotFrom delegates a full peer Snapshot to the selected installer.
-// Triggered by FailedPrecondition on Subscribe. After this returns, the next
+// A proved retained history gap on Subscribe triggers a Snapshot. After it returns, the next
 // anti-entropy tick will re-probe PeerStatus and resume normal catch-up.
 func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
 	var reservation string
@@ -617,7 +625,11 @@ func (a *AntiEntropy) snapshotFrom(ctx context.Context, addr string) error {
 				return connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted"))
 			}
 			if reservation != "" {
-				return a.catchUpSnapshotTail(ctx, snapshot.baseURL, from, snapshot.tail)
+				claimCtx, err := snapshotTailClaimContext(ctx)
+				if err != nil {
+					return err
+				}
+				return a.catchUpSnapshotTail(claimCtx, snapshot.baseURL, from, snapshot.tail)
 			}
 			// Standalone peers can resume without reserving a native tail.
 			a.resumeMu.Lock()
@@ -662,7 +674,7 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		through, remaining, rangeKnown = last, last-(from-1), true
 		return nil
 	}
-	apply := func(mutation *pb.Mutation) error {
+	apply := func(applyCtx context.Context, mutation *pb.Mutation) error {
 		if err := readRange(); err != nil {
 			return err
 		}
@@ -673,7 +685,7 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		if err := validateDataMutation(mutation, a.cfg.NamespaceFormat); err != nil {
 			return err
 		}
-		if err := a.apply.ApplyMutation(ctx, mutation); err != nil {
+		if err := a.apply.ApplyMutation(applyCtx, mutation); err != nil {
 			return err
 		}
 		seq, _, err := localOriginSequence(ctx, a.local, hlc.NodeID(mutation.GetOrigin()))
@@ -687,7 +699,7 @@ func (a *AntiEntropy) catchUpSnapshotTail(ctx context.Context, baseURL string, f
 		return nil
 	}
 	for {
-		recvErr, applyErr := stream.receiveMutation(apply)
+		recvErr, applyErr := stream.receiveMutation(ctx, apply)
 		if errors.Is(recvErr, io.EOF) {
 			if err := readRange(); err != nil {
 				return err

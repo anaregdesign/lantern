@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/cache"
@@ -295,6 +296,61 @@ func (r *Rows[K, V]) prepareWholeEdgeSourceRetirement(ctx context.Context, view 
 		return nil, err
 	}
 	return &MaskedEdgeSourceRetirement[K]{proof: proof}, nil
+}
+
+var errLiveEdgeCreateSource = errors.New("Edge Create found a live Source")
+
+// PlanEdgeCreateSourceReplacement proves Create's Source collision or absence
+// on one certified cut. A positive witness can stop immediately. Absence
+// requires complete Source coverage and may produce a retirement plan that
+// installs the new Reset without deleting each elapsed Source in the writer.
+func (r *Rows[K, V]) PlanEdgeCreateSourceReplacement(ctx context.Context, view *ReadView, entry EdgeEntry[K], at time.Time,
+	stamp hlc.Timestamp, admit func(int) error,
+) (bool, *MaskedEdgeSourceRetirement[K], error) {
+	selected, err := r.edgeSourceScopeOnCut(ctx, view.Snapshot, view.Generation, entry.Key)
+	if err != nil {
+		return false, nil, err
+	}
+	if !selected.found || selected.header.edge != entry.Edge {
+		return false, nil, ErrGenerationChanged
+	}
+	ready, err := view.Rows().hasSourceOrder()
+	if err != nil {
+		return false, nil, err
+	}
+	if !ready {
+		return false, nil, fmt.Errorf("%w: Source order missing at Create cut", ErrInvalidRow)
+	}
+	prefix, err := selected.prefix(rowcodec.SourceOrderFamily)
+	if err != nil {
+		return false, nil, err
+	}
+	scan := edgeSourceRetirementScan{admit: admit}
+	fold := edgeSourceFold{retirement: &scan, visit: func(_ SourceID, source Source) error {
+		if cache.IsLiveAt(source.Expiration, at) {
+			return errLiveEdgeCreateSource
+		}
+		return nil
+	}}
+	err = fold.scanRange(ctx, view.Snapshot, prefix, prefixBounds(prefix), entry.Edge.LastOrdinal, nil)
+	if err == errLiveEdgeCreateSource {
+		return true, nil, ctx.Err()
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	if selected.header.incarnation != 0 && view.db.lastRawRevision.Load() == 0 {
+		if uint64(scan.seen) != selected.header.sourcePairs {
+			return false, nil, fmt.Errorf("%w: Create Source membership differs from its order index", ErrInvalidRow)
+		}
+	} else if err := r.checkEdgeSourceRetirementCoverage(ctx, view.Snapshot, view.Generation, entry.Key, scan.seen, admit); err != nil {
+		return false, nil, err
+	}
+	plan, err := r.prepareWholeEdgeSourceRetirement(ctx, view, entry, at)
+	if plan != nil {
+		plan.through = stamp
+	}
+	return false, plan, err
 }
 
 // StageMaskedEdgeSourceRetirement copies the sealed survivors into a fresh

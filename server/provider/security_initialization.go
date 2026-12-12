@@ -15,6 +15,10 @@ import (
 // of existing, interrupted, copied or inconsistent state. Returned acquisition
 // counts are passive local diagnostics captured after owner shutdown.
 func InitializeSecurity(ctx context.Context, config SecurityConfig) (counts decisiontrace.AcquisitionCounts, err error) {
+	return initializeSecurity(ctx, config, nil)
+}
+
+func initializeSecurity(ctx context.Context, config SecurityConfig, author *securityReceiptAuthor) (counts decisiontrace.AcquisitionCounts, err error) {
 	if config.Mode != "oidc" || config.input == nil || len(config.AuthorityJSON) == 0 {
 		return counts, errors.New("security initialization requires OIDC environment JSON")
 	}
@@ -55,7 +59,7 @@ func InitializeSecurity(ctx context.Context, config SecurityConfig) (counts deci
 	if err := ctx.Err(); err != nil {
 		return counts, err
 	}
-	if err := initializeSecurityPeer(ctx, config, owner); err != nil {
+	if err := initializeSecurityPeer(ctx, config, owner, author); err != nil {
 		return counts, err
 	}
 	// Native construction durably creates all original families. Initialization

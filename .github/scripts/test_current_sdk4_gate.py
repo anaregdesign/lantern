@@ -42,7 +42,19 @@ def events(tests=None, kind=gate.CONFIGURED_SOURCE_INTEGRATION):
         for i, mode in constructor_sequence
     ]
     for name in tests:
-        result += [{"Action": "run", "Test": name}, {"Action": "pass", "Test": name}]
+        result.append({"Action": "run", "Test": name})
+        if kind == gate.CONFIGURED_SOURCE_INTEGRATION and name == gate.ENROLLED_RECEIPT_COHORT:
+            result.extend(
+                {
+                    "Action": "output",
+                    "Test": name,
+                    "Output": f"    current_security_gate_test.go:620: current_data_author node={node} "
+                              f"origin={node:032x} certificate={'a' * 64} roster={'b' * 64} "
+                              f"receipt_epoch={'c' * 32} receipt_policy={'d' * 64}\n",
+                }
+                for node in (1, 2, 3)
+            )
+        result.append({"Action": "pass", "Test": name})
     if kind == gate.FUNCTIONAL_VALIDATION:
         result.append(
             {
@@ -133,6 +145,7 @@ class SDK4ReceiptTest(unittest.TestCase):
         }
         if kind == gate.CONFIGURED_SOURCE_INTEGRATION:
             self.receipt["acquisition"] = gate.acquisition_counts(self.evidence / "events.jsonl")
+            self.receipt["data_author_cohort"] = gate.enrolled_receipt_cohort(self.evidence / "events.jsonl")
         else:
             self.write_events(mechanism_events(), "mechanism-events.jsonl")
             self.receipt["mechanism"] = {
@@ -160,7 +173,7 @@ class SDK4ReceiptTest(unittest.TestCase):
     def test_complete_distinct_contracts_and_old_schema_refusal(self):
         for kind, contract in (
             (gate.FUNCTIONAL_VALIDATION, "functional-full-v5"),
-            (gate.CONFIGURED_SOURCE_INTEGRATION, "source-cohort-v5"),
+            (gate.CONFIGURED_SOURCE_INTEGRATION, "source-cohort-v6"),
         ):
             self.configure(kind)
             self.assertEqual(self.receipt["proof"]["case_contract"], contract)
@@ -175,7 +188,7 @@ class SDK4ReceiptTest(unittest.TestCase):
     def test_old_case_contracts_cannot_qualify_the_explicit_init_resume_lifecycle(self):
         for kind, retired in (
             (gate.FUNCTIONAL_VALIDATION, "functional-full-v3"),
-            (gate.CONFIGURED_SOURCE_INTEGRATION, "source-cohort-v3"),
+            (gate.CONFIGURED_SOURCE_INTEGRATION, "source-cohort-v5"),
         ):
             self.configure(kind)
             self.receipt["proof"]["case_contract"] = retired
@@ -401,6 +414,39 @@ class SDK4ReceiptTest(unittest.TestCase):
         self.save()
         self.assertEqual(self.verify()["acquisition"], self.receipt["acquisition"])
 
+    def test_source_integration_requires_matching_native_receipt_members(self):
+        complete = events()
+        author = next(i for i, row in enumerate(complete) if "current_data_author node=3 " in row.get("Output", ""))
+        cases = (
+            ("missing", None, None, "three distinct Origins"),
+            ("repeat origin", f"{3:032x}", f"{2:032x}", "three distinct Origins"),
+            ("other certificate", "a" * 64, "e" * 64, "disagrees on certificate"),
+            ("other roster", "b" * 64, "e" * 64, "disagrees on roster"),
+            ("other epoch", "c" * 32, "e" * 32, "disagrees on receipt_epoch"),
+            ("other policy", "d" * 64, "e" * 64, "disagrees on receipt_policy"),
+            ("zero digest", "d" * 64, "0" * 64, "empty enrolled Receipt"),
+        )
+        for name, original, replacement, error in cases:
+            with self.subTest(name=name):
+                records = [row.copy() for row in complete]
+                if original is None:
+                    del records[author]
+                else:
+                    records[author]["Output"] = records[author]["Output"].replace(original, replacement)
+                self.write_events(records)
+                self.save()
+                with self.assertRaisesRegex(ValueError, error):
+                    self.verify()
+        self.write_events(complete + [complete[author]])
+        self.save()
+        with self.assertRaisesRegex(ValueError, "evidence context"):
+            self.verify()
+        self.write_events(complete)
+        self.receipt["data_author_cohort"] = self.receipt["data_author_cohort"][:2]
+        self.save()
+        with self.assertRaisesRegex(ValueError, "cohort evidence mismatch"):
+            self.verify()
+
     def test_functional_validation_requires_all_public_bodies_after_sdk4_in_the_same_cohort(self):
         self.configure(gate.FUNCTIONAL_VALIDATION)
         complete = events(kind=gate.FUNCTIONAL_VALIDATION)
@@ -443,7 +489,7 @@ class SDK4ReceiptTest(unittest.TestCase):
                 self.save()
                 with self.assertRaisesRegex(ValueError, "absent, duplicated or incomplete"):
                     self.verify()
-        self.assertEqual(len(gate.CONFIGURED_SOURCE_INTEGRATION_CASES), 7)
+        self.assertEqual(len(gate.CONFIGURED_SOURCE_INTEGRATION_CASES), 8)
 
     def test_functional_validation_requires_actual_export_and_mechanism_bodies(self):
         for logfile, name in (
@@ -686,6 +732,9 @@ class SDK4ReceiptTest(unittest.TestCase):
                 gate.environment(self.root, {})
             with self.assertRaisesRegex(ValueError, "unsupported qualification override"):
                 gate.environment(self.root, {"GOFLAGS": "-overlay=foreign"})
+            for kind in gate.PROOF_KINDS:
+                with self.assertRaisesRegex(ValueError, "LANTERN_CURRENT_CONTROLLED_RECEIPT_COHORT"):
+                    gate.environment(self.root, {"LANTERN_CURRENT_CONTROLLED_RECEIPT_COHORT": "1"}, kind)
 
 
 class SDK4WiringTest(unittest.TestCase):

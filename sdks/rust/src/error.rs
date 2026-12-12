@@ -180,9 +180,9 @@ impl Error for RpcFailure {
     }
 }
 
-/// A CDC stream cannot safely advance its cursor. Identity consumers must
-/// bootstrap and revalidate resident identities; full-mutation consumers
-/// must reconcile against an application-owned source of truth.
+/// A public change stream cannot safely advance its checkpoint. Resume from
+/// the last applied cursor. If the server rejects it, bootstrap again and
+/// revalidate resident identities.
 #[derive(Debug)]
 pub struct CdcGap {
     reason: &'static str,

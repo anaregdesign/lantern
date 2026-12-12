@@ -1,6 +1,7 @@
 package query
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -175,7 +176,7 @@ func (s *searchSessionStore[Hit]) create(requestHash [32]byte, configFingerprint
 
 // page validates a continuation before touching the result snapshot, then
 // returns owned hit clones so direct in-process callers cannot mutate the LRU.
-func (s *searchSessionStore[Hit]) page(cursor []byte, requestHash [32]byte, configFingerprint string, limit int, reserve func(uint64) error) (hits []Hit, next []byte, truncated, limited bool, err error) {
+func (s *searchSessionStore[Hit]) page(ctx context.Context, cursor []byte, requestHash [32]byte, configFingerprint string, limit int, reserve func(uint64) error) (hits []Hit, next []byte, truncated, limited bool, err error) {
 	if s == nil || limit <= 0 {
 		return nil, nil, false, false, errSearchCursorInvalid
 	}
@@ -193,7 +194,7 @@ func (s *searchSessionStore[Hit]) page(cursor []byte, requestHash [32]byte, conf
 		return nil, nil, false, false, fmt.Errorf("%w: cursor expired", errSearchCursorStale)
 	}
 
-	hits, more, limited, err := s.clonePage(payload, requestHash, now, limit, reserve)
+	hits, more, limited, err := s.clonePage(ctx, payload, requestHash, limit, reserve)
 	if err != nil {
 		return nil, nil, false, false, err
 	}
@@ -207,18 +208,30 @@ func (s *searchSessionStore[Hit]) page(cursor []byte, requestHash [32]byte, conf
 	return hits, next, more || limited, limited, nil
 }
 
-// Acquire the clone slot before retaining any hit pointers. Queued readers
-// keep no evicted sessions alive, and create/remove never wait for a clone.
-func (s *searchSessionStore[Hit]) clonePage(payload searchCursorPayload, requestHash [32]byte, now time.Time, limit int, reserve func(uint64) error) (hits []Hit, more, limited bool, err error) {
-	s.workspace.pageCloneMu.Lock()
+// Refuse a saturated clone slot before retaining hit pointers. Waiting here
+// would also hold the caller's Snapshot read gate. Create/remove never wait
+// for a clone to finish.
+func (s *searchSessionStore[Hit]) clonePage(ctx context.Context, payload searchCursorPayload, requestHash [32]byte, limit int, reserve func(uint64) error) (hits []Hit, more, limited bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, err
+	}
+	if !s.workspace.pageCloneMu.TryLock() {
+		return nil, false, false, searchAdmissionSaturated()
+	}
 	defer s.workspace.pageCloneMu.Unlock()
 
 	s.workspace.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.workspace.mu.Unlock()
+		return nil, false, false, err
+	}
 	if s.sessions == nil {
 		s.workspace.mu.Unlock()
 		return nil, false, false, errSearchCursorStale
 	}
-	s.purgeExpiredLocked(now)
+	// Cursor validation before admission is insufficient if the session
+	// expires while the request waits for the store mutex.
+	s.purgeExpiredLocked(s.now())
 	entry, ok := s.sessions.Peek(payload.SessionID)
 	if !ok {
 		s.workspace.mu.Unlock()
@@ -247,6 +260,10 @@ func (s *searchSessionStore[Hit]) clonePage(payload searchCursorPayload, request
 			return nil, false, false, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		s.workspace.mu.Unlock()
+		return nil, false, false, err
+	}
 	// Pin just this page. Eviction can release all its other hits during cloning.
 	hits = slices.Clone(page)
 	limited = entry.limited
@@ -256,7 +273,13 @@ func (s *searchSessionStore[Hit]) clonePage(payload searchCursorPayload, request
 	s.workspace.mu.Unlock()
 
 	for i, hit := range hits {
+		if err := ctx.Err(); err != nil {
+			return nil, false, false, err
+		}
 		hits[i] = s.hits.Clone(hit)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, err
 	}
 	return hits, more, limited, nil
 }

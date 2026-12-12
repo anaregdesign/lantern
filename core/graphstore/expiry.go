@@ -497,6 +497,9 @@ func (r *Rows[K, V]) reclaimExpiredChunk(ctx context.Context, db *DB, now time.T
 				return err
 			}
 		}
+		if err := r.StageRetiredD4(ctx, snap, b, gen, effects.Floors); err != nil {
+			return err
+		}
 		if startup && len(effects.Vertices)+len(effects.Sources)+len(effects.Edges)+len(effects.Floors) != 0 {
 			// The writer gate protects this predecessor through either batch
 			// preparation. updateRows publishes both the page and next revision.

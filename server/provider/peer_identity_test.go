@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,6 +29,45 @@ func TestPeerIdentityConfigurationFailsClosed(t *testing.T) {
 		if runtime, cleanup, err := NewPeerIdentityRuntime(config); err == nil || runtime != nil || cleanup != nil {
 			t.Fatalf("invalid peer configuration accepted: %v", err)
 		}
+	}
+}
+
+func TestPeerIdentityBorrowsSelectedCohortWithoutUpdatingCheckpoint(t *testing.T) {
+	config, manifest, operator := generatedPeerIdentityFixture(t, 1)
+	_, cleanup, err := NewPeerIdentityRuntime(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	before, err := os.ReadFile(config.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.StateMode = "resume"
+	selected := manifest.Cohort()
+	manifest.Version++
+	nextLease, err := peerauth.SignManifest(manifest, operator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.ManifestFile, nextLease, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, cleanup, err = newPeerIdentityRuntime(config, &selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	after, err := os.ReadFile(config.StateFile)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("stopped acquisition changed the selected membership checkpoint", err)
+	}
+	selected.Revision++
+	if _, cleanup, err := newPeerIdentityRuntime(config, &selected); !errors.Is(err, peerauth.ErrMembership) {
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatal("stopped acquisition accepted an unselected cohort", err)
 	}
 }
 
@@ -148,8 +188,12 @@ func TestGeneratedPeerRequiresCompleteOwnedExpectations(t *testing.T) {
 
 func generatedPeerIdentityFixture(t *testing.T, count int) (PeerIdentityConfig, peerauth.Manifest, ed25519.PrivateKey) {
 	t.Helper()
+	return generatedPeerIdentityFixtureAt(t, count, time.Date(2026, time.October, 25, 0, 0, 0, 0, time.UTC))
+}
+
+func generatedPeerIdentityFixtureAt(t *testing.T, count int, now time.Time) (PeerIdentityConfig, peerauth.Manifest, ed25519.PrivateKey) {
+	t.Helper()
 	dir := t.TempDir()
-	now := time.Date(2026, time.October, 25, 0, 0, 0, 0, time.UTC)
 	var nodes []security.ProvisioningNode
 	for i := 1; i <= count; i++ {
 		nodes = append(nodes, security.ProvisioningNode{Name: fmt.Sprintf("node-%d", i), ControlOrigin: fmt.Sprintf("https://127.0.0.1:%d", 17000+2*i), DataOrigin: fmt.Sprintf("https://127.0.0.1:%d", 17001+2*i), ControlListen: fmt.Sprintf("127.0.0.1:%d", 17000+2*i), StateDir: filepath.Join(dir, fmt.Sprint(i), "state"), RenewableDir: filepath.Join(dir, fmt.Sprint(i), "membership")})

@@ -539,6 +539,9 @@ func TestWriteStorageGenerationStreamsColdContributions(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	old, err := db.Read()
 	if err != nil {
 		t.Fatal(err)
@@ -1011,7 +1014,7 @@ func TestWriteStorageGenerationStreamsCertifiedEdgeDeadlinesAndPendingEdits(t *t
 			c.applicationClock = func() time.Time { return now }
 			if err := db.WithReadView(func(view *graphstore.ReadView) error {
 				if tc.sparse {
-					return c.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+					return c.restoreConnectedStorage(ctx, rows, view, 0)
 				}
 				return c.restoreActiveStorage(ctx, rows, view, restoreStorageStartup|restoreStorageOmitEdgeDeadlinesStartup)
 			}); err != nil {

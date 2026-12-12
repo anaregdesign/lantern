@@ -7688,6 +7688,10 @@ pub struct Mutation {
     /// Unknown/missing formats are refused by namespaced production runtimes.
     #[prost(string, tag = "6")]
     pub namespace_format: ::prost::alloc::string::String,
+    /// Canonical D4 proof signed by the originating workload. Each relay
+    /// preserves these bytes independently of its TLS identity and projection.
+    #[prost(bytes = "vec", tag = "7")]
+    pub d4_original_proof: ::prost::alloc::vec::Vec<u8>,
 }
 /// SubscribeRequest opens a stream of replicated mutations starting at
 /// the per-origin cursor in `from_seq_per_origin`.
@@ -7866,13 +7870,33 @@ pub struct SnapshotOriginSection {
     pub sha256: ::prost::alloc::vec::Vec<u8>,
 }
 /// Origin rows are strictly ordered by their raw identity across all chunks.
-/// Each GRAPH_ONLY_V1 row contains the 16-byte Origin and uint64 sequence.
-/// Each RECEIPT row also carries int64 HLC wall nanoseconds, uint32 HLC
-/// logical counter and 16-byte HLC NodeID. The HLC NodeID equals the Origin.
+/// Each row contains the 16-byte Origin, uint64 sequence, int64 HLC wall
+/// nanoseconds, uint32 HLC logical counter and 16-byte HLC NodeID. The HLC
+/// NodeID equals the Origin. A GRAPH_ONLY_V1 row with a sequence-only
+/// recovery point uses all zero bytes for the HLC. RECEIPT requires an HLC.
 /// Integers are big-endian.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SnapshotOriginChunk {
     /// Zero-based position of the first row in this chunk.
+    #[prost(uint64, tag = "1")]
+    pub start: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub rows: ::prost::alloc::vec::Vec<u8>,
+}
+/// Native counted Snapshots include an exact bounded D4 retirement section
+/// after the Origin section. SHA-256 covers the concatenated canonical rows.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SnapshotRetiredD4Section {
+    #[prost(uint64, tag = "1")]
+    pub count: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub sha256: ::prost::alloc::vec::Vec<u8>,
+}
+/// Rows are ordered by family and bucket. Each row has a one-byte floor family,
+/// a big-endian uint16 bucket, and the retired HLC as int64 wall ns, uint32
+/// logical counter, and 16-byte Graph Origin. All integers are big-endian.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SnapshotRetiredD4Chunk {
     #[prost(uint64, tag = "1")]
     pub start: u64,
     #[prost(bytes = "vec", tag = "2")]
@@ -7928,6 +7952,10 @@ pub struct SnapshotHeader {
     /// cutoff_seq_per_origin map is empty in this case.
     #[prost(message, optional, tag = "6")]
     pub graph_origin_section: ::core::option::Option<SnapshotOriginSection>,
+    /// Required with a counted Origin section in either native format, including
+    /// when the selected cut contains no retired D4 rows.
+    #[prost(message, optional, tag = "7")]
+    pub retired_d4_section: ::core::option::Option<SnapshotRetiredD4Section>,
 }
 /// SnapshotFooter is always the LAST SnapshotResponse on the wire. It carries
 /// the running counts the server actually streamed so receivers can detect
@@ -8176,7 +8204,7 @@ pub struct SnapshotEdgeContributionTombstone {
 pub struct SnapshotResponse {
     #[prost(
         oneof = "snapshot_response::Entry",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12"
     )]
     pub entry: ::core::option::Option<snapshot_response::Entry>,
 }
@@ -8206,6 +8234,8 @@ pub mod snapshot_response {
         EdgeContributionTombstone(super::SnapshotEdgeContributionTombstone),
         #[prost(message, tag = "11")]
         OriginChunk(super::SnapshotOriginChunk),
+        #[prost(message, tag = "12")]
+        RetiredD4Chunk(super::SnapshotRetiredD4Chunk),
     }
 }
 /// PeerStatusRequest selects the full committed vector when origin_scope is

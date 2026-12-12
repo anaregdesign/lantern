@@ -61,7 +61,7 @@ func materializeRetiredBaselineSpool(ctx context.Context, db *graphstore.DB, hig
 	sealed := false
 	defer func() {
 		if !sealed {
-			err = errors.Join(err, spool.close())
+			err = errors.Join(err, spool.Close())
 		}
 	}()
 	if budget := db.VolumeBudget(); budget != nil {
@@ -104,7 +104,8 @@ func openRetiredBaselineSpoolFile(dir string) (*os.File, error) {
 	return file, nil
 }
 
-func (s *RetiredBaselineSpool) close() error {
+// Close releases the spool file and its volume reservation.
+func (s *RetiredBaselineSpool) Close() error {
 	if s == nil || s.file == nil {
 		return nil
 	}
@@ -376,6 +377,7 @@ func (s *RetiredBaselineSpool) stage(ctx context.Context, target *graphstore.Gen
 			identity := retiredBaselineRowIdentity(p.Epoch, row.ID)
 			cut.addRetired(tarpRetiredRow, identity[:], raw)
 			batch.Put(append(tarpServiceKey(batch.ID(), tarpRetiredRow), identity[:]...), raw)
+			putTarpRetiredReceiptRelationships(batch, batch.ID(), p.Epoch, row)
 			if err := batch.Err(); err != nil {
 				return err
 			}

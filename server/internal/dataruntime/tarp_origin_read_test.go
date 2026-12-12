@@ -150,7 +150,11 @@ func configureOriginRotationVolume(t *testing.T, db *graphstore.DB) (*scratch.Vo
 	}
 	return budget, func() *scratch.VolumeLease {
 		t.Helper()
-		lease, err := budget.ReserveConnection(t.Context(), raw, originRotationTestVolumeBytes, 0)
+		owned := budget.Observe().AccountedBytes
+		if owned >= originRotationTestVolumeBytes {
+			t.Fatalf("no free workspace to fill: %+v", budget.Observe())
+		}
+		lease, err := budget.ReserveConnection(t.Context(), raw, originRotationTestVolumeBytes-owned, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -934,8 +938,8 @@ func TestTarpReceiptRuntimeResumesOrdinaryGraphWALFromPublishedOrigins(t *testin
 	if err := replica.ApplyMutation(ctx, second); err != nil || replica.publicationFaultCount != 0 {
 		t.Fatalf("original Graph WAL repair = %v, pending faults = %d", err, replica.publicationFaultCount)
 	}
-	if got := budget.Observe(); got != (scratch.VolumeObservation{AccountedBytes: originRotationTestVolumeBytes, Refusals: 1}) {
-		t.Fatalf("Original repair acquired a fresh operation's charge: %+v", got)
+	if got := budget.Observe(); got.AccountedBytes < originRotationTestVolumeBytes || got.Refusals != 1 || image.base.volume == nil {
+		t.Fatalf("Original repair lost its selected charge or retried fresh admission: %+v", got)
 	}
 	full.Release()
 	want[hex.EncodeToString(owner[:])] = 3

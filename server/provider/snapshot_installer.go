@@ -42,6 +42,13 @@ func NewSnapshotInstallerSelection(
 		certified.replication == nil {
 		return nil, errors.New("receipt Snapshot installer requires a certified serving runtime")
 	}
+	return newBoundSnapshotInstaller(config, graphSpool, peers, cacheConfig, searchConfig, runtime, primary, logger)
+}
+
+func newBoundSnapshotInstaller(config ReceiptConfig, graphSpool GraphSnapshotSpoolConfig, peers PeerPlaneConfig,
+	cacheConfig CacheConfig, searchConfig SearchConfig, runtime *dataruntime.ServingRuntime, primary *dataruntime.Executor,
+	logger *slog.Logger,
+) (*SnapshotInstallerSelection, error) {
 	if err := validateGraphSnapshotSpoolConfig(graphSpool, config.Mode, peers); err != nil {
 		return nil, err
 	}
@@ -52,7 +59,7 @@ func NewSnapshotInstallerSelection(
 		}
 		installer := replication.NewCertifiedGraphOnlySnapshotInstaller(primary,
 			graphSpool, runtime.GraphStore().VolumeBudget())
-		return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
+		return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiverWithLiveCoverage(installer, runtime.LiveSnapshotCoverage())}, nil
 	case ReceiptModeFresh, ReceiptModeRestart:
 		if !runtime.ReceiptsEnabled() {
 			return nil, errors.New("receipt Snapshot installer selection received a graph-only runtime")
@@ -71,6 +78,7 @@ func NewSnapshotInstallerSelection(
 	collectorConfig := backup.ReceiptSnapshotCollectorConfig{
 		TempDir:                    cacheConfig.DataDir,
 		CanonicalSpoolVolumeBudget: store.VolumeBudget(),
+		ExpectedNamespaceFormat:    runtime.DataNamespaceFormat(),
 		Limits: backup.ReceiptSnapshotCollectorLimits{
 			MaxFrameBytes:          receiptSnapshotInstallerMaxFrameBytes,
 			MaxFrames:              maxFrames,
@@ -102,7 +110,7 @@ func NewSnapshotInstallerSelection(
 	if err != nil {
 		return nil, err
 	}
-	return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiver(installer)}, nil
+	return &SnapshotInstallerSelection{receiver: replication.NewPeerSnapshotReceiverWithLiveCoverage(installer, runtime.LiveSnapshotCoverage())}, nil
 }
 
 func (s *SnapshotInstallerSelection) selected() replication.SnapshotInstaller {

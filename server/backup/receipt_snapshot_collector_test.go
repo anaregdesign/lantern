@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
+	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
@@ -27,6 +28,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
+	"github.com/anaregdesign/lantern/server/internal/snapshotretirement"
 )
 
 type receiptSnapshotTestStream struct {
@@ -762,6 +764,34 @@ func TestReceiptSnapshotCollectorLimitsCountContributionRemoval(t *testing.T) {
 	assertReceiptSnapshotTempDirEmpty(t, dir)
 }
 
+func TestReceiptSnapshotCollectorRefusesForeignNamespaceBeforeWritingFrames(t *testing.T) {
+	frames, policy := receiptSnapshotCollectorFixture(t)
+	for _, namespace := range []string{"", "foreign"} {
+		t.Run("namespace="+namespace, func(t *testing.T) {
+			dir := t.TempDir()
+			collector := newReceiptSnapshotTestCollector(t, dir, policy, receiptSnapshotCollectorLimits())
+			collector.config.ExpectedNamespaceFormat = keyspace.Version
+			budget := scratch.NewVolumeBudget(collector.config.Limits.MaxCanonicalSpoolBytes + 1<<20)
+			collector.config.CanonicalSpoolVolumeBudget = budget
+			input := cloneReceiptSnapshotCollectorFrames(frames)
+			input[0].GetHeader().NamespaceFormat = namespace
+			stream := &receiptSnapshotTestStream{frames: input, current: -1, before: func(index int) {
+				if index > 0 {
+					t.Fatal("foreign namespace reached a body frame")
+				}
+			}}
+			if candidate, err := collector.collect(t.Context(), stream, true); candidate != nil ||
+				!errors.Is(err, errReceiptSnapshotCollect) || !strings.Contains(err.Error(), "namespace format") {
+				t.Fatalf("foreign Snapshot = %v/%v", candidate, err)
+			}
+			assertReceiptSnapshotTempDirEmpty(t, dir)
+			if got := budget.Observe(); got != (scratch.VolumeObservation{}) {
+				t.Fatalf("refusal retained canonical scratch: %+v", got)
+			}
+		})
+	}
+}
+
 func TestReceiptSnapshotCollectorRejectsMalformedStreamsWithoutArtifacts(t *testing.T) {
 	valid, policy := receiptSnapshotCollectorFixture(t)
 	streamFailure := errors.New("injected receive failure")
@@ -1218,7 +1248,8 @@ func TestVerifiedReceiptSnapshotSpoolReusesBoundedFrameStorage(t *testing.T) {
 	}
 	storage := make(map[*byte]struct{})
 	reader := bytes.NewReader(spool)
-	err := visitVerifiedReceiptSnapshotSpool(t.Context(), reader, limits.MaxFrames, uint64(len(spool)), sha256.Sum256(spool), limits, func(index uint64, frame []byte) error {
+	section := receiptSpoolSection{size: uint64(len(spool)), frames: limits.MaxFrames, digest: sha256.Sum256(spool)}
+	err := visitVerifiedReceiptSnapshotSpool(t.Context(), reader, section, limits, 0, section.frames, func(index uint64, frame []byte) error {
 		size := firstSize + int(index)
 		if len(frame) != size || cap(frame) > lastSize || frame[len(frame)-1] != byte(size) {
 			t.Fatalf("frame %d: len=%d cap=%d", index, len(frame), cap(frame))
@@ -1247,6 +1278,7 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 		{Origin: stamp.NodeID, LastSeq: first.GetLastSeq(), LastHLC: stamp},
 		{Origin: second.NodeID, LastSeq: 2, LastHLC: second},
 	}
+	legacy[1].GetReceipt().Resource = &pb.SnapshotReceiptResource{LogicalKey: "tail", LogicalHead: "head"}
 	legacy[2].GetVertex().Vertex.Key = "data:head"
 	legacy[3].GetVertex().Vertex.Key = "data:tail"
 	edge := legacy[4].GetEdge()
@@ -1259,6 +1291,8 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 	rawRows = snapshotorigin.AppendRow(rawRows, rows[1])
 	digest := sha256.Sum256(rawRows)
 	metadata.OriginSection = &pb.SnapshotOriginSection{Count: uint64(len(rows)), Sha256: digest[:]}
+	emptyRetirement := sha256.Sum256(nil)
+	header.RetiredD4Section = &pb.SnapshotRetiredD4Section{Sha256: emptyRetirement[:]}
 	chunk := func(start uint64, raw []byte) *pb.SnapshotResponse {
 		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_OriginChunk{
 			OriginChunk: &pb.SnapshotOriginChunk{Start: start, Rows: raw},
@@ -1287,6 +1321,15 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 	t.Run("checked sections and custody at exact limits", func(t *testing.T) {
 		dir := t.TempDir()
 		collector := newReceiptSnapshotTestCollector(t, dir, policy, limits)
+		open := collector.openNativeSpool
+		var originFile *os.File
+		collector.openNativeSpool = func(dir string, role receiptSnapshotSpoolRole) (*os.File, error) {
+			file, err := open(dir, role)
+			if role == receiptSnapshotCountedOrigins {
+				originFile = file
+			}
+			return file, err
+		}
 		budget := scratch.NewVolumeBudget(8 << 20)
 		collector.config.CanonicalSpoolVolumeBudget = budget
 		directory, err := os.Open(dir)
@@ -1305,6 +1348,9 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = candidate.Close() })
+		if originFile == nil || originFile == candidate.spool {
+			t.Fatal("counted Origin did not obtain its own native receive descriptor")
+		}
 		meta := candidate.Metadata()
 		if meta.SpoolBytes+originBytes != limits.MaxCanonicalSpoolBytes ||
 			!proto.Equal(meta.Header.GetReceiptMetadata().GetOriginSection(), metadata.GetOriginSection()) {
@@ -1345,6 +1391,9 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 		}
 		if err := candidate.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if _, err := originFile.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("closed candidate retained the counted Origin descriptor: %v", err)
 		}
 		if got := budget.Observe().AccountedBytes; got != 0 {
 			t.Fatalf("closed candidate retained %d bytes of charge", got)
@@ -1390,6 +1439,50 @@ func TestReceiptSnapshotCollectorCountedOrigins(t *testing.T) {
 				strings.HasPrefix(file.Name(), ".lantern-receipt-snapshot-") {
 				t.Fatalf("native installation leaked scratch: %q", file.Name())
 			}
+		}
+	})
+
+	t.Run("selects verified retirement with the graph", func(t *testing.T) {
+		ctx := t.Context()
+		cell := graphstore.RetiredD4Cell{Family: graphstore.VertexTombstone, Bucket: 7, HLC: stamp}
+		raw, err := (snapshotretirement.Cell{Family: snapshotretirement.VertexD4, Bucket: cell.Bucket, HLC: cell.HLC}).AppendBinary(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames := cloneReceiptSnapshotCollectorFrames(valid)
+		sum := sha256.Sum256(raw)
+		frames[0].GetHeader().RetiredD4Section = &pb.SnapshotRetiredD4Section{Count: 1, Sha256: sum[:]}
+		frames = slices.Insert(frames, 3, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_RetiredD4Chunk{
+			RetiredD4Chunk: &pb.SnapshotRetiredD4Chunk{Rows: raw},
+		}})
+		installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+		db := runtime.GraphStore()
+		before := db.CommittedRevision()
+		corrupt := cloneReceiptSnapshotCollectorFrames(frames)
+		corrupt[0].GetHeader().RetiredD4Section.Sha256[0] ^= 1
+		if _, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: corrupt, current: -1}); err == nil {
+			t.Fatal("selected a Receipt Snapshot with an invalid retired D4 digest")
+		}
+		if db.CommittedRevision() != before {
+			t.Fatal("rejected retirement advanced the selected cut")
+		}
+		if _, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithReadView(func(view *graphstore.ReadView) error {
+			var got []graphstore.RetiredD4Cell
+			for row, err := range view.Rows().RetiredD4Cells(ctx) {
+				if err != nil {
+					return err
+				}
+				got = append(got, row)
+			}
+			if view.Revision == before || !slices.Equal(got, []graphstore.RetiredD4Cell{cell}) {
+				t.Fatalf("retirement did not select with the new Receipt Graph: %v", got)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 

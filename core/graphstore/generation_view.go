@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -190,6 +191,60 @@ func (v GenerationRows) EmptyGraph(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// EmptyBootstrap checks an exact first application cut. Only empty Graph
+// projections, their initial revision markers, and the explicitly named
+// application service rows may be present. It also accepts a partial build of
+// those empty projections so interrupted bootstrap can be retried safely.
+func (v *ReadView) EmptyBootstrap(ctx context.Context, serviceFamilies ...byte) (bool, error) {
+	if v == nil || v.Snapshot == nil || v.Generation != 1 || v.Revision != 1 {
+		return false, nil
+	}
+	empty, err := v.Rows().EmptyGraph(ctx)
+	if err != nil || !empty {
+		return false, err
+	}
+	edgeRevision, err := tombstoneDeadlineIndexes[edgeDeadlineIndex].revision(ctx, v.Snapshot, v.Generation)
+	if err != nil || edgeRevision > 1 {
+		return false, err
+	}
+	if edgeRevision == 1 {
+		census, err := readEdgeFloorCensus(ctx, v.Snapshot, v.Generation, edgeRevision)
+		if err != nil || census != (EdgeFloorCensus{}) {
+			return false, err
+		}
+	}
+	prefix := ServicePrefix(v.Generation)
+	for key, err := range v.Snapshot.KeysPrefix(ctx, prefix) {
+		if err != nil {
+			return false, err
+		}
+		if len(key) != len(prefix)+1 {
+			return false, nil
+		}
+		family := key[len(prefix)]
+		if family == edgeFloorCensusFamily {
+			if edgeRevision != 1 {
+				return false, nil
+			}
+			continue
+		}
+		derived := slices.IndexFunc(tombstoneDeadlineIndexes[:], func(index tombstoneDeadlineIndex) bool {
+			return family == index.revisionFamily
+		})
+		if derived >= 0 {
+			revision, err := tombstoneDeadlineIndexes[derived].revision(ctx, v.Snapshot, v.Generation)
+			if err != nil || revision != 1 {
+				return false, err
+			}
+			continue
+		}
+		if !slices.Contains(serviceFamilies, family) {
+			return false, nil
+		}
+	}
+	return true, ctx.Err()
 }
 
 // VertexOnlyGraph proves a physical cut contains only Vertex payloads,

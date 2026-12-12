@@ -40,6 +40,20 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 	mutationLogConfig := provider.NewMutationLogConfig(config)
 	replicationConfig := provider.NewReplicationConfig(config)
 	backupConfig := provider.NewBackupConfig(config)
+	peerPlaneConfig := provider.NewPeerPlaneConfig(config)
+	securityConfig := provider.NewSecurityConfig(config)
+	securityRuntime, closeSecurityRuntime, err := provider.PrepareSecurityRuntime(ctx, securityConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanups = append(cleanups, closeSecurityRuntime)
+	preparedPeer, closePreparedPeer, err := provider.PrepareDataAuthorStartup(ctx, cacheConfig, peerPlaneConfig, backupConfig, securityRuntime.PrepareOIDCPeer)
+	if err != nil {
+		return nil, nil, err
+	}
+	if closePreparedPeer != nil {
+		cleanups = append(cleanups, closePreparedPeer)
+	}
 	registry := provider.NewPrometheusRegistry()
 	domainMetrics := provider.NewDomainMetrics(registry, observabilityConfig)
 	servingRuntime, closeServingRuntime, err := provider.NewServingRuntime(
@@ -64,22 +78,23 @@ func initializeAppWithListeners(ctx context.Context, launch *listenerlaunch.Owne
 	if err != nil {
 		return nil, nil, err
 	}
-	securityConfig := provider.NewSecurityConfig(config)
-	securityRuntime, closeSecurityRuntime, err := provider.NewSecurityRuntime(ctx, securityConfig, servingRuntime)
-	if err != nil {
+	if err = provider.BindSecurityData(ctx, securityRuntime, servingRuntime); err != nil {
 		return nil, nil, err
 	}
-	cleanups = append(cleanups, closeSecurityRuntime)
 	backupper, err := provider.NewBackupper(backupConfig, receiptConfig, servingRuntime, executor, runtimeCertified, registry, logger)
 	if err != nil {
 		return nil, nil, err
 	}
-	peerPlaneConfig := provider.NewPeerPlaneConfig(config)
-	peerIdentityRuntime, closePeerIdentity, err := provider.NewWorkloadPeerIdentity(ctx, peerPlaneConfig, securityRuntime)
+	peerIdentityRuntime, closePeerIdentity, err := provider.NewWorkloadPeerIdentity(ctx, peerPlaneConfig, securityRuntime, preparedPeer)
 	if err != nil {
 		return nil, nil, err
 	}
-	cleanups = append(cleanups, closePeerIdentity)
+	if closePeerIdentity != nil {
+		cleanups = append(cleanups, closePeerIdentity)
+	}
+	if err := provider.CertifyDataAuthorStartup(ctx, cacheConfig, peerIdentityRuntime); err != nil {
+		return nil, nil, err
+	}
 	managedLogCertified, err := provider.NewManagedLogRuntime(ctx, securityRuntime, servingLogger)
 	if err != nil {
 		return nil, nil, err

@@ -71,7 +71,7 @@ func TestTarpReceiptRejectsTwoLiveContributionOwners(t *testing.T) {
 		if _, found, err := reader.Contribution(duplicate.ContribID); !errors.Is(err, errTarpReceiptIndex) || found {
 			t.Fatalf("point read chose a live owner: %t, %v", found, err)
 		}
-		if _, err := readTarpReceiptStartupState(t.Context(), view.Snapshot, view.Generation, policy, runtime.receipt.retiredSpoolPath); !errors.Is(err, errTarpReceiptIndex) {
+		if _, err := readTarpReceiptStartupState(t.Context(), view.Snapshot, view.Generation, policy, false); !errors.Is(err, errTarpReceiptIndex) {
 			t.Fatalf("Full reopen certification accepted overlapping owners: %v", err)
 		}
 		return nil
@@ -198,7 +198,8 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 	peer.Abort()
 
 	if err := db.UpdateRows(t.Context(), func(gen uint64, snap *tarp.Snapshot, writer graphstore.Writer) error {
-		return runtime.tarp.stageReceipts(gen, snap, writer, meta)
+		_, err := runtime.tarp.stageReceipts(gen, snap, writer, meta)
+		return err
 	}); err != nil {
 		t.Fatalf("shared Receipt writer refused reuse: %v", err)
 	}
@@ -226,10 +227,10 @@ func TestTarpReceiptReusesExpiredBindingsBeforePruning(t *testing.T) {
 		if _, found, err := reader.Receipt(oldFirst.ID); err != nil || found {
 			t.Fatalf("expired original returned from current cut = %t, %v", found, err)
 		}
-		if _, err := readTarpReceiptStartupState(t.Context(), view.Snapshot, view.Generation, policy, runtime.receipt.retiredSpoolPath); err != nil {
+		if _, err := readTarpReceiptStartupState(t.Context(), view.Snapshot, view.Generation, policy, false); err != nil {
 			t.Fatalf("certify active physical and logical evidence: %v", err)
 		}
-		table, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy)
+		table, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy, false)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -18,7 +18,7 @@ func TestGraphLoading(t *testing.T) {
 	if cfg.Traversal != (TraversalConfig{Timeout: 5 * time.Second, MaxPushes: 1_000_000, MaxTouchedEdges: 10_000_000, MaxResults: 1024}) {
 		t.Fatalf("traversal defaults = %+v", cfg.Traversal)
 	}
-	if cfg.Scan != (ScanConfig{ScanDefaultLimit: 1000, ScanMaxLimit: 10000, DeleteByPrefixDefaultLimit: 10000, DeleteByPrefixMaxLimit: 100000}) {
+	if cfg.Scan != (ScanConfig{ScanDefaultLimit: 1000, ScanMaxLimit: 10000, GraphReadWorkLimit: 1_000_000, DeleteByPrefixDefaultLimit: 10000, DeleteByPrefixMaxLimit: 100000}) {
 		t.Fatalf("scan defaults = %+v", cfg.Scan)
 	}
 	if cfg.Validation != (ValidationLimits{MaxKeyLen: 1024, MaxBatchSize: 10000, IlluminateMaxStep: 16, IlluminateMaxK: 1024}) {
@@ -30,7 +30,8 @@ func TestGraphLoading(t *testing.T) {
 		"LANTERN_MAX_VERTICES":                      "7", "LANTERN_MAX_EDGES": "8", "LANTERN_MAX_VERTEX_CAUSAL_ENTRIES": "9", "LANTERN_MAX_EDGE_CAUSAL_ENTRIES": "10",
 		"LANTERN_TRAVERSAL_TIMEOUT_MS": "0", "LANTERN_TRAVERSAL_MAX_PUSHES": "11", "LANTERN_TRAVERSAL_MAX_TOUCHED_EDGES": "12", "LANTERN_TRAVERSAL_MAX_RESULTS": "13",
 		"LANTERN_SCAN_DEFAULT_LIMIT": "14", "LANTERN_SCAN_MAX_LIMIT": "15", "LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT": "16", "LANTERN_DELETE_BY_PREFIX_MAX_LIMIT": "17",
-		"LANTERN_MAX_KEY_LEN": "18", "LANTERN_MAX_BATCH_SIZE": "19", "LANTERN_ILLUMINATE_MAX_STEP": "20", "LANTERN_ILLUMINATE_MAX_K": "21",
+		"LANTERN_GRAPH_READ_WORK_LIMIT": "25",
+		"LANTERN_MAX_KEY_LEN":           "18", "LANTERN_MAX_BATCH_SIZE": "19", "LANTERN_ILLUMINATE_MAX_STEP": "20", "LANTERN_ILLUMINATE_MAX_K": "21",
 	} {
 		t.Setenv(key, value)
 	}
@@ -40,7 +41,7 @@ func TestGraphLoading(t *testing.T) {
 		t.Fatalf("cache overrides = %+v", cfg.Cache)
 	}
 	if cfg.Traversal != (TraversalConfig{MaxPushes: 11, MaxTouchedEdges: 12, MaxResults: 13}) ||
-		cfg.Scan != (ScanConfig{ScanDefaultLimit: 14, ScanMaxLimit: 15, DeleteByPrefixDefaultLimit: 16, DeleteByPrefixMaxLimit: 17}) ||
+		cfg.Scan != (ScanConfig{ScanDefaultLimit: 14, ScanMaxLimit: 15, GraphReadWorkLimit: 25, DeleteByPrefixDefaultLimit: 16, DeleteByPrefixMaxLimit: 17}) ||
 		cfg.Validation != (ValidationLimits{MaxKeyLen: 18, MaxBatchSize: 19, IlluminateMaxStep: 20, IlluminateMaxK: 21}) {
 		t.Fatalf("graph overrides = traversal %+v, scan %+v, validation %+v", cfg.Traversal, cfg.Scan, cfg.Validation)
 	}

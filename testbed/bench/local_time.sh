@@ -103,7 +103,7 @@ def sources(v):
 
 def target(v,target_role):
     labels=v['Config']['Labels']; state=v['State']; initial=target_role=='initializer'
-    if v['Image']!=image or v['Config']['User']!=user or labels.get('com.docker.compose.project')!=project or labels.get('com.docker.compose.service')!=service or labels.get('com.docker.compose.oneoff')!=('True' if initial else 'False') or labels.get('io.lantern.bench-time.profile')!='bench_local_udp_v1' or v['Config']['Entrypoint']!=['/app/lantern'] or (initial and (labels.get('lantern.owner')!='compose-security-initializer' or v['Config']['Cmd']!=['init-security'])) or not re.fullmatch(r'[0-9a-f]{64}',v['Id']): fail('time binding target identity differs')
+    if v['Image']!=image or v['Config']['User']!=user or labels.get('com.docker.compose.project')!=project or labels.get('com.docker.compose.service')!=service or labels.get('com.docker.compose.oneoff')!=('True' if initial else 'False') or labels.get('io.lantern.bench-time.profile')!='bench_local_udp_v1' or v['Config']['Entrypoint']!=['/app/lantern'] or (initial and (labels.get('lantern.owner')!='compose-security-initializer' or v['Config']['Cmd']!=['init-security','--data-author'])) or not re.fullmatch(r'[0-9a-f]{64}',v['Id']): fail('time binding target identity differs')
     return sources(v)
 
 def ref(path): return {'path':str(path),'sha256':hashlib.sha256(load(path)).hexdigest()}
@@ -229,6 +229,18 @@ local_time_status() {
   [[ "$container" =~ ^[0-9a-f]{64}$ && ( "$path" == healthz || "$path" == status ) ]] || return 1
   # Literal container-loopback only. No host publisher, DNS or redirect target.
   docker exec "$container" wget -qO- -T 2 "http://127.0.0.1:8080/$path"
+}
+
+local_time_fixture_progress() {
+  jq -cen --argjson before "$1" --argjson after "$2" '
+    def valid: .schema==1 and .protocol=="lantern_bench_ntp_fixture_v1" and (.pid|type=="number" and .>0) and
+      (.start_nonce|type=="string" and test("^[0-9a-f]{64}$")) and .clock_failure==0 and
+      (.elapsed_ns|type=="number" and .>=0) and (.responses|type=="number" and .>=0) and
+      (.requests|type=="number" and .>=0) and (.invalid|type=="number" and .>=0) and .requests>=.responses;
+    select(($before|valid) and ($after|valid) and $after.start_nonce==$before.start_nonce and
+      $after.pid==$before.pid and $after.elapsed_ns>$before.elapsed_ns and
+      $after.responses>$before.responses and $after.requests>=$before.requests and $after.invalid==$before.invalid) |
+    {before: $before, after: $after}'
 }
 
 local_time_assert_fixture_only() {

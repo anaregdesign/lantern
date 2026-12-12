@@ -266,7 +266,7 @@ failure (#847). The most common knobs:
 | `LANTERN_DATA_DIR` | `tarp.db` (`/var/lib/lantern/runtime/graph` in the container image) | Node-owned database directory. Reuse it when restarting the same node. |
 | `LANTERN_DEFAULT_TTL_SECONDS` | `60` | Surfaced in `GetServerStatus`/startup logs only; **not** applied to RPC writes (omitted TTL/expiration ⇒ permanent; decay is opt-in per write, #523). |
 | `LANTERN_GC_INTERVAL_SECONDS` | `60` | GraphCache GC tick. |
-| `LANTERN_GC_EDGE_BUDGET` | `0` | Maximum tails checked per tick for zero-weight and dangling Edge cleanup. `0` keeps the full sweep. Tarp TTL reclamation uses independent row and byte batches. |
+| `LANTERN_GC_EDGE_BUDGET` | `0` | Maximum tails checked per tick for zero-weight and dangling Edge cleanup. `0` keeps the full sweep. Lantern’s durable TTL reclamation uses independent row and byte batches. |
 | `LANTERN_MAX_RECV_MSG_BYTES` / `LANTERN_MAX_SEND_MSG_BYTES` | `16 MiB` | Per-RPC message size caps (Connect / gRPC / gRPC-Web). The send cap is also the certified admission bound for canonical full-mutation `SubscribeResponse` frames. |
 | `LANTERN_MAX_CONCURRENT_STREAMS` | `1024` | Per-connection stream cap (0 = unlimited). |
 | `LANTERN_RATE_LIMIT_RPS` / `LANTERN_RATE_LIMIT_BURST` | `0` | Process-wide token-bucket rate limit (0 disables). |
@@ -319,10 +319,10 @@ receipt's original four-byte result (including NaN). Tarp recovery preserves
 the accepted sources. A graph-only peer Snapshot can also carry a folded
 aggregate explicitly. Public `PutEdges` requires a finite new source.
 
-Replication-specific variables (`LANTERN_PEERS`, `LANTERN_MAX_REPLICATION_LAG`,
-anti-entropy intervals, etc.) are documented in
-[docs/replication.md](../docs/replication.md) and the runbook at
-[docs/ha-runbook.md](../docs/ha-runbook.md).
+Replication uses the private workload listener and signed membership. The
+[environment reference](../docs/env.md) documents the current replication
+settings and rejected names. See the [HA runbook](../docs/ha-runbook.md) for
+configuration and operation.
 
 OIDC public output reserves memory for each connection and in-flight request
 from a 2 GiB budget. Each request reserves space for decoding and encoding
@@ -352,12 +352,13 @@ same evidence, not just the origin's possibly sparse frame. A restart fails
 before listener creation if the configured send cap cannot carry any retained
 relay; intrinsic receipt wire bounds are checked even with an unlimited cap.
 Receipt bodies and receipt wire frames each have an independent 8 MiB ceiling.
-The configured send cap still applies. Snapshot has its own transport limits. Full-mutation Subscribe requires binary protobuf
-(Connect, gRPC, or binary gRPC-Web); ProtoJSON is supported only for
-identity-only Subscribe, while gRPC-Web text is unsupported. Configure each
-peer/client read cap to accept at least the maximum frame its senders admit.
+The configured send cap still applies. Snapshot has its own transport limits.
+Native Subscribe carries full mutations over binary protobuf (Connect, gRPC,
+or binary gRPC-Web). Public clients use WatchChanges for identity invalidation
+and bootstrap. Configure each peer read cap to accept at least the maximum
+frame its senders admit.
 
-Native ordinary full, identity and counted Resume streams share a runtime
+Native ordinary Subscribe and counted Resume streams share a runtime
 budget for active relay delivery with public WatchChanges. Before reading a retained row,
 Lantern waits for a complete Tarp read workspace within the request lifetime.
 The wait holds no new read view. It charges ordinary Graph, Put effect and
@@ -433,7 +434,7 @@ runtime, process, and `grpc_server_*` collectors):
 | `lantern_off_public_work_reserved_logical_bytes` | gauge | — | Logical OFF Data and WatchChanges bytes, including independently released Watch queue credit. |
 | `lantern_off_public_work_capacity_refusals_total` | counter | — | Failed reservations from the shared OFF pool, not independent message, validation or authority limits. |
 | `lantern_public_output_request_capacity_refusals_total` | counter | — | Requests refused before RPC handling because the protected public output owner reached its request, stream or byte budget. |
-| `lantern_search_index_expiration_purged` | gauge | — | Documents removed by in-memory query-time purge. Tarp applies deadlines to each read cut and reports zero. |
+| `lantern_search_index_expiration_purged` | gauge | — | Documents removed by in-memory query-time purge. Lantern’s disk Search applies deadlines at the read cut and reports zero physical purges. |
 | `lantern_search_index_last_expiration_purge_duration_seconds` | gauge | — | Latest in-memory query-time purge duration. Tarp reports zero. |
 | `lantern_search_index_terms` | gauge | — | Logical live term count. |
 | `lantern_search_index_retained_term_slots` | gauge | — | Retained term-ID slots, including reusable tombstoned slots. |

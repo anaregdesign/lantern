@@ -14,6 +14,7 @@ import (
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/storage/scratch"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 )
 
@@ -262,7 +263,7 @@ func (p *countedResumeJoin) reference(key string) error {
 
 func (p *countedResumeJoin) finishDonor() {
 	if p.admissionErr == nil && p.next <= p.donor.LastSeq {
-		p.admissionErr = connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf(
+		p.admissionErr = replicationstatus.RetainedHistoryMissing(fmt.Errorf(
 			"gapped: origin %x needs seq %d through %d", p.donor.Origin[:], p.next, p.donor.LastSeq))
 	}
 }

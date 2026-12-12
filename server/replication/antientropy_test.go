@@ -241,15 +241,19 @@ func TestAntiEntropyCatchUpTimeoutCancelsOriginCursor(t *testing.T) {
 func TestAntiEntropyTransientPeerGapWaitsForCommittedRetry(t *testing.T) {
 	origin := hlc.NodeID{0x47}
 	key := hex.EncodeToString(origin[:])
-	for _, reason := range []string{
-		replicationstatus.ReasonSubscriberStreamClosed,
-		replicationstatus.ReasonPublicationFault,
+	for _, test := range []struct {
+		name string
+		err  error
+	}{
+		{"subscriber stream closed", replicationstatus.TransientGap(replicationstatus.ReasonSubscriberStreamClosed, errors.New("gapped"))},
+		{"remote publication fault", replicationstatus.TransientGap(replicationstatus.ReasonPublicationFault, errors.New("gapped"))},
+		{"untyped precondition", connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))},
 	} {
-		t.Run(reason, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			peer := &installerTestPeer{
 				requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
 				selfOrigin:     origin, originSeq: 5,
-				firstSubscribeErr: replicationstatus.TransientGap(reason, errors.New("gapped")),
+				firstSubscribeErr: test.err,
 			}
 			server := startInstallerTestPeer(t, peer)
 			state := &cursorTestState{fixedLocalState: fixedLocalState{seq: 2}, cursor: map[string]uint64{key: 2}}
@@ -416,6 +420,39 @@ func TestAntiEntropyClearsLagWhenPumpCatchesUp(t *testing.T) {
 	}
 	if subscribes, snapshots := peer.requests(); len(subscribes) != 0 || len(snapshots) != 0 {
 		t.Fatalf("the active Pump was duplicated by repair: Subscribes=%d Snapshots=%d", len(subscribes), len(snapshots))
+	}
+}
+
+func TestAntiEntropyClearsReplayedLagAfterVerifiedOriginPoint(t *testing.T) {
+	origin := hlc.NodeID{0x55}
+	const initial, target = 2, 5
+	for _, tc := range []struct {
+		name    string
+		through uint64
+	}{
+		{"partial EOF", 3},
+		{"complete", target},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := &installerTestPeer{
+				requiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
+				selfOrigin:     origin, originSeq: target,
+			}
+			for seq := uint64(initial + 1); seq <= tc.through; seq++ {
+				peer.subscribeMutations = append(peer.subscribeMutations, &pb.Mutation{Origin: origin[:], Seq: seq})
+			}
+			server, transport := startTailMetadataPeer(t, peer)
+			state := &tailVectorState{seqs: map[hlc.NodeID]uint64{origin: initial}}
+			gate := readiness.NewGate(1, true, nil)
+			gate.MarkBootstrapped()
+			driver := NewAntiEntropy(AntiEntropyConfig{PeerTransport: transport, Lifecycle: gate, SubscribeTimeout: time.Second},
+				state, state, NewGraphOnlySnapshotInstaller(nil, nil))
+
+			driver.tickPeer(t.Context(), server.URL)
+			if seq := state.LocalSeq(origin); seq != tc.through || gate.Ready() != (seq == target) {
+				t.Fatalf("post-replay Origin=%d ready=%t; want Origin=%d ready=%t", seq, gate.Ready(), tc.through, tc.through == target)
+			}
+		})
 	}
 }
 

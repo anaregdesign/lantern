@@ -58,16 +58,23 @@ type fixture struct {
 	dataOperator   ed25519.PrivateKey
 	compose        bool
 
-	launches            []*fixtureLaunch
-	receiptLaunch       *receiptHALaunch
-	queryStop           func()
-	Nodes               []fixtureNode `json:"nodes"`
-	CAFile              string        `json:"ca_file"`
-	TokenFile           string        `json:"token_file"`
-	HeadWriterTokenFile string        `json:"head_writer_token_file,omitempty"`
-	ClientCertFile      string        `json:"client_cert_file"`
-	ClientKeyFile       string        `json:"client_key_file"`
-	Query               *queryFixture `json:"protected_query,omitempty"`
+	launches             []*fixtureLaunch
+	receiptLaunch        *receiptHALaunch
+	queryStop            func()
+	qualifyGraphOnly     bool
+	prepareGraphOnly     bool
+	graphOnlyGenesis     *fixtureGraphOnlyGenesis
+	graphOnlyFault       *graphOnlyFault
+	Nodes                []fixtureNode                `json:"nodes"`
+	CAFile               string                       `json:"ca_file"`
+	TokenFile            string                       `json:"token_file"`
+	HeadWriterTokenFile  string                       `json:"head_writer_token_file,omitempty"`
+	ClientCertFile       string                       `json:"client_cert_file"`
+	ClientKeyFile        string                       `json:"client_key_file"`
+	Query                *queryFixture                `json:"protected_query,omitempty"`
+	GraphOnlyProof       *fixtureGraphOnlyProof       `json:"oidc_graph_only_proof,omitempty"`
+	GraphOnlyFaultProof  *fixtureGraphOnlyFaultProof  `json:"oidc_graph_only_fault_proof,omitempty"`
+	GraphOnlyPreparation *fixtureGraphOnlyPreparation `json:"oidc_graph_only_preparation,omitempty"`
 }
 
 func main() {
@@ -81,20 +88,52 @@ func main() {
 	publicPorts := flag.String("public-ports", "", "comma-separated public loopback ports")
 	peerPorts := flag.String("peer-ports", "", "comma-separated private loopback ports; empty disables HA")
 	mode := flag.String("mode", "oidc", "off or oidc")
+	bootstrapAuthors := flag.String("bootstrap-data-authors", "", "initialize the generated native authors using this Server binary before returning fixture metadata")
+	retainAuthorOperator := flag.String("retain-data-author-operator-key", "", "new private offline file for the original three-member OIDC Receipt fixture operator key")
+	prepareAuthors := flag.String("prepare-data-author-startup", "", "prepare signed author inputs for first startup using a Server binary or Compose fixture runner")
 	tokensFile := flag.String("tokens-file", "", "optional private JSON array of canonical machine tokens")
 	serverBinary := flag.String("serve", "", "supervise the production Server binary until shutdown")
 	overridesFile := flag.String("overrides-file", "", "optional per-node JSON configuration overrides")
 	publicMTLS := flag.Bool("public-mtls", false, "require a separate local client certificate on public listeners")
 	receiptHA := flag.Bool("receipt-ha", false, "four-node native receipt HA with a separate control participant and controlled data relay")
+	qualifyGraphOnly := flag.Bool("qualify-oidc-graph-only", false, "prepare or supervise exactly three OIDC GraphOnly Apps for qualification")
+	qualifyGraphOnlyFault := flag.Bool("qualify-oidc-graph-only-fault", false, "observe data partition, donor departure and intact rejoin in three supervised OIDC GraphOnly Apps")
 	edgeCreate := flag.Bool("edge-create", false, "qualify standalone existing-endpoint Create under Vertex-derived Head authority")
 	headEdge := flag.Bool("head-edge", false, "qualify standalone Head write-only handling with a separate machine Role")
 	transportProbe := flag.Bool("transport-probe", false, "standalone scoped transport probe with a localhost-only certificate")
 	authorityProvisioner := flag.String("authority-provisioner", "", "optional same-source security test binary for independent original provisioning; otherwise use this checkout")
 	protectedQuery := flag.Bool("protected-query", false, "opt-in standalone OFF/OIDC query preparation with matched verified TLS and a local JWT issuer")
-	receipt := flag.Bool("receipt", false, "enable native receipt WAL for each OIDC node")
+	receipt := flag.Bool("receipt", false, "enable native Receipts for OIDC nodes or an unsupervised three-member OFF author preparation")
 	publicFailure := flag.Bool("failure-report-fd3", false, "also write the bounded supervision failure record to inherited descriptor 3")
 	readyTimeout := flag.Duration("ready-timeout", time.Minute, "bounded verified-TLS production readiness wait")
 	flag.Parse()
+	if *qualifyGraphOnlyFault {
+		if *allocatedNodes != graphFaultMembers || *mode != "oidc" || *serverBinary == "" || *receipt || *receiptHA ||
+			*overridesFile != "" || *prepareAuthors != "" {
+			fmt.Fprintln(os.Stderr, "authfixture: GraphOnly fault proof requires the three supervised original OIDC GraphOnly Apps")
+			os.Exit(1)
+		}
+		*qualifyGraphOnly = true
+	}
+	if *qualifyGraphOnly && *prepareAuthors != "" {
+		request := graphOnlyPreparationRequest{
+			directory: *directory, binary: *prepareAuthors, exporter: *authorityProvisioner,
+			mode: *mode, publicPorts: *publicPorts, peerPorts: *peerPorts, timeout: *readyTimeout,
+		}
+		if err := runOIDCGraphOnlyPreparation(request, flag.CommandLine, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "authfixture: OIDC GraphOnly preparation:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *retainAuthorOperator != "" && *bootstrapAuthors == "" {
+		fmt.Fprintln(os.Stderr, "authfixture: retaining the original data-author operator requires author bootstrap")
+		os.Exit(1)
+	}
+	if *qualifyGraphOnly && (*allocatedNodes != 3 || *mode != "oidc" || *serverBinary == "" || *receipt || *receiptHA || *overridesFile != "") {
+		fmt.Fprintln(os.Stderr, "authfixture: OIDC GraphOnly proof requires three supervised native GraphOnly members without overrides")
+		os.Exit(1)
+	}
 	var report *os.File
 	if *publicFailure {
 		var err error
@@ -118,8 +157,32 @@ func main() {
 		}
 		return
 	}
+	if *compose && *prepareAuthors != "" {
+		valid := flag.NArg() == 0 && *directory != "" && filepath.IsAbs(*prepareAuthors) &&
+			*readyTimeout >= time.Second && *readyTimeout <= 5*time.Minute
+		flag.Visit(func(value *flag.Flag) {
+			switch value.Name {
+			case "compose", "directory", "prepare-data-author-startup", "ready-timeout":
+			default:
+				valid = false
+			}
+		})
+		if !valid {
+			fmt.Fprintln(os.Stderr, "authfixture: Compose author preparation requires an existing directory, absolute runner and optional bounded timeout")
+			os.Exit(1)
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		bounded, stop := context.WithTimeout(ctx, *readyTimeout)
+		defer stop()
+		if err := prepareComposeDataAuthors(bounded, *directory, *prepareAuthors); err != nil {
+			fmt.Fprintln(os.Stderr, "authfixture: Compose author preparation:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *restartNode != "" {
-		if *allocatedNodes != 0 || !*compose || *directory == "" || *renew || *renewEvery != 0 || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
+		if *allocatedNodes != 0 || !*compose || *directory == "" || *renew || *renewEvery != 0 || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *prepareAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "authfixture: restart requires only -compose -restart-node -directory")
 			os.Exit(1)
 		}
@@ -130,7 +193,7 @@ func main() {
 		return
 	}
 	if *renew {
-		if *allocatedNodes != 0 || !*compose || *directory == "" || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
+		if *allocatedNodes != 0 || !*compose || *directory == "" || *publicPorts != "" || *peerPorts != "" || *serverBinary != "" || *bootstrapAuthors != "" || *prepareAuthors != "" || *tokensFile != "" || *publicMTLS || *receipt || *receiptHA || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || *overridesFile != "" || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "authfixture: renewal requires only -compose -renew -directory")
 			os.Exit(1)
 		}
@@ -145,9 +208,14 @@ func main() {
 	public, err := ports(*publicPorts)
 	var launches []*fixtureLaunch
 	var receiptLaunch *receiptHALaunch
+	var graphFault *graphOnlyFault
 	launchCtx, launchCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer launchCancel()
-	defer func() { closeFixtureLaunches(launches); receiptLaunch.close() }()
+	defer func() {
+		closeFixtureLaunches(launches)
+		receiptLaunch.close()
+		graphFault.close()
+	}()
 	if *allocatedNodes != 0 {
 		if *allocatedNodes < 1 || *allocatedNodes > 8 || *publicPorts != "" || *peerPorts != "" || *serverBinary == "" || *compose || *renew || *restartNode != "" || *edgeCreate || *headEdge || *transportProbe || *protectedQuery || flag.NArg() != 0 {
 			err = errors.New("allocated-nodes requires supervised local fixtures and no explicit ports")
@@ -167,6 +235,17 @@ func main() {
 	}
 	if err == nil && len(peer) != 0 && len(peer) != len(public) {
 		err = errors.New("peer/public port count differs")
+	}
+	if err == nil && *bootstrapAuthors != "" && (*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "") {
+		err = errors.New("bootstrap-data-authors requires a generated unsupervised local fixture")
+	}
+	if err == nil && *retainAuthorOperator != "" && (*bootstrapAuthors == "" || *mode != "oidc" || !*receipt || len(public) != 3 || len(peer) != 3) {
+		err = errors.New("retaining the original data-author operator requires an unsupervised three-member OIDC Receipt author bootstrap")
+	}
+	if err == nil && *prepareAuthors != "" && (!filepath.IsAbs(*prepareAuthors) || *bootstrapAuthors != "" ||
+		*serverBinary != "" || *compose || *allocatedNodes != 0 || *overridesFile != "" || *mode != "off" ||
+		len(peer) == 0 || *receipt && len(peer) != 3 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute || flag.NArg() != 0) {
+		err = errors.New("prepare-data-author-startup requires an absolute Server binary and an unsupervised OFF peer fixture with three members in Receipt mode")
 	}
 	if err == nil && *compose {
 		if len(public) != 3 || len(peer) != 0 || *serverBinary != "" || *publicMTLS || *overridesFile != "" || flag.NArg() != 0 {
@@ -213,6 +292,9 @@ func main() {
 			launches, public, peer, err = reserveFixtureCohort(launchCtx, *serverBinary, *directory, *allocatedNodes, *allocatedNodes > 1 || *mode == "oidc", *readyTimeout)
 		}
 	}
+	if err == nil && *qualifyGraphOnlyFault {
+		graphFault, peer, err = reserveGraphOnlyFault(launchCtx)
+	}
 	if err == nil {
 		if *protectedQuery {
 			result, err = generateQueryFixture(launchCtx, *directory, public, *mode, *serverBinary, *authorityProvisioner)
@@ -222,6 +304,11 @@ func main() {
 	}
 	result.launches = launches
 	result.receiptLaunch = receiptLaunch
+	result.qualifyGraphOnly = *qualifyGraphOnly
+	result.graphOnlyFault = graphFault
+	if err == nil && graphFault != nil {
+		err = graphFault.bindNodes(&result)
+	}
 	if *allocatedNodes == 1 && *mode == "oidc" && len(result.Nodes) == 1 {
 		// One fixed data member still requires its owned workload socket. It
 		// remains standalone for existing-endpoint Create and Head fixtures.
@@ -239,7 +326,11 @@ func main() {
 		}
 	}
 	if err == nil && *receipt {
-		err = addFixtureReceipts(&result, *directory)
+		if *prepareAuthors != "" {
+			err = addFixtureOFFAuthorReceipts(&result)
+		} else {
+			err = addFixtureReceipts(&result, *directory)
+		}
 	}
 	if err == nil && *edgeCreate {
 		err = addFixtureEdgeCreate(&result)
@@ -256,6 +347,28 @@ func main() {
 	setupCancel()
 	if err == nil && *compose {
 		err = exportComposeFixture(&result, *directory)
+	}
+	if err == nil && *bootstrapAuthors != "" {
+		if !filepath.IsAbs(*bootstrapAuthors) || len(result.dataMembership.Members) == 0 || *readyTimeout < time.Second || *readyTimeout > 5*time.Minute {
+			err = errors.New("bootstrap-data-authors requires an absolute Server binary, signed workload roster and bounded readiness timeout")
+		} else {
+			var retained ed25519.PrivateKey
+			if *retainAuthorOperator != "" {
+				retained = append(ed25519.PrivateKey(nil), result.dataOperator...)
+			}
+			initialization, stop := context.WithTimeout(launchCtx, *readyTimeout)
+			err = initializeFixtureNodes(initialization, &result, *bootstrapAuthors, *directory, nil)
+			stop()
+			if err == nil && len(retained) != 0 {
+				err = retainFixtureOperatorKey(*directory, *retainAuthorOperator, retained)
+			}
+			clear(retained)
+		}
+	}
+	if err == nil && *prepareAuthors != "" {
+		preparation, stop := context.WithTimeout(launchCtx, *readyTimeout)
+		err = initializeFixtureDataAuthors(preparation, &result, *prepareAuthors, *directory, nil, true)
+		stop()
 	}
 	if err == nil && *serverBinary != "" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -280,6 +393,7 @@ func main() {
 		closeFixtureLaunches(launches)
 		launches = nil
 		receiptLaunch.close()
+		graphFault.close()
 		if *serverBinary != "" {
 			writeFixtureFailure(os.Stderr, err)
 			if report != nil {
@@ -293,6 +407,7 @@ func main() {
 	if err = json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		os.Exit(1)
 	}
+	clear(result.dataOperator)
 }
 func ports(raw string) ([]int, error) {
 	if raw == "" {
@@ -350,11 +465,16 @@ func certificate(dir, name, identity string, ca *x509.Certificate, signer crypto
 }
 
 func certificateWithAddresses(dir, name, identity string, ca *x509.Certificate, signer crypto.Signer, addresses []net.IP, dns ...string) (string, string, [32]byte, error) {
-	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	var private crypto.Signer
+	var err error
+	if identity == "" {
+		private, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	} else {
+		_, private, err = ed25519.GenerateKey(rand.Reader)
+	}
 	if err != nil {
 		return "", "", [32]byte{}, err
 	}
-	public := &private.PublicKey
 	now := time.Now().UTC()
 	template := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), Subject: pkix.Name{CommonName: name}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), DNSNames: []string{"localhost"}, IPAddresses: addresses, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
 	template.DNSNames = append(template.DNSNames, dns...)
@@ -365,7 +485,7 @@ func certificateWithAddresses(dir, name, identity string, ca *x509.Certificate, 
 		}
 		template.URIs = []*url.URL{uri}
 	}
-	raw, err := x509.CreateCertificate(rand.Reader, template, ca, public, signer)
+	raw, err := x509.CreateCertificate(rand.Reader, template, ca, private.Public(), signer)
 	if err != nil {
 		return "", "", [32]byte{}, err
 	}
@@ -496,7 +616,7 @@ func generateTopologyProfile(dir string, publicPorts, peerPorts []int, mode, tok
 		return fixture{}, err
 	}
 	domain := peerauth.Domain{Deployment: deployment, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: sha256.Sum256(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caRaw}))}
-	membership := peerauth.Manifest{Version: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(peerauth.MaxMembershipLifetime)}
+	membership := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(peerauth.MaxMembershipLifetime)}
 	for index, port := range publicPorts {
 		name := fmt.Sprintf("node-%d", index)
 		publicOrigin := "https://localhost:" + strconv.Itoa(port)

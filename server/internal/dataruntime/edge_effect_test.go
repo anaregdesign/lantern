@@ -1584,6 +1584,82 @@ func checkDirtyPeerEdgeWriteIsolation(t *testing.T, deleting bool) {
 	}
 }
 
+func TestGraphOnlyEmptyAddRetriesWithoutAppliedOwner(t *testing.T) {
+	ctx := t.Context()
+	donor := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 1)
+	receiver := openDurableD3SnapshotTestRuntime(t, t.TempDir(), 2)
+	source, follower := donor.Executor(), receiver.Executor()
+	request := &pb.AddEdgesRequest{}
+	refusal := &tarp.OpError{Operation: "apply", Phase: "prepare", Outcome: tarp.NotApplied, Err: errors.New("refuse empty Add relay")}
+	refuse := func(rt *ServingRuntime, call func() error) {
+		t.Helper()
+		before := rt.GraphStore().CommittedRevision()
+		write := rt.tarp.stage
+		rt.tarp.stage = func(ctx context.Context, gen uint64, snap *tarp.Snapshot, batch graphstore.Writer,
+			keys graphcache.StorageKeys[string], writer graphcache.StorageRowWriter[string, *pb.Vertex],
+		) error {
+			if len(keys.Vertices) != 0 || len(keys.Edges) != 0 || len(keys.Contributions) != 0 {
+				t.Fatalf("empty Add planned Graph rows: %+v", keys)
+			}
+			if err := write(ctx, gen, snap, batch, keys, writer); err != nil {
+				return err
+			}
+			return refusal
+		}
+		defer func() { rt.tarp.stage = write }()
+		if err := call(); !errors.Is(err, refusal) || connect.CodeOf(err) != connect.CodeUnavailable ||
+			rt.GraphStore().CommittedRevision() != before || rt.log.Len() != 0 ||
+			requireCommittedOriginSequence(t, rt.Executor(), donor.NodeID()) != 0 {
+			t.Fatalf("empty Add refusal changed the selected cut: revision %d (was %d), relay %d, err %v",
+				rt.GraphStore().CommittedRevision(), before, rt.log.Len(), err)
+		}
+	}
+	refuse(donor, func() error {
+		_, err := source.Public().AddEdges(ctx, request)
+		return err
+	})
+	if source.pendingLocalMutation != nil || source.publicationFaultCount != 0 {
+		t.Fatal("a refused Graph-free Add cannot leave an applied local Original")
+	}
+	if result, err := source.Public().AddEdges(ctx, request); err != nil ||
+		result.GetWritten() != 0 || len(result.GetEffectiveWeights()) != 0 {
+		t.Fatalf("retry of public empty Add = %v/%v", result, err)
+	}
+	originals := mustRetainedPayloads(t, donor.log)
+	if len(originals) != 1 || requireCommittedOriginSequence(t, source, donor.NodeID()) != 1 {
+		t.Fatal("retry must publish exactly one local empty Add")
+	}
+	original, ok := originals[0].Op.(*graphAddEffectEnvelope)
+	if !ok || original.GraphMutation().GetOp().GetAddEdges() == nil ||
+		len(original.GraphMutation().GetOp().GetAddEdges().GetEdges()) != 0 || len(original.AcceptedIndexes) != 0 {
+		t.Fatalf("expected a sequenced empty Add, got %+v", originals[0].Op)
+	}
+	mutation := proto.CloneOf(original.GraphMutation())
+	refuse(receiver, func() error { return follower.ApplyMutation(ctx, mutation) })
+	pending := follower.pendingMutations[donor.NodeID()][1]
+	if follower.publicationFaultCount != 0 || pending == nil || pending.applied || pending.faulted ||
+		pending.walOp != nil || !proto.Equal(pending.mutation, mutation) {
+		t.Fatal("peer refusal must leave only the immutable unapplied delivery")
+	}
+	for range 2 {
+		if err := follower.ApplyMutation(ctx, mutation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retained := mustRetainedPayloads(t, receiver.log)
+	if len(retained) != 1 || requireCommittedOriginSequence(t, follower, donor.NodeID()) != 1 ||
+		follower.pendingMutations[donor.NodeID()] != nil {
+		t.Fatal("peer retry and duplicate must publish the Original exactly once")
+	}
+	want, err := encodeGraphAddEffectWAL(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := encodeGraphAddEffectWAL(retained[0].Op); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("empty Add relay differs from the Original: %v", err)
+	}
+}
+
 func TestStoredGraphFirstAddRepairsImplicitEndpointsWithoutSearchAdmission(t *testing.T) {
 	ctx := t.Context()
 	rt, service := newStagedGraphFirstVertexRuntime(t, t.TempDir())

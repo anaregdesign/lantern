@@ -57,6 +57,7 @@ func TestHandlerRejectsPublicCredentialsDomainAndUnsupportedDeadline(t *testing.
 	uri, _ := url.Parse(m.Members[0].Identity)
 	leaf := &x509.Certificate{URIs: []*url.URL{uri}, RawSubjectPublicKeyInfo: []byte("peer"), NotBefore: options.Now().Add(-time.Hour), NotAfter: options.Now().Add(time.Hour)}
 	m.Version++
+	m.CohortRevision++
 	m.Members[0].SPKI = sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 	if err := s.Apply(signFixture(t, m, key)); err != nil {
 		t.Fatal(err)
@@ -114,6 +115,7 @@ func TestHandlerRemovalCancelsEstablishedRequest(t *testing.T) {
 	}
 	updated := m
 	updated.Version++
+	updated.CohortRevision++
 	updated.Members = []Member{{ID: [16]byte{8}, Identity: "spiffe://lantern.test/node-b", SPKI: [32]byte{9}, Origin: "https://localhost:6382"}}
 	if err := s.Apply(signFixture(t, updated, key)); err != nil {
 		t.Fatal(err)

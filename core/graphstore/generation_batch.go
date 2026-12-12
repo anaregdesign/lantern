@@ -56,6 +56,10 @@ func (b *GenerationBatch) Put(key, value []byte) { b.Check(b.stage(key, value, f
 func (b *GenerationBatch) Delete(key []byte) { b.Check(b.stage(key, nil, true)) }
 
 func (b *GenerationBatch) stage(key, value []byte, del bool) error {
+	return b.stageRow(key, value, del, false)
+}
+
+func (b *GenerationBatch) stageRow(key, value []byte, del, ownedD4 bool) error {
 	if err := b.Err(); err != nil {
 		return err
 	}
@@ -63,14 +67,15 @@ func (b *GenerationBatch) stage(key, value []byte, del bool) error {
 	if err != nil {
 		return err
 	}
-	if b.rows.batch.Len() != 0 && (b.rows.batch.Len() >= b.maxRows || b.rows.bytes+cost > uint64(b.maxBytes)) {
-		if err := b.Flush(); err != nil {
-			return err
-		}
+	if err := b.makeRoom(cost); err != nil {
+		return err
 	}
-	if del {
+	switch {
+	case del:
 		b.rows.Delete(key)
-	} else {
+	case ownedD4:
+		b.rows.putRetiredD4(key, value)
+	default:
 		b.rows.Put(key, value)
 	}
 	if b.rows.err != nil || cost <= uint64(b.maxBytes) {
@@ -82,9 +87,53 @@ func (b *GenerationBatch) stage(key, value []byte, del bool) error {
 	return err
 }
 
+func (b *GenerationBatch) rowCount() int {
+	return b.rows.batch.Len() + len(b.rows.retiredD4)
+}
+
+func (b *GenerationBatch) makeRoom(cost uint64) error {
+	if rows := b.rowCount(); rows != 0 && (rows >= b.maxRows || b.rows.bytes+cost > uint64(b.maxBytes)) {
+		return b.Flush()
+	}
+	return nil
+}
+
+func (b *GenerationBatch) putRetiredD4(key, value []byte) {
+	b.Check(b.stageRow(key, value, false, true))
+}
+
+// MergeRetiredD4 stages an exact retirement stamp for this hidden generation.
+// The flush takes the greatest HLC seen in this page and all earlier pages.
+func (b *GenerationBatch) MergeRetiredD4(cell RetiredD4Cell) error {
+	b.Check(cell.validate())
+	if err := b.Err(); err != nil {
+		return err
+	}
+	key := cell.order()
+	if previous, found := b.rows.retiredD4[key]; found {
+		if previous.HLC.Less(cell.HLC) {
+			b.rows.retiredD4[key] = cell
+		}
+		return nil
+	}
+	if err := b.makeRoom(retiredD4RowCost); err != nil {
+		return err
+	}
+	if b.rows.retiredD4 == nil {
+		b.rows.retiredD4 = make(map[uint32]RetiredD4Cell)
+	}
+	b.rows.retiredD4[key] = cell
+	b.rows.bytes += retiredD4RowCost
+	b.rows.service.add(retiredD4Family)
+	if retiredD4RowCost > b.maxBytes {
+		return b.Flush()
+	}
+	return nil
+}
+
 // Flush persists the pending rows without changing the active generation.
 func (b *GenerationBatch) Flush() error {
-	if err := b.Err(); err != nil || b.rows.batch.Len() == 0 {
+	if err := b.Err(); err != nil || b.rowCount() == 0 {
 		return err
 	}
 	if err := b.apply(&b.rows); err != nil {
@@ -96,6 +145,7 @@ func (b *GenerationBatch) Flush() error {
 	b.rows.graph = false
 	b.rows.sources = false
 	b.rows.service = serviceFamilySet{}
+	clear(b.rows.retiredD4)
 	return nil
 }
 
@@ -112,5 +162,5 @@ func (g *Generation) applyBatch(ctx context.Context, writer *generationWriter) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return g.applyWriterLocked(writer)
+	return g.applyWriterLocked(ctx, writer)
 }

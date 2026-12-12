@@ -26,7 +26,7 @@ var (
 	ErrGenerationChanged = errors.New("graphstore: active state changed during generation install")
 	// ErrGenerationBusy means another install owns this DB's staging slot.
 	ErrGenerationBusy = errors.New("graphstore: generation install in progress")
-	// ErrSnapshotReclaimPending means a previous Snapshot still owns the managed staging range.
+	// ErrSnapshotReclaimPending means a previous Snapshot's inactive range still owns the managed slot.
 	ErrSnapshotReclaimPending = errors.New("graphstore: Snapshot generation reclamation in progress")
 	// ErrGenerationClosed means the staging handle was published or aborted.
 	ErrGenerationClosed = errors.New("graphstore: generation install is closed")
@@ -41,11 +41,13 @@ var (
 type Generation struct {
 	db                                      *DB
 	id, baseRevision                        uint64
-	graphSeal                               generationGraphSeal // guarded by db.mu
-	graphNormalizedAt                       *time.Time          // guarded by db.mu; immutable once set
-	sourceCensusReady, sourceCensusBuilding bool                // guarded by db.mu
-	frozenService                           serviceFamilySet    // guarded by db.mu
-	verifiedService                         serviceFamilySet    // guarded by db.mu
+	graphSeal                               generationGraphSeal  // guarded by db.mu
+	graphNormalizedAt                       *time.Time           // guarded by db.mu; immutable once set
+	sourceCensusReady, sourceCensusBuilding bool                 // guarded by db.mu
+	frozenService                           serviceFamilySet     // guarded by db.mu
+	verifiedService                         serviceFamilySet     // guarded by db.mu
+	retiredD4Inherited                      bool                 // guarded by db.mu
+	retiredD4Import                         retiredD4ImportState // guarded by db.mu
 }
 
 // ID returns the physical generation assigned to this image.
@@ -56,7 +58,7 @@ func (g *Generation) Database() *DB { return g.db }
 
 // ServicePrefix returns the ordered prefix for the caller's private service
 // records. Append a family byte and its key components before storing.
-// Families 251 through 255 are reserved for GraphStore.
+// Family 249 and families 251 through 255 are reserved for GraphStore.
 func ServicePrefix(generation uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{'S'}, generation)
 }
@@ -86,7 +88,7 @@ func readSnapshotGeneration(ctx context.Context, snap *tarp.Snapshot, head manif
 			return 0, ErrInvalidManifest
 		}
 		managed = binary.BigEndian.Uint64(row.Key[1:])
-		if managed <= 1 || managed == head.active || managed > head.allocated {
+		if managed == 0 || managed == head.active || managed > head.allocated {
 			return 0, ErrInvalidManifest
 		}
 	}
@@ -106,9 +108,9 @@ func (db *DB) BeginGenerationContext(ctx context.Context) (*Generation, error) {
 	return db.beginGeneration(ctx, false)
 }
 
-// BeginSnapshotGenerationContext reserves one managed replacement range. A
-// prior abandoned Snapshot must finish its ordinary generation reclamation
-// before another can allocate, even across reopen or an unrelated selector.
+// BeginSnapshotGenerationContext reserves one managed Snapshot slot. An
+// abandoned candidate or its predecessor after selection holds the slot until
+// pin-safe logical reclamation finishes, including across process restart.
 func (db *DB) BeginSnapshotGenerationContext(ctx context.Context) (*Generation, error) {
 	return db.beginGeneration(ctx, true)
 }
@@ -191,6 +193,7 @@ type generationWriter struct {
 	sources      bool
 	sourceCensus bool
 	service      serviceFamilySet
+	retiredD4    map[uint32]RetiredD4Cell
 }
 
 // Keep a generation chunk bounded independently of Tarp's physical segment target.
@@ -231,11 +234,17 @@ func (w *generationWriter) accepts(key, value []byte) bool {
 	return true
 }
 func (w *generationWriter) Put(key, value []byte) {
+	if w.err == nil {
+		w.err = rejectDirectRetiredD4Edit(key)
+	}
 	if w.accepts(key, value) {
 		w.batch.Put(key, value)
 	}
 }
 func (w *generationWriter) Delete(key []byte) {
+	if w.err == nil {
+		w.err = rejectDirectRetiredD4Edit(key)
+	}
 	if w.accepts(key, nil) {
 		w.batch.Delete(key)
 	}
@@ -274,11 +283,11 @@ func (g *Generation) ApplyContext(ctx context.Context, prepare func(uint64, Writ
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return g.applyWriterLocked(&writer)
+	return g.applyWriterLocked(ctx, &writer)
 }
 
 // The caller holds db.mu and owns this generation.
-func (g *Generation) applyWriterLocked(writer *generationWriter) error {
+func (g *Generation) applyWriterLocked(ctx context.Context, writer *generationWriter) error {
 	if g.graphSeal != generationGraphOpen && writer.graph {
 		return ErrGenerationGraphSealed
 	}
@@ -287,6 +296,12 @@ func (g *Generation) applyWriterLocked(writer *generationWriter) error {
 	}
 	if writer.sources && g.sourceCensusBuilding != writer.sourceCensus {
 		return ErrGenerationGraphUnverified
+	}
+	if err := g.mergeRetiredD4Locked(ctx, writer); err != nil {
+		return err
+	}
+	if writer.batch.Len() == 0 {
+		return nil
 	}
 	if err := g.db.apply(&writer.batch); err != nil {
 		return err
@@ -301,13 +316,16 @@ func (g *Generation) applyWriterLocked(writer *generationWriter) error {
 // gate, then atomically switches the head. Supply validation for application
 // evidence such as the origin vector, footer, cut, and local admission.
 func (g *Generation) Publish(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
+	if err := g.InheritRetiredD4(ctx); err != nil {
+		return err
+	}
 	if err := g.buildSourceCensus(ctx); err != nil {
 		return err
 	}
 	db := g.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return g.publishLocked(ctx, validate)
+	return g.publishLocked(ctx, validate, nil)
 }
 
 // PublishWithVertexTombstoneWitness verifies the applied D4 witness against
@@ -325,13 +343,27 @@ func (g *Generation) PublishWithVertexTombstoneWitness(ctx context.Context,
 func (g *Generation) PublishWithTombstoneWitnesses(ctx context.Context,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
 ) (TombstoneWitnesses, error) {
+	return g.PublishWithSelectionWitness(ctx, validate, expected, nil)
+}
+
+// PublishWithSelectionWitness runs beforeSelect with both exact local cuts
+// under the writer gate, after selection validation and before commit. The
+// callback must not acquire the GraphStore writer. Its error leaves the
+// hidden generation available to the caller.
+func (g *Generation) PublishWithSelectionWitness(ctx context.Context,
+	validate func(active, staged uint64, snap *tarp.Snapshot) error, expected TombstoneWitnesses,
+	beforeSelect func(GenerationSelectionWitness) error,
+) (TombstoneWitnesses, error) {
+	if err := g.InheritRetiredD4(ctx); err != nil {
+		return TombstoneWitnesses{}, err
+	}
 	if err := g.buildSourceCensus(ctx); err != nil {
 		return TombstoneWitnesses{}, err
 	}
 	g.db.mu.Lock()
 	defer g.db.mu.Unlock()
 	var selected TombstoneWitnesses
-	if err := g.publishLocked(ctx, g.tombstoneSelection(ctx, validate, expected, &selected)); err != nil {
+	if err := g.publishLocked(ctx, g.tombstoneSelection(ctx, validate, expected, &selected), beforeSelect); err != nil {
 		return TombstoneWitnesses{}, err
 	}
 	return selected, nil
@@ -400,7 +432,9 @@ func (g *Generation) tombstoneSelection(ctx context.Context,
 	}
 }
 
-func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error) error {
+func (g *Generation) publishLocked(ctx context.Context, validate func(active, staged uint64, snap *tarp.Snapshot) error,
+	beforeSelect func(GenerationSelectionWitness) error,
+) error {
 	db := g.db
 	if db.sourceCandidate != nil {
 		return ErrSourceRetirementPending
@@ -414,7 +448,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if g.graphSeal == generationGraphFrozen || !g.sourceCensusReady {
 		return ErrGenerationGraphUnverified
 	}
-	if g.frozenService != g.verifiedService {
+	if !g.retiredD4Inherited || g.retiredD4Import != retiredD4ImportIdle || g.frozenService != g.verifiedService {
 		return ErrGenerationServiceUnverified
 	}
 	if err := ctx.Err(); err != nil {
@@ -441,26 +475,51 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	next := db.head
-	if err := next.advance(); err != nil {
+	next, err := nextGenerationManifest(db.head, g.id)
+	if err != nil {
 		return err
 	}
-	next.active = g.id
+	if beforeSelect != nil {
+		witness, err := db.generationSelectionWitnessLocked(ctx, snap, next)
+		if err != nil {
+			return err
+		}
+		if err := beforeSelect(witness); err != nil {
+			return err
+		}
+	}
+	return db.selectGenerationLocked(next)
+}
+
+func nextGenerationManifest(before manifest, staged uint64) (manifest, error) {
+	next := before
+	if err := next.advance(); err != nil {
+		return manifest{}, err
+	}
+	next.active = staged
+	return next, nil
+}
+
+func (db *DB) selectGenerationLocked(next manifest) error {
 	// A read can pin either manifest during the commit. Keep both lineage
 	// choices until the commit returns and any in-flight read has classified
 	// its cut. The writer gate prevents a concurrent publication.
 	db.pinMu.Lock()
-	db.publishing = g.id
+	db.publishing = next.active
 	db.pinMu.Unlock()
 	var batch tarp.WriteBatch
-	managedSnapshot := db.snapshotGeneration.Load() == g.id
+	managedSnapshot := db.snapshotGeneration.Load() == next.active
+	predecessor := db.head.active
 	if managedSnapshot {
-		batch.Put(generationMarker(g.id), nil)
+		// Transfer the slot in the same transaction as the selector. A pin
+		// can retain the predecessor even after the selected cut moves.
+		batch.Put(generationMarker(next.active), nil)
+		batch.Put(generationMarker(predecessor), []byte(snapshotGenerationMarker))
 	}
-	err = db.commit(next, &batch)
+	err := db.commit(next, &batch)
 	db.pinMu.Lock()
 	if err == nil {
-		db.lineage = g.id
+		db.lineage = next.active
 	}
 	db.publishing = 0
 	db.pinMu.Unlock()
@@ -468,7 +527,7 @@ func (g *Generation) publishLocked(ctx context.Context, validate func(active, st
 		return err
 	}
 	if managedSnapshot {
-		db.snapshotGeneration.Store(0)
+		db.snapshotGeneration.Store(predecessor)
 	}
 	db.staging = nil
 	db.requestReclamation()

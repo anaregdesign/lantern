@@ -1,8 +1,10 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +23,8 @@ import (
 	"github.com/anaregdesign/lantern/server/provider"
 	"github.com/anaregdesign/lantern/server/service"
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -152,6 +156,19 @@ func TestGraphOnlyMutationCancellationOverRealConnect(t *testing.T) {
 	if err != nil || got.Msg.GetEffectiveWeight() != 7 || executor.LocalSeq(rt.NodeID()) != before+1 {
 		t.Fatalf("Add retry = %v/%v, want one committed Source", got, err)
 	}
+	t.Run("empty Add", func(t *testing.T) {
+		before := executor.LocalSeq(rt.NodeID())
+		request := connect.NewRequest(&pb.AddEdgesRequest{})
+		request.Header().Set("X-Test-Cancel-Mutation", "1")
+		if _, err := rpc.AddEdges(ctx, request); connect.CodeOf(err) != connect.CodeCanceled || executor.LocalSeq(rt.NodeID()) != before {
+			t.Fatalf("canceled empty Add = %v; local seq %d -> %d", err, before, executor.LocalSeq(rt.NodeID()))
+		}
+		got, err := rpc.AddEdges(ctx, connect.NewRequest(&pb.AddEdgesRequest{}))
+		if err != nil || got.Msg.GetWritten() != 0 || len(got.Msg.GetEffectiveWeights()) != 0 ||
+			executor.LocalSeq(rt.NodeID()) != before+1 {
+			t.Fatalf("empty Add retry = %v/%v, want one committed relay entry and no writes", got, err)
+		}
+	})
 	t.Run("conditional Put", func(t *testing.T) {
 		put := &pb.PutVerticesRequest{IfAbsent: true, Vertices: []*pb.Vertex{{Key: "new"}}}
 		before := executor.LocalSeq(rt.NodeID())
@@ -188,7 +205,8 @@ func TestGraphOnlyMutationCancellationOverRealConnect(t *testing.T) {
 	})
 }
 
-func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
+func graphOnlyWireConfig(t *testing.T) *provider.Config {
+	t.Helper()
 	t.Setenv("LANTERN_AUTH_MODE", "off")
 	t.Setenv("LANTERN_RECEIPT_MODE", "graph-only")
 	t.Setenv("LANTERN_DATA_DIR", filepath.Join(t.TempDir(), "graph"))
@@ -197,27 +215,145 @@ func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Search.Enabled = false
+	return cfg
+}
+
+func openGraphOnlyWireServer(t *testing.T, cfg *provider.Config) (string, func()) {
+	t.Helper()
+	rt, closeRT, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeRT)
+	if !rt.GraphCache().OmitsPermanentIsolatedVertices() {
+		t.Fatal("GraphOnly provider selected the resident Vertex projection")
+	}
+	executor, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
+	if _, err := provider.NewRuntimeCertified(rt, executor, replication, cfg.Net); err != nil {
+		t.Fatal(err)
+	}
+	server := newConnectTestServer(t, executor, nil)
+	return server.url, func() {
+		server.srv.Close()
+		closeRT()
+	}
+}
+
+func TestGraphOnlyVertexWireValues(t *testing.T) {
+	cfg := graphOnlyWireConfig(t)
+	url, closeServer := openGraphOnlyWireServer(t, cfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	transport := h2cClient()
+	t.Cleanup(transport.CloseIdleConnections)
+	marshal := proto.MarshalOptions{Deterministic: true}
+	checkValues := func(t *testing.T, client graphv1connect.LanternServiceClient, expected []*pb.Vertex) {
+		t.Helper()
+		for _, want := range expected {
+			result, err := client.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: want.GetKey()}))
+			if err != nil {
+				t.Fatalf("GetVertex(%q): %v", want.GetKey(), err)
+			}
+			gotWire, err := marshal.Marshal(result.Msg.GetVertex())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantWire, err := marshal.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotWire, wantWire) {
+				t.Fatalf("GetVertex(%q) protobuf = %x, want %x", want.GetKey(), gotWire, wantWire)
+			}
+		}
+	}
+
+	var reopenExpected []*pb.Vertex
+	for _, protocol := range []struct {
+		name    string
+		options []connect.ClientOption
+	}{
+		{name: "connect"},
+		{name: "grpc", options: []connect.ClientOption{connect.WithGRPC()}},
+		{name: "grpc-web", options: []connect.ClientOption{connect.WithGRPCWeb()}},
+	} {
+		t.Run(protocol.name, func(t *testing.T) {
+			client := graphv1connect.NewLanternServiceClient(transport, url, protocol.options...)
+			vertices := []*pb.Vertex{
+				{Key: "float32", Value: &pb.Vertex_Float32{Float32: math.Float32frombits(0x80000000)}},
+				{Key: "float64", Value: &pb.Vertex_Float64{Float64: math.Float64frombits(0x7ff8000000000042)}},
+				{Key: "int32", Value: &pb.Vertex_Int32{Int32: math.MinInt32}},
+				{Key: "int64", Value: &pb.Vertex_Int64{Int64: math.MinInt64}},
+				{Key: "uint32", Value: &pb.Vertex_Uint32{Uint32: math.MaxUint32}},
+				{Key: "uint64", Value: &pb.Vertex_Uint64{Uint64: math.MaxUint64}},
+				{Key: "bool", Value: &pb.Vertex_Bool{Bool: false}},
+				{Key: "string", Value: &pb.Vertex_String_{String_: ""}},
+				{Key: "bytes", Value: &pb.Vertex_Bytes{Bytes: []byte{0xa0, 0x06, 0x01, 0x00, 0xff, 0x80}}},
+				{Key: "timestamp", Value: &pb.Vertex_Timestamp{Timestamp: &timestamppb.Timestamp{Seconds: -2, Nanos: 3}}},
+				{Key: "duration", Value: &pb.Vertex_Duration{Duration: &durationpb.Duration{Seconds: -2, Nanos: -3}}},
+				{Key: "explicit-nil", Value: &pb.Vertex_Nil{Nil: true}},
+				{Key: "unset"},
+				{Key: "empty-bytes", Value: &pb.Vertex_Bytes{}},
+			}
+			for _, vertex := range vertices {
+				vertex.Key = protocol.name + "/" + vertex.Key
+			}
+			response, err := client.PutVertices(ctx, connect.NewRequest(&pb.PutVerticesRequest{Vertices: vertices}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			outcomes := response.Msg.GetOutcomes()
+			if len(outcomes) != len(vertices) {
+				t.Fatalf("PutVertices returned %d outcomes for %d items", len(outcomes), len(vertices))
+			}
+			for i, outcome := range outcomes {
+				if outcome != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+					t.Fatalf("PutVertices item %d: %s", i, outcome)
+				}
+			}
+			checkValues(t, client, vertices)
+			unknown := &pb.Vertex{Key: "unknown-field"}
+			unknown.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+			for _, invalid := range []*pb.Vertex{
+				{Key: "false-nil", Value: &pb.Vertex_Nil{Nil: false}},
+				{Key: "invalid-timestamp", Value: &pb.Vertex_Timestamp{Timestamp: &timestamppb.Timestamp{Nanos: -1}}},
+				{Key: "invalid-duration", Value: &pb.Vertex_Duration{Duration: &durationpb.Duration{Seconds: 2, Nanos: -1}}},
+				unknown,
+			} {
+				t.Run(invalid.GetKey(), func(t *testing.T) {
+					invalid.Key = protocol.name + "/" + invalid.Key
+					if _, err := client.PutVertex(ctx, connect.NewRequest(&pb.PutVertexRequest{Vertex: invalid})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+						t.Errorf("PutVertex(%q) = %v, want InvalidArgument", invalid.GetKey(), err)
+					}
+					first := &pb.Vertex{Key: vertices[0].GetKey(), Value: &pb.Vertex_String_{String_: "must not replace"}}
+					last := &pb.Vertex{Key: invalid.GetKey() + "-new"}
+					request := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{first, invalid, last}}
+					if _, err := client.PutVertices(ctx, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+						t.Errorf("PutVertices(%q) = %v, want InvalidArgument", invalid.GetKey(), err)
+					}
+					checkValues(t, client, vertices[:1])
+					for _, key := range []string{invalid.GetKey(), last.GetKey()} {
+						if _, err := client.GetVertex(ctx, connect.NewRequest(&pb.GetVertexRequest{Key: key})); connect.CodeOf(err) != connect.CodeNotFound {
+							t.Errorf("GetVertex(%q) = %v, want NotFound", key, err)
+						}
+					}
+				})
+			}
+			reopenExpected = append(reopenExpected, vertices...)
+		})
+	}
+	closeServer()
+	coldURL, _ := openGraphOnlyWireServer(t, cfg)
+	checkValues(t, graphv1connect.NewLanternServiceClient(transport, coldURL), reopenExpected)
+}
+
+func TestGraphOnlySparseVertexLifecycleOverRealConnect(t *testing.T) {
+	cfg := graphOnlyWireConfig(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	open := func() (graphv1connect.LanternServiceClient, func()) {
-		t.Helper()
-		rt, closeRT, err := provider.NewServingRuntime(cfg.Receipts, cfg.Cache, cfg.Search, cfg.MutationLog, cfg.Replication, cfg.Backup, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(closeRT)
-		if !rt.GraphCache().OmitsPermanentIsolatedVertices() {
-			t.Fatal("GraphOnly provider selected the resident Vertex projection")
-		}
-		executor, replication := rt.Executor().WithTombstoneTTL(time.Hour), rt.Replication()
-		if _, err := provider.NewRuntimeCertified(rt, executor, replication, cfg.Net); err != nil {
-			t.Fatal(err)
-		}
-		server := newConnectTestServer(t, executor, nil)
-		return graphv1connect.NewLanternServiceClient(h2cClient(), server.url), func() {
-			server.srv.Close()
-			closeRT()
-		}
+		url, closeServer := openGraphOnlyWireServer(t, cfg)
+		return graphv1connect.NewLanternServiceClient(h2cClient(), url), closeServer
 	}
 	deadline := timestamppb.New(time.Now().UTC().Add(time.Hour))
 	vertex := func(key, value string) *pb.Vertex {

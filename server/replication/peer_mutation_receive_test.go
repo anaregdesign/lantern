@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -167,6 +168,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	mux.Handle(graphv1connect.LanternReplicationServiceSubscribeProcedure, connect.NewServerStreamHandler(
 		graphv1connect.LanternReplicationServiceSubscribeProcedure,
 		func(_ context.Context, _ *connect.Request[pb.SubscribeRequest], stream *connect.ServerStream[pb.SubscribeResponse]) error {
+			stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 			return stream.Send(ordinaryResponse)
 		},
 	))
@@ -191,6 +193,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
+			stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 			return stream.Send(countedResponse)
 		},
 	))
@@ -214,6 +217,8 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	}()
 	select {
 	case <-state.started:
+	case err := <-ordinaryResult:
+		t.Fatalf("ordinary stream ended before Apply: %v", err)
 	case <-ctx.Done():
 		t.Fatal("ordinary frame did not reach Apply")
 	}
@@ -232,7 +237,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 		return stream
 	}
 	counted := openCounted()
-	if original, err := readTestMutation(counted); original != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
+	if original, err := readTestMutation(t, counted); original != nil || connect.CodeOf(err) != connect.CodeResourceExhausted {
 		t.Fatalf("counted receive bypassed the ordinary lease: %v/%v", original, err)
 	}
 	if err := counted.close(); err != nil {
@@ -246,7 +251,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	}
 	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 1)
 	counted = openCounted()
-	recvErr, applyErr := counted.receiveMutation(func(original *pb.Mutation) error {
+	recvErr, applyErr := counted.receiveMutation(ctx, func(_ context.Context, original *pb.Mutation) error {
 		requirePeerMutationReceiveSample(t, transport, 0, 0, charge, 1)
 		if !proto.Equal(original, m) {
 			t.Fatal("retry changed the original mutation")
@@ -257,7 +262,7 @@ func TestPeerMutationReceiveSharesOrdinaryAndCountedCapacity(t *testing.T) {
 	if recvErr != nil || applyErr != nil {
 		t.Fatalf("counted retry failed: %v/%v", recvErr, applyErr)
 	}
-	if _, err := readTestMutation(counted); !errors.Is(err, io.EOF) {
+	if _, err := readTestMutation(t, counted); !errors.Is(err, io.EOF) {
 		t.Fatalf("counted completion = %v", err)
 	}
 	requirePeerMutationReceiveSample(t, transport, 0, 0, 0, 1)

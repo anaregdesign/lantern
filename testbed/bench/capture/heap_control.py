@@ -22,6 +22,7 @@ import sys
 SCHEMA = 1
 PROTOCOL = "symmetric_post_gc_2_v1"
 TARGET_DIRECTORY = "/run/lantern-bench-heap"
+RECEIPT_VOLUME_TARGETS = ("/state", "/data", "/var/lib/lantern-author")
 INPUT_LIMIT = 4096
 OUTPUT_LIMIT = 32768
 CONTROLLER_NS = 30_000_000_000
@@ -211,7 +212,7 @@ def stable_observation(value):
 def heap_rows(value):
     requests = [m for m in value['host_config']['mounts'] if m.get('Target') == TARGET]
     mounts = [m for m in value['mounts'] if m.get('Destination') == TARGET]
-    if len(requests) != 1 or len(mounts) != 1 or len(value['mounts']) != 5 or len(value['host_config']['mounts']) != 3:
+    if len(requests) != 1 or len(mounts) != 1 or len(value['mounts']) != 6 or len(value['host_config']['mounts']) != 4:
         raise ValueError('exact additional heap bind required')
     request, mount = requests[0], mounts[0]
     if set(request) not in ({'Type', 'Source', 'Target', 'BindOptions'}, {'Type', 'Source', 'Target', 'ReadOnly', 'BindOptions'}) or request['Target'] != TARGET or request.get('ReadOnly', False) is not False or request['BindOptions'] not in ({'Propagation': 'rprivate'}, {'Propagation': 'rprivate', 'CreateMountpoint': False}):
@@ -221,17 +222,21 @@ def heap_rows(value):
     for source in (request['Source'], mount['Source']):
         if not isinstance(source, str) or not source.startswith('/') or len(source) <= 1 or any(ord(c) < 32 or ord(c) == 127 or c in ',"' for c in source):
             raise ValueError('unsafe heap source')
-    if {m.get('Destination') for m in value['mounts']} != {TARGET,'/run/lantern-config','/etc/ntp.conf','/state','/data'}:
+    if {m.get('Destination') for m in value['mounts']} != {TARGET, '/run/lantern-config', '/etc/ntp.conf', *RECEIPT_VOLUME_TARGETS}:
         raise ValueError('exact serving mount membership')
     for destination in ('/run/lantern-config','/etc/ntp.conf'):
         rows=[m for m in value['mounts'] if m.get('Destination')==destination]
         if len(rows)!=1 or rows[0].get('Type')!='bind' or rows[0].get('RW') is not False or rows[0].get('Mode') not in ('','ro') or rows[0].get('Propagation')!='rprivate':
             raise ValueError('protected config/time mount not read-only')
-    for destination in ('/state','/data'):
+    native_volumes = set()
+    for destination in RECEIPT_VOLUME_TARGETS:
         req=[m for m in value['host_config']['mounts'] if m.get('Target')==destination]
         eff=[m for m in value['mounts'] if m.get('Destination')==destination]
         if len(req)!=1 or len(eff)!=1 or req[0].get('Type')!='volume' or req[0].get('ReadOnly',False) is not False or req[0].get('VolumeOptions')!={'NoCopy':True} or not isinstance(req[0].get('Source'),str) or not req[0]['Source'] or eff[0].get('Type')!='volume' or eff[0].get('Name')!=req[0]['Source'] or eff[0].get('RW') is not True:
             raise ValueError('native state volume/NoCopy differs')
+        native_volumes.add(req[0]['Source'])
+    if len(native_volumes) != len(RECEIPT_VOLUME_TARGETS):
+        raise ValueError('native author custody requires an independent volume')
     return request, mount
 
 
@@ -397,7 +402,7 @@ def validate_mount_binding(binding, case, context, session):
     validate_observation(x); validate_observation(y)
     if stable_observation(x) != stable_observation(y) or x['state']['status'] != 'created' or x['state']['running'] is not False or y['state']['status'] != 'exited' or y['state']['running'] is not False or y['state']['exit_code'] != 0 or y['state']['oom_killed'] or x['restart_count'] or y['restart_count'] or x['state']['started_at'] not in ('', '0001-01-01T00:00:00Z') or x['state']['pid'] != 0 or y['state']['pid'] != 0:
         raise ValueError('clone fingerprint/lifecycle differs')
-    if x['id'] == a['id'] or x['image'] != a['image'] or x['user'] != a['user'] or x['project'] != a['project'] or x['service'] != a['service'] or x['owner'] != 'compose-security-initializer' or x['oneoff'] != 'True' or x['entrypoint'] != ['/app/lantern'] or x['cmd'] != ['init-security'] or x['name'] != '/' + a['project'] + '-' + service + '-security-init' or not x['initializer'].startswith('lantern-owned-init.'):
+    if x['id'] == a['id'] or x['image'] != a['image'] or x['user'] != a['user'] or x['project'] != a['project'] or x['service'] != a['service'] or x['owner'] != 'compose-security-initializer' or x['oneoff'] != 'True' or x['entrypoint'] != ['/app/lantern'] or x['cmd'] != ['init-security', '--data-author'] or x['name'] != '/' + a['project'] + '-' + service + '-security-init' or not x['initializer'].startswith('lantern-owned-init.'):
         raise ValueError('clone identity/profile')
     q,r = heap_rows(x)
     if any(m['Source'] not in sources for m in (q,r)): raise ValueError('new clone representation; no second probe')
@@ -475,7 +480,7 @@ def require_created(value):
 def check_clone(original,value,sources,finished=False):
     validate_observation(value)
     req,eff=heap_rows(value); oq,om=heap_rows(original)
-    if value['id']==original['id'] or any(value[k]!=original[k] for k in ('image','user','project','service')) or value['name']!='/'+original['project']+'-'+original['service']+'-security-init' or value['owner']!='compose-security-initializer' or value['oneoff']!='True' or not re.fullmatch(r'lantern-owned-init\.[A-Za-z0-9.-]+',value['initializer']) or value['entrypoint']!=['/app/lantern'] or value['cmd']!=['init-security'] or any(m['Source'] not in sources for m in (req,eff)):
+    if value['id']==original['id'] or any(value[k]!=original[k] for k in ('image','user','project','service')) or value['name']!='/'+original['project']+'-'+original['service']+'-security-init' or value['owner']!='compose-security-initializer' or value['oneoff']!='True' or not re.fullmatch(r'lantern-owned-init\.[A-Za-z0-9.-]+',value['initializer']) or value['entrypoint']!=['/app/lantern'] or value['cmd']!=['init-security', '--data-author'] or any(m['Source'] not in sources for m in (req,eff)):
         raise ValueError('clone differs from frozen original proof')
     if any({k:v for k,v in left.items() if k!='Source'}!={k:v for k,v in right.items() if k!='Source'} for left,right in ((req,oq),(eff,om))):
         raise ValueError('clone heap options changed')

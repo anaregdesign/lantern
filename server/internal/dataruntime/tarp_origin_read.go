@@ -6,12 +6,12 @@ import (
 	"errors"
 	"iter"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationlog"
-	"github.com/anaregdesign/lantern/core/storage/scratch"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -26,6 +26,8 @@ type tarpPublishedOriginCut struct {
 // is known. Only an uncertain outcome transfers the pin to runtime recovery.
 type tarpOriginWALAttempt struct {
 	prior            tarpPublishedOriginCut
+	historyD4        *pendingMutation // borrows the unapplied peer Original through staging
+	historyWall      time.Time
 	prepared         tarpAcknowledgedOrigins
 	origin           hlc.NodeID
 	next             uint64
@@ -85,13 +87,7 @@ func (s *Executor) admitOriginWrite(ctx context.Context, origin hlc.NodeID, prev
 	relay := cut.relay
 	attempt := &tarpOriginWALAttempt{prior: cut, origin: origin, next: previousSeq + 1, previous: previous}
 	if relay.requiresOriginRecovery() {
-		var volume *scratch.VolumeBudget
-		// Apply the cooperating quota before new work can change the local
-		// graph. Repairs keep custody of an already accepted Original.
-		if newOperation {
-			volume = relay.db.VolumeBudget()
-		}
-		if err := relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), cut.acknowledged, origin, volume); err != nil {
+		if err := relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), cut.acknowledged, origin, relay.db.VolumeBudget(), !newOperation); err != nil {
 			cut.close()
 			return originRecoveryReadError(err)
 		}
@@ -124,7 +120,11 @@ func (s *Executor) beginNativeOriginWALAttempt(ctx context.Context, op mutationl
 		id := hlc.NodeID(m.GetOrigin())
 		relay := attempt.prior.relay
 		if !attempt.recoveryReserved {
-			err = relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), attempt.prior.acknowledged, id, nil)
+			volume := relay.db.VolumeBudget()
+			if !relay.requiresOriginRecovery() {
+				volume = nil
+			}
+			err = relay.recoveryOrigins.prepare(ctx, relay.db.Directory(), attempt.prior.acknowledged, id, volume, false)
 			if err != nil && relay.requiresOriginRecovery() {
 				attempt.close()
 				return nil, &mutationlog.DefiniteWALAbort{Cause: err}
@@ -154,6 +154,7 @@ func (attempt *tarpOriginWALAttempt) close() {
 func (attempt *tarpOriginWALAttempt) release(release func(mutationlog.Entry)) func(mutationlog.Entry) {
 	return func(entry mutationlog.Entry) {
 		if release != nil {
+			entry.Op, _ = unwrapNativeRelayOriginal(entry.Op)
 			release(entry)
 		}
 		attempt.publish()
@@ -376,7 +377,7 @@ func (cut tarpPublishedOriginCut) manifest(ctx context.Context) (tarpRelayCut, e
 	if manifest.last != cut.relayTip {
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errors.New("published Tarp origin frontier differs from relay"))
 	}
-	if cut.acknowledged == nil || manifest.originWitness() != cut.acknowledged.tarpOriginWitness {
+	if !cut.acknowledged.matches(manifest) {
 		return tarpRelayCut{}, connect.NewError(connect.CodeDataLoss, errInvalidTarpOriginProof)
 	}
 	return manifest, nil

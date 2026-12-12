@@ -949,6 +949,10 @@ func TestVertexGraphSnapshotMergesEdgeTombstoneWitnesses(t *testing.T) {
 	if err := replay.WriteStorageGeneration(ctx, rows, want); err != nil {
 		t.Fatal(err)
 	}
+	stageExpectedSnapshotRetirements(t, rows, want,
+		snapshotRetirement{key: floor(graphstore.EdgeTombstone, "elapsed-prior"), stamp: stamp(99)},
+		snapshotRetirement{key: floor(graphstore.EdgeTombstone, "elapsed-incoming"), stamp: stamp(30)},
+	)
 	assertVertexSnapshotRowsMatch(t, target, want)
 }
 

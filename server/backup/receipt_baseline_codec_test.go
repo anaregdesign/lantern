@@ -1,12 +1,11 @@
 package backup
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -25,74 +23,6 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 )
-
-func TestReceiptBaselineCodecCanonicalRoundTrip(t *testing.T) {
-	archive := wholeStateArchiveFixture(t)
-	archive.Receipts.Receipts[0].Resource = mutationreceipt.ResourceIdentity{Key: "sys:public-tail", Head: "data:public-head"}
-	codec := ReceiptBaselineCodec{}
-	capture := producerCapture(archive)
-	capture.Retired = producerRetiredSnapshot(
-		t,
-		archive.Policy,
-		archive.Receipts.ClockHighWaterMillis,
-		0x72,
-	)
-	for i := range capture.Retired.Epochs {
-		for j := range capture.Retired.Epochs[i].State.Receipts {
-			row := &capture.Retired.Epochs[i].State.Receipts[j]
-			row.Resource = mutationreceipt.ResourceIdentity{Key: "retired:vertex"}
-		}
-	}
-	raw, err := codec.EncodeCombinedReceiptBaseline(context.Background(), capture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest, size, err := codec.DigestCombinedReceiptBaseline(t.Context(), capture)
-	if err != nil || size != uint64(len(raw)) || digest != sha256.Sum256(raw) {
-		t.Fatalf("combined baseline digest or size mismatch: digest=%x size=%d err=%v", digest, size, err)
-	}
-	if got := string(raw[:8]); got != "LANTCBLN" {
-		t.Fatalf("combined baseline magic = %q", got)
-	}
-	if got := binary.BigEndian.Uint16(raw[8:10]); got != 3 {
-		t.Fatalf("combined baseline version = %d, want 3", got)
-	}
-	active, retired, metadata, err := decodeCombinedReceiptBaseline(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := encodedWholeStateArchive(t, archive); !bytes.Equal(active, want) {
-		t.Fatal("combined baseline changed the canonical active archive member")
-	}
-	if !reflect.DeepEqual(retired, capture.Retired) {
-		t.Fatalf("combined baseline retired state = %+v, want %+v", retired, capture.Retired)
-	}
-	if metadata.ActiveEpoch != archive.Policy.Epoch ||
-		metadata.MaxEntries != archive.Policy.MaxEntries ||
-		metadata.MaxBytes != archive.Policy.MaxBytes ||
-		metadata.ClockHighWaterMillis != archive.Receipts.ClockHighWaterMillis {
-		t.Fatalf("combined baseline retired metadata = %+v", metadata)
-	}
-	stage, err := codec.StageCombinedReceiptBaseline(
-		context.Background(),
-		raw,
-		archive.Policy,
-		time.Hour,
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stage.CutoffLocalSeq != archive.Graph[0].GetHeader().GetCutoffLocalSeq() ||
-		stage.CutoffHLC != archive.Origins[0].LastHLC ||
-		stage.Receipts.PolicyFingerprint() != archive.Receipts.PolicyFingerprint ||
-		!reflect.DeepEqual(stage.Retired, capture.Retired) {
-		t.Fatalf("staged baseline provenance = %+v", stage)
-	}
-	if got, _, ok := stage.Graph.GetEdgeDetail("tail", "head"); !ok || got != 1.5 {
-		t.Fatalf("staged baseline edge = %v, %t", got, ok)
-	}
-}
 
 func TestReceiptBaselineDigestPreservesCanonicalArchive(t *testing.T) {
 	archive := wholeStateArchiveFixture(t)
@@ -105,6 +35,61 @@ func TestReceiptBaselineDigestPreservesCanonicalArchive(t *testing.T) {
 	digest, size, err := (ReceiptBaselineCodec{}).DigestCombinedReceiptBaseline(t.Context(), capture)
 	if err != nil || size != wantSize || hex.EncodeToString(digest[:]) != wantDigest {
 		t.Fatalf("canonical baseline digest=%x size=%d err=%v", digest, size, err)
+	}
+}
+
+func TestReceiptBaselineStreamsWideOriginals(t *testing.T) {
+	ctx := t.Context()
+	a := wholeStateArchiveFixture(t)
+	a.Policy.MaxBytes = 8 << 20
+	store, err := mutationreceipt.New(a.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Receipts.PolicyFingerprint = store.PolicyFingerprint()
+	active := &a.Receipts.Receipts[0]
+	active.Result = []byte{0x3f, 0xc0, 0, 0} // The Add Original, 1.5.
+	active.Resource = mutationreceipt.ResourceIdentity{
+		Key: strings.Repeat("t", (2<<20)-1) + "\u00e9", Head: strings.Repeat("h", (1<<20)+3),
+	}
+	capture := producerCapture(a)
+	capture.Retired = producerRetiredSnapshot(t, a.Policy, a.Receipts.ClockHighWaterMillis, 0x72)
+	retired := &capture.Retired.Epochs[0].State.Receipts[0]
+	retired.Result = []byte{byte(pb.PutOutcome_PUT_OUTCOME_EXPIRED)}
+	retired.LifecycleReduction = true
+	retired.Resource.Key = strings.Repeat("r", (4<<20)+1)
+	a, catalog, err := validateReceiptBaselineCapture(ctx, capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The original writer's section digests include framing, counts and checksum.
+	for _, tc := range []struct {
+		name, digest string
+		size         int
+		write        func(io.Writer) (int, error)
+	}{
+		{"Active", "0f2f86023c0d1a569c6be8a7a286076517abfc07701575f25e9576ac855533f3", 3146379, func(w io.Writer) (int, error) {
+			return writeValidatedWholeStateArchive(ctx, w, a)
+		}},
+		{"Retired", "bf325b0431217655615abc97d93550e461a48c509353eaefbd04d7f99e8cb258", 4194669, func(w io.Writer) (int, error) {
+			return writeRetiredCatalogArchiveSource(ctx, w, a.Policy, catalog, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := sha256.New()
+			var largest int
+			size, err := tc.write(archiveTestWriter(func(p []byte) (int, error) {
+				largest = max(largest, len(p))
+				return h.Write(p)
+			}))
+			if digest := hex.EncodeToString(h.Sum(nil)); err != nil || size != tc.size || digest != tc.digest {
+				t.Errorf("section size=%d SHA-256=%s error=%v", size, digest, err)
+			}
+			if largest > 4096 {
+				t.Errorf("section emitted a %d-byte fragment, want at most 4096", largest)
+			}
+		})
 	}
 }
 
@@ -121,341 +106,42 @@ func (c receiptBaselineArchiveCheckingCodec) DigestCombinedReceiptBaseline(ctx c
 	return digest, size, err
 }
 
-func TestReceiptBaselineCodecRejectsCanonicalRetiredStateFromDifferentCut(t *testing.T) {
+func TestReceiptBaselineCodecRejectsInconsistentRetiredCatalog(t *testing.T) {
 	archive := wholeStateArchiveFixture(t)
-	differentHighWater := archive.Receipts.ClockHighWaterMillis + 1
+	clock := archive.Receipts.ClockHighWaterMillis
+	otherClock := clock + 1
+	overCapacity := producerEmptyRetiredSnapshot(t, archive.Policy, clock)
+	for i := range archive.Policy.MaxEntries + 1 {
+		state := producerRetiredSnapshot(t, archive.Policy, clock, 0x74+byte(i))
+		overCapacity.Epochs = append(overCapacity.Epochs, state.Epochs[0])
+	}
+	codec := ReceiptBaselineCodec{}
 	for _, tc := range []struct {
 		name  string
 		state mutationreceipt.RetiredCatalogSnapshot
+		want  error
 	}{
-		{
-			name:  "empty",
-			state: producerEmptyRetiredSnapshot(t, archive.Policy, differentHighWater),
-		},
-		{
-			name: "nonempty",
-			state: producerRetiredSnapshot(
-				t,
-				archive.Policy,
-				differentHighWater,
-				0x74,
-			),
-		},
+		{"empty at a different clock", producerEmptyRetiredSnapshot(t, archive.Policy, otherClock), errReceiptCombinedBaseline},
+		{"nonempty at a different clock", producerRetiredSnapshot(t, archive.Policy, otherClock, 0x74), errReceiptCombinedBaseline},
+		{"over aggregate capacity", overCapacity, mutationreceipt.ErrRetiredCatalogCapacity},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := encodeRetiredCatalogArchive(archive.Policy, tc.state); err != nil {
-				t.Fatalf("retired fixture is not internally canonical: %v", err)
+			if tc.state.ClockHighWaterMillis != clock {
+				if err := validateRetiredCatalogArchive(archive.Policy, otherClock, tc.state); err != nil {
+					t.Fatalf("retired fixture is not internally canonical: %v", err)
+				}
 			}
 			capture := producerCapture(archive)
 			capture.Retired = tc.state
-			raw, err := (ReceiptBaselineCodec{}).EncodeCombinedReceiptBaseline(
-				t.Context(),
-				capture,
-			)
-			if raw != nil || !errors.Is(err, errReceiptCombinedBaseline) {
-				t.Fatalf("cross-cut retired state encoded %d bytes: %v", len(raw), err)
+			if digest, size, err := codec.DigestCombinedReceiptBaseline(t.Context(), capture); digest != [32]byte{} || size != 0 || !errors.Is(err, tc.want) {
+				t.Fatalf("invalid retired state produced digest=%x size=%d: %v", digest, size, err)
+			}
+			if staged, frames, err := codec.StageReceiptBaselineCapture(t.Context(), capture, dataruntime.BorrowedGraphFrames,
+				archive.Policy, time.Hour, nil); staged != nil || frames != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("invalid retired state staged: candidate=%v frames=%d err=%v", staged, len(frames), err)
 			}
 		})
 	}
-}
-
-func TestReceiptBaselineCodecRejectsNoncanonicalAndMismatchedPolicy(t *testing.T) {
-	archive := wholeStateArchiveFixture(t)
-	raw := encodedWholeStateArchive(t, archive)
-	firstRecord := wholeStateArchiveHeaderSize
-	payloadSize := int(binary.BigEndian.Uint32(raw[firstRecord+1 : firstRecord+5]))
-	payloadStart := firstRecord + 5
-	payload := raw[payloadStart : payloadStart+payloadSize]
-	number, wireType, tagSize := protowire.ConsumeTag(payload)
-	header, valueSize := protowire.ConsumeBytes(payload[tagSize:])
-	if number != 1 || wireType != protowire.BytesType || valueSize < 0 || tagSize+valueSize != len(payload) {
-		t.Fatalf("unexpected encoded Snapshot header: %d %v %d", number, wireType, valueSize)
-	}
-
-	t.Run("corruption bounds and uncombined input", func(t *testing.T) {
-		archive := wholeStateArchiveFixture(t)
-		capture := producerCapture(archive)
-		capture.Retired = producerRetiredSnapshot(
-			t,
-			archive.Policy,
-			archive.Receipts.ClockHighWaterMillis,
-			0x73,
-		)
-		codec := ReceiptBaselineCodec{}
-		raw, err := codec.EncodeCombinedReceiptBaseline(t.Context(), capture)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, tc := range []struct {
-			name   string
-			mutate func([]byte) []byte
-		}{
-			{
-				name: "magic",
-				mutate: func(raw []byte) []byte {
-					raw[0] ^= 1
-					return raw
-				},
-			},
-			{
-				name: "retired magic",
-				mutate: func(raw []byte) []byte {
-					copy(raw[:8], "LANT"+"BLN2")
-					return raw
-				},
-			},
-			{
-				name: "unclassified combined version",
-				mutate: func(raw []byte) []byte {
-					binary.BigEndian.PutUint16(raw[8:10], 1)
-					return raw
-				},
-			},
-			{
-				name: "section digest",
-				mutate: func(raw []byte) []byte {
-					raw[32] ^= 1
-					return raw
-				},
-			},
-			{
-				name: "overall digest",
-				mutate: func(raw []byte) []byte {
-					raw[len(raw)-1] ^= 1
-					return raw
-				},
-			},
-			{
-				name: "oversized active section",
-				mutate: func(raw []byte) []byte {
-					binary.BigEndian.PutUint64(raw[16:24], uint64(wholeStateArchiveMaxBytes)+1)
-					return raw
-				},
-			},
-			{
-				name: "trailing byte",
-				mutate: func(raw []byte) []byte {
-					return append(raw, 0)
-				},
-			},
-			{
-				name: "retired epoch count allocation bomb",
-				mutate: func(raw []byte) []byte {
-					return mutateCombinedRetiredSection(t, raw, func(retired []byte) {
-						binary.BigEndian.PutUint64(retired[40:48], uint64(^uint32(0)))
-						binary.BigEndian.PutUint32(retired[56:60], ^uint32(0))
-						footer := len(retired) - 5 - retiredCatalogArchiveFooterSize
-						binary.BigEndian.PutUint64(retired[footer+5:footer+13], uint64(^uint32(0)))
-					})
-				},
-			},
-			{
-				name: "retired receipt count allocation bomb",
-				mutate: func(raw []byte) []byte {
-					return mutateCombinedRetiredSection(t, raw, func(retired []byte) {
-						const huge = uint64(^uint32(0))
-						binary.BigEndian.PutUint64(retired[40:48], huge)
-						binary.BigEndian.PutUint64(retired[60:68], huge)
-						firstEpochPayload := retiredCatalogArchiveHeaderSize + 5
-						binary.BigEndian.PutUint64(
-							retired[firstEpochPayload+72:firstEpochPayload+80],
-							huge,
-						)
-						footer := len(retired) - 5 - retiredCatalogArchiveFooterSize
-						binary.BigEndian.PutUint64(retired[footer+13:footer+21], huge)
-					})
-				},
-			},
-			{
-				name: "retired active epoch differs",
-				mutate: func(raw []byte) []byte {
-					return mutateCombinedRetiredSection(t, raw, func(retired []byte) {
-						retired[31] ^= 1
-					})
-				},
-			},
-			{
-				name: "retired aggregate entry cap differs",
-				mutate: func(raw []byte) []byte {
-					return mutateCombinedRetiredSection(t, raw, func(retired []byte) {
-						binary.BigEndian.PutUint64(
-							retired[40:48],
-							binary.BigEndian.Uint64(retired[40:48])+1,
-						)
-					})
-				},
-			},
-			{
-				name: "retired aggregate byte cap differs",
-				mutate: func(raw []byte) []byte {
-					return mutateCombinedRetiredSection(t, raw, func(retired []byte) {
-						binary.BigEndian.PutUint64(
-							retired[48:56],
-							binary.BigEndian.Uint64(retired[48:56])+1,
-						)
-					})
-				},
-			},
-			{
-				name: "retired high-water differs",
-				mutate: func(raw []byte) []byte {
-					return mutateCombinedRetiredSection(t, raw, func(retired []byte) {
-						binary.BigEndian.PutUint64(
-							retired[32:40],
-							binary.BigEndian.Uint64(retired[32:40])+1,
-						)
-					})
-				},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				damaged := tc.mutate(bytes.Clone(raw))
-				if candidate, err := codec.StageCombinedReceiptBaseline(
-					t.Context(),
-					damaged,
-					archive.Policy,
-					time.Hour,
-					nil,
-				); candidate != nil || !errors.Is(err, errReceiptCombinedBaseline) {
-					t.Fatalf("damaged combined baseline staged: candidate=%+v err=%v", candidate, err)
-				}
-			})
-		}
-
-		activeOnly := encodedWholeStateArchive(t, archive)
-		if candidate, err := codec.StageCombinedReceiptBaseline(
-			t.Context(),
-			activeOnly,
-			archive.Policy,
-			time.Hour,
-			nil,
-		); candidate != nil || !errors.Is(err, errReceiptCombinedBaseline) {
-			t.Fatalf("active-only private baseline staged: candidate=%+v err=%v", candidate, err)
-		}
-
-		highWaterMismatch := capture
-		highWaterMismatch.Retired.ClockHighWaterMillis++
-		if raw, err := codec.EncodeCombinedReceiptBaseline(t.Context(), highWaterMismatch); raw != nil || err == nil {
-			t.Fatalf("retired high-water mismatch encoded: %d bytes, %v", len(raw), err)
-		}
-
-		overCapacity := capture
-		overCapacity.Retired = mutationreceipt.RetiredCatalogSnapshot{
-			Version:              1,
-			ClockHighWaterMillis: archive.Receipts.ClockHighWaterMillis,
-		}
-		for seed := byte(0x74); len(overCapacity.Retired.Epochs) <= archive.Policy.MaxEntries; seed++ {
-			state := producerRetiredSnapshot(
-				t,
-				archive.Policy,
-				archive.Receipts.ClockHighWaterMillis,
-				seed,
-			)
-			overCapacity.Retired.Epochs = append(overCapacity.Retired.Epochs, state.Epochs[0])
-		}
-		if raw, err := codec.EncodeCombinedReceiptBaseline(t.Context(), overCapacity); raw != nil ||
-			!errors.Is(err, mutationreceipt.ErrRetiredCatalogCapacity) {
-			t.Fatalf("over-capacity retired catalog encoded: %d bytes, %v", len(raw), err)
-		}
-	})
-	var fields [][]byte
-	for len(header) != 0 {
-		fieldNumber, fieldType, n := protowire.ConsumeTag(header)
-		m := protowire.ConsumeFieldValue(fieldNumber, fieldType, header[n:])
-		if n < 0 || m < 0 {
-			t.Fatal("invalid canonical header fixture")
-		}
-		fields = append(fields, append([]byte(nil), header[:n+m]...))
-		header = header[n+m:]
-	}
-	var reorderedHeader []byte
-	for i := len(fields) - 1; i >= 0; i-- {
-		reorderedHeader = append(reorderedHeader, fields[i]...)
-	}
-	var reorderedPayload []byte
-	reorderedPayload = protowire.AppendTag(reorderedPayload, number, protowire.BytesType)
-	reorderedPayload = protowire.AppendBytes(reorderedPayload, reorderedHeader)
-	noncanonical := append([]byte(nil), raw[:payloadStart]...)
-	noncanonical = append(noncanonical, reorderedPayload...)
-	noncanonical = append(noncanonical, raw[payloadStart+payloadSize:]...)
-	binary.BigEndian.PutUint32(noncanonical[firstRecord+1:firstRecord+5], uint32(len(reorderedPayload)))
-	footer := len(noncanonical) - 5 - wholeStateArchiveFooterSize
-	digest := sha256.Sum256(noncanonical[:footer])
-	copy(noncanonical[footer+5+24:], digest[:])
-	if _, err := decodeWholeStateArchive(bytes.NewReader(noncanonical)); err != nil {
-		t.Fatalf("test noncanonical archive is not semantically valid: %v", err)
-	}
-	retiredRaw, err := encodeRetiredCatalogArchive(archive.Policy, producerCapture(archive).Retired)
-	if err != nil {
-		t.Fatal(err)
-	}
-	noncanonicalCombined, err := encodeCombinedReceiptBaseline(noncanonical, retiredRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonicalCombined, err := encodeCombinedReceiptBaseline(raw, retiredRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	codec := ReceiptBaselineCodec{}
-	if stage, err := codec.StageCombinedReceiptBaseline(
-		context.Background(),
-		noncanonicalCombined,
-		archive.Policy,
-		time.Hour,
-		nil,
-	); stage != nil ||
-		!errors.Is(err, errWholeStateArchive) {
-		t.Fatalf("noncanonical archive staged: %+v, %v", stage, err)
-	}
-	wrong := archive.Policy
-	wrong.MaxEntries++
-	if stage, err := codec.StageCombinedReceiptBaseline(
-		context.Background(),
-		canonicalCombined,
-		wrong,
-		time.Hour,
-		nil,
-	); stage != nil ||
-		!errors.Is(err, errWholeStateArchive) {
-		t.Fatalf("mismatched policy staged: %+v, %v", stage, err)
-	}
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if raw, err := codec.EncodeCombinedReceiptBaseline(canceled, dataruntime.ReceiptWholeStateCapture{}); raw != nil ||
-		!errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled encode = %d bytes, %v", len(raw), err)
-	}
-}
-
-func mutateCombinedRetiredSection(
-	t testing.TB,
-	raw []byte,
-	mutate func([]byte),
-) []byte {
-	t.Helper()
-	damaged := bytes.Clone(raw)
-	activeSize := binary.BigEndian.Uint64(damaged[16:24])
-	retiredSize := binary.BigEndian.Uint64(damaged[24:32])
-	retiredStart := receiptCombinedBaselineHeaderSize + int(activeSize)
-	retiredEnd := retiredStart + int(retiredSize)
-	if retiredStart < receiptCombinedBaselineHeaderSize ||
-		retiredEnd > len(damaged)-receiptCombinedBaselineFooterSize {
-		t.Fatal("invalid combined baseline fixture")
-	}
-	retired := damaged[retiredStart:retiredEnd]
-	mutate(retired)
-	footer := len(retired) - 5 - retiredCatalogArchiveFooterSize
-	if footer < retiredCatalogArchiveHeaderSize || retired[footer] != retiredCatalogFooterRecord {
-		t.Fatal("invalid retired baseline fixture")
-	}
-	retiredDigest := sha256.Sum256(retired[:footer])
-	copy(retired[footer+5+16:], retiredDigest[:])
-	sectionDigest := sha256.Sum256(retired)
-	copy(damaged[64:96], sectionDigest[:])
-	containerDigest := sha256.Sum256(damaged[:len(damaged)-receiptCombinedBaselineFooterSize])
-	copy(damaged[len(damaged)-receiptCombinedBaselineFooterSize:], containerDigest[:])
-	return damaged
 }
 
 func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *testing.T) {
@@ -481,9 +167,9 @@ func TestReceiptBaselineCodecDurableRuntimeInstallRestartAndSuffixReplay(t *test
 			}
 			prepared.RetiredSpool = nil
 			prepared.Retired = capture.Retired
-			raw, err := (ReceiptBaselineCodec{}).EncodeCombinedReceiptBaseline(ctx, prepared)
-			if err != nil || size != uint64(len(raw)) || digest != sha256.Sum256(raw) {
-				t.Fatalf("spooled retired archive changed the canonical digest: digest=%x size=%d err=%v", digest, size, err)
+			wantDigest, wantSize, err := (ReceiptBaselineCodec{}).DigestCombinedReceiptBaseline(ctx, prepared)
+			if err != nil || size != wantSize || digest != wantDigest {
+				t.Fatalf("spooled retired archive changed the canonical digest: got=%x/%d want=%x/%d err=%v", digest, size, wantDigest, wantSize, err)
 			}
 			checkedSpoolDigest = true
 		},

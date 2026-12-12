@@ -98,10 +98,18 @@ func (b *Backupper) reclaimGraphStage() error {
 	if s == nil {
 		return nil
 	}
+	if err := s.reclaim(b.fs.removeStage); err != nil {
+		return err
+	}
+	b.releaseGraphStage()
+	return nil
+}
+
+func (s *graphBackupStage) reclaim(remove func(string) error) error {
 	err := s.checkName()
 	switch {
 	case err == nil:
-		err = b.fs.removeStage(s.path)
+		err = remove(s.path)
 	case errors.Is(err, fs.ErrNotExist):
 		err = nil
 	}
@@ -112,17 +120,23 @@ func (b *Backupper) reclaimGraphStage() error {
 	if err != nil {
 		return fmt.Errorf("%w %q: %w", ErrStagingCleanup, s.path, err)
 	}
-	b.releaseGraphStage()
 	return nil
 }
 
 func (b *Backupper) releaseGraphStage() {
 	s := b.stage
+	if err := s.close(); err != nil {
+		b.logger.Warn("backup: close released staging directory", "stage", s.path, "err", err)
+	}
+	b.stage = nil
+}
+
+func (s *graphBackupStage) close() (err error) {
 	if s.root != nil {
-		if err := s.root.Close(); err != nil {
-			b.logger.Warn("backup: close released staging directory", "stage", s.path, "err", err)
-		}
+		err = s.root.Close()
+		s.root = nil
 	}
 	s.lease.Release()
-	b.stage = nil
+	s.lease = nil
+	return err
 }

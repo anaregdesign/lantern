@@ -104,7 +104,7 @@ func durableRuntimeCut(t *testing.T, path string) dataruntime.TarpBackupWitness 
 		t.Fatal(err)
 	}
 	defer view.Close()
-	cut, err := dataruntime.ReadTarpBackupWitness(db.NodeID(), view.Generation, view.Snapshot, keyspace.Version)
+	cut, err := dataruntime.ReadTarpBackupWitness(t.Context(), db.NodeID(), view.Generation, view.Snapshot, keyspace.Version)
 	if err != nil {
 		t.Fatal(err)
 	}

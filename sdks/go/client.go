@@ -59,14 +59,13 @@ var ErrUnauthenticated = errors.New("unauthenticated")
 // Lantern is a Connect-Go-backed client for the Lantern graph service.
 // Construct one via NewLantern; share it across goroutines.
 type Lantern struct {
-	client            graphv1connect.LanternServiceClient
-	replicationClient graphv1connect.LanternReplicationServiceClient
-	changeClient      graphv1connect.LanternChangeServiceClient
-	opts              options
-	httpClient        *http.Client
-	baseURL           string
-	clock             func() time.Time
-	receiptIDs        receiptIdentitySource
+	client       graphv1connect.LanternServiceClient
+	changeClient graphv1connect.LanternChangeServiceClient
+	opts         options
+	httpClient   *http.Client
+	baseURL      string
+	clock        func() time.Time
+	receiptIDs   receiptIdentitySource
 
 	// contribIDs mints the per-call ContribID idempotency keys when
 	// WithIdempotentAdds is set (#588). It is always non-nil after
@@ -102,14 +101,13 @@ func NewLantern(baseURL string, opts ...Option) (*Lantern, error) {
 	}
 
 	l := &Lantern{
-		client:            graphv1connect.NewLanternServiceClient(o.httpClient, baseURL, o.clientOptions...),
-		replicationClient: graphv1connect.NewLanternReplicationServiceClient(o.httpClient, baseURL, o.clientOptions...),
-		changeClient:      graphv1connect.NewLanternChangeServiceClient(o.httpClient, baseURL, o.clientOptions...),
-		opts:              o,
-		httpClient:        o.httpClient,
-		baseURL:           baseURL,
-		clock:             time.Now,
-		receiptIDs:        defaultReceiptIdentitySource(),
+		client:       graphv1connect.NewLanternServiceClient(o.httpClient, baseURL, o.clientOptions...),
+		changeClient: graphv1connect.NewLanternChangeServiceClient(o.httpClient, baseURL, o.clientOptions...),
+		opts:         o,
+		httpClient:   o.httpClient,
+		baseURL:      baseURL,
+		clock:        time.Now,
+		receiptIDs:   defaultReceiptIdentitySource(),
 	}
 	// A per-client random nonce namespaces this client's ContribIDs so two
 	// processes (or two NewLantern calls) never collide their idempotency

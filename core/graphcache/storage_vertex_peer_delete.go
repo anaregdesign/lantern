@@ -35,7 +35,7 @@ type PeerVertexDeleteTransaction[S comparable, T any] struct {
 func (c *GraphCache[S, T]) BeginStoredGraphOnlyPeerVertexDelete(
 	ctx context.Context, keys []S, stamp hlc.Timestamp, expiration time.Time,
 ) (*PeerVertexDeleteTransaction[S, T], error) {
-	if len(keys) == 0 || !expiration.IsZero() && stamp == (hlc.Timestamp{}) {
+	if !expiration.IsZero() && stamp == (hlc.Timestamp{}) {
 		return nil, ErrStoredVertexPutPreimage
 	}
 	c.mu.Lock()

@@ -303,13 +303,13 @@ func foldTestOriginRecovery(t *testing.T, rt *ServingRuntime) {
 	owner := &rt.tarp.recoveryOrigins
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if err := owner.rotate(t.Context(), rt.tarp.db.Directory(), nil); err != nil {
+	if err := owner.rotate(t.Context(), rt.tarp.db.Directory(), nil, false); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func buildTestOriginRecovery(ctx context.Context, scratch *originRecoveryScratch, dir string, witness tarpOriginWitness, source func(func(OriginState) error) error) (*originRecoveryImage, error) {
-	builder, err := scratch.newBuilder(ctx, dir, witness)
+	builder, err := scratch.newBuilder(ctx, dir, witness, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -569,6 +569,20 @@ func assertPublishedRelayStorageBytes(t *testing.T, rt *ServingRuntime) uint64 {
 				return err
 			}
 			expected += uint64(len(row.Key) + len(row.Value))
+			if rt.tarp.requiresOriginRecovery() {
+				pos := binary.BigEndian.Uint64(row.Key[len(lo)-8:])
+				reverseKey := tarpOriginalPositionKey(view.Generation, pos)
+				identity, err := view.Snapshot.Get(reverseKey)
+				if err != nil {
+					return err
+				}
+				forwardKey := tarpOriginalKey(view.Generation, identity)
+				content, err := view.Snapshot.Get(forwardKey)
+				if err != nil {
+					return err
+				}
+				expected += uint64(len(reverseKey) + len(identity) + len(forwardKey) + len(content))
+			}
 		}
 		return nil
 	}); err != nil {

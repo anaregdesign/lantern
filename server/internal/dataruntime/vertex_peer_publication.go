@@ -40,14 +40,20 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 	var items []graphcache.VertexItem[string, *pb.Vertex]
 	var overlappingPut *pendingVertexPutCut
 	if deleteName != "" {
-		if len(keys) == 0 || !certified {
+		if !certified {
 			return "", nil
 		}
 	} else {
 		var err error
 		putName, items, err = replicatedVertexPutItems(m.GetOp())
-		if err != nil || len(items) == 0 {
+		if err != nil {
 			return "", err
+		}
+		if len(items) == 0 {
+			if certified {
+				return s.publishEmptyPeerPut(ctx, m, putName)
+			}
+			return "", nil
 		}
 		if overPending {
 			keys = peerVertexItemKeys(items)
@@ -57,13 +63,17 @@ func (s *Executor) commitReplicatedGraphOnlyVertex(ctx context.Context, m *pb.Mu
 		if !certified {
 			return "", nil
 		}
-		if !s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
+		// An empty Delete publishes only Origin and Relay.
+		if len(keys) != 0 && !s.canUseGraphOnlyConnectedVertexCutLocked(keys) {
 			if len(items) != 1 || !items[0].CausalBarrier {
-				return "", nil
+				return "", localVertexStageWriteError(graphcache.ErrStoredVertexPutPreimage)
 			}
 			cut, err := s.pendingVertexPutCut(ctx, m, true)
-			if err != nil || cut == nil || !cut.oneLivePut {
+			if err != nil {
 				return "", err
+			}
+			if cut == nil || !cut.oneLivePut {
+				return "", localVertexStageWriteError(graphcache.ErrStoredVertexPutPreimage)
 			}
 			if _, err := s.exactVertexMutationCut(m, cut, false); err != nil {
 				return "", err

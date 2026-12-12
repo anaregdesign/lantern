@@ -162,6 +162,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "prepare-edge-add" {
 		os.Exit(runEdgeSetupCommand(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "restart-sentinel" {
+		if err := runRestartSentinel(os.Args[2:], os.Getenv("LANTERN_BENCH_AUTH_TOKEN")); err != nil {
+			fatalf("Receipt restart: %v", err)
+		}
+		return
+	}
 	var (
 		endpointsFlag   = flag.String("endpoints", "", "comma-separated Lantern endpoint URLs")
 		familyFlag      = flag.String("family", "", "receipt family (receipt_vertex_put, receipt_vertex_delete, receipt_edge_delete, receipt_edge_add)")

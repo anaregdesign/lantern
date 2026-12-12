@@ -57,9 +57,13 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	if err := ctx.Err(); err != nil {
 		return rpcwire.ContextError(err)
 	}
-	if m == nil || (m.GetSeq() == 0 && len(m.GetOrigin()) == 0 && m.GetHlc() == nil && m.GetOp() == nil) {
+	if m == nil || (m.GetSeq() == 0 && len(m.GetOrigin()) == 0 && m.GetHlc() == nil && m.GetOp() == nil && len(m.GetD4OriginalProof()) == 0) {
 		observation.outcome = "ignored"
 		return nil
+	}
+	proof := m.GetD4OriginalProof()
+	if len(proof) != 0 {
+		m = withoutAuthorProof(m)
 	}
 	if m.GetOp().GetEdgeCreateEffect() != nil {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("replication: Edge Create has no cluster-wide absence proof"))
@@ -123,8 +127,12 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 			return err
 		}
 	}
+	bind, err := s.admitIncomingOriginal(ctx, m, receiptEnvelope != nil, proof)
+	if err != nil {
+		return err
+	}
 	observation.preflightDone()
-	duplicate, pending, err := s.probeCommittedRemoteMutation(ctx, m, receiptEnvelope)
+	duplicate, pending, err := s.probeCommittedRemoteMutation(ctx, m, receiptEnvelope, bind)
 	if err != nil {
 		return err
 	}
@@ -136,7 +144,7 @@ func (s *Executor) ApplyMutation(ctx context.Context, m *pb.Mutation) (applyErr 
 	gate := s.lockPublicationGate("remote_apply", false)
 	defer gate.Unlock()
 	observation.acquired = true
-	result, err := s.publishRemoteMutation(ctx, m, receiptEnvelope)
+	result, err := s.publishRemoteMutation(ctx, m, receiptEnvelope, bind)
 	observation.afterPublish(result, s.pendingCount, err)
 	return err
 }

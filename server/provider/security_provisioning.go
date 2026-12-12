@@ -27,8 +27,9 @@ var errSecurityProvisioning = errors.New("security provisioning is invalid, inco
 // SecurityProvisionOptions controls the explicit creation ceremony. Operator
 // signing custody must live outside all serving input and state directories.
 type SecurityProvisionOptions struct {
-	OperatorDirectory string
-	ValidFor          time.Duration
+	OperatorDirectory        string
+	MachineOperatorPublicKey string
+	ValidFor                 time.Duration
 }
 
 type provisionedSecurityPeer struct {
@@ -76,7 +77,18 @@ func provisionSecurityWithWriter(ctx context.Context, options SecurityProvisionO
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	intent := security.ProvisioningOptions{Target: config.input.TargetPlatform, Now: now, End: now.Add(options.ValidFor), CleanupBy: now.Add(options.ValidFor + time.Minute), Image: image}
+	if options.MachineOperatorPublicKey != "" {
+		key, err := security.LoadMachineCredentialOperatorPublicKey(options.MachineOperatorPublicKey)
+		if err != nil {
+			return errSecurityProvisioning
+		}
+		intent.MachineOperator = key
+	}
+
 	for _, n := range config.input.Nodes {
+		if n.MachineOperatorSocket != "" && options.MachineOperatorPublicKey == "" {
+			return errSecurityProvisioning
+		}
 		// The historical authority retains a direct advertised-port default.
 		// Current local binding is applied separately on every invocation.
 		controlOrigin, _ := url.Parse(n.ControlOrigin)

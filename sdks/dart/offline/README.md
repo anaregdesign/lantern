@@ -610,9 +610,10 @@ boundary. Memory snapshots add independent opaque state in schema 8; SQLite
 schema 9 keeps one indexed BLOB cursor per partition. Legacy origin cursors do
 not establish scoped freshness. Migration/rebootstrap hides old confirmed rows
 as Unknown, preserves outbox records and requires authorized plural reads.
-The legacy `changeCursor`/`applyChangeChunk` and `LanternClientIdentitySource`
-remain historical/private-plane conformance surfaces; current public listeners
-reject their replication status/Subscribe calls. They cannot qualify public CDC.
+The `OfflineIdentitySource` port and `changeCursor`/`applyChangeChunk` APIs
+remain available for application-supplied identity sources, stored data
+migration, and adapter conformance. Use `LanternScopedChangeSource` to consume
+the Server's public CDC.
 
 Cancel foreground work on account/lifecycle transitions. Already delivered
 plaintext cannot be recalled while a device is offline; the application owns

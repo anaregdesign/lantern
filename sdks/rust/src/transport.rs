@@ -74,10 +74,6 @@ impl StreamOptions {
         self
     }
 
-    pub(crate) fn validate(self) -> Result<(), LanternError> {
-        self.deadline().map(|_| ())
-    }
-
     fn deadline(self) -> Result<Option<Instant>, LanternError> {
         if let Some(idle) = self.idle {
             validate_timeout(idle)?;

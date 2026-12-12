@@ -27,13 +27,15 @@ func graphSnapshotOriginTestFrames() []*pb.SnapshotResponse {
 	header.NamespaceFormat = keyspace.Version
 	header.CutoffSeqPerOrigin = nil
 	frames[1].GetVertex().GetVertex().Key = "data:installed"
-	first := snapshotorigin.AppendGraphRow(nil, hlc.NodeID{1}, 7)
-	second := snapshotorigin.AppendGraphRow(nil, hlc.NodeID{2}, 9)
+	first := snapshotorigin.AppendRow(nil, snapshotorigin.Row{Origin: hlc.NodeID{1}, LastSeq: 7})
+	second := snapshotorigin.AppendRow(nil, snapshotorigin.Row{Origin: hlc.NodeID{2}, LastSeq: 9, LastHLC: hlc.Timestamp{WallNs: 9, NodeID: hlc.NodeID{2}}})
 	var raw []byte
 	raw = append(raw, first...)
 	raw = append(raw, second...)
 	digest := sha256.Sum256(raw)
 	header.GraphOriginSection = &pb.SnapshotOriginSection{Count: 2, Sha256: digest[:]}
+	emptyRetirement := sha256.Sum256(nil)
+	header.RetiredD4Section = &pb.SnapshotRetiredD4Section{Sha256: emptyRetirement[:]}
 	frames[len(frames)-1].GetFooter().OriginCount = 2
 	chunk := func(start uint64, rows []byte) *pb.SnapshotResponse {
 		return &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_OriginChunk{
@@ -82,12 +84,15 @@ func checkGraphSnapshotOriginTestSource(t *testing.T, ctx context.Context, sourc
 		}
 		rows = append(rows, row)
 	}
-	want := []snapshotorigin.Row{{Origin: hlc.NodeID{1}, LastSeq: 7}, {Origin: hlc.NodeID{2}, LastSeq: 9}}
+	want := []snapshotorigin.Row{{Origin: hlc.NodeID{1}, LastSeq: 7}, {Origin: hlc.NodeID{2}, LastSeq: 9, LastHLC: hlc.Timestamp{WallNs: 9, NodeID: hlc.NodeID{2}}}}
 	if source.Count() != uint64(len(want)) || !slices.Equal(rows, want) {
 		t.Fatalf("sealed cutoff rows = %+v, want %+v", rows, want)
 	}
-	if seq, found, err := source.Point(ctx, hlc.NodeID{3}); err != nil || found || seq != 0 {
-		t.Fatalf("missing cutoff = %d/%t/%v", seq, found, err)
+	if point, found, err := source.Point(ctx, hlc.NodeID{3}); err != nil || found || point != (snapshotorigin.Row{}) {
+		t.Fatalf("missing cutoff = %v/%t/%v", point, found, err)
+	}
+	if point, found, err := source.Point(ctx, want[1].Origin); err != nil || !found || point != want[1] {
+		t.Fatalf("exact author cutoff = %v/%t/%v", point, found, err)
 	}
 }
 
@@ -175,7 +180,7 @@ func TestGraphSnapshotCountedOriginRefusesBeforeLiveAdmission(t *testing.T) {
 		"unnegotiated descriptor", "missing descriptor", "inline cutoffs", "bad header clock",
 		"moved chunk", "late chunk", "offset gap", "duplicate row", "empty chunk",
 		"partial row", "short section", "digest drift", "footer count drift", "declared size",
-		"unknown C2 Origin", "final transport error",
+		"unknown C2 Origin", "missing retirement section", "invalid retirement digest", "final transport error",
 	} {
 		t.Run(name, func(t *testing.T) {
 			frames := graphSnapshotOriginTestFrames()
@@ -188,6 +193,10 @@ func TestGraphSnapshotCountedOriginRefusesBeforeLiveAdmission(t *testing.T) {
 				negotiated = false
 			case "missing descriptor":
 				header.GraphOriginSection = nil
+			case "missing retirement section":
+				header.RetiredD4Section = nil
+			case "invalid retirement digest":
+				header.RetiredD4Section.Sha256[0] ^= 1
 			case "inline cutoffs":
 				header.CutoffSeqPerOrigin = map[string]uint64{"01000000000000000000000000000000": 7}
 			case "bad header clock":

@@ -29,7 +29,6 @@ export 'src/identity_consumer.dart'
         OfflineIdentityOperation,
         OfflineIdentitySource,
         OfflineIdentitySession;
-export 'src/lantern_identity_source.dart' show LanternClientIdentitySource;
 export 'src/memory_profile.dart';
 export 'src/memory_store.dart';
 export 'src/mutation_boundary_conformance.dart';

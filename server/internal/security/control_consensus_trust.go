@@ -76,10 +76,11 @@ type s2cOriginDescriptor struct {
 }
 
 type s2cBootstrap struct {
-	Genesis *s2TrustedGenesis
-	Members []s2cMember
-	Origins []s2cOriginDescriptor
-	Bounds  s2cBounds
+	Genesis         *s2TrustedGenesis
+	Members         []s2cMember
+	Origins         []s2cOriginDescriptor
+	Bounds          s2cBounds
+	MachineOperator [32]byte
 }
 
 // Owns detached immutable bootstrap inputs. Decoded data cannot construct it.
@@ -94,6 +95,7 @@ type s2cTrust struct {
 	logPolicyCache         *logPolicyCandidateCache
 	operationalPolicyCache *operationalPolicyCandidateCache
 	originDigests          map[uint32][32]byte
+	machineOperator        [32]byte
 }
 
 type s2cBasicScope struct {
@@ -138,6 +140,21 @@ func newS2CTrust(b s2cBootstrap) (*s2cTrust, error) {
 	if err != nil || !b.Bounds.valid() || b.Genesis == nil || b.Genesis.state == nil || b.Genesis.state.projection == nil || b.Genesis.state.projection.snapshot == nil || len(b.Origins) == 0 || len(b.Origins) > 31 {
 		return nil, errS2CTrust
 	}
+	if b.MachineOperator != ([32]byte{}) {
+		if !s2cValidPublicKey(b.MachineOperator) {
+			return nil, errS2CTrust
+		}
+		for _, m := range b.Members {
+			if m.PublicKey == b.MachineOperator {
+				return nil, errS2CTrust
+			}
+		}
+		for _, origin := range b.Origins {
+			if origin.PublicKey == b.MachineOperator || origin.Profile.Version != authorityAdmissionVersion {
+				return nil, errS2CTrust
+			}
+		}
+	}
 	g := b.Genesis.state
 	if g.projection.snapshot.LogPolicy() != nil || g.projection.snapshot.Image().OperationalPolicies != nil || g.slot != 0 || len(g.ledger) != 0 || g.membership != membership || g.projection.cut.Sequence != 1 || g.projection.cut.Previous != [32]byte{} {
 		return nil, errS2CTrust
@@ -156,7 +173,7 @@ func newS2CTrust(b s2cBootstrap) (*s2cTrust, error) {
 	if err != nil {
 		return nil, errS2CTrust
 	}
-	t := &s2cTrust{memberSet: membership, genesis: &s2TrustedGenesis{detached, b.Genesis.roots}, members: append([]s2cMember(nil), b.Members...), origins: append([]s2cOriginDescriptor(nil), b.Origins...), bounds: b.Bounds, originDigests: make(map[uint32][32]byte)}
+	t := &s2cTrust{memberSet: membership, genesis: &s2TrustedGenesis{detached, b.Genesis.roots}, members: append([]s2cMember(nil), b.Members...), origins: append([]s2cOriginDescriptor(nil), b.Origins...), bounds: b.Bounds, originDigests: make(map[uint32][32]byte), machineOperator: b.MachineOperator}
 	c := g.projection.cut
 	basic := s2cBasicScope{c.Domain, c.Cohort, c.Generation, c.Fences}
 	for _, member := range t.members {
@@ -199,14 +216,15 @@ func newS2CTrust(b s2cBootstrap) (*s2cTrust, error) {
 		}{basic, membership, o})
 	}
 	t.scope = s2cHash("protocol-scope", struct {
-		Version       uint16
-		Basic         s2cBasicScope
-		Genesis       [32]byte
-		Configuration S1ExecutionConfig
-		Members       [32]byte
-		Origins       []s2cOriginDescriptor
-		Bounds        s2cBounds
-	}{s2cVersion, basic, s2LocalCapsuleDigest(encoded), g.configuration, membership, t.origins, b.Bounds})
+		Version         uint16
+		Basic           s2cBasicScope
+		Genesis         [32]byte
+		Configuration   S1ExecutionConfig
+		Members         [32]byte
+		Origins         []s2cOriginDescriptor
+		Bounds          s2cBounds
+		MachineOperator [32]byte `json:",omitzero"`
+	}{s2cVersion, basic, s2LocalCapsuleDigest(encoded), g.configuration, membership, t.origins, b.Bounds, b.MachineOperator})
 	t.logPolicyCache = &logPolicyCandidateCache{owner: t, context: logPolicyCandidateCacheContext(t)}
 	t.operationalPolicyCache = &operationalPolicyCandidateCache{owner: t, context: operationalPolicyCandidateCacheContext(t)}
 	return t, nil

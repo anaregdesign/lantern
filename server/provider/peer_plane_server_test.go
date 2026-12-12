@@ -459,7 +459,6 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	waitPins(2)
 	assertRefused(1, full, false, connect.CodeUnavailable)
 	assertRefused(1, full, true, connect.CodeResourceExhausted)
-	assertRefused(0, identity, true, connect.CodeResourceExhausted)
 	waitPins(2)
 
 	live, cancelLive := open(fullRequest(relayCapacity + 1))
@@ -492,6 +491,8 @@ func TestPrivateSubscribeSharesHistoricalReplayCreditAndRefundsOnCancel(t *testi
 	_ = second.Close()
 	cancelRetry()
 	_ = retry.Close()
+	waitPins(0)
+	assertRefused(0, identity, true, connect.CodeInvalidArgument)
 	waitPins(0)
 
 	oversized := connect.NewRequest(&pb.SubscribeRequest{NamespaceFormat: strings.Repeat("x", peerSubscribeMaxRequestBytes+1)})
@@ -615,74 +616,58 @@ func TestPrivateSubscribeResumesLargeOriginFrontier(t *testing.T) {
 	}
 	check := func(rows map[string]uint64, want []*pb.Mutation, wantGap bool) {
 		t.Helper()
-		for _, projection := range []pb.SubscribeProjection{
-			pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
-			pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-		} {
-			req := connect.NewRequest(&pb.SubscribeRequest{
-				NamespaceFormat: keyspace.Version, Projection: projection, FromSeqPerOrigin: rows,
-			})
-			if width := proto.Size(req.Msg); width >= peerSubscribeMaxRequestBytes {
-				t.Fatalf("fixture vector width %d does not fit the ordinary server input limit", width)
-			}
-			req.Header().Set(peerauth.DomainHeader, wire.domain)
-			call, stop := context.WithCancel(ctx)
-			defer stop()
-			stream, err := client.Subscribe(call, req)
-			status := "ok"
-			if err == nil {
-				defer func() { _ = stream.Close() }()
-				if wantGap {
-					if stream.Receive() {
-						t.Fatalf("%v history gap emitted a frame", projection)
-					}
-					err = stream.Err()
-				}
-			}
-			if wantGap {
-				transient, detailErr := replicationstatus.IsTransientGap(err)
-				if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "gapped: origin") ||
-					transient || detailErr != nil {
-					t.Fatalf("%v history gap = %v, want FailedPrecondition", projection, err)
-				}
-				status = connect.CodeFailedPrecondition.String()
-			} else {
-				if err != nil {
-					t.Fatal(err)
-				}
-				for i, expected := range want {
-					if !stream.Receive() {
-						t.Fatalf("%v stopped at retained frame %d: %v", projection, i, stream.Err())
-					}
-					frame := stream.Msg()
-					if projection == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION {
-						if !proto.Equal(frame.GetMutation(), expected) {
-							t.Fatalf("full retained frame %d = %v, want %v", i, frame, expected)
-						}
-						continue
-					}
-					chunk := frame.GetIdentityChunk()
-					keys := chunk.GetVertexKeys()
-					if !bytes.Equal(chunk.GetOrigin(), expected.GetOrigin()) || chunk.GetSeq() != expected.GetSeq() ||
-						!proto.Equal(chunk.GetHlc(), expected.GetHlc()) || chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_PUT_VERTEX ||
-						!chunk.GetIsLast() || chunk.GetChunkIndex() != 0 || chunk.GetFirstItemIndex() != 0 ||
-						len(keys) != 1 || keys[0] != expected.GetOp().GetPutVertex().GetVertex().GetKey() {
-						t.Fatalf("identity retained frame %d = %v, want %x/%d", i, frame, expected.GetOrigin(), expected.GetSeq())
-					}
-				}
-			}
-			stop()
-			select {
-			case <-returned:
-			case <-ctx.Done():
-				t.Fatal("subscription did not return after cancellation", ctx.Err())
-			}
-			if pins := rt.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
-				t.Fatalf("%v retained %d Graph pins after returning", projection, pins)
-			}
-			t.Logf("SUBSCRIBE projection=%v cursor_rows=%d request_bytes=%d replayed=%d status=%s",
-				projection, len(rows), proto.Size(req.Msg), len(want), status)
+		req := connect.NewRequest(&pb.SubscribeRequest{
+			NamespaceFormat: keyspace.Version, FromSeqPerOrigin: rows,
+		})
+		if width := proto.Size(req.Msg); width >= peerSubscribeMaxRequestBytes {
+			t.Fatalf("fixture vector width %d does not fit the ordinary server input limit", width)
 		}
+		req.Header().Set(peerauth.DomainHeader, wire.domain)
+		call, stop := context.WithCancel(ctx)
+		defer stop()
+		stream, err := client.Subscribe(call, req)
+		status := "ok"
+		if err == nil {
+			defer func() { _ = stream.Close() }()
+			if wantGap {
+				if stream.Receive() {
+					t.Fatalf("history gap emitted a frame")
+				}
+				err = stream.Err()
+			}
+		}
+		if wantGap {
+			transient, detailErr := replicationstatus.IsTransientGap(err)
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "gapped: origin") ||
+				transient || detailErr != nil {
+				t.Fatalf("history gap = %v, want FailedPrecondition", err)
+			}
+			status = connect.CodeFailedPrecondition.String()
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, expected := range want {
+				if !stream.Receive() {
+					t.Fatalf("stopped at retained frame %d: %v", i, stream.Err())
+				}
+				frame := stream.Msg()
+				if !proto.Equal(frame.GetMutation(), expected) {
+					t.Fatalf("retained frame %d = %v, want %v", i, frame, expected)
+				}
+			}
+		}
+		stop()
+		select {
+		case <-returned:
+		case <-ctx.Done():
+			t.Fatal("subscription did not return after cancellation", ctx.Err())
+		}
+		if pins := rt.GraphStore().StorageObservation().GraphReadViews; pins != 0 {
+			t.Fatalf("retained %d Graph pins after returning", pins)
+		}
+		t.Logf("SUBSCRIBE projection=full cursor_rows=%d request_bytes=%d replayed=%d status=%s",
+			len(rows), proto.Size(req.Msg), len(want), status)
 	}
 
 	first, other := origin(0), origin(1)

@@ -51,6 +51,26 @@ func TestRelayDeliveryBudgetPreservesDenseGraphAndFallbackArms(t *testing.T) {
 	rich.release()
 }
 
+func TestRelayDeliverySignedProofChargeSurvivesGraphReservation(t *testing.T) {
+	budget := newRelayDeliveryBudget()
+	delivery := &relayDelivery{budget: budget}
+	if err := delivery.reserveOriginalProof(); err != nil {
+		t.Fatal(err)
+	}
+	if err := delivery.reserveGraph(walwire.GraphDecodeShape{ProtobufBytes: 1024, Messages: 3, Fields: 4}, 0); err != nil ||
+		delivery.decodedBytes <= relayOriginalProofWorkspaceBytes || delivery.fallback {
+		t.Fatalf("Graph reservation did not retain the proof charge: %+v / %v", delivery, err)
+	}
+	if budget.decoded.TryAcquire(budget.decodedLimit - delivery.decodedBytes + 1) {
+		t.Fatal("signed Graph did not hold both decoder charges")
+	}
+	delivery.release()
+	if !budget.decoded.TryAcquire(budget.decodedLimit) {
+		t.Fatal("closing the signed delivery did not release its full decoder charge")
+	}
+	budget.decoded.Release(budget.decodedLimit)
+}
+
 type relayRawWaitContext struct {
 	context.Context
 	started chan struct{}

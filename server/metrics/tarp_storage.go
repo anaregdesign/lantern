@@ -51,7 +51,7 @@ func newTarpStorageCollector() *tarpStorageCollector {
 				func(s tarpstorage.Observation) uint64 { return s.GraphRetiredQueryReadViews }),
 			gauge("graph_retired_pinned_generations", "Distinct retired GraphStore physical generations held by open GraphStore read views.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphRetiredPinnedGenerations }),
-			gauge("graph_snapshot_generation_reservations", "Occupied logical GraphStore Snapshot generation slots (0 or 1), including abandoned generations until their reclamation completes.",
+			gauge("graph_snapshot_generation_reservations", "Occupied logical GraphStore Snapshot generation slots (0 or 1), including abandoned candidates and replaced generations until logical reclamation completes.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphSnapshotGenerationReservations }),
 			gauge("graph_source_retirement_pending_pairs", "Source primary and order pairs remaining in the acknowledged GraphStore retirement.",
 				func(s tarpstorage.Observation) uint64 { return s.GraphSourceRetirementPendingPairs }),

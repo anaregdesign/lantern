@@ -72,6 +72,72 @@ def require(condition, message):
         raise Refused(message)
 
 
+def author_preparer_layouts(command, service):
+    config = ("bind", "/run/lantern-config", True)
+    spool = ("volume", "/var/lib/lantern-snapshot-spool", True)
+    native = {config, ("volume", "/state", False), ("volume", "/var/lib/lantern-author", False)}
+    if command == ["data-author", "enrollment"]:
+        return "enrollment", ({config, spool},)
+    if command == ["data-author", "status", "--target", "/state/graph", "--json"]:
+        return "status", (native,)
+    if command == ["data-author", "propose-genesis", "--target", "/state/graph",
+                   "--plan", "/run/lantern-config/data-author-genesis-plan.json",
+                   "--roster", "/run/lantern-config/data-author-genesis-roster.json", "--base64"] and service == "lantern-0":
+        return "propose-genesis", (native, native | {spool})
+    if (isinstance(command, list) and len(command) == 11 and command[:5] == ["data-author", "init", "--target", "/state/graph", "--domain-sha256"]
+            and command[6] == "--member-id" and command[8] == "--public-key" and command[10] == "--json"
+            and all(isinstance(command[i], str) and re.fullmatch(f"[0-9a-f]{{{width}}}", command[i])
+                    for i, width in ((5, 64), (7, 32), (9, 64)))):
+        return "init", (native | {spool},)
+    return "", ()
+
+
+def owned_author_preparer(row, project, image, owner):
+    if not (HEX64.fullmatch(row[0]) and row[1] == row[7] == image and row[2] == owner
+            and row[5] in SERVICES and row[10] == "True" and row[12] == '["/app/lantern"]'
+            and re.fullmatch(r"lantern-owned-init\.[A-Za-z0-9]+", row[11])):
+        return False
+    try:
+        profile = json.loads(row[13])
+    except (TypeError, ValueError):
+        return False
+    fixed = {"NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False,
+             "AutoRemove": False, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"],
+             "PidsLimit": 64, "PortBindingCount": 0, "VolumesFromCount": 0, "NoTmpfs": True,
+             "PublishAllPorts": False, "BindCount": 0}
+    if (not isinstance(profile, dict) or set(profile) != set(fixed) | {"CapAdd", "Cmd", "Mounts", "HostMounts"}
+            or any(type(profile[key]) is not type(value) or profile[key] != value for key, value in fixed.items())
+            or profile["CapAdd"] not in (None, [])):
+        return False
+    operation, layouts = author_preparer_layouts(profile["Cmd"], row[5])
+    if not operation or row[8] != f"/{project}-{row[5]}-author-{operation}":
+        return False
+    requested, effective = profile["HostMounts"], profile["Mounts"]
+    if not isinstance(requested, list) or not isinstance(effective, list) or len(requested) != len(effective):
+        return False
+    req, eff, volume_names = set(), set(), set()
+    for mount in requested:
+        if (not isinstance(mount, dict) or set(mount) != {"Type", "Target", "ReadOnly", "NoCopy"}
+                or mount["Type"] not in ("bind", "volume") or not isinstance(mount["Target"], str)
+                or type(mount["ReadOnly"]) is not bool or mount["NoCopy"] is not (mount["Type"] == "volume")):
+            return False
+        req.add((mount["Type"], mount["Target"], mount["ReadOnly"]))
+    for mount in effective:
+        if (not isinstance(mount, dict) or set(mount) != {"Type", "Destination", "RW", "Name"}
+                or mount["Type"] not in ("bind", "volume") or not isinstance(mount["Destination"], str)
+                or type(mount["RW"]) is not bool):
+            return False
+        if mount["Type"] == "volume":
+            name = mount["Name"]
+            if not isinstance(name, str) or not re.fullmatch(re.escape(project) + r"_[A-Za-z0-9_.-]+", name) or name in volume_names:
+                return False
+            volume_names.add(name)
+        elif mount["Name"] not in ("", None):
+            return False
+        eff.add((mount["Type"], mount["Destination"], not mount["RW"]))
+    return len(req) == len(requested) and req == eff and req in layouts
+
+
 def require_compose_version(value):
     # Compose v5 retains the v2 CLI; Desktop stable builds add -desktop.N.
     require(re.fullmatch(
@@ -818,12 +884,14 @@ class Qualification:
                     and re.fullmatch(r"lantern-owned-init\.[A-Za-z0-9]+", row[11]) is not None
                     and row[12] == '["/bin/sh"]' and command.get("argc") == 5
                     and command.get("kind") == "-c" and command.get("fixture") == "fixture"
-                    and command.get("owner") == self.owner and command.get("count") in ("6", "9"))
+                    and command.get("owner") == self.owner and command.get("count") in ("9", "12"))
+        if row[9] == "compose-author-preparer":
+            return owned_author_preparer(row, self.args.campaign, self.image_id, self.owner)
         if row[5] in SERVICES and row[1] == self.image_id and row[2] == self.owner:
             if row[9] == "compose-security-initializer":
                 return (row[7] == self.image_id and row[8] == f"/{self.args.campaign}-{row[5]}-security-init"
                         and row[10] == "True" and re.fullmatch(r"lantern-owned-init\.[A-Za-z0-9]+", row[11]) is not None
-                        and row[12] == '["/app/lantern"]' and row[13] == '["init-security"]')
+                        and row[12] == '["/app/lantern"]' and row[13] == '["init-security","--data-author"]')
             return row[7] == self.image_ref and row[10] != "True"
         if row[5] == "prometheus" and self.prometheus_ref and row[7] == self.prometheus_ref:
             if self.prometheus_ref not in self.auxiliary_images:
@@ -872,6 +940,21 @@ class Qualification:
                     '{"argc":{{len .Config.Cmd}},"kind":{{json (index .Config.Cmd 0)}},'
                     '"fixture":{{json (index .Config.Cmd 2)}},"owner":{{json (index .Config.Cmd 3)}},'
                     '"count":{{json (index .Config.Cmd 4)}}}'
+                    '{{else if eq (index .Config.Labels "lantern.owner") "compose-author-preparer"}}'
+                    '{"Cmd":{{json .Config.Cmd}},"NetworkMode":{{json .HostConfig.NetworkMode}},'
+                    '"ReadonlyRootfs":{{json .HostConfig.ReadonlyRootfs}},"Privileged":{{json .HostConfig.Privileged}},'
+                    '"AutoRemove":{{json .HostConfig.AutoRemove}},"CapDrop":{{json .HostConfig.CapDrop}},'
+                    '"CapAdd":{{json .HostConfig.CapAdd}},"SecurityOpt":{{json .HostConfig.SecurityOpt}},'
+                    '"PidsLimit":{{json .HostConfig.PidsLimit}},"PortBindingCount":{{len .HostConfig.PortBindings}},'
+                    '"VolumesFromCount":{{len .HostConfig.VolumesFrom}},"NoTmpfs":{{eq (' + tmpfs + ') "null" "{}"}},'
+                    '"PublishAllPorts":{{json .HostConfig.PublishAllPorts}},"BindCount":{{len .HostConfig.Binds}},'
+                    '"HostMounts":[{{range $i,$mount := .HostConfig.Mounts}}{{if $i}},{{end}}'
+                    '{"Type":{{json $mount.Type}},"Target":{{json $mount.Target}},'
+                    '"ReadOnly":{{if $mount.ReadOnly}}true{{else}}false{{end}},'
+                    '"NoCopy":{{if and $mount.VolumeOptions $mount.VolumeOptions.NoCopy}}true{{else}}false{{end}}}{{end}}],'
+                    '"Mounts":[{{range $i,$mount := .Mounts}}{{if $i}},{{end}}'
+                    '{"Type":{{json $mount.Type}},"Destination":{{json $mount.Destination}},'
+                    '"RW":{{json $mount.RW}},"Name":{{json $mount.Name}}}{{end}}]}'
                     '{{else if eq (index .Config.Labels "lantern.owner") "compose-bind-identity-probe"}}'
                     '{"Cmd":{{json .Config.Cmd}},"NetworkMode":{{json .HostConfig.NetworkMode}},'
                     '"ReadonlyRootfs":{{json .HostConfig.ReadonlyRootfs}},"Privileged":{{json .HostConfig.Privileged}},'

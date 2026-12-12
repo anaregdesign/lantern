@@ -209,6 +209,9 @@ func verifyHistoricalH(t *s2cTrust, encoded []byte) (*s2cHistoricalH, error) {
 	if bytes.HasPrefix(encoded, []byte(logPolicyCandidateMagic)) {
 		return verifyLogPolicyCandidate(t, encoded)
 	}
+	if bytes.HasPrefix(encoded, []byte(machineHistoricalMagic)) {
+		return verifyMachineHistoricalH(t, encoded)
+	}
 	if bytes.HasPrefix(encoded, []byte(configuredTrustMagic)) {
 		return verifyConfiguredTrustH(t, encoded)
 	}
@@ -264,7 +267,7 @@ func verifyHistoricalH(t *s2cTrust, encoded []byte) (*s2cHistoricalH, error) {
 		return nil, errS2CHistorical
 	}
 	a := &s1VerifiedAuthorization{h.Authentication, h.Lineage, h.CredentialEvidence, h.PurposeEvidence, h.PurposeBinding, h.Consume, h.CredentialDeadline, h.PurposeDeadline, nil}
-	handoff := &S1Handoff{h.ID, operation, h.OriginDigest, h.Serial, a, nil}
+	handoff := &S1Handoff{h.ID, operation, h.OriginDigest, h.Serial, a, nil, nil}
 	if !handoff.valid(t.genesis.state.projection.cut) || handoff.digest() != h.Value {
 		return nil, errS2CHistorical
 	}

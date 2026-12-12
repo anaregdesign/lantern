@@ -20,6 +20,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/historycoverage"
 )
 
 func receiptWALUnionGraphFixture(op *pb.MutationOp) *pb.Mutation {
@@ -36,6 +37,76 @@ func receiptWALUnionGraphFixture(op *pb.MutationOp) *pb.Mutation {
 		m.TombstoneExpiration = timestamppb.New(time.Unix(1730003600, 0))
 	}
 	return m
+}
+
+func TestRelayOriginalProofChangesChainAndPreservesCanonicalDigest(t *testing.T) {
+	_, receipt := receiptEdgeDeleteCodecFixture(t, nil)
+	graph := receiptWALUnionGraphFixture(&pb.MutationOp{Op: &pb.MutationOp_PutVertex{
+		PutVertex: &pb.PutVertexRequest{Vertex: &pb.Vertex{Key: "signed"}},
+	}})
+	for _, tc := range []struct {
+		name string
+		op   mutationlog.MutationOp
+	}{{"Graph", graph}, {"Receipt", receipt}} {
+		t.Run(tc.name, func(t *testing.T) {
+			const chainPrefix = 32
+			unsigned, err := encodeRelayRecordWithProofSpace(tc.op, chainPrefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, ok := graphMutationFromLog(tc.op)
+			if !ok {
+				t.Fatal("fixture has no Original")
+			}
+			before, err := tarpLocalOriginalForRecord(tc.op, unsigned[chainPrefix:], m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statement, err := historycoverage.OriginalForMutation(m, before.digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof, err := (historycoverage.OriginalProof{Domain: [32]byte{1}, Certificate: [32]byte{2},
+				Epoch: 3, Original: statement, Signature: [64]byte{4}}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			unsignedDigest := tarpEntryDigest([32]byte{}, 1, unsigned[chainPrefix:])
+			sealed, err := appendTarpRelayProof(unsigned, chainPrefix, proof)
+			if err != nil || len(sealed)-len(unsigned) != len(proof) {
+				t.Fatalf("seal original: %v", err)
+			}
+			raw := sealed[chainPrefix:]
+			signedDigest := tarpEntryDigest([32]byte{}, 1, raw)
+			if signedDigest == unsignedDigest {
+				t.Fatal("retained chain did not include the proof")
+			}
+			decoded, err := decodeReceiptWALUnion(raw)
+			carrier, signed := decoded.(*nativeRelayOriginal)
+			if err != nil || !signed || !bytes.Equal(carrier.proof[:], proof) {
+				t.Fatalf("replay did not retain the exact proof: %T %v", decoded, err)
+			}
+			frame, err := subscribeMutationFrame(decoded)
+			if err != nil || !bytes.Equal(frame.GetMutation().GetD4OriginalProof(), proof) {
+				t.Fatalf("private relay lost the retained proof: %v", err)
+			}
+			projection, ok := graphMutationFromLog(decoded)
+			if !ok || len(projection.GetD4OriginalProof()) != 0 {
+				t.Fatal("graph projection carried a private relay proof")
+			}
+			if got, err := tarpLocalOriginalForRecord(decoded, raw, projection); err != nil || got != before {
+				t.Fatalf("signed record changed canonical Original: %+v %v", got, err)
+			}
+			encodedAgain, err := encodeRelayRecord(decoded, chainPrefix)
+			if err != nil || !bytes.Equal(encodedAgain, sealed) {
+				t.Fatalf("signed record did not round-trip exactly: %v", err)
+			}
+			raw[len(raw)-1] ^= 1
+			if tarpEntryDigest([32]byte{}, 1, raw) == signedDigest || !bytes.Equal(carrier.proof[:], proof) {
+				t.Fatal("proof tampering escaped the chain or altered the decoded owner")
+			}
+		})
+	}
 }
 
 func receiptWALUnionGraphHLC(m *pb.Mutation) hlc.Timestamp {

@@ -187,7 +187,7 @@ func TestEdgeFoldsShareOnlySuccessfulPinnedSourceOrder(t *testing.T) {
 	}
 	before = gets()
 	folded := 0
-	for edge, err := range rows.FoldedEdges(ctx, cut, "", time.Time{}) {
+	for edge, err := range rows.OrderedFoldedEdges(ctx, cut, "", time.Time{}) {
 		if err != nil || edge.Detail.Weight != 1 {
 			t.Fatalf("range fold returned %+v, %v", edge, err)
 		}

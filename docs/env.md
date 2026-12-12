@@ -69,8 +69,8 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_BACKUP_ENABLED` | bool | `false` | Periodically produce private recovery points containing a native Tarp image and a verified cut. Requires LANTERN_BACKUP_DIR. |
 | `LANTERN_BACKUP_INSTANCE_ID` | string | (empty) | Stable producer identity for backup discovery and retention. Defaults to the hostname. |
 | `LANTERN_BACKUP_INTERVAL` | duration | `5m0s` | Backup production cadence (Go duration). |
-| `LANTERN_BACKUP_RESTORE_ON_START` | bool | `true` | Allow graph-only startup to recover a missing data directory from this instance’s newest private point. Receipt restart requires an existing Tarp database. Use restore-graph-store with an independent final cut to recover a lost receipt volume. |
-| `LANTERN_BACKUP_RESTORE_REQUIRED` | bool | `false` | In graph-only mode, require an initialized Lantern database or restore a missing directory from its private recovery point. Receipt fresh initialization rejects required restore. |
+| `LANTERN_BACKUP_RESTORE_ON_START` | bool | `true` | Allow standalone GraphOnly startup to recover a missing data directory from this instance’s newest private point. Replicated GraphOnly startup and Receipt restart require an existing Graph store. Use restore-graph-store with an independent final cut for destructive loss. |
+| `LANTERN_BACKUP_RESTORE_REQUIRED` | bool | `false` | In standalone GraphOnly mode, require an initialized Graph store, including one restored from a private recovery point. Receipt fresh initialization rejects required restore. |
 | `LANTERN_BACKUP_RETAIN` | int | `3` | How many valid backups owned by this instance to keep, newest first (0 keeps all). |
 | `LANTERN_BACKUP_SNAPSHOT_MAX_LIFETIME` | duration | `0s` | Maximum lifetime of a stored public logical BackupSnapshot, including blocked writes (0s = no server-imposed lifetime). |
 | `LANTERN_BLOCK_PROFILE_RATE` | int | `0` | runtime.SetBlockProfileRate in nanoseconds between samples (0 = disabled). |
@@ -78,19 +78,26 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_CDC_ENABLED` | string | `true` | Exact true or false. Enables public scoped WatchChanges; never enables private Subscribe on the public listener. |
 | `LANTERN_COMMIT` | string | (empty) | Overrides the commit label reported in lantern_build_info. |
 | `LANTERN_CORS_ALLOWED_ORIGINS` | string | (empty) | Comma-separated browser origins allowed by CORS (e.g. the admin SPA origin); empty disables CORS. |
+| `LANTERN_DATA_AUTHOR_CUSTODY_FILE` | string | (empty) | Absolute independent checkpoint for a D4-enrolled Graph. Required for every configured native data peer listener, explicit enrolled restore, and stopped-node author commands. Keep it outside Graph, Search, and Backup storage. |
+| `LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE` | string | (empty) | Absolute clean path to the signed empty genesis certificate for an explicitly enrolled native peer's first start. OIDC requires initialized provisioned authority. Requires the roster file. Both settings can be removed after activation. A retry with both settings requires the exact already selected genesis and roster. |
+| `LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE` | string | (empty) | Absolute clean path to the exact signed data membership roster named by the first-start genesis certificate. Set both genesis files together. |
+| `LANTERN_DATA_AUTHOR_SNAPSHOT_ARTIFACT_FILE` | string | (empty) | Absolute private file holding the exact operator-approved Snapshot of this donor's selected D4 successor. Set with LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR to publish over the private workload listener. |
+| `LANTERN_DATA_AUTHOR_SNAPSHOT_SPOOL_DIR` | string | (empty) | Absolute resolved pre-existing 0700 directory reserved for sealing one authored Snapshot. Use a directory dedicated to donor publication. The ordinary Snapshot staging limit also bounds the exported artifact. |
 | `LANTERN_DATA_DIR` | string | `tarp.db` | Node-owned Tarp database directory for graph, replication and optional receipts. Reuse the same volume on restart. Each node needs a separate directory. |
 | `LANTERN_DEFAULT_TTL_SECONDS` | int | `60` | Reported in GetServerStatus and startup logs only; RPC writes without an expiration are permanent (decay is opt-in per write, #523). |
 | `LANTERN_DELETE_BY_PREFIX_DEFAULT_LIMIT` | uint32 | `10000` | Deletion cap used when DeleteVerticesByPrefix leaves limit unset. |
 | `LANTERN_DELETE_BY_PREFIX_MAX_LIMIT` | uint32 | `100000` | Ceiling DeleteVerticesByPrefix's limit is clamped to. |
 | `LANTERN_DRAIN_DELAY_SECONDS` | int | `0` | Zero-drop rolling-update window: keep serving this long after readiness flips NOT_SERVING (0 = disabled). |
-| `LANTERN_GC_EDGE_BUDGET` | int | `0` | Maximum tails examined per tick for zero-weight or dangling Edge cleanup (0 = full sweep). Tarp TTL reclamation uses its own row and byte batches. |
+| `LANTERN_GC_EDGE_BUDGET` | int | `0` | Maximum tails examined per tick for zero-weight or dangling Edge cleanup (0 = full sweep). Lantern durable TTL reclamation uses its own row and byte batches. |
 | `LANTERN_GC_INTERVAL_SECONDS` | int | `60` | Interval in seconds for online TTL reclamation and the Edge cleanup sweep. |
 | `LANTERN_GRAPH_MIXED_ROW_RUN_SCRATCH_BYTES` | int | `0` | Optional logical byte limit for overlapping GraphStore sort-run files of a new local receipt-backed MutateGraph. Zero disables the limit. Applies to serving after fresh initialization or restart; ordinary in-memory coalescing remains available. |
+| `LANTERN_GRAPH_READ_WORK_LIMIT` | uint64 | `1000000` | Positive per-request bound on range seeks, physical key visits, and attachment or Source probes for durable GetEdges, Scan, Count, prefix Delete discovery (including dry-run), and Edge Create collision or replacement proof. Skipped rows and publication retries consume the same budget. |
 | `LANTERN_GRAPH_SNAPSHOT_SPOOL_DIR` | string | (empty) | Canonical resolved absolute path to a pre-existing private 0700 directory owned by the server identity for graph-only Snapshot staging; symlink components are rejected. Required with the private peer plane in graph-only mode; configure a dedicated spool path. Pump and anti-entropy share one installer; each attempt takes the directory owner lease. |
 | `LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_DISK_BYTES` | string | `0` | Positive logical disk budget for graph-only Snapshot frame, index, sort and merge files, charged in 4096-byte extents plus 4096 bytes per file including the owner lease. Required with the spool directory; zero/empty settings disable staging only when graph-only HA is disabled. Staged data remains invisible until the active Tarp generation changes. |
 | `LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES` | string | `0` | Positive finite graph-only Snapshot protobuf frame limit, no larger than the configured disk allowance, required with an explicit spool directory and disk budget. Decoded frame, contribution rows and per-frame maps consume additional memory; this is not a whole-heap quota. Independent of public request/send caps. |
 | `LANTERN_GRAPH_TARP_BTREE_MEMORY_BUDGET_BYTES` | int | `0` | Node-owned Graph Tarp B+tree workspace in bytes, including maintenance. The minimum is 1 MiB. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands. |
 | `LANTERN_GRAPH_TARP_VALUE_CACHE_BUDGET_BYTES` | int | `0` | Node-owned Graph Tarp logical value LRU budget in bytes. The minimum is 33 MiB plus 80 bytes to preserve record admission. Zero selects the engine default (128 MiB). Used by serving and offline Graph commands. |
+| `LANTERN_GRAPH_VERTEX_DECODE_CACHE_BUDGET_BYTES` | uint64 | `0` | Logical byte budget for optional decoded Vertex reuse by serving point reads. Stored attachments are verified even on hits. Zero bypasses reuse. |
 | `LANTERN_ILLUMINATE_MAX_K` | int | `1024` | Upper bound on the Illuminate k parameter. |
 | `LANTERN_ILLUMINATE_MAX_STEP` | int | `16` | Upper bound on the Illuminate BFS step parameter. |
 | `LANTERN_LLM_API_KEY` | string | (empty) | Secret for LANTERN_LLM_AUTH=api-key; leave empty for the token auth modes. |
@@ -120,17 +127,10 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_MUTATION_LOG_RETAINED_BYTES` | int | `0` | Logical key and value byte cap for the selected durable relay suffix. Zero uses only the entry limit. Positive values must be at least 33 MiB. |
 | `LANTERN_MUTATION_LOG_SUBSCRIBER_BUFFER` | int | `512` | Per-subscriber outbound channel depth; a subscriber that falls further behind is gapped. |
 | `LANTERN_MUTEX_PROFILE_FRACTION` | int | `0` | runtime.SetMutexProfileFraction sampling rate (0 = disabled; has runtime cost). |
-| `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) node identity for HLC/replication; generated and persisted on first open in graph-only mode. Receipt-enabled nodes require an explicit matching identity. |
-| `LANTERN_PEERS` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_CA_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
+| `LANTERN_NODE_ID` | string | (empty) | Stable nonzero 32-hex-char (16-byte) Graph Origin. Native peer mode generates and binds it with data-author init. A supplied identity must match the native state. Standalone Receipt requires an explicit matching identity. |
 | `LANTERN_PEER_CERT_FILE` | string | (empty) | Absolute workload certificate with the approved URI SAN and pinned SPKI. Separate from public TLS identity. |
-| `LANTERN_PEER_CLIENT_CERT_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_CLIENT_KEY_FILE` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_DEFAULT_PORT` | string | `50051` | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
 | `LANTERN_PEER_DEPLOYMENT` | string | (empty) | Nonzero deployment ID, exactly 32 lowercase hexadecimal characters, bound into signed membership. |
-| `LANTERN_PEER_DISCOVERY` | string | `static` | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_DISCOVERY_INTERVAL_MS` | int | `10000` | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
-| `LANTERN_PEER_DNS_NAME` | string | (empty) | Legacy peer setting. HA uses the dedicated workload listener and signed membership; static/DNS origins and legacy credentials are rejected. |
+| `LANTERN_PEER_DISCOVERY_INTERVAL_MS` | int | `10000` | Polling interval for eligible peer origins from signed workload membership, in milliseconds. |
 | `LANTERN_PEER_KEY_FILE` | string | (empty) | Absolute private workload key matching the admitted certificate. |
 | `LANTERN_PEER_LISTEN_ADDR` | string | (empty) | Dedicated private workload host:port. Enables only replication peer APIs, with TLS 1.3 and mutual certificates. Private OFF on Linux amd64/arm64 and Darwin arm64 also requires the declared read-only `/etc/ntp.conf` input (`server time.asia.apple.com`); OIDC borrows authority time. Standalone OFF has no source dependency. |
 | `LANTERN_PEER_MEMBERSHIP_FILE` | string | (empty) | Absolute signed operator membership manifest; reloaded periodically. At most a ten-minute lifetime. |
@@ -148,7 +148,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_RECEIPT_EPOCH` | string | (empty) | Nonzero 32-hex-character deployment epoch required by fresh/restart mode and immutable for restart. |
 | `LANTERN_RECEIPT_MAX_BYTES` | int | `0` | Positive retained-receipt logical-byte cap required by fresh/restart mode and immutable for restart. |
 | `LANTERN_RECEIPT_MAX_ENTRIES` | int | `0` | Positive retained-receipt entry cap required by fresh/restart mode and immutable for restart. |
-| `LANTERN_RECEIPT_MODE` | string | `graph-only` | Select graph-only (default), fresh receipt initialization or receipt restart in the node-owned Tarp database. Receipt capability and status become available after runtime, recovery, replication, Snapshot, backup and authentication certification. GetReceiptCapability reports the operations enabled at that endpoint. |
+| `LANTERN_RECEIPT_MODE` | string | `graph-only` | Select graph-only (default), standalone fresh Receipt initialization or Receipt restart. Native peer mode initializes its Receipt ledger through stopped D4 author enrollment and serves with restart. GetReceiptCapability reports the operations enabled by the certified endpoint. |
 | `LANTERN_RECEIPT_RETENTION` | duration | `0s` | Receipt retention policy required by fresh/restart mode: a millisecond-aligned Go duration from 1h through 720h, immutable for restart. |
 | `LANTERN_REFLECTION` | bool | `true` | Serve gRPC server reflection on the primary listener. |
 | `LANTERN_SCAN_DEFAULT_LIMIT` | uint32 | `1000` | Page size used when a Scan* request leaves limit unset. |
@@ -184,7 +184,7 @@ namespace isolation alone does not prove asynchronous policy freshness. See [ADR
 | `LANTERN_SECURITY_CONFIG_JSON` | string | (empty) | Required complete declarative OIDC input (at most 120 KiB) for provision-security, init-security and every start/restart: public origin, material_root, persistence root, target platform, fixed nodes, initial administrator and an explicit issuers array. Current Issuer profiles, secrets, TLS, roots/private origins and exact proxy boundaries come from this supplied input. Durable material stores identity/trust only; normal startup requires intact state and never falls back to a saved configuration. Issuer changes reconcile through certified native authority before readiness and add no Principals/Roles/grants. Never log this value or mix it with separate OIDC/security, TLS-file or CDC settings. OFF rejects any present input. |
 | `LANTERN_SHUTDOWN_TIMEOUT_SECONDS` | int | `30` | Graceful-shutdown drain budget for in-flight requests before a hard close. |
 | `LANTERN_SLOW_RPC_THRESHOLD_MS` | int | `500` | RPCs slower than this emit a warn-level "slow rpc" log line (0 disables). |
-| `LANTERN_STORAGE_VOLUME_BUDGET_BYTES` | uint64 | `0` | Per-filesystem cap on concurrent accounted scratch bytes within the Server process (0 disables shared admission). Covers the exact prepared native Backup image and cut metadata allowance, GraphOnly and Receipt Snapshot receive spools, and sort runs, staged input and candidate DATA for fresh prepared Graph and Receipt publication. Also covers relationship proof spills during namespaced native Receipt Snapshot receive, retired Receipt union proof spills and replay spools during installation, counted Resume donor proof sort runs, and overlapping Origin recovery images for fresh local and peer writers and fresh native Snapshot selection. An underfit Backup refuses before copy or pruning. Startup and repair of an accepted Original use separate Origin accounting. This cap is not physical preallocation: filesystem space for startup, index and publication metadata, other verification workspace, published data and retained backups have independent requirements. |
+| `LANTERN_STORAGE_VOLUME_BUDGET_BYTES` | uint64 | `0` | Per-filesystem fresh admission cap for accounted scratch bytes (0 disables shared admission). Covers prepared native Backup, detached native images for startup and command-line Restore, native Snapshot receive and install, counted Resume proof sorts, staged input and candidate DATA, and file-backed Origin images from cold serving startup through replacement and close. Compulsory committed Relay and Receipt verification spills and accepted Origin repair also count against the same serving owner and can reduce fresh headroom to zero. A reservation is logical and physical filesystem space remains necessary for these writes, engine workspace and publication metadata, published data, and retained backups. |
 | `LANTERN_STRICT_CONFIG` | bool | `false` | Refuse to boot when any LANTERN_* value is malformed or an unknown LANTERN_* variable is set. |
 | `LANTERN_TLS_CERT_FILE` | string | (empty) | PEM certificate path; setting cert + key enables TLS on the public primary listener. Private workload mTLS uses its separate identity and trust settings. |
 | `LANTERN_TLS_CLIENT_CA_FILE` | string | (empty) | PEM client-CA bundle path; setting it additionally enables mTLS client verification. |
@@ -207,3 +207,17 @@ Unknown or case-variant `LANTERN_AUTH_*` keys are also rejected. Remove these se
 |---|---|
 | `LANTERN_AUTH_EXEMPT_REFLECTION` | The static-token reflection exemption is unsupported. OIDC reflection requires current schema.read authority. |
 | `LANTERN_AUTH_TOKENS` | Static token lists are unsupported. Use current OIDC API or named machine credentials. |
+
+## Retired peer settings
+
+Explicit presence of any of these keys fails startup, including an empty
+value or a case variant. Use the private workload listener, signed membership
+and its workload TLS settings for HA.
+
+- `LANTERN_PEERS`
+- `LANTERN_PEER_CA_FILE`
+- `LANTERN_PEER_CLIENT_CERT_FILE`
+- `LANTERN_PEER_CLIENT_KEY_FILE`
+- `LANTERN_PEER_DEFAULT_PORT`
+- `LANTERN_PEER_DISCOVERY`
+- `LANTERN_PEER_DNS_NAME`

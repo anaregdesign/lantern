@@ -1000,11 +1000,12 @@ type peerOperatorMember struct {
 }
 
 type peerOperatorManifest struct {
-	Version   uint64               `json:"version"`
-	Domain    peerOperatorDomain   `json:"domain"`
-	IssuedAt  time.Time            `json:"issued_at"`
-	ExpiresAt time.Time            `json:"expires_at"`
-	Members   []peerOperatorMember `json:"members"`
+	Version        uint64               `json:"version"`
+	CohortRevision uint64               `json:"cohort_revision"`
+	Domain         peerOperatorDomain   `json:"domain"`
+	IssuedAt       time.Time            `json:"issued_at"`
+	ExpiresAt      time.Time            `json:"expires_at"`
+	Members        []peerOperatorMember `json:"members"`
 }
 
 type peerSecurityFixture struct {
@@ -1063,7 +1064,7 @@ func peerSecuritySign(t *testing.T, manifest peerOperatorManifest, key ed25519.P
 	raw, err := json.Marshal(struct {
 		Payload   json.RawMessage `json:"payload"`
 		Signature []byte          `json:"signature"`
-	}{payload, ed25519.Sign(key, append([]byte("lantern.peer.membership.v1\x00"), payload...))})
+	}{payload, ed25519.Sign(key, append([]byte("lantern.peer.membership.v2\x00"), payload...))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1106,7 +1107,7 @@ func newPeerSecurityFixture(t *testing.T, options ...peerSecurityOptions) *peerS
 	}
 	f.roots = x509.NewCertPool()
 	f.roots.AddCert(ca)
-	f.manifest = peerOperatorManifest{Version: 1, Domain: peerOperatorDomain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: sha256.Sum256(caPEM)}, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute)}
+	f.manifest = peerOperatorManifest{Version: 1, CohortRevision: 1, Domain: peerOperatorDomain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: sha256.Sum256(caPEM)}, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute)}
 	if len(options) != 0 && options[0].IssuedBefore != 0 {
 		f.manifest.IssuedAt = now.Add(-options[0].IssuedBefore)
 	}
@@ -1250,6 +1251,7 @@ func TestPeerSecurityRealConnectAdmissionRemovalAndRestart(t *testing.T) {
 		t.Fatal("approved stream did not deliver mutation", stream.Err())
 	}
 	f.manifest.Version++
+	f.manifest.CohortRevision++
 	f.manifest.Members = f.manifest.Members[:1]
 	raw := peerSecuritySign(t, f.manifest, f.key)
 	if err := os.WriteFile(f.configs[0].ManifestFile, raw, 0600); err != nil {
@@ -1439,6 +1441,9 @@ func TestPeerSecurityPumpDrainsSelectedLocalWithdrawal(t *testing.T) {
 	reload := func(members ...peerOperatorMember) {
 		t.Helper()
 		manifest.Version++
+		if !slices.Equal(manifest.Members, members) {
+			manifest.CohortRevision++
+		}
 		manifest.Members = members
 		if err := os.WriteFile(f.configs[1].ManifestFile, peerSecuritySign(t, manifest, f.key), 0600); err != nil {
 			t.Fatal(err)

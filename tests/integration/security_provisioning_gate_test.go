@@ -3,7 +3,11 @@ package integration_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -26,6 +30,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"connectrpc.com/grpchealth"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
@@ -165,7 +170,8 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 			public := securityProvisioningAddress(t)
 			_, port, _ := net.SplitHostPort(public)
 			metrics := securityProvisioningAddress(t)
-			env = append(env, "LANTERN_DATA_DIR="+filepath.Join(t.TempDir(), "graph"), "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR="+metrics, "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
+			graph := filepath.Join(t.TempDir(), "graph")
+			env = append(env, "LANTERN_DATA_DIR="+graph, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR="+metrics, "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
 			before := securityProvisioningSnapshot(t, root)
 			if _, err := securityProvisioningCommand(t, binary, env); err == nil {
 				t.Fatal("ordinary startup initialized missing native state")
@@ -180,6 +186,8 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 			if _, err := securityProvisioningCommand(t, binary, env, "init-security"); err == nil || !reflect.DeepEqual(initialized, securityProvisioningSnapshot(t, root)) {
 				t.Fatal("repeated initialization replaced retained native state")
 			}
+			env = append(env, securityProvisioningAuthorCustodyEnv(t))
+			securityProvisioningGraphAuthors(t, binary, filepath.Join(root, "operator"), []string{graph}, [][]string{env})
 			issuer.server = &httptest.Server{URL: "http://" + public}
 			stop := securityProvisioningStart(t, binary, env, issuer.server.URL)
 			assertReady := func() {
@@ -226,6 +234,9 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 					t.Fatal("browser administrator failed to enroll the independent API principal", err)
 				}
 			}
+			var browserControl graphv1connect.LanternSecurityServiceClient
+			var browserPrincipal *pb.GetCurrentPrincipalResponse
+			var sessionCookie string
 			if browser {
 				start := issuer.browserLoginStart(t, nil)
 				response := wireBrowserDo(t, issuer.browserRequest(t, http.MethodGet, issuer.browserCallbackPath(t, start, "admin", false), start.Cookies(), ""))
@@ -233,8 +244,19 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 					t.Fatal("browser-only login failed", response.StatusCode)
 				}
 				cookies := response.Cookies()
+				sessionCookie = browserCookieValue(cookies, "__Host-lantern-session")
 				csrf := browserCookieValue(cookies, "__Host-lantern-csrf")
-				browserControl := graphv1connect.NewLanternSecurityServiceClient(&http.Client{Transport: authWireRoundTripper{next: http.DefaultTransport, cookies: cookies, csrf: csrf}}, issuer.server.URL+"/browser")
+				browserControl = graphv1connect.NewLanternSecurityServiceClient(&http.Client{Transport: authWireRoundTripper{next: http.DefaultTransport, cookies: cookies, csrf: csrf}}, issuer.server.URL+"/browser")
+				principal, err := browserControl.GetCurrentPrincipal(t.Context(), connect.NewRequest(&pb.GetCurrentPrincipalRequest{}))
+				if err != nil {
+					t.Fatal("browser-only session failed real Connect authentication", err)
+				}
+				browserPrincipal = principal.Msg
+				if sessionCookie == "" || csrf == "" || browserPrincipal.GetCsrfToken() != csrf ||
+					browserPrincipal.GetIdentity().GetIssuer() != issuer.provider.URL || browserPrincipal.GetIdentity().GetSubject() != "admin" ||
+					browserPrincipal.GetExpiresAt().CheckValid() != nil || browserPrincipal.GetVersion().GetCurrentProfile() == nil {
+					t.Fatal("browser-only session is missing its cookie, identity, expiry, or authority profile")
+				}
 				roles, err := browserControl.ListRoles(t.Context(), connect.NewRequest(&pb.ListRolesRequest{}))
 				if err != nil {
 					t.Fatal("browser-only session failed real Connect read", err)
@@ -271,10 +293,37 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 			stop()
 			stop = securityProvisioningStart(t, binary, env, issuer.server.URL)
 			assertReady()
-			if !browser {
+			if browser {
+				calls := issuer.fetches.Load()
+				reopened, err := browserControl.GetCurrentPrincipal(t.Context(), connect.NewRequest(&pb.GetCurrentPrincipalRequest{}))
+				if err != nil {
+					t.Fatal("cold App rejected the original browser cookie", err)
+				}
+				principal := reopened.Msg
+				if !proto.Equal(principal.GetIdentity(), browserPrincipal.GetIdentity()) ||
+					!proto.Equal(principal.GetExpiresAt(), browserPrincipal.GetExpiresAt()) ||
+					principal.GetCsrfToken() != browserPrincipal.GetCsrfToken() ||
+					!proto.Equal(principal.GetVersion().GetCurrentProfile(), browserPrincipal.GetVersion().GetCurrentProfile()) ||
+					!slices.EqualFunc(principal.GetRoles(), browserPrincipal.GetRoles(), func(a, b *pb.SecurityRole) bool { return proto.Equal(a, b) }) {
+					t.Fatal("cold App changed the original browser session or its authority")
+				}
+				native := graphv1connect.NewLanternNativeAuthServiceClient(httpClient, issuer.server.URL)
+				request := connect.NewRequest(&pb.GetNativeSessionRequest{})
+				request.Header().Set("Cookie", (&http.Cookie{Name: "__Host-lantern-session", Value: sessionCookie}).String())
+				if _, err := native.GetNativeSession(t.Context(), request); connect.CodeOf(err) != connect.CodeUnauthenticated {
+					t.Fatal("public native route accepted the browser session cookie", err)
+				}
+				if _, err := control.GetCurrentPrincipal(t.Context(), securityWireRequest(sessionCookie, &pb.GetCurrentPrincipalRequest{})); connect.CodeOf(err) != connect.CodeUnauthenticated {
+					t.Fatal("public bearer route accepted the browser session cookie", err)
+				}
+				if issuer.fetches.Load() != calls {
+					t.Fatal("reusing the browser cookie fetched provider trust")
+				}
+			} else {
 				if _, err := control.GetCurrentPrincipal(t.Context(), securityWireRequest(issuer.token(t, "admin", nil), &pb.GetCurrentPrincipalRequest{})); err != nil {
 					t.Fatal("clean restart lost provisioned identity", err)
 				}
+				securityProvisioningSingletonCreateState(t, graphv1connect.NewLanternServiceClient(httpClient, issuer.server.URL), issuer.token(t, "admin", nil))
 			}
 			stop()
 			config := securityProvisioningLoad(t, input, "node-1")
@@ -325,6 +374,9 @@ func TestSecurityProvisioningFunctionalWire(t *testing.T) {
 	t.Run("fixed_three_renewal_restart", func(t *testing.T) {
 		securityProvisioningFixedCohort(t, binary)
 	})
+	t.Run("fixed_three_data_lease_expiry_routing", func(t *testing.T) {
+		securityProvisioningDataLeaseExpiryRouting(t, binary)
+	})
 }
 
 // The configured trust is supplied afresh; native history keeps grants and
@@ -360,8 +412,10 @@ func securityProvisioningSuppliedLifecycle(t *testing.T, binary string) {
 	}
 	address := securityProvisioningAddress(t)
 	_, port, _ := net.SplitHostPort(address)
-	operational := []string{"LANTERN_DATA_DIR=" + filepath.Join(t.TempDir(), "graph"), "LANTERN_PORT=" + port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0"}
+	graph := filepath.Join(t.TempDir(), "graph")
+	operational := []string{"LANTERN_DATA_DIR=" + graph, "LANTERN_PORT=" + port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0", securityProvisioningAuthorCustodyEnv(t)}
 	env = append(env, operational...)
+	securityProvisioningGraphAuthors(t, binary, filepath.Join(root, "operator"), []string{graph}, [][]string{env})
 	origin := "http://" + address
 	adminIssuer.server = &httptest.Server{URL: origin}
 	addedIssuer.server = adminIssuer.server
@@ -580,6 +634,11 @@ func securityProvisioningSingletonCreate(t *testing.T, data graphv1connect.Lante
 	if err != nil || !reflect.DeepEqual(result.Msg.GetOutcomes(), want) {
 		t.Fatal("generated singleton changed existing-endpoint Create outcomes", err)
 	}
+	securityProvisioningSingletonCreateState(t, data, token)
+}
+
+func securityProvisioningSingletonCreateState(t *testing.T, data graphv1connect.LanternServiceClient, token string) {
+	t.Helper()
 	edge, err := data.GetEdge(t.Context(), securityWireRequest(token, &pb.GetEdgeRequest{Tail: "singleton:tail", Head: "singleton:head"}))
 	if err != nil || edge.Msg.GetEdge().GetWeight() != 2 {
 		t.Fatal("generated singleton Create overwrote an existing edge", err)
@@ -589,17 +648,31 @@ func securityProvisioningSingletonCreate(t *testing.T, data graphv1connect.Lante
 	}
 }
 
-func securityProvisioningFixedCohort(t *testing.T, binary string) {
+type securityProvisioningCohort struct {
+	issuer                   *oidcControlWireFixture
+	root, operator           string
+	environments             [][]string
+	origins, graphs, metrics []string
+}
+
+func prepareSecurityProvisioningCohort(t *testing.T, binary string, withMetrics bool) securityProvisioningCohort {
 	t.Helper()
-	publisherBinary := filepath.Join(t.TempDir(), "membershippublisher")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", publisherBinary, "./server/cmd/membershippublisher")
-	build.Dir = filepath.Join("..", "..")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("same-source publisher build failed: %v\n%s", err, output)
-	}
 	issuer := newOIDCWireIssuer(t)
 	root := securityProvisioningDirectory(t)
-	input := securityProvisioningIntent(t, root, issuer.provider.URL, 3, true, true)
+	input, releasePeers, err := securityProvisioningReserveIntent(root, issuer.provider.URL, 3, true, true, net.Listen)
+	if err != nil {
+		t.Fatal("reserve original control and data listeners", err)
+	}
+	defer releasePeers()
+	count := 3
+	if withMetrics {
+		count += 3
+	}
+	addresses, releasePublic, err := reserveSecurityWireOrigins(count, net.Listen)
+	if err != nil {
+		t.Fatal("reserve public and metrics listeners", err)
+	}
+	defer releasePublic()
 	input["root_ca_pem"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.provider.Certificate().Raw}))
 	input["private_origins"] = map[string][]string{issuer.provider.URL: {"127.0.0.1/32"}}
 	raw, err := json.Marshal(input)
@@ -611,43 +684,79 @@ func securityProvisioningFixedCohort(t *testing.T, binary string) {
 		t.Log(securityProvisioningDiagnostic(input))
 		t.Fatalf("fixed cohort provisioning failed: %v\n%s", err, output)
 	}
-	publisherConfig, publisherState := filepath.Join(operator, "publisher.json"), filepath.Join(operator, "state.json")
-	checkPublisher, stopPublisher := securityProvisioningPublisher(t, binary, publisherConfig, publisherState, "init")
-	var environments [][]string
-	var origins []string
+	cohort := securityProvisioningCohort{issuer: issuer, root: root, operator: operator}
 	for i := 1; i <= 3; i++ {
 		ref, _ := json.Marshal(securityProvisioningNodeInput(input, fmt.Sprintf("node-%d", i)))
 		env := securityProvisioningEnvironment(string(ref))
-		address := securityProvisioningAddress(t)
+		address := strings.TrimPrefix(addresses[i-1], "https://")
 		_, port, _ := net.SplitHostPort(address)
-		env = append(env, "LANTERN_DATA_DIR="+filepath.Join(t.TempDir(), "graph"), "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
+		graphDir := filepath.Join(t.TempDir(), "graph")
+		metricsAddr := ""
+		if withMetrics {
+			metricsAddr = strings.TrimPrefix(addresses[i+2], "https://")
+			cohort.metrics = append(cohort.metrics, "http://"+metricsAddr)
+		}
+		env = append(env, "LANTERN_DATA_DIR="+graphDir, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR="+metricsAddr, "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0", securityProvisioningAuthorCustodyEnv(t))
+		cohort.environments = append(cohort.environments, env)
+		cohort.origins = append(cohort.origins, "http://"+address)
+		cohort.graphs = append(cohort.graphs, graphDir)
+	}
+	if err := errors.Join(releasePeers(), releasePublic()); err != nil {
+		t.Fatal("release reserved fixture addresses before native startup", err)
+	}
+	return cohort
+}
+
+func (cohort securityProvisioningCohort) initializeGraphOnly(t *testing.T, binary string) securityProvisioningAuthorGenesis {
+	t.Helper()
+	for _, env := range cohort.environments {
 		if output, err := securityProvisioningCommand(t, binary, env, "init-security"); err != nil {
 			t.Fatalf("fixed cohort initialization failed: %v\n%s", err, output)
 		}
-		environments = append(environments, env)
-		origins = append(origins, "http://"+address)
 	}
-	startGroup := func() []func() {
-		var waits, stops []func()
-		for i, env := range environments {
-			wait, stop := securityProvisioningLaunch(t, binary, env, origins[i])
-			waits = append(waits, wait)
-			stops = append(stops, stop)
-		}
-		for _, wait := range waits {
-			wait()
-		}
-		return stops
+	return securityProvisioningDataAuthors(t, binary, cohort.operator, cohort.graphs, cohort.environments, "graph-only")
+}
+
+func (cohort securityProvisioningCohort) start(t *testing.T, binary string) func() {
+	t.Helper()
+	var waits, stops []func()
+	for i, env := range cohort.environments {
+		wait, stop := securityProvisioningLaunch(t, binary, env, cohort.origins[i])
+		waits = append(waits, wait)
+		stops = append(stops, stop)
 	}
+	for _, wait := range waits {
+		wait()
+	}
+	return func() {
+		for _, stop := range stops {
+			stop()
+		}
+	}
+}
+
+func securityProvisioningFixedCohort(t *testing.T, binary string) {
+	t.Helper()
+	publisherBinary := filepath.Join(t.TempDir(), "membershippublisher")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", publisherBinary, "./server/cmd/membershippublisher")
+	build.Dir = filepath.Join("..", "..")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("same-source publisher build failed: %v\n%s", err, output)
+	}
+	cohort := prepareSecurityProvisioningCohort(t, binary, false)
+	root, operator := cohort.root, cohort.operator
+	publisherConfig, publisherState := filepath.Join(operator, "publisher.json"), filepath.Join(operator, "state.json")
+	checkPublisher, stopPublisher := securityProvisioningPublisher(t, binary, publisherConfig, publisherState, "init")
+	cohort.initializeGraphOnly(t, binary)
 	checkGroup := func() {
-		for _, origin := range origins {
+		for _, origin := range cohort.origins {
 			client := graphv1connect.NewLanternSecurityServiceClient(&http.Client{Transport: authIngressRoundTripper{h2cClient().Transport}}, origin)
-			if _, err := client.GetCurrentPrincipal(t.Context(), securityWireRequest(issuer.token(t, "admin", nil), &pb.GetCurrentPrincipalRequest{})); err != nil {
+			if _, err := client.GetCurrentPrincipal(t.Context(), securityWireRequest(cohort.issuer.token(t, "admin", nil), &pb.GetCurrentPrincipalRequest{})); err != nil {
 				t.Fatal("fixed cohort lost original administrator over Connect", err)
 			}
 		}
 	}
-	stops := startGroup()
+	stopGroup := cohort.start(t, binary)
 	checkGroup()
 	// One bounded real operator interval proves that both signed streams renew
 	// under a live generated quorum. Only test-local files and synthetic UTC
@@ -688,9 +797,7 @@ func securityProvisioningFixedCohort(t *testing.T, binary string) {
 	// itself is not evidence that the current authority accepted the renewal.
 	time.Sleep(1200 * time.Millisecond)
 	checkGroup()
-	for _, stop := range stops {
-		stop()
-	}
+	stopGroup()
 	stopPublisher()
 	before := securityProvisioningSnapshot(t, root)
 	renewal := filepath.Join(root, "renewal")
@@ -735,13 +842,436 @@ func securityProvisioningFixedCohort(t *testing.T, binary string) {
 		t.Fatalf("retained publisher window did not advance: %v\n%s", err, output)
 	}
 	checkPublisher, stopPublisher = securityProvisioningPublisher(t, binary, publication.NextConfig, publisherState, "resume")
-	stops = startGroup()
+	stopGroup = cohort.start(t, binary)
 	checkPublisher()
 	checkGroup()
-	for _, stop := range stops {
-		stop()
-	}
+	stopGroup()
 	stopPublisher()
+}
+
+func securityProvisioningDataLeaseExpiryRouting(t *testing.T, binary string) {
+	t.Helper()
+	// Leave the initial control, data and D4 intervals intact while provisioning.
+	// Only node 3 receives a shorter signed data lease after all Apps are ready.
+	cohort := prepareSecurityProvisioningCohort(t, binary, true)
+	genesis := cohort.initializeGraphOnly(t, binary)
+	stop := cohort.start(t, binary)
+	defer stop()
+	const target = 2
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	await := func(phase string, check func() error) {
+		t.Helper()
+		deadline := time.NewTimer(18 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			err := check()
+			if err == nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("%s: %v: %v", phase, ctx.Err(), err)
+			case <-deadline.C:
+				t.Fatalf("%s: %v", phase, err)
+			case <-ticker.C:
+			}
+		}
+	}
+	h2 := h2cClient()
+	dataTransport := &http.Client{Transport: authIngressRoundTripper{h2.Transport}, Timeout: time.Second}
+	metricsTransport := &http.Client{Transport: new(http.Transport), Timeout: time.Second}
+	defer h2.CloseIdleConnections()
+	defer metricsTransport.CloseIdleConnections()
+	var peers []provider.PeerIdentityConfig
+	var data []graphv1connect.LanternServiceClient
+	var health []*grpchealth.Client
+	var control []graphv1connect.LanternSecurityServiceClient
+	for i, env := range cohort.environments {
+		cfg, err := provider.NewConfig(env)
+		if err != nil {
+			t.Fatal("read original provisioned data identity", err)
+		}
+		peers = append(peers, provider.NewPeerPlaneConfig(cfg).Identity)
+		data = append(data, graphv1connect.NewLanternServiceClient(dataTransport, cohort.origins[i]))
+		health = append(health, grpchealth.NewClient(dataTransport, cohort.origins[i]))
+		control = append(control, graphv1connect.NewLanternSecurityServiceClient(dataTransport, cohort.origins[i]))
+	}
+	leasePath, checkpointPath := peers[target].ManifestFile, peers[target].StateFile
+	for _, peer := range peers[:target] {
+		if peer.ManifestFile == leasePath || peer.StateFile == checkpointPath {
+			t.Fatal("target does not have independent data membership delivery and custody")
+		}
+	}
+	initial, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatal("read original signed data lease", err)
+	}
+	var signed struct {
+		Payload peerOperatorManifest `json:"payload"`
+	}
+	if err := json.Unmarshal(initial, &signed); err != nil || signed.Payload.Version == 0 || len(signed.Payload.Members) != 3 ||
+		!signed.Payload.ExpiresAt.After(time.Now().Add(time.Minute)) {
+		t.Fatal("expected three original data identities with lease capacity for the expiry test", err)
+	}
+	key := securityProvisioningDataLeaseSigner(t, cohort.operator, peers[target].ExpectedOperatorKey)
+	defer clear(key)
+	checkpoint := func(expected []byte) error {
+		raw, err := os.ReadFile(checkpointPath)
+		payload, currentFormat := bytes.CutPrefix(raw, []byte("LNPMS001"))
+		if err != nil || !currentFormat || !bytes.Equal(payload, expected) {
+			return fmt.Errorf("signed data lease not durably selected: %v", err)
+		}
+		return nil
+	}
+	publish := func(lease peerOperatorManifest) []byte {
+		t.Helper()
+		raw := peerSecuritySign(t, lease, key)
+		candidate := leasePath + ".test-signed-lease"
+		if err := createPrivateTestFile(candidate, raw); err != nil {
+			t.Fatal("stage signed data lease", err)
+		}
+		if err := os.Rename(candidate, leasePath); err != nil {
+			t.Fatal("publish signed data lease", err)
+		}
+		return raw
+	}
+	if err := checkpoint(initial); err != nil {
+		t.Fatal("original data lease missing", err)
+	}
+
+	token := cohort.issuer.token(t, "admin", nil)
+	vertex := &pb.Vertex{Key: "lease:routing", Value: &pb.Vertex_String_{String_: "retained across lease expiry"},
+		Expiration: timestamppb.New(time.Now().Add(time.Hour).Truncate(time.Millisecond))}
+	await("original writer is ready", func() error {
+		status, err := health[0].Check(ctx, &grpchealth.CheckRequest{})
+		if err != nil || status.Status != grpchealth.StatusServing {
+			return fmt.Errorf("original writer Health = %v, %v", status, err)
+		}
+		return nil
+	})
+	put, err := data[0].PutVertex(ctx, securityWireRequest(token, &pb.PutVertexRequest{Vertex: vertex}))
+	if err != nil || put.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatal("seed original data through the live App", err)
+	}
+	checkApp := func(i int, ready bool) error {
+		// AuthCapabilities reports the independent control authority. It stays
+		// ready here while the target withdraws data admission and routing.
+		caps, err := control[i].GetAuthCapabilities(ctx, connect.NewRequest(&pb.GetAuthCapabilitiesRequest{}))
+		if err != nil || caps.Msg.GetMode() != pb.AuthMode_AUTH_MODE_OIDC || !caps.Msg.GetReady() || caps.Msg.GetCurrentMember() != uint32(i+1) {
+			return fmt.Errorf("node %d lost its independent control authority: %v", i+1, err)
+		}
+		healthStatus, readinessStatus := grpchealth.StatusServing, http.StatusOK
+		if !ready {
+			healthStatus, readinessStatus = grpchealth.StatusNotServing, http.StatusServiceUnavailable
+		}
+		state, err := health[i].Check(ctx, &grpchealth.CheckRequest{})
+		if err != nil || state.Status != healthStatus {
+			return fmt.Errorf("node %d Health = %v, %v; want %v", i+1, state, err, healthStatus)
+		}
+		for _, path := range []string{"/readyz", "/healthz/ready"} {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, cohort.metrics[i]+path, nil)
+			if err != nil {
+				return err
+			}
+			response, err := metricsTransport.Do(req)
+			if err != nil {
+				return err
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != readinessStatus {
+				return fmt.Errorf("node %d %s returned %d; want %d", i+1, path, response.StatusCode, readinessStatus)
+			}
+		}
+		get, err := data[i].GetVertex(ctx, securityWireRequest(token, &pb.GetVertexRequest{Key: vertex.Key}))
+		if !ready {
+			if connect.CodeOf(err) != connect.CodeUnavailable {
+				return fmt.Errorf("node %d admitted direct data after lease expiry: %v", i+1, err)
+			}
+		} else if err != nil || !proto.Equal(get.Msg.GetVertex(), vertex) {
+			return fmt.Errorf("node %d did not serve the retained data value: %v", i+1, err)
+		}
+		return nil
+	}
+	checkGroup := func(targetReady bool) error {
+		for i := range cohort.origins {
+			if err := checkApp(i, i != target || targetReady); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	privateTarget := securityProvisioningLeasePeerProbe(t, peers[0], peers[target], signed.Payload, genesis.origins[target])
+	privateHealthy := securityProvisioningLeasePeerProbe(t, peers[0], peers[1], signed.Payload, genesis.origins[1])
+	await("all Apps serving before the lease fault", func() error {
+		return errors.Join(checkGroup(true), privateTarget(ctx), privateHealthy(ctx))
+	})
+	short := signed.Payload
+	short.Version++
+	now := time.Now().UTC().Truncate(time.Second)
+	short.IssuedAt, short.ExpiresAt = now.Add(-3*time.Second), now.Add(14*time.Second)
+	shortSigned := publish(short)
+	await("target selected the shorter same-cohort lease before expiry", func() error {
+		if !time.Now().Before(short.ExpiresAt.Add(-3 * time.Second)) {
+			t.Fatal("short data lease was not observed live before its expiry margin")
+		}
+		return errors.Join(checkpoint(shortSigned), checkApp(target, true), privateTarget(ctx))
+	})
+	await("target stopped routing, public data, and private mTLS while the other Apps kept serving", func() error {
+		if !time.Now().After(short.ExpiresAt) {
+			return errors.New("waiting for the explicit short lease deadline")
+		}
+		if err := privateTarget(ctx); connect.CodeOf(err) != connect.CodeUnavailable {
+			return fmt.Errorf("expired workload still admitted a new mTLS RPC: %v", err)
+		}
+		return errors.Join(checkpoint(shortSigned), checkGroup(false), privateHealthy(ctx))
+	})
+	restored := signed.Payload
+	restored.Version = short.Version + 1
+	restored.IssuedAt = time.Now().UTC().Truncate(time.Second).Add(-3 * time.Second)
+	restoredSigned := publish(restored)
+	await("new signed lease recovered the same App and retained Graph", func() error {
+		return errors.Join(checkpoint(restoredSigned), checkGroup(true), privateTarget(ctx), privateHealthy(ctx))
+	})
+	resumed := proto.CloneOf(vertex)
+	resumed.Key = "lease:resumed-author"
+	put, err = data[target].PutVertex(ctx, securityWireRequest(token, &pb.PutVertexRequest{Vertex: resumed}))
+	if err != nil || put.Msg.GetOutcome() != pb.PutOutcome_PUT_OUTCOME_APPLIED_AND_LIVE {
+		t.Fatal("restored App did not resume its existing D4 author", err)
+	}
+	await("healthy peer received the restored author's new write", func() error {
+		get, err := data[0].GetVertex(ctx, securityWireRequest(token, &pb.GetVertexRequest{Key: resumed.Key}))
+		if err != nil || !proto.Equal(get.Msg.GetVertex(), resumed) {
+			return fmt.Errorf("restored author's exact value did not replicate: %v", err)
+		}
+		return nil
+	})
+}
+
+func securityProvisioningDataLeaseSigner(t *testing.T, operator string, expected [32]byte) ed25519.PrivateKey {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(operator, "data-signing-key.pem"))
+	if err != nil {
+		t.Fatal("read offline fixture data operator", err)
+	}
+	defer clear(raw)
+	block, rest := pem.Decode(raw)
+	if block == nil || block.Type != "PRIVATE KEY" || len(rest) != 0 {
+		t.Fatal("invalid original data operator PEM")
+	}
+	defer clear(block.Bytes)
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	key, ok := parsed.(ed25519.PrivateKey)
+	if err != nil || !ok || !bytes.Equal(key.Public().(ed25519.PublicKey), expected[:]) {
+		t.Fatal("operator key differs from the original public data trust", err)
+	}
+	return key
+}
+
+func securityProvisioningLeasePeerProbe(t *testing.T, caller, responder provider.PeerIdentityConfig, roster peerOperatorManifest, origin string) func(context.Context) error {
+	t.Helper()
+	member := slices.IndexFunc(roster.Members, func(m peerOperatorMember) bool { return m.Identity == responder.SelfIdentity })
+	if member < 0 {
+		t.Fatal("private responder is outside the signed data roster")
+	}
+	peer := roster.Members[member]
+	cert, err := tls.LoadX509KeyPair(caller.CertFile, caller.KeyFile)
+	if err != nil {
+		t.Fatal("load test caller workload identity", err)
+	}
+	ca, err := os.ReadFile(caller.CAFile)
+	roots := x509.NewCertPool()
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("load original private data trust root", err)
+	}
+	transport := &http.Transport{ForceAttemptHTTP2: true, DisableKeepAlives: true, TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, RootCAs: roots,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) > 0 {
+				leaf := state.PeerCertificates[0]
+				if len(leaf.URIs) == 1 && leaf.URIs[0].String() == peer.Identity && sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == peer.SPKI {
+					return nil
+				}
+			}
+			return errors.New("private TLS responder differs from the signed data roster")
+		},
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := graphv1connect.NewLanternReplicationServiceClient(&http.Client{Transport: transport, Timeout: time.Second}, peer.Origin)
+	domain := caller.ExpectedDomain.Digest()
+	return func(ctx context.Context) error {
+		request := connect.NewRequest(&pb.PeerStatusRequest{NamespaceFormat: roster.Domain.NamespaceFormat,
+			OriginScope: &pb.PeerStatusRequest_ResponderOriginOnly{ResponderOriginOnly: true}})
+		request.Header().Set("Lantern-Peer-Domain", hex.EncodeToString(domain[:]))
+		response, err := client.PeerStatus(ctx, request)
+		if err == nil && (hex.EncodeToString(response.Msg.GetSelfOrigin()) != origin || response.Msg.GetRequiredSnapshotFormat() != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1) {
+			return errors.New("authenticated private responder did not return its original GraphOnly identity")
+		}
+		return err
+	}
+}
+
+func securityProvisioningAuthorCustodyEnv(t *testing.T) string {
+	t.Helper()
+	return "LANTERN_DATA_AUTHOR_CUSTODY_FILE=" + filepath.Join(securityProvisioningDirectory(t), "author.json")
+}
+
+// Use the operator workflow with the existing provisioned OIDC roster. These
+// fixtures use the compile-time UTC source for explicit stopped activation.
+func securityProvisioningGraphAuthors(t *testing.T, binary, operator string, graphs []string, environments [][]string) {
+	t.Helper()
+	securityProvisioningDataAuthors(t, binary, operator, graphs, environments, "graph-only")
+}
+
+type securityProvisioningAuthorGenesis struct {
+	certificate, roster string
+	origins             []string
+}
+
+type securityProvisioningAuthorStatus struct {
+	provider.DataAuthorEnrollment
+	Origin        string `json:"origin"`
+	Phase         string `json:"phase"`
+	Epoch         uint64 `json:"epoch"`
+	Pending       bool   `json:"pending_publication"`
+	Format        string `json:"format"`
+	ReceiptPolicy string `json:"receipt_policy_sha256"`
+	ReceiptEpoch  string `json:"receipt_epoch"`
+}
+
+func securityProvisioningAuthorCommand(t *testing.T, binary string, env []string, operation string, args ...string) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, append([]string{"data-author", operation}, args...)...)
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		var exited *exec.ExitError
+		if errors.As(err, &exited) {
+			t.Fatalf("data-author %s: %v\n%s", operation, err, exited.Stderr)
+		}
+		t.Fatalf("data-author %s: %v", operation, err)
+	}
+	return out
+}
+
+func securityProvisioningDataAuthors(t *testing.T, binary, operator string, graphs []string, environments [][]string, format string) securityProvisioningAuthorGenesis {
+	t.Helper()
+	type author struct {
+		Member string `json:"member_id"`
+		Origin string `json:"origin"`
+		Key    string `json:"public_key"`
+	}
+	var plan struct {
+		Domain        string    `json:"domain_sha256"`
+		Donor         string    `json:"donor_member_id"`
+		Format        string    `json:"format"`
+		ReceiptPolicy string    `json:"receipt_policy_sha256,omitempty"`
+		Starts        time.Time `json:"starts"`
+		Ends          time.Time `json:"ends"`
+		Authors       []author  `json:"authors"`
+	}
+	var genesis securityProvisioningAuthorGenesis
+	var roster []byte
+	for i, env := range environments {
+		cfg, err := provider.NewConfig(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer := provider.NewPeerPlaneConfig(cfg)
+		enrollment, err := provider.ReadDataAuthorEnrollment(peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		material, err := os.ReadFile(peer.Identity.ManifestFile)
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(material)) != enrollment.RosterSHA256 {
+			t.Fatal("the signed data roster changed during enrollment", err)
+		}
+		if i == 0 {
+			roster = material
+			var signed struct {
+				Payload struct {
+					IssuedAt  time.Time `json:"issued_at"`
+					ExpiresAt time.Time `json:"expires_at"`
+				} `json:"payload"`
+			}
+			if err := json.Unmarshal(roster, &signed); err != nil {
+				t.Fatal(err)
+			}
+			plan.Domain, plan.Donor, plan.Format = enrollment.DomainSHA256, enrollment.MemberID, format
+			plan.Starts, plan.Ends = signed.Payload.IssuedAt, signed.Payload.ExpiresAt
+		} else if !bytes.Equal(material, roster) || enrollment.DomainSHA256 != plan.Domain {
+			t.Fatal("fixed cohort members disagree on the initial signed data roster")
+		}
+		var origin string
+		if format == "receipt" {
+			status := securityProvisioningAuthorCommand(t, binary, env, "status", "--target", graphs[i], "--json")
+			var stopped securityProvisioningAuthorStatus
+			if err := json.Unmarshal(status, &stopped); err != nil || stopped.Phase != "unenrolled" ||
+				stopped.Epoch != 0 || stopped.Pending || stopped.Format != format || stopped.DomainSHA256 != enrollment.DomainSHA256 ||
+				stopped.MemberID != enrollment.MemberID || stopped.PublicKey != enrollment.PublicKey {
+				t.Fatal("stopped Receipt author does not match its provisioned enrollment", err)
+			}
+			receipt := provider.NewReceiptConfig(cfg)
+			policy, err := mutationreceipt.New(mutationreceipt.Config{
+				Epoch: receipt.Epoch, Retention: receipt.Retention, MaxEntries: receipt.MaxEntries, MaxBytes: uint64(receipt.MaxBytes),
+			})
+			if err != nil || stopped.ReceiptPolicy != fmt.Sprintf("%x", policy.PolicyFingerprint()) || stopped.ReceiptEpoch != fmt.Sprintf("%x", receipt.Epoch) {
+				t.Fatal("stopped Receipt policy and epoch differ from the provisioned workload", err)
+			}
+			if i == 0 {
+				plan.ReceiptPolicy = stopped.ReceiptPolicy
+			} else if stopped.ReceiptPolicy != plan.ReceiptPolicy {
+				t.Fatal("stopped authors have different Receipt policies")
+			}
+			origin = stopped.Origin
+		} else {
+			var initialized struct {
+				Origin string `json:"origin"`
+			}
+			output := securityProvisioningAuthorCommand(t, binary, env, "init", "--target", graphs[i], "--domain-sha256", enrollment.DomainSHA256,
+				"--member-id", enrollment.MemberID, "--public-key", enrollment.PublicKey, "--json")
+			if err := json.Unmarshal(output, &initialized); err != nil {
+				t.Fatal("stopped initialization did not return its new Origin", err)
+			}
+			origin = initialized.Origin
+		}
+		decoded, err := hex.DecodeString(origin)
+		if err != nil || len(decoded) != 16 || hex.EncodeToString(decoded) != origin ||
+			bytes.Equal(decoded, make([]byte, 16)) || slices.Contains(genesis.origins, origin) {
+			t.Fatal("stopped initialization did not bind a distinct native Origin")
+		}
+		genesis.origins = append(genesis.origins, origin)
+		plan.Authors = append(plan.Authors, author{Member: enrollment.MemberID, Origin: origin, Key: enrollment.PublicKey})
+	}
+	write := func(name string, data []byte) string {
+		t.Helper()
+		path := filepath.Join(operator, name)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planFile := write("data-author-plan.json", raw)
+	genesis.roster = write("data-author-roster.json", roster)
+	proposal := securityProvisioningAuthorCommand(t, binary, environments[0], "propose-genesis", "--target", graphs[0], "--plan", planFile, "--roster", genesis.roster)
+	proposalFile := write("data-author-proposal.bin", proposal)
+	certificate := securityProvisioningAuthorCommand(t, binary, securityProvisioningEnvironment(""), "sign-genesis", "--plan", planFile, "--roster", genesis.roster,
+		"--proposal", proposalFile, "--operator-key-file", filepath.Join(operator, "data-signing-key.pem"))
+	genesis.certificate = write("data-author-certificate.bin", certificate)
+	if format == "graph-only" {
+		for i, env := range environments {
+			securityProvisioningAuthorCommand(t, binary, env, "activate-genesis", "--target", graphs[i], "--certificate", genesis.certificate, "--roster", genesis.roster)
+		}
+	}
+	return genesis
 }
 
 func securityProvisioningPublisher(t *testing.T, binary, config, state, mode string) (func(), func()) {
@@ -1304,7 +1834,8 @@ func TestBenchHeapAppRealWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := securityProvisioningEnvironment(string(raw))
-	if output, err := securityProvisioningCommand(t, tagged, env, "provision-security", "--operator-directory", filepath.Join(root, "operator")); err != nil {
+	operator := filepath.Join(root, "operator")
+	if output, err := securityProvisioningCommand(t, tagged, env, "provision-security", "--operator-directory", operator); err != nil {
 		t.Fatalf("controlled heap App provisioning failed: %v\n%s", err, output)
 	}
 	// Retain both families through provisioning, then release immediately
@@ -1312,30 +1843,39 @@ func TestBenchHeapAppRealWire(t *testing.T) {
 	if err := release(); err != nil {
 		t.Fatal("release controlled heap topology before initialization", err)
 	}
-	if output, err := securityProvisioningCommand(t, tagged, env, "init-security"); err != nil {
+	graph := filepath.Join(root, "graph")
+	receiptEpoch := strings.Repeat("42", 16)
+	env = append(env, "LANTERN_RECEIPT_MODE=restart", "LANTERN_DATA_DIR="+graph, "LANTERN_RECEIPT_EPOCH="+receiptEpoch,
+		"LANTERN_RECEIPT_RETENTION=1h", "LANTERN_RECEIPT_MAX_ENTRIES=32", "LANTERN_RECEIPT_MAX_BYTES=1048576",
+		"LANTERN_BACKUP_DIR="+filepath.Join(root, "backups"), "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false",
+		securityProvisioningAuthorCustodyEnv(t))
+	if output, err := securityProvisioningCommand(t, normal, env, "init-security", "--data-author"); err != nil {
 		t.Fatalf("controlled heap App initialization failed: %v\n%s", err, output)
 	}
+	genesis := securityProvisioningDataAuthors(t, normal, operator, []string{graph}, [][]string{env}, "receipt")
 	address := securityProvisioningAddress(t)
 	_, port, _ := net.SplitHostPort(address)
 	origin := "http://" + address
-	env = append(env, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_BACKUP_ENABLED=false", "LANTERN_BACKUP_RESTORE_ON_START=false", "LANTERN_DRAIN_DELAY_SECONDS=0")
-	// Both executables use the same ordinary durable composition and public
-	// activation guard; only the observer tag changes across this clean restart.
-	env = append(env, "LANTERN_RECEIPT_MODE=fresh", "LANTERN_DATA_DIR="+filepath.Join(root, "graph"), "LANTERN_RECEIPT_EPOCH="+strings.Repeat("42", 16), "LANTERN_RECEIPT_RETENTION=1h", "LANTERN_RECEIPT_MAX_ENTRIES=32", "LANTERN_RECEIPT_MAX_BYTES=1048576", "LANTERN_NODE_ID="+strings.Repeat("31", 16), "LANTERN_BACKUP_DIR="+filepath.Join(root, "backups"))
+	env = append(env, "LANTERN_PORT="+port, "LANTERN_METRICS_ADDR=", "LANTERN_DRAIN_DELAY_SECONDS=0")
+	// Both executables use the same durable Graph and public Receipt epoch.
+	// The first App receives the signed handoff before an ordinary restart.
 	issuer.server = &httptest.Server{URL: origin}
 	// A controlled-time executable without the observer tag ignores even a
 	// complete test session; no production runtime setting enables this hook.
 	normalDir, _ := securityProvisioningHeapSession(t, normal)
-	stop := securityProvisioningStart(t, normal, append(append([]string(nil), env...), "LANTERN_TEST_BENCH_HEAP_DIR="+normalDir), origin)
+	firstEnv := append(slices.Clone(env), "LANTERN_TEST_BENCH_HEAP_DIR="+normalDir,
+		"LANTERN_DATA_AUTHOR_GENESIS_CERTIFICATE_FILE="+genesis.certificate, "LANTERN_DATA_AUTHOR_GENESIS_ROSTER_FILE="+genesis.roster)
+	stop := securityProvisioningStart(t, normal, firstEnv, origin)
 	if _, err := os.Lstat(filepath.Join(normalDir, benchheap.ReadyFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("observer-free App consumed heap control input", err)
 	}
 	stop()
 
-	for i, entry := range env {
-		if entry == "LANTERN_RECEIPT_MODE=fresh" {
-			env[i] = "LANTERN_RECEIPT_MODE=restart"
-		}
+	var stopped securityProvisioningAuthorStatus
+	status := securityProvisioningAuthorCommand(t, normal, env, "status", "--target", graph, "--json")
+	if err := json.Unmarshal(status, &stopped); err != nil || stopped.Phase != "active" ||
+		stopped.Epoch != 1 || stopped.Pending || stopped.Origin != genesis.origins[0] {
+		t.Fatal("observer-free App did not settle the exact first D4 author cut", err)
 	}
 	directory, session := securityProvisioningHeapSession(t, tagged)
 	wait, stop, process := securityProvisioningLaunchProcess(t, tagged, append(append([]string(nil), env...), "LANTERN_TEST_BENCH_HEAP_DIR="+directory), origin)
@@ -1366,8 +1906,10 @@ func TestBenchHeapAppRealWire(t *testing.T) {
 		t.Fatal("heap observer bypassed ordinary data authentication", err)
 	}
 	capability, err := data.GetReceiptCapability(t.Context(), securityWireRequest(token, &pb.GetReceiptCapabilityRequest{}))
-	if err != nil || !capability.Msg.GetEnabled() {
-		t.Fatal("actual App did not certify public durable receipts", err)
+	if err != nil || !capability.Msg.GetEnabled() ||
+		fmt.Sprintf("%x", capability.Msg.GetPolicy().GetDeploymentEpoch()) != receiptEpoch ||
+		fmt.Sprintf("%x", capability.Msg.GetEndpoint().GetNodeId()) != genesis.origins[0] {
+		t.Fatal("restarted App did not certify durable receipts for the initialized epoch and Origin", err)
 	}
 	securityProvisioningHeapPutReceipt(t, data, token, capability.Msg, 0x61, "heap:warmup")
 	baseline := securityProvisioningHeapCut(t, directory, ready.Identity, process, "baseline", 1)

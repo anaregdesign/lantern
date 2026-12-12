@@ -42,8 +42,8 @@ func TestCurrentPublicSessionRequiresAppliedThenFreshAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	review, session, err := o.PrepareSession(ctx, before, code, strings.Repeat("a", 64), strings.Repeat("b", 64), "")
-	if err != nil || session.ExpiresAt.Sub(session.CreatedAt) != MaxSessionLifetime || !session.AuthTime.IsZero() || session.VerifiedEmail != original.VerifiedEmail {
-		t.Fatal("session changed original Code facts/lifetime", err)
+	if err != nil || session.Profile != BrowserCookieProfile || session.ExpiresAt.Sub(session.CreatedAt) != MaxSessionLifetime || !session.AuthTime.IsZero() || session.VerifiedEmail != original.VerifiedEmail {
+		t.Fatal("session lost its browser profile or original Code facts/lifetime", err)
 	}
 	if o.ConfirmIssuedSession(ctx, before, session) == nil {
 		t.Fatal("unapplied session issued cookie permission")

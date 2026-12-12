@@ -295,6 +295,9 @@ func newGraphOnlyVertexFixture(t *testing.T) graphOnlyVertexFixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -413,6 +416,9 @@ func newStoredEdgeReadTestGraph(t *testing.T, tailDeadline time.Time, extend fun
 		}
 		return extend(rows, gen, w, key)
 	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {

@@ -151,7 +151,7 @@ func TestDiskBuildWorkspaceCountsPostingAssembly(t *testing.T) {
 		}
 		return peak, err
 	}
-	const limit = 896 << 10
+	const limit = 128 << 10
 	if peak, err := build(1, limit); !errors.Is(err, refused) {
 		t.Fatalf("posting assembly escaped the queued-write budget: peak=%d err=%v", peak, err)
 	}
@@ -702,5 +702,106 @@ func TestDiskBuildSweepFitsTarpBatch(t *testing.T) {
 	}
 	if got, err := NextDiskBase(ctx, db, 0); err != nil || got != 0 {
 		t.Fatalf("sweep left base %d: %v", got, err)
+	}
+}
+
+func TestDiskBuildBoundsPostingOperationsBeforeSeal(t *testing.T) {
+	ctx, directory := t.Context(), t.TempDir()
+	db, err := tarpstorage.OpenSearch(ctx, directory, tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func(initial *tarpstorage.SearchDB) { _ = initial.Close() }(db)
+	source, analyzer := diskTestSource(), NewScriptAwareAnalyzer()
+	const count = 2 * diskBuildBatchOperations
+	selectedKey := fmt.Sprintf("row:%04d", diskBuildBatchOperations)
+	var documentCommits uint64
+	documents := StaticDiskDocuments(func(yield func(DiskDocument, error) bool) {
+		previous := db.Stats()
+		for i := range count {
+			key := fmt.Sprintf("row:%04d", i)
+			text := Text("alder pine")
+			if key == selectedKey {
+				text = Text("alder foxtail")
+			}
+			if !yield(DiskDocument{Key: key, Document: text}, nil) {
+				return
+			}
+			current := db.Stats()
+			commits := current.WriteCommits - previous.WriteCommits
+			records := current.WrittenRecords - previous.WrittenRecords
+			if commits == 0 {
+				continue
+			}
+			if records > commits*diskBuildBatchOperations {
+				t.Fatalf("native rebuild flushed %d operations across %d commits", records, commits)
+			}
+			if documentCommits == 0 {
+				if _, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil); !errors.Is(err, ErrDiskIndex) {
+					t.Fatalf("partially flushed base opened before seal: %v", err)
+				}
+			}
+			documentCommits += commits
+			previous = current
+		}
+	})
+	if err := BuildDiskBaseWithWorkspace(ctx, db, 1, source, documents, analyzer, nil); err != nil {
+		t.Fatal(err)
+	}
+	if documentCommits < 2 {
+		t.Fatalf("small postings accumulated without bounded flushes: %d commits", documentCommits)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := tarpstorage.OpenExistingSearch(ctx, directory, tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	index, err := OpenDiskIndex(ctx, reopened, 1, source, analyzer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index.footer.LiveDocuments != count {
+		t.Fatalf("reopened base contains %d documents, want %d", index.footer.LiveDocuments, count)
+	}
+	hits, _, err := index.Search(ctx, "foxtail", 2, nil, MatchOptions{}, false, Budget{})
+	if err != nil || len(hits) != 1 || hits[0].ID != selectedKey {
+		t.Fatalf("reopened base returned changed postings: %v, %v", hits, err)
+	}
+}
+
+func TestDiskBuildIsolatesLargeRowBeforeFlush(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	batch := &diskBuildBatch{db: db, sizer: db.WriteBatchSizer()}
+	smaller := bytes.Repeat([]byte{0x17}, 128<<10)
+	if err := batch.put(ctx, []byte("before"), smaller, false); err != nil {
+		t.Fatal(err)
+	}
+	large := bytes.Repeat([]byte{0x83}, diskBuildBatchBytes-(64<<10))
+	if err := batch.put(ctx, []byte("large"), large, false); err != nil {
+		t.Fatal(err)
+	}
+	if db.Stats().WrittenRecords != 1 || batch.batch.Len() != 1 {
+		t.Fatal("large row was not isolated from the preceding batch")
+	}
+	if err := batch.put(ctx, []byte("after"), smaller, false); err != nil {
+		t.Fatal(err)
+	}
+	if db.Stats().WrittenRecords != 2 || batch.batch.Len() != 1 {
+		t.Fatal("the following row reused the oversized batch")
+	}
+	if err := batch.flush(); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := db.GetContext(ctx, []byte("large"))
+	if err != nil || !bytes.Equal(loaded, large) {
+		t.Fatalf("isolated row did not survive flush: %v", err)
 	}
 }

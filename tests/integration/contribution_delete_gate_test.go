@@ -3,7 +3,6 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -133,20 +132,20 @@ func TestContributionDelete_AtomicCausalCapacityRealConnectWire(t *testing.T) {
 	}
 }
 
-func TestContributionDelete_PartitionAndIdentityInvalidationRealConnectWire(t *testing.T) {
+func TestContributionDelete_PartitionFencesDelayedAddRealConnectWire(t *testing.T) {
 	t.Run("RAM", func(t *testing.T) {
-		assertContributionDeletePartitionAndIdentityInvalidation(t,
+		assertContributionDeletePartitionFencesDelayedAdd(t,
 			newConvergenceNode(t, hlc.NodeID{0xe3}, time.Hour),
 			newConvergenceNode(t, hlc.NodeID{0xe4}, time.Hour))
 	})
 	t.Run("Tarp", func(t *testing.T) {
-		assertContributionDeletePartitionAndIdentityInvalidation(t,
+		assertContributionDeletePartitionFencesDelayedAdd(t,
 			newCertifiedPumpNode(t, hlc.NodeID{0xe3}, 0, 0),
 			newCertifiedPumpNode(t, hlc.NodeID{0xe4}, 0, 0))
 	})
 }
 
-func assertContributionDeletePartitionAndIdentityInvalidation(t *testing.T, a, b *pumpNode) {
+func assertContributionDeletePartitionFencesDelayedAdd(t *testing.T, a, b *pumpNode) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -171,31 +170,15 @@ func assertContributionDeletePartitionAndIdentityInvalidation(t *testing.T, a, b
 	if err != nil || deleted.Msg.GetExisted() {
 		t.Fatalf("partitioned Delete = (%+v, %v), want existed=false", deleted, err)
 	}
-	cursor := map[string]uint64{hex.EncodeToString(b.nodeID[:]): 1}
-	stream, err := newReplicationRawClient(t, b.url).Subscribe(ctx, connect.NewRequest(
-		&pb.SubscribeRequest{Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-			FromSeqPerOrigin: cursor},
-	))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !stream.Receive() {
-		t.Fatalf("identity Subscribe: %v", stream.Err())
-	}
-	chunk := stream.Msg().GetIdentityChunk()
-	frame, err := proto.Marshal(stream.Msg())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if chunk.GetOperation() != pb.IdentityOperation_IDENTITY_OPERATION_DELETE_EDGE_CONTRIBUTION ||
-		len(chunk.GetEdgeKeys()) != 1 ||
-		chunk.GetEdgeKeys()[0].GetTail() != "partition" ||
-		chunk.GetEdgeKeys()[0].GetHead() != "head" ||
-		bytes.Contains(frame, first) {
-		t.Fatalf("wrong identity-only invalidation or leaked ContribID: %+v", chunk)
-	}
-	if err := stream.Close(); err != nil {
-		t.Fatal(err)
+	frame := readFullMutationFrame(t, ctx, b.url, 1)
+	mutation := frame.GetMutation()
+	tombstone := mutation.GetOp().GetDeleteEdgeContributions()
+	// Both fixtures above use native Subscribe with unnamespaced Graph keys.
+	if mutation.GetSeq() != 1 || !bytes.Equal(mutation.GetOrigin(), b.nodeID[:]) || mutation.GetNamespaceFormat() != "" ||
+		!bytes.Equal(mutation.GetHlc().GetNodeId(), b.nodeID[:]) || mutation.GetHlc().GetWallNs() <= 0 ||
+		mutation.GetTombstoneExpiration() == nil || !mutation.GetTombstoneExpiration().AsTime().After(time.Now()) ||
+		len(tombstone.GetContributions()) != 1 || !proto.Equal(tombstone.GetContributions()[0], wireContributionKey("partition", "head", first)) {
+		t.Fatalf("native Subscribe did not preserve the exact partition contribution tombstone: %v", frame)
 	}
 	if _, err := bRaw.AddEdge(ctx, connect.NewRequest(&pb.AddEdgeRequest{
 		Edge: &pb.Edge{Tail: "partition", Head: "head", Weight: 7}, ContribId: third,
@@ -463,7 +446,7 @@ func TestContributionDelete_ReceiptRetryAndStatusRealConnectWire(t *testing.T) {
 
 	cfg := backup.Config{Dir: t.TempDir(), InstanceID: "contribution-delete", Interval: time.Hour, NamespaceFormat: restarted.runtime.DataNamespaceFormat()}
 	var audit bytes.Buffer
-	backupper := backup.NewGraphStore(restarted.server.svc, restarted.runtime.GraphStore(), cfg, nil, slog.New(slog.NewJSONHandler(&audit, nil)))
+	backupper := backup.NewGraphStore(restarted.runtime, cfg, nil, slog.New(slog.NewJSONHandler(&audit, nil)))
 	if _, err := backupper.BackupNow(ctx); err != nil {
 		t.Fatal(err)
 	}

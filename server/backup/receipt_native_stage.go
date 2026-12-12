@@ -10,6 +10,7 @@ import (
 	"github.com/anaregdesign/lantern/core/graphstore"
 	"github.com/anaregdesign/lantern/core/hlc"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/dataruntime"
 	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -20,7 +21,15 @@ func prepareNativeReceiptGraph(ctx context.Context, source *sealedReceiptGraph, 
 	if err != nil {
 		return time.Time{}, err
 	}
-	now := time.Now()
+	now := dataruntime.AuthoredSnapshotApplicationTime(ctx)
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if source.retirement != nil && source.retirement.section.GetCount() != 0 {
+		if err := graphstorage.MergeSnapshotRetiredD4(ctx, target, source.retiredD4(ctx)); err != nil {
+			return time.Time{}, err
+		}
+	}
 	return now, stageNativeReceiptRows(ctx, source, rows, target, now, allowImplicitEndpoints)
 }
 
@@ -39,12 +48,16 @@ func stageNativeReceiptRows(ctx context.Context, source *sealedReceiptGraph, row
 	gen := target.ID()
 	writeFloor := func(key graphstore.FloorKey[string], stamp *pb.HLCTimestamp, deadline *timestamppb.Timestamp) error {
 		expiration := prototime.Expiration(deadline)
-		if !cache.IsLiveAt(expiration, now) {
-			return nil
-		}
 		ts, ok := archiveHLC(stamp)
 		if !ok {
 			return wholeStateArchiveError("invalid staged graph floor")
+		}
+		if !cache.IsLiveAt(expiration, now) {
+			cell, err := rows.D4RetirementCell(key, ts)
+			if err != nil {
+				return err
+			}
+			return batch.MergeRetiredD4(cell)
 		}
 		return rows.PutFloor(batch, gen, key, graphstore.Floor{HLC: ts, Expiration: expiration})
 	}
@@ -216,7 +229,10 @@ func stageNativeReceiptEdge(
 			switch len(contribution.GetContribId()) {
 			case 0:
 				if !cache.IsLiveAt(expiration, now) {
-					return wholeStateArchiveError("staged edge Put was causally rejected")
+					// The sealed input pairs a stamped reset with an equal D3
+					// barrier, already staged before the Edge section. Leave it
+					// in place and continue with the strictly newer Adds.
+					continue
 				}
 				header.HLC, _ = archiveHLC(edge.GetHlc())
 			case len(id.ContribID):

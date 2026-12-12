@@ -322,6 +322,12 @@ func (s *Executor) prepareTarpGraphSnapshot(ctx context.Context) (prepared *prep
 }
 
 func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *graphstore.Generation, initial *initialTarpGraphSnapshot) (*preparedTarpGraphSnapshot, error) {
+	if err := target.InheritRetiredD4(ctx); err != nil {
+		return nil, err
+	}
+	if err := preserveSnapshotPredecessorD4(ctx, target); err != nil {
+		return nil, err
+	}
 	if err := target.InheritVertexExpiryWatermark(ctx); err != nil {
 		return nil, err
 	}
@@ -466,7 +472,8 @@ func (s *Executor) prepareStagedTarpGraphSnapshot(ctx context.Context, target *g
 			return nil, err
 		}
 	}
-	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest, originProof: origins.proof}
+	next := tarpRelayCut{first: base.relay.last + 2, last: base.relay.last + 1, origins: origins.count, digest: base.graphDigest, originProof: origins.proof,
+		localOriginal: base.relay.localOriginal.carry(origins.seal.localSeq)}
 	keepRecovery = true
 	return &preparedTarpGraphSnapshot{projection: projection, relay: next, origins: origins, tombstoneAdmission: tombstoneAdmission}, nil
 }
@@ -508,7 +515,7 @@ func (s *Executor) prepareInitialSnapshotProjection(
 	}
 	if rebuildProjection {
 		seal := initial.rows.SealStagedGraph
-		if len(initial.pendingAdds) != 0 {
+		if len(initial.pendingAdds) != 0 || s.runtime.graph.UsesSettledUnprojectedEdgeHeaders() {
 			seal = initial.rows.SealNormalizedStagedGraph
 		}
 		if err := seal(ctx, projection.target, initial.at); err != nil {
@@ -574,21 +581,22 @@ func (s *snapshotProjectionStage) selectedRebuild() *selectedGraphSnapshotRebuil
 func (r *selectedGraphSnapshotRebuild) publish(
 	ctx context.Context, target *graphstore.Generation, d4 *snapshotTombstonePublication,
 	validate func(active, staged uint64, snap *tarp.Snapshot) error,
+	beforeSelect func(graphstore.GenerationSelectionWitness) error,
 ) error {
 	if r == nil {
-		if !d4.expected.Certified() {
+		if !d4.expected.Certified() && beforeSelect == nil {
 			return target.Publish(ctx, validate)
 		}
 		var err error
-		d4.published, err = target.PublishWithTombstoneWitnesses(ctx, validate, d4.expected)
+		d4.published, err = target.PublishWithSelectionWitness(ctx, validate, d4.expected, beforeSelect)
 		return err
 	}
 	r.d4 = d4
 	var view *graphstore.ReadView
 	var selected bool
 	var err error
-	if d4.expected.Certified() {
-		view, d4.published, selected, err = target.PublishAndPinSealedGraphWithTombstoneWitnesses(ctx, validate, d4.expected)
+	if d4.expected.Certified() || beforeSelect != nil {
+		view, d4.published, selected, err = target.PublishAndPinSealedGraphWithSelectionWitness(ctx, validate, d4.expected, beforeSelect)
 	} else {
 		view, selected, err = target.PublishAndPinSealedGraph(ctx, validate)
 	}
@@ -706,11 +714,11 @@ func (s *Executor) publishTarpGraphSnapshot(
 	next.floor = clockStage.Floor()
 	if err := projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		r.stageSnapshotRelayCut(gen, b, next)
-		return nil
+		return s.stageSnapshotAuthority(ctx, gen, b)
 	}); err != nil {
 		return nil, err
 	}
-	originWitness := tarpAcknowledgedOrigins{tarpOriginWitness: next.originWitness(), localSeq: prepared.origins.seal.localSeq}
+	originWitness := tarpAcknowledgedOrigins{tarpOriginWitness: next.originWitness(), localSeq: prepared.origins.seal.localSeq, localOriginal: next.localOriginal}
 	var retiredRecoveryImage *originRecoveryImage
 	defer func() {
 		if retiredRecoveryImage != nil {
@@ -721,7 +729,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 		if w != r || next.last != entry.Seq {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp snapshot and log frontiers differ")}
 		}
-		err := selectedRebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
+		validate, beforeSelect := s.authorSnapshotSelector(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if err := check(); err != nil {
 				return &mutationlog.DefiniteWALAbort{Cause: err}
 			}
@@ -757,6 +765,7 @@ func (s *Executor) publishTarpGraphSnapshot(
 			}
 			return nil
 		})
+		err := s.settleAuthorSnapshot(ctx, selectedRebuild.publish(ctx, projection.target, d4, validate, beforeSelect))
 		if errors.Is(err, graphstore.ErrGenerationChanged) || errors.Is(err, graphstore.ErrGenerationGraphUnverified) ||
 			errors.Is(err, graphstore.ErrGenerationServiceUnverified) {
 			return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -961,7 +970,7 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 	if spool := item.capture.RetiredSpool; spool != nil && spool.highWater != active.ClockHighWaterMillis {
 		return nil, mutationreceipt.ErrRetiredCatalogClockRollback
 	}
-	activePolicy := s.runtime.receipt.policy
+	activePolicy := item.capture.Policy
 	activePolicy.ClockHighWater = active.ClockHighWater()
 	if err := mutationreceipt.ValidateCanonicalSnapshot(activePolicy, active); err != nil {
 		return nil, fmt.Errorf("service: stage active receipt evidence: %w", err)
@@ -977,6 +986,9 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 			target.Abort()
 		}
 	}()
+	if err := target.InheritRetiredD4(ctx); err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
 	rows, err := graphstorage.Rows()
 	if err != nil {
 		return nil, err
@@ -1038,16 +1050,22 @@ func (s *Executor) stageTarpReceiptBaseline(ctx context.Context, item preparedRe
 		}
 	}
 	projection.candidate = graph
+	if err := preserveSnapshotPredecessorD4(ctx, target); err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
+	}
 	cut = tarpReceiptCut{epoch: active.Epoch, policy: active.PolicyFingerprint, highWater: active.ClockHighWaterMillis}
-	receiptSeal, err := stageTarpActiveReceipts(ctx, target, activePolicy, &cut,
-		receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource))
-	if err != nil {
+	if err := stageTarpActiveReceipts(ctx, target, activePolicy, &cut,
+		receiptBaselineActiveRows(ctx, active, item.capture.ActiveSource)); err != nil {
 		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	if spool := item.capture.RetiredSpool; spool != nil {
 		if err := spool.stage(ctx, target, &cut); err != nil {
 			return nil, err
 		}
+	}
+	receiptSeal, err := sealTarpReceiptLedger(ctx, target, activePolicy, cut, s.runtime.tarp.namespace != "")
+	if err != nil {
+		return nil, receiptBaselineGraphStageError(ctx, err)
 	}
 	originRows := receiptBaselineOriginRows(ctx, item.capture.Origins, item.capture.OriginSource)
 	originProof, err := stageTarpOrigins(ctx, target, originRows)
@@ -1300,14 +1318,15 @@ func (s *Executor) publishTarpReceiptBaseline(
 	if err != nil {
 		return err
 	}
-	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: stage.origins.count, floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw), originProof: stage.origins.root}
+	cut := tarpRelayCut{receipts: true, first: base.relay.last + 2, last: base.relay.last + 1, origins: stage.origins.count, floor: marker.RestoreFloor, digest: tarpEntryDigest(base.relay.digest, base.relay.last+1, raw), originProof: stage.origins.root,
+		localOriginal: base.relay.localOriginal.carry(stage.origins.localSeq)}
 	stage.ledger.endpoint = marker.RotatedGeneration
 	stage.ledger.baselineDigest = marker.Digest
 	err = projection.target.ApplyContext(ctx, func(gen uint64, b graphstore.Writer) error {
 		r.stageSnapshotRelayCut(gen, b, cut)
 		b.Put(tarpServiceKey(gen, tarpReceiptManifest), stage.ledger.encode())
 		b.Put(tarpServiceKey(gen, tarpReceiptBaseline), raw)
-		return nil
+		return s.stageSnapshotAuthority(ctx, gen, b)
 	})
 	if err != nil {
 		return &mutationlog.DefiniteWALAbort{Cause: err}
@@ -1318,7 +1337,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 		return err
 	}
 	defer func() { attempt.finish(err) }()
-	attempt.prepared = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: stage.origins.localSeq}
+	attempt.prepared = tarpAcknowledgedOrigins{tarpOriginWitness: cut.originWitness(), localSeq: stage.origins.localSeq, localOriginal: cut.localOriginal}
 	var retiredRecoveryImage *originRecoveryImage
 	defer func() {
 		if retiredRecoveryImage != nil {
@@ -1329,7 +1348,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 		if w != r || entry.Seq != cut.last {
 			return &mutationlog.DefiniteWALAbort{Cause: errors.New("Tarp receipt baseline position mismatch")}
 		}
-		err := rebuild.publish(ctx, projection.target, d4, func(active, staged uint64, snap *tarp.Snapshot) error {
+		validate, beforeSelect := s.authorSnapshotSelector(ctx, func(active, staged uint64, snap *tarp.Snapshot) error {
 			if active != base.generation || !projection.matchesCuts(active, staged) {
 				return graphstore.ErrGenerationChanged
 			}
@@ -1339,7 +1358,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 				}
 			}
 			if !stage.origins.matches(projection.target, staged, cut) ||
-				!stage.receiptSeal.Matches(projection.target, staged, tarpActiveReceiptFamilies[:]...) {
+				!stage.receiptSeal.Matches(projection.target, staged, tarpReceiptLedgerFamilies[:]...) {
 				return &mutationlog.DefiniteWALAbort{Cause: graphstore.ErrGenerationServiceUnverified}
 			}
 			got, err := r.readCut(snap, staged)
@@ -1370,6 +1389,7 @@ func (s *Executor) publishTarpReceiptBaseline(
 			}
 			return nil
 		})
+		err := s.settleAuthorSnapshot(ctx, rebuild.publish(ctx, projection.target, d4, validate, beforeSelect))
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
 			return &mutationlog.DefiniteWALAbort{Cause: errReceiptBaselineInstallDrift}
 		}

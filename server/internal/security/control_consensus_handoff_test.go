@@ -220,7 +220,7 @@ func TestS2CHistoricalBrowserAndDeadlineClaims(t *testing.T) {
 		}
 	}
 	raw := s2cTestSealH(t, f.trust, 1, f.keys[1], h)
-	b := s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()}
+	b := s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()}
 	b.Bounds.HeaderBytes--
 	other, err := newS2CTrust(b)
 	if err != nil {

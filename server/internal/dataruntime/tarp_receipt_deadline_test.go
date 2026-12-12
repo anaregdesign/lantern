@@ -106,9 +106,12 @@ func TestTarpReceiptDeadlineSealsPrimaryAndProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer target.Abort()
-	seal, err := stageTarpActiveReceipts(t.Context(), target, runtime.receipt.policy, &cut,
-		func(yield func(mutationreceipt.Receipt, error) bool) { yield(source, nil) })
-	if err != nil || !seal.Matches(target, target.ID(), tarpActiveReceiptFamilies[:]...) {
+	if err := stageTarpActiveReceipts(t.Context(), target, runtime.receipt.policy, &cut,
+		func(yield func(mutationreceipt.Receipt, error) bool) { yield(source, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	seal, err := sealTarpReceiptLedger(t.Context(), target, runtime.receipt.policy, cut, false)
+	if err != nil || !seal.Matches(target, target.ID(), tarpReceiptLedgerFamilies[:]...) {
 		t.Fatalf("verified hidden Receipt seal = %+v, %v", seal, err)
 	}
 	if err := target.Apply(func(gen uint64, writer graphstore.Writer) error {
@@ -121,5 +124,11 @@ func TestTarpReceiptDeadlineSealsPrimaryAndProjection(t *testing.T) {
 	queued.Delete(receiptdeadline.Prefix{}.AppendKey(tarpServiceKey(target.ID(), tarpReceiptDeadline)))
 	if err := queued.Flush(); !errors.Is(err, graphstore.ErrGenerationServiceSealed) {
 		t.Fatalf("late projection change: %v", err)
+	}
+	if err := target.Apply(func(gen uint64, writer graphstore.Writer) error {
+		writer.Delete(tarpRetiredPositionKey(gen, cut.epoch, source))
+		return nil
+	}); !errors.Is(err, graphstore.ErrGenerationServiceSealed) {
+		t.Fatalf("late retired relationship change: %v", err)
 	}
 }

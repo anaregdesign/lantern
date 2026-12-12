@@ -14,6 +14,7 @@ const MaxRPCLifetime = 30 * time.Second
 type Admission struct {
 	store     *Store
 	member    Member
+	cohort    Cohort
 	applied   *appliedMember
 	expiresAt time.Time
 	startsAt  time.Time
@@ -23,11 +24,15 @@ type Admission struct {
 func (a *Admission) Member() Member       { return a.member }
 func (a *Admission) ExpiresAt() time.Time { return a.expiresAt }
 
+// Cohort identifies the captured data topology. Control admissions have a
+// zero data cohort. Check still verifies current authority and original expiry.
+func (a *Admission) Cohort() Cohort { return a.cohort }
+
 // SamePeer binds two admissions to the same uninterrupted workload membership.
 // It grants no authority: callers must still Check both original lifetimes.
 func (a *Admission) SamePeer(other *Admission) bool {
 	return a != nil && other != nil && a.store != nil &&
-		a.store == other.store && a.member == other.member && a.applied == other.applied
+		a.store == other.store && a.member == other.member && a.cohort == other.cohort && a.applied == other.applied
 }
 
 func (s *Store) Admit(state *tls.ConnectionState, expectedOrigin string) (*Admission, error) {
@@ -73,7 +78,7 @@ func (s *Store) Admit(state *tls.ConnectionState, expectedOrigin string) (*Admis
 	if err != nil {
 		return nil, err
 	}
-	return &Admission{store: s, member: member, applied: s.appliedMemberLocked(member), expiresAt: expiry, startsAt: chainStart, budget: budget}, nil
+	return &Admission{store: s, member: member, cohort: s.current.cohort, applied: s.appliedMemberLocked(member), expiresAt: expiry, startsAt: chainStart, budget: budget}, nil
 }
 
 // AdmissionDiagnostics contains only fixed local categories and the effective
@@ -95,6 +100,19 @@ func (a *Admission) Check(ctx context.Context) error {
 // from that one pass. It never resamples time for diagnostics, refreshes an
 // admission, or changes the original errors exposed to callers.
 func (a *Admission) CheckWithDiagnostics(ctx context.Context) (AdmissionDiagnostics, error) {
+	return a.check(ctx, nil)
+}
+
+// CheckTimeBounds verifies the original admission and returns the trusted
+// interval sampled under the same membership lock. A failed check supplies
+// no time evidence.
+func (a *Admission) CheckTimeBounds(ctx context.Context) (lower, upper time.Time, err error) {
+	var interval [2]time.Time
+	_, err = a.check(ctx, &interval)
+	return interval[0], interval[1], err
+}
+
+func (a *Admission) check(ctx context.Context, interval *[2]time.Time) (AdmissionDiagnostics, error) {
 	if a == nil || a.store == nil {
 		return AdmissionDiagnostics{Reason: "admission_missing"}, ErrMembership
 	}
@@ -128,11 +146,15 @@ func (a *Admission) CheckWithDiagnostics(ctx context.Context) (AdmissionDiagnost
 	if !s.liveLocked(now) {
 		return AdmissionDiagnostics{Reason: "membership_not_live"}, ErrMembership
 	}
-	if s.current.member(a.member.Identity) != a.member ||
+	if s.current.cohort != a.cohort || s.current.member(a.member.Identity) != a.member ||
 		s.appliedMemberLocked(a.member) != a.applied {
 		return AdmissionDiagnostics{Reason: "member_changed"}, ErrMembership
 	}
-	return a.budget.remainingWithDiagnostics(s.sample, now, a.expiresAt)
+	diagnostic, err := a.budget.remainingWithDiagnostics(s.sample, now, a.expiresAt)
+	if err == nil && interval != nil {
+		*interval = [2]time.Time{s.sampleLow, now}
+	}
+	return diagnostic, err
 }
 
 func (a *Admission) remaining(ctx context.Context) (time.Duration, error) {
@@ -183,6 +205,33 @@ func AdmissionFromContext(ctx context.Context) (*Admission, bool) {
 	return a, ok && a != nil
 }
 
+type originalResponseAdmissionKey struct{}
+
+// WithResponseAdmission binds an inbound data response to the evidence captured
+// by its workload HTTP client. A nil admission removes inherited evidence from
+// an unbound response.
+func WithResponseAdmission(ctx context.Context, admission *Admission) context.Context {
+	if admission == nil && OriginalResponseAdmission(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, originalResponseAdmissionKey{}, admission)
+}
+
+// OriginalResponseAdmission returns the original outbound workload admission,
+// independently of any admission for an incoming HTTP request.
+func OriginalResponseAdmission(ctx context.Context) *Admission {
+	admission, _ := ctx.Value(originalResponseAdmissionKey{}).(*Admission)
+	return admission
+}
+
+type expectedResponsePeerKey struct{}
+
+// WithExpectedResponsePeer binds a follow-up request to a previously verified
+// responder. The follow-up keeps its own RPC lifetime.
+func WithExpectedResponsePeer(ctx context.Context, prior *Admission) context.Context {
+	return context.WithValue(ctx, expectedResponsePeerKey{}, prior)
+}
+
 func (s *Store) appliedMemberLocked(member Member) *appliedMember {
 	// Control keeps its original fixed-profile binding and renewal contract.
 	if s.controlBinding != nil {
@@ -230,5 +279,5 @@ func (s *Store) admitOrigin(origin string, started time.Time) (*Admission, error
 	if err != nil {
 		return nil, err
 	}
-	return &Admission{store: s, member: member, applied: s.appliedMemberLocked(member), expiresAt: expiry, startsAt: start, budget: budget}, nil
+	return &Admission{store: s, member: member, cohort: s.current.cohort, applied: s.appliedMemberLocked(member), expiresAt: expiry, startsAt: start, budget: budget}, nil
 }

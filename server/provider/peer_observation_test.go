@@ -169,6 +169,7 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	}
 
 	manifest.Version++
+	manifest.CohortRevision++
 	manifest.Members = nil
 	for _, member := range allMembers {
 		if member.Identity == cfg.SelfIdentity {
@@ -193,6 +194,7 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	// Resume the old interaction's callbacks after the *same* Member/URL
 	// rejoined. Neither in-flight writes nor error cleanup can recreate rows.
 	manifest.Version++
+	manifest.CohortRevision++
 	manifest.Members = allMembers
 	writeManifest()
 	if err := identity.ReloadMembership(); err != nil {
@@ -234,6 +236,7 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	other.Origin = "https://127.0.0.1:29999"
 	other.ID[0] ^= 0x80
 	manifest.Version++
+	manifest.CohortRevision++
 	manifest.Members = []peerauth.Member{other}
 	writeManifest()
 	if err := identity.ReloadMembership(); err != nil {
@@ -245,6 +248,7 @@ func TestSignedPeerObservationsRetireAndIgnoreOldEvents(t *testing.T) {
 	checkSeries(nil)
 
 	manifest.Version++
+	manifest.CohortRevision++
 	manifest.Members = allMembers
 	writeManifest()
 	if err := identity.ReloadMembership(); err != nil {

@@ -142,8 +142,8 @@ func readSourceRetirementLedger(ctx context.Context, snap *tarp.Snapshot, head m
 	if head.sourceRetirement == 0 {
 		return sourceRetirementLedger{}, nil
 	}
-	_, err := tarpstorage.GraphRecords.Read(ctx, snap, generationMarker(head.sourceRetirement), func(width int64) error {
-		if width != 0 {
+	marker, err := tarpstorage.GraphRecords.Read(ctx, snap, generationMarker(head.sourceRetirement), func(width int64) error {
+		if width != 0 && (head.sourceRetirement == head.active || width != int64(len(snapshotGenerationMarker))) {
 			return ErrInvalidManifest
 		}
 		return nil
@@ -153,6 +153,9 @@ func readSourceRetirementLedger(ctx context.Context, snap *tarp.Snapshot, head m
 	}
 	if err != nil {
 		return sourceRetirementLedger{}, err
+	}
+	if len(marker) != 0 && string(marker) != snapshotGenerationMarker {
+		return sourceRetirementLedger{}, ErrInvalidManifest
 	}
 	key, err := sourceRetirementPrefix(head.sourceRetirement)
 	if err != nil {

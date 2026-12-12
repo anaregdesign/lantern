@@ -56,15 +56,24 @@ func (c *receiptHADataConnection) Close() error {
 	return err
 }
 
-func receiptHARelays(f fixture, control *receiptHAControl, listeners []net.Listener) (_ *receiptHADataRelays, err error) {
+func receiptHARelays(f fixture, control *receiptHAControl, listeners []net.Listener) (*receiptHADataRelays, error) {
 	if len(f.Nodes) != 4 || len(listeners) != 4 {
 		return nil, errors.New("four retained HA relays required")
+	}
+	return newFixtureDataRelays(f, control, listeners, control.allowed)
+}
+
+func newFixtureDataRelays(f fixture, identities *receiptHAControl, listeners []net.Listener,
+	allowed func(caller, recipient int, path string) bool,
+) (_ *receiptHADataRelays, err error) {
+	if len(f.Nodes) != len(listeners) || len(listeners) == 0 || identities == nil || allowed == nil {
+		return nil, errors.New("one approved relay per original workload is required")
 	}
 	raw, err := os.ReadFile(f.CAFile)
 	if err != nil {
 		return nil, err
 	}
-	r := &receiptHADataRelays{control: control, roots: x509.NewCertPool(), certs: make([]tls.Certificate, 4), targets: make([]*receiptHADataGeneration, 4), frontConnections: map[net.Conn]struct{}{}}
+	r := &receiptHADataRelays{control: identities, roots: x509.NewCertPool(), certs: make([]tls.Certificate, len(listeners)), targets: make([]*receiptHADataGeneration, len(listeners)), frontConnections: map[net.Conn]struct{}{}}
 	defer func() {
 		if err != nil {
 			r.close()
@@ -73,8 +82,8 @@ func receiptHARelays(f fixture, control *receiptHAControl, listeners []net.Liste
 	if !r.roots.AppendCertsFromPEM(raw) {
 		return nil, errors.New("invalid relay CA")
 	}
-	control.identities = map[string]int{}
-	control.fingerprints = map[string][32]byte{}
+	identities.identities = map[string]int{}
+	identities.fingerprints = map[string][32]byte{}
 	for i, node := range f.Nodes {
 		r.certs[i], err = receiptHACert(node)
 		if err != nil {
@@ -89,11 +98,11 @@ func receiptHARelays(f fixture, control *receiptHAControl, listeners []net.Liste
 		if len(leaf.URIs) != 1 || leaf.URIs[0].String() != identity {
 			return nil, errors.New("relay workload identity mismatch")
 		}
-		if _, duplicate := control.identities[identity]; duplicate {
+		if _, duplicate := identities.identities[identity]; duplicate {
 			return nil, errors.New("duplicate relay workload")
 		}
-		control.identities[identity] = i
-		control.fingerprints[identity] = receiptHASPKI(leaf)
+		identities.identities[identity] = i
+		identities.fingerprints[identity] = receiptHASPKI(leaf)
 		origin, e := url.Parse(node.PeerOrigin)
 		if e != nil || origin.Scheme != "https" || origin.Hostname() != "localhost" || origin.Port() != listenerPort(listeners[i]) {
 			return nil, errors.New("relay origin does not name retained listener")
@@ -101,8 +110,8 @@ func receiptHARelays(f fixture, control *receiptHAControl, listeners []net.Liste
 	}
 	for recipient, listener := range listeners {
 		handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			caller, ok := control.caller(req.TLS)
-			if !ok || caller == recipient || req.Method != http.MethodPost || req.URL.RawQuery != "" || !control.allowed(caller, recipient, req.URL.Path) {
+			caller, ok := identities.caller(req.TLS)
+			if !ok || caller == recipient || req.Method != http.MethodPost || req.URL.RawQuery != "" || !allowed(caller, recipient, req.URL.Path) {
 				http.Error(w, "owned data partition", http.StatusServiceUnavailable)
 				return
 			}
@@ -131,7 +140,7 @@ func receiptHARelays(f fixture, control *receiptHAControl, listeners []net.Liste
 			g.proxies[caller].ServeHTTP(w, req.WithContext(ctx))
 		})
 		server := &http.Server{Handler: handler, ErrorLog: log.New(io.Discard, "", 0), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{r.certs[recipient]}, ClientCAs: r.roots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true, VerifyConnection: func(state tls.ConnectionState) error {
-			if _, ok := control.caller(&state); !ok {
+			if _, ok := identities.caller(&state); !ok {
 				return errors.New("unapproved relay workload")
 			}
 			return nil
@@ -158,8 +167,8 @@ func listenerPort(listener net.Listener) string {
 }
 
 func (r *receiptHADataRelays) resume(f fixture) error {
-	if len(f.Nodes) != 4 {
-		return errors.New("four original relay recipients required")
+	if len(f.Nodes) != len(r.certs) {
+		return errors.New("relay resume requires the original recipients")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -183,7 +192,7 @@ func (r *receiptHADataRelays) resume(f fixture) error {
 		ctx, cancel := context.WithCancel(context.Background())
 		g := &receiptHADataGeneration{ctx: ctx, cancel: cancel, connections: map[*receiptHADataConnection]struct{}{}}
 		target, _ := url.Parse("https://" + address)
-		for caller := 0; caller < 4; caller++ {
+		for caller := range r.certs {
 			transport := &http.Transport{ForceAttemptHTTP2: true, MaxConnsPerHost: 16, MaxIdleConnsPerHost: 16, IdleConnTimeout: 10 * time.Second, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: r.roots, Certificates: []tls.Certificate{r.certs[caller]}, VerifyConnection: func(state tls.ConnectionState) error {
 				index, ok := r.control.caller(&state)
 				if !ok || index != recipient {
@@ -254,7 +263,7 @@ func (g *receiptHADataGeneration) close() {
 func (r *receiptHADataRelays) pause() {
 	r.mu.Lock()
 	targets := r.targets
-	r.targets = make([]*receiptHADataGeneration, 4)
+	r.targets = make([]*receiptHADataGeneration, len(r.certs))
 	connections := make([]net.Conn, 0, len(r.frontConnections))
 	for conn := range r.frontConnections {
 		connections = append(connections, conn)

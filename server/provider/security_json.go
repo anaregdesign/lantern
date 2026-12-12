@@ -71,11 +71,12 @@ type securityInitialAdminJSON struct {
 }
 
 type securityNodeJSON struct {
-	Name          string `json:"name"`
-	ControlOrigin string `json:"control_origin"`
-	DataOrigin    string `json:"data_origin"`
-	ControlListen string `json:"control_listen"`
-	DataListen    string `json:"data_listen"`
+	Name                  string `json:"name"`
+	ControlOrigin         string `json:"control_origin"`
+	DataOrigin            string `json:"data_origin"`
+	ControlListen         string `json:"control_listen"`
+	DataListen            string `json:"data_listen"`
+	MachineOperatorSocket string `json:"machine_operator_socket,omitempty"`
 }
 
 func loadSecurityConfigJSON(reader *envconfig.Reader, raw string) (SecurityConfig, error) {

@@ -170,13 +170,16 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 		return calls[name][0]
 	}
 	ordered := []string{
+		"provider.PrepareSecurityRuntime",
+		"provider.PrepareDataAuthorStartup",
 		"provider.NewServingRuntime",
 		"newLanternService",
 		"newLanternReplicationService",
 		"provider.NewRuntimeCertified",
-		"provider.NewSecurityRuntime",
+		"provider.BindSecurityData",
 		"provider.NewBackupper",
 		"provider.NewWorkloadPeerIdentity",
+		"provider.CertifyDataAuthorStartup",
 		"provider.NewManagedLogRuntime",
 		"provider.NewManagedOperationalRuntime",
 		"provider.NewManagedSlowRPCRuntime",
@@ -224,9 +227,13 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 		start    int
 		sources  []string
 	}{
+		{"provider.PrepareDataAuthorStartup", 1, []string{"provider.NewCacheConfig", "provider.NewPeerPlaneConfig", "provider.NewBackupConfig"}},
+		{"provider.BindSecurityData", 1, []string{"provider.PrepareSecurityRuntime", "provider.NewServingRuntime"}},
+		{"provider.NewWorkloadPeerIdentity", 1, []string{"provider.NewPeerPlaneConfig", "provider.PrepareSecurityRuntime", "provider.PrepareDataAuthorStartup"}},
 		{"newLanternService", 0, []string{"provider.NewServingRuntime"}},
 		{"newLanternReplicationService", 0, []string{"provider.NewServingRuntime"}},
 		{"provider.NewRuntimeCertified", 0, []string{"provider.NewServingRuntime", "newLanternService", "newLanternReplicationService"}},
+		{"provider.CertifyDataAuthorStartup", 1, []string{"provider.NewCacheConfig", "provider.NewWorkloadPeerIdentity"}},
 		{"provider.NewManagedRequestRuntime", 1, []string{"provider.NewManagedOperationalRuntime", "newLanternService", "provider.NewValidationInterceptorProvider"}},
 		{"provider.NewManagedBackupRuntime", 1, []string{"provider.NewManagedOperationalRuntime", "provider.NewBackupper"}},
 		{"provider.NewGraphPolicyOwner", 1, []string{"provider.NewServingRuntime", "newLanternService", "provider.NewRuntimeCertified"}},
@@ -239,13 +246,13 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 			"provider.NewServingReadinessGate", "provider.NewLogger", "provider.NewSnapshotInstallerSelection", "provider.NewRuntimeCertified", "provider.NewManagedSearchRuntime",
 		}},
 		{"provider.NewManagedOperationalCertified", 1, []string{
-			"provider.NewSecurityRuntime", "provider.NewManagedOperationalRuntime", "newLanternService",
+			"provider.PrepareSecurityRuntime", "provider.NewManagedOperationalRuntime", "newLanternService",
 			"provider.NewManagedSlowRPCRuntime", "provider.NewManagedRateRuntime", "provider.NewManagedRequestRuntime", "provider.NewManagedBackupRuntime",
 			"provider.NewManagedCapacityRuntime", "provider.NewManagedLifecycleRuntime", "provider.NewManagedSearchRuntime", "provider.NewManagedReplicationRuntime",
 		}},
 		{"provider.NewPublicSecurityCertified", 5, []string{"provider.NewRuntimeCertified", "provider.NewManagedLogRuntime", "provider.NewManagedOperationalCertified"}},
 		{"provider.NewOIDCPublicReceiptsCertified", 0, []string{
-			"provider.NewReceiptConfig", "provider.NewSecurityRuntime", "provider.NewServingRuntime", "newLanternService",
+			"provider.NewReceiptConfig", "provider.PrepareSecurityRuntime", "provider.NewServingRuntime", "newLanternService",
 			"provider.NewBackupper", "provider.NewRuntimeCertified", "provider.NewPublicSecurityCertified",
 		}},
 		{"provider.NewListener", 1, []string{"provider.NewRuntimeCertified", "provider.NewOIDCPublicReceiptsCertified"}},
@@ -280,16 +287,22 @@ func TestCompositionRuntimeCertificationPrecedesNetworkConsumers(t *testing.T) {
 			}
 		}
 	}
+	prepareArguments := oneCall("provider.PrepareDataAuthorStartup").call.Args
+	securityOwner := types.ExprString(oneCall("provider.PrepareSecurityRuntime").assign.Lhs[0])
+	if len(prepareArguments) != 5 || types.ExprString(prepareArguments[4]) != securityOwner+".PrepareOIDCPeer" {
+		t.Error("D4 selection does not borrow from the security owner used for serving")
+	}
 	for _, bypass := range []string{
 		"provider.NewLifecycleConfig", "provider.NewReplicationPump", "provider.NewAntiEntropyDriver",
 		"provider.NewSearchCertifiedReplicationPump", "provider.NewSearchCertifiedAntiEntropyDriver",
+		"provider.NewSecurityRuntime",
 	} {
 		if callCounts[bypass] != 0 {
 			t.Errorf("composition bypasses certified owners via %s", bypass)
 		}
 	}
 
-	owners := []string{"provider.NewServingRuntime", "provider.NewSecurityRuntime", "provider.NewWorkloadPeerIdentity", "provider.NewListener", "provider.NewPeerPlaneServer"}
+	owners := []string{"provider.PrepareSecurityRuntime", "provider.PrepareDataAuthorStartup", "provider.NewServingRuntime", "provider.NewWorkloadPeerIdentity", "provider.NewListener", "provider.NewPeerPlaneServer"}
 	registrations := calls["append"]
 	if len(registrations) != len(owners) {
 		t.Fatalf("composition registers %d resource cleanups, want %d", len(registrations), len(owners))

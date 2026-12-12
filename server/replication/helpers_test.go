@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -32,6 +33,7 @@ import (
 	"github.com/anaregdesign/lantern/pb/graph/v1/graphv1connect"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -50,9 +52,10 @@ func snapshotScratchTestConfig(t *testing.T, maxBytes uint64) GraphSnapshotSpool
 	return GraphSnapshotSpoolConfig{Directory: directory, MaxDiskBytes: maxBytes, MaxFrameBytes: int(min(maxBytes, 32<<20))}
 }
 
-func readTestMutation(stream mutationReceiveStream) (*pb.Mutation, error) {
+func readTestMutation(t testing.TB, stream mutationReceiveStream) (*pb.Mutation, error) {
+	t.Helper()
 	var mutation *pb.Mutation
-	recvErr, _ := stream.receiveMutation(func(m *pb.Mutation) error {
+	recvErr, _ := stream.receiveMutation(t.Context(), func(_ context.Context, m *pb.Mutation) error {
 		if m != nil {
 			mutation = proto.Clone(m).(*pb.Mutation)
 		}
@@ -209,6 +212,7 @@ type installerTestPeer struct {
 	selfOrigin            hlc.NodeID
 	originSeq             uint64
 	extraOrigins          []*pb.OriginState
+	ignoreStatusScope     bool
 	gapFirstSubscribe     bool
 	firstSubscribeErr     error
 	resumeFloor           map[string]uint64
@@ -247,6 +251,21 @@ func (p *installerTestPeer) PeerStatus(
 	for _, origin := range p.extraOrigins {
 		response.Origins = append(response.Origins, proto.Clone(origin).(*pb.OriginState))
 	}
+	if !p.ignoreStatusScope {
+		origin := req.Msg.GetOrigin()
+		if req.Msg.GetResponderOriginOnly() {
+			origin = response.SelfOrigin
+		}
+		if len(origin) != 0 {
+			var point []*pb.OriginState
+			for _, row := range response.Origins {
+				if bytes.Equal(row.GetOrigin(), origin) {
+					point = append(point, row)
+				}
+			}
+			response.Origins = point
+		}
+	}
 	return connect.NewResponse(response), nil
 }
 
@@ -271,7 +290,7 @@ func (p *installerTestPeer) Subscribe(
 	gap := p.gapFirstSubscribe && call == 1
 	p.mu.Unlock()
 	if gap {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))
+		return replicationstatus.RetainedHistoryMissing(errors.New("gapped"))
 	}
 	finite := strings.HasPrefix(req.Header().Get(snapshotTailHeader), rpcwire.SnapshotTailFinitePrefix)
 	if finite {
@@ -297,6 +316,7 @@ func (p *installerTestPeer) Subscribe(
 			}
 		}
 	}
+	stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 	if p.subscribeMutation != nil {
 		if err := stream.Send(&pb.SubscribeResponse{Event: &pb.SubscribeResponse_Mutation{
 			Mutation: proto.Clone(p.subscribeMutation).(*pb.Mutation),
@@ -421,7 +441,7 @@ func (s *contextualCursorTestState) SubscribeResumeCursorContext(ctx context.Con
 // This fixture exercises outbound tail metadata with test-owned signed OFF
 // membership and verified workload TLS. Its synthetic handler does not perform
 // inbound membership admission or qualify a native environment or time provider.
-func startTailMetadataPeer(t *testing.T, peer *installerTestPeer) (*httptest.Server, *PeerTransport) {
+func startTailMetadataPeer(t *testing.T, peer graphv1connect.LanternReplicationServiceHandler) (*httptest.Server, *PeerTransport) {
 	t.Helper()
 	now := time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC)
 	sample := snapshotAdmissionObservation{owner: new(byte), now: now}
@@ -461,7 +481,12 @@ func startTailMetadataPeer(t *testing.T, peer *installerTestPeer) (*httptest.Ser
 	membershipPath := filepath.Join(t.TempDir(), "membership")
 	mux := http.NewServeMux()
 	mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
+	counted, hasCounted := peer.(graphv1connect.LanternNativeResumeServiceHandler)
+	if hasCounted {
+		mux.Handle(graphv1connect.NewLanternNativeResumeServiceHandler(counted))
+	}
 	server := httptest.NewUnstartedServer(mux)
+	server.EnableHTTP2 = hasCounted
 	var store *peerauth.Store
 	t.Cleanup(func() {
 		server.Close()
@@ -481,7 +506,7 @@ func startTailMetadataPeer(t *testing.T, peer *installerTestPeer) (*httptest.Ser
 	self := peerauth.Member{ID: [16]byte{1}, Identity: clientLeaf.URIs[0].String(), SPKI: sha256.Sum256(clientLeaf.RawSubjectPublicKeyInfo), Origin: "https://localhost:1"}
 	remote := peerauth.Member{ID: [16]byte{2}, Identity: serverLeaf.URIs[0].String(), SPKI: sha256.Sum256(serverLeaf.RawSubjectPublicKeyInfo), Origin: server.URL}
 	domain := peerauth.Domain{Deployment: [16]byte{1}, NamespaceFormat: keyspace.Version, AuthMode: "off", TrustDigest: sha256.Sum256(caDER)}
-	manifest := peerauth.Manifest{Version: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), Members: []peerauth.Member{self, remote}}
+	manifest := peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute), Members: []peerauth.Member{self, remote}}
 	operatorPublic, operatorPrivate, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -502,7 +527,8 @@ func startTailMetadataPeer(t *testing.T, peer *installerTestPeer) (*httptest.Ser
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, err := NewVerifiedPeerTransport(peerauth.NewHTTPClient(store, clientCertificate, roots), func(origin string) bool {
+	client := peerauth.NewHTTPClient(store, clientCertificate, roots)
+	approved := func(origin string) bool {
 		origins, err := store.Origins()
 		if err != nil || origin != server.URL {
 			return false
@@ -513,7 +539,20 @@ func startTailMetadataPeer(t *testing.T, peer *installerTestPeer) (*httptest.Ser
 			}
 		}
 		return false
-	})
+	}
+	var transport *PeerTransport
+	if hasCounted {
+		resume, err := peerauth.NewHTTP2ClientForProcedure(store, clientCertificate, roots, graphv1connect.LanternNativeResumeServiceSubscribeWithResumeProcedure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport, err = NewVerifiedPeerTransportWithResume(client, resume, approved, 4096, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return server, transport
+	}
+	transport, err = NewVerifiedPeerTransport(client, approved)
 	if err != nil {
 		t.Fatal(err)
 	}

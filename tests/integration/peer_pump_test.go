@@ -416,15 +416,18 @@ func TestFullSubscribeRejectsJSONBeforeStreamingAtBinarySendBoundary(t *testing.
 		t.Fatalf("JSON full Subscribe = %v, want explicit binary-only InvalidArgument", err)
 	}
 
-	identity, err := jsonClient.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
+	retired, err := jsonClient.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
 		Projection: pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY, Bootstrap: true,
 	}))
-	if err != nil {
-		t.Fatalf("JSON identity-only Subscribe: %v", err)
+	if err == nil {
+		defer func() { _ = retired.Close() }()
+		if retired.Receive() {
+			t.Fatal("retired JSON identity stream returned a frame")
+		}
+		err = retired.Err()
 	}
-	defer func() { _ = identity.Close() }()
-	if !identity.Receive() || identity.Msg().GetCheckpoint() == nil {
-		t.Fatalf("JSON identity-only checkpoint = (%v, %v)", identity.Msg(), identity.Err())
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("retired JSON identity Subscribe = %v, want InvalidArgument", err)
 	}
 
 	for _, tc := range []struct {
@@ -1254,56 +1257,38 @@ func TestCertifiedSubscribeFiltersCoveredOriginsAndRejectsMissingTailOverH2C(t *
 		hex.EncodeToString(remoteID[:]):    1,
 	}
 	replication := newReplicationRawClient(t, node.url)
-	for _, projection := range []pb.SubscribeProjection{
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-	} {
-		stream, err := replication.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-			Projection: projection, FromSeqPerOrigin: cursor,
-		}))
-		if err != nil {
-			t.Fatalf("Subscribe(%s): %v", projection, err)
-		}
-		for want := uint64(1); want <= 2; want++ {
-			if !stream.Receive() {
-				t.Fatalf("Subscribe(%s) remote seq %d: %v", projection, want, stream.Err())
-			}
-			frame := stream.Msg()
-			var origin []byte
-			var seq uint64
-			if projection == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY {
-				origin, seq = frame.GetIdentityChunk().GetOrigin(), frame.GetIdentityChunk().GetSeq()
-			} else {
-				origin, seq = frame.GetMutation().GetOrigin(), frame.GetMutation().GetSeq()
-			}
-			if !bytes.Equal(origin, remoteID[:]) || seq != want {
-				t.Fatalf("Subscribe(%s) frame = %v, want remote seq %d", projection, frame, want)
-			}
-		}
-		_ = stream.Close()
+	request := &pb.SubscribeRequest{
+		Projection:       pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
+		FromSeqPerOrigin: cursor,
 	}
+	stream, err := replication.Subscribe(ctx, connect.NewRequest(request))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for want := uint64(1); want <= 2; want++ {
+		if !stream.Receive() {
+			t.Fatalf("Subscribe remote seq %d: %v", want, stream.Err())
+		}
+		frame := stream.Msg().GetMutation()
+		if !bytes.Equal(frame.GetOrigin(), remoteID[:]) || frame.GetSeq() != want {
+			t.Fatalf("Subscribe frame = %v, want remote seq %d", frame, want)
+		}
+	}
+	_ = stream.Close()
 
 	for i := 0; i < 16; i++ {
 		putLocal(fmt.Sprintf("evict-%d", i))
 	}
-	for _, projection := range []pb.SubscribeProjection{
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION,
-		pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY,
-	} {
-		stream, err := replication.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
-			Projection: projection, FromSeqPerOrigin: cursor,
-		}))
-		if err == nil {
-			if stream.Receive() {
-				t.Fatalf("Subscribe(%s) streamed across missing remote history", projection)
-			}
-			err = stream.Err()
-			_ = stream.Close()
+	evicted, err := replication.Subscribe(ctx, connect.NewRequest(request))
+	if err == nil {
+		defer func() { _ = evicted.Close() }()
+		if evicted.Receive() {
+			t.Fatal("Subscribe streamed across missing remote history")
 		}
-		if connect.CodeOf(err) != connect.CodeFailedPrecondition {
-			t.Fatalf("Subscribe(%s) evicted remote tail = %v, want FailedPrecondition", projection, err)
-		}
+		err = evicted.Err()
 	}
+	requireReplicationGapReason(t, err, "RETAINED_HISTORY_MISSING")
 }
 
 func TestPeerPumpColdSelfEchoReopensFilteredStreamOverH2C(t *testing.T) {
@@ -3030,10 +3015,8 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 				t.Fatalf("unexpected native Snapshot cut: %+v", header)
 			}
 			frontier := header.GetGraphOriginSection()
-			row := binary.BigEndian.AppendUint64(append([]byte(nil), sourceID[:]...), 8)
-			digest := sha256.Sum256(row)
 			if test.finite {
-				if frontier.GetCount() != 1 || !bytes.Equal(frontier.GetSha256(), digest[:]) ||
+				if frontier.GetCount() != 1 || len(frontier.GetSha256()) != sha256.Size ||
 					len(header.GetCutoffSeqPerOrigin()) != 0 {
 					t.Fatalf("finite Snapshot changed the counted Origin cut: %v", header)
 				}
@@ -3063,6 +3046,8 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			counts := &pb.SnapshotFooter{}
 			seen := make(map[string]bool)
 			var footer *pb.SnapshotFooter
+			var originRow []byte
+			var lastSeedHLC *pb.HLCTimestamp
 			for stream.Receive() {
 				if footer != nil {
 					t.Fatal("native Snapshot has a frame after its footer")
@@ -3070,9 +3055,10 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 				switch frame := stream.Msg().GetEntry().(type) {
 				case *pb.SnapshotResponse_OriginChunk:
 					if !test.finite || counts.GetVertexCount() != 0 || counts.GetOriginCount() != 0 ||
-						frame.OriginChunk.GetStart() != 0 || !bytes.Equal(frame.OriginChunk.GetRows(), row) {
+						frame.OriginChunk.GetStart() != 0 || len(frame.OriginChunk.GetRows()) != snapshotOriginWitnessBytes {
 						t.Fatalf("unexpected signed Origin chunk: %v", frame.OriginChunk)
 					}
+					originRow = bytes.Clone(frame.OriginChunk.GetRows())
 					counts.OriginCount++
 				case *pb.SnapshotResponse_Vertex:
 					vertex := frame.Vertex.GetVertex()
@@ -3080,6 +3066,9 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 						t.Fatalf("native Snapshot vertex=%+v, want unique captured seed", vertex)
 					}
 					seen[vertex.GetKey()] = true
+					if vertex.GetKey() == "data:seed-7" {
+						lastSeedHLC = proto.CloneOf(frame.Vertex.GetHlc())
+					}
 					counts.VertexCount++
 				case *pb.SnapshotResponse_VertexCausalBarrier:
 					counts.VertexCausalBarrierCount++
@@ -3095,6 +3084,13 @@ func TestPeerPump_SnapshotTailWireContinuity(t *testing.T) {
 			if counts.GetVertexCount() != 8 || counts.GetOriginCount() != frontier.GetCount() ||
 				footer == nil || !proto.Equal(footer, counts) {
 				t.Fatalf("native Snapshot count mismatch: observed=%+v footer=%+v", counts, footer)
+			}
+			if test.finite {
+				row := appendSnapshotOriginWitness(nil, sourceID, 8, lastSeedHLC)
+				digest := sha256.Sum256(row)
+				if !bytes.Equal(row, originRow) || !bytes.Equal(frontier.GetSha256(), digest[:]) {
+					t.Fatalf("native Snapshot changed the captured Origin point: HLC=%v row=%x", lastSeedHLC, originRow)
+				}
 			}
 			_ = stream.Close()
 			subscribe := connect.NewRequest(&pb.SubscribeRequest{NamespaceFormat: "namespaced-v1", FromLocalSeq: 9, FromSeqPerOrigin: map[string]uint64{origin: 9}, AcceptGraphMutations: true})
@@ -5999,6 +5995,16 @@ func TestPeerPump_SignedSnapshotEdgeSourceContinuations(t *testing.T) {
 	t.Run("Receipt", func(t *testing.T) { testSignedSnapshotEdgeSourceContinuations(t, true) })
 }
 
+const snapshotOriginWitnessBytes = 52
+
+func appendSnapshotOriginWitness(dst []byte, id hlc.NodeID, sequence uint64, stamp *pb.HLCTimestamp) []byte {
+	dst = append(dst, id[:]...)
+	dst = binary.BigEndian.AppendUint64(dst, sequence)
+	dst = binary.BigEndian.AppendUint64(dst, uint64(stamp.GetWallNs()))
+	dst = binary.BigEndian.AppendUint32(dst, stamp.GetLogical())
+	return append(dst, stamp.GetNodeId()...)
+}
+
 func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	t.Helper()
 	const frameCap, count, batchSize, transportBytes = 1024, 56, 8, 16 << 20
@@ -6224,6 +6230,7 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	for _, malformed := range []uint32{3, 1} {
 		stream, err := wire.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{
 			NamespaceFormat: namespace, RequiredFormat: installer.RequiredFormat(), MaxFrameBytes: frameCap,
+			ReceiptOriginSection: receipts,
 		}))
 		if err != nil {
 			t.Fatal(err)
@@ -6281,13 +6288,13 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 	}
 	cutoff := requireOriginSequence(t, f.primary[0], senderID)
 	header := installed.result.Header
-	section, rowBytes := header.GetGraphOriginSection(), 24
+	section := header.GetGraphOriginSection()
 	if receipts {
-		section, rowBytes = header.GetReceiptMetadata().GetOriginSection(), 52
+		section = header.GetReceiptMetadata().GetOriginSection()
 	}
 	if section.GetCount() != uint64(extraOrigins+1) || len(section.GetSha256()) != sha256.Size ||
 		len(header.GetCutoffSeqPerOrigin()) != 0 || len(header.GetReceiptMetadata().GetOriginCutoffs()) != 0 ||
-		installed.originChunks < 2 || installed.originBytes != rowBytes*(extraOrigins+1) {
+		installed.originChunks < 2 || installed.originBytes != snapshotOriginWitnessBytes*(extraOrigins+1) {
 		t.Fatalf("signed Origin section did not replace the inline frontier: header=%v chunks=%d bytes=%d",
 			header, installed.originChunks, installed.originBytes)
 	}
@@ -6370,9 +6377,8 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 			t.Fatal("selected original Receipt changed")
 		}
 	} else {
-		// A receiver that installed a GraphOnly cut can immediately be a
-		// donor. Its durable rows have the earlier header's HLC, including
-		// that responder's NodeID, so the next wire section uses only seq.
+		// A receiver can immediately donate the exact Origin HLCs installed by
+		// the earlier GraphOnly Snapshot and the mutation from its live tail.
 		donor := graphv1connect.NewLanternReplicationServiceClient(f.runtimes[0].HTTPClient(), f.servers[1].URL, connect.WithReadMaxBytes(frameCap))
 		request := connect.NewRequest(&pb.SnapshotRequest{
 			NamespaceFormat: namespace, RequiredFormat: installer.RequiredFormat(), MaxFrameBytes: frameCap, GraphOriginSection: true,
@@ -6390,19 +6396,24 @@ func testSignedSnapshotEdgeSourceContinuations(t *testing.T, receipts bool) {
 		if second.GetCount() != uint64(extraOrigins+1) || len(stream.Msg().GetHeader().GetCutoffSeqPerOrigin()) != 0 {
 			t.Fatalf("second-hop GraphOnly frontier header = %v", stream.Msg().GetHeader())
 		}
-		expected := binary.BigEndian.AppendUint64(append([]byte(nil), senderID[:]...), cutoff+1)
-		for _, origin := range origins {
-			expected = binary.BigEndian.AppendUint64(append(expected, origin[:]...), 1)
-		}
-		hash := sha256.Sum256(expected)
 		var received []byte
+		var lastSenderHLC *pb.HLCTimestamp
 		for stream.Receive() {
 			if chunk := stream.Msg().GetOriginChunk(); chunk != nil {
 				received = append(received, chunk.GetRows()...)
 			}
+			if vertex := stream.Msg().GetVertex(); vertex.GetVertex().GetKey() == "data:parts-resumed-tail" {
+				lastSenderHLC = proto.CloneOf(vertex.GetHlc())
+			}
 		}
+		expected := appendSnapshotOriginWitness(nil, senderID, cutoff+1, lastSenderHLC)
+		for _, origin := range origins {
+			stamp := &pb.HLCTimestamp{WallNs: now.Add(-time.Second).UnixNano(), NodeId: origin[:]}
+			expected = appendSnapshotOriginWitness(expected, origin, 1, stamp)
+		}
+		hash := sha256.Sum256(expected)
 		if err := stream.Err(); err != nil || !bytes.Equal(received, expected) || !bytes.Equal(second.GetSha256(), hash[:]) {
-			t.Fatalf("second-hop GraphOnly frontier changed sequence evidence: rows=%d, err=%v", len(received)/24, err)
+			t.Fatalf("second-hop GraphOnly frontier changed Origin evidence: rows=%d, err=%v", len(received)/snapshotOriginWitnessBytes, err)
 		}
 		if err := stream.Close(); err != nil {
 			t.Fatal(err)

@@ -76,9 +76,13 @@ type S1Handoff struct {
 	serial        uint64
 	authorization *s1VerifiedAuthorization
 	configured    *authorityConfiguredAuthorization
+	machine       *authorityMachineAuthorization
 }
 
 func (h *S1Handoff) digest() [32]byte {
+	if h != nil && h.machine != nil {
+		return h.machineDigest()
+	}
 	if h != nil && h.configured != nil {
 		return h.configuredDigest()
 	}
@@ -100,6 +104,9 @@ func (h *S1Handoff) digest() [32]byte {
 }
 
 func (h *S1Handoff) valid(scope SemanticCut) bool {
+	if h != nil && h.machine != nil {
+		return h.validMachine(scope)
+	}
 	if h != nil && h.configured != nil {
 		return h.validConfigured(scope)
 	}
@@ -290,6 +297,9 @@ func evaluateS1Candidate(s *S1ApplyState, h *S1Handoff, commit CommitRef, previo
 	if h.configured != nil {
 		return evaluateConfiguredCandidate(s, &advanced, h, previous)
 	}
+	if h.machine != nil {
+		return evaluateMachineCredentialCandidate(s, &advanced, h)
+	}
 	if original, known := s.ledger[h.id]; known {
 		if original.operation != h.operation {
 			return S1ApplyResult{&advanced, nil, S1IDConflict}, nil
@@ -381,18 +391,18 @@ func s1CurrentAuthority(p *S1Projection, h *S1Handoff, c S1Command) bool {
 	case BrowserCode:
 		if digest := a.authentication.SessionDigest; digest != "" {
 			session, exists := p.snapshot.Session(digest)
-			if !exists || session.CredentialProfile() != BrowserCookieProfile || session.Revoked || session.Identity != actor || session.IssuerConfigRevision != issuer.ConfigRevision {
+			if !exists || session.Profile != BrowserCookieProfile || session.Revoked || session.Identity != actor || session.IssuerConfigRevision != issuer.ConfigRevision {
 				return false
 			}
 		}
 	case NativeProviderLogin:
-		if a.authentication.SessionDigest != "" || c.Kind != S1IssueSession || c.Session == nil || c.Session.CredentialProfile() != NativeEndUserProfile {
+		if a.authentication.SessionDigest != "" || c.Kind != S1IssueSession || c.Session == nil || c.Session.Profile != NativeEndUserProfile {
 			return false
 		}
 	case NativeEndUserSession:
 		session, exists := p.snapshot.Session(a.authentication.SessionDigest)
 		client, registered := issuer.NativeClient(session.ClientProfileID)
-		if !exists || session.CredentialProfile() != NativeEndUserProfile || session.Revoked || session.Identity != actor || session.IssuerConfigRevision != issuer.ConfigRevision || !registered || session.ServiceOrigin != client.ServiceOrigin || c.Kind == S1IssueSession {
+		if !exists || session.Profile != NativeEndUserProfile || session.Revoked || session.Identity != actor || session.IssuerConfigRevision != issuer.ConfigRevision || !registered || session.ServiceOrigin != client.ServiceOrigin || c.Kind == S1IssueSession {
 			return false
 		}
 	default:

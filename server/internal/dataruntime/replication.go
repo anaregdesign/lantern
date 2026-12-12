@@ -22,6 +22,7 @@ import (
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/snapshotgraph"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
+	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 )
 
@@ -338,6 +339,14 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	if metadataErr != nil {
 		return metadataErr
 	}
+	switch req.GetProjection() {
+	case pb.SubscribeProjection_SUBSCRIBE_PROJECTION_UNSPECIFIED, pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION:
+	default:
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported private Subscribe projection %d", req.GetProjection()))
+	}
+	if req.GetBootstrap() {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("private Subscribe does not support bootstrap"))
+	}
 	token := ""
 	var finite *finiteSnapshotTail
 	if len(metadata.values) == 1 {
@@ -351,7 +360,7 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			finite = &finiteSnapshotTail{next: req.GetFromLocalSeq(), trailer: trailers.ResponseTrailer()}
 		}
 		decoded, err := hex.DecodeString(token)
-		if err != nil || len(decoded) != 32 || req.GetProjection() == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY || req.GetBootstrap() {
+		if err != nil || len(decoded) != 32 {
 			return connect.NewError(connect.CodeInvalidArgument, errors.New("invalid Snapshot tail claim"))
 		}
 	}
@@ -364,21 +373,8 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 	// Check before opening the ring. A receipt entry may already have been
 	// evicted, so a per-entry opt-in check alone cannot guard a receipt-less
 	// peer from treating a gap as permission to install a graph-only Snapshot.
-	if s.receiptSnapshotRequired &&
-		(req.GetProjection() == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_UNSPECIFIED ||
-			req.GetProjection() == pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION) &&
-		!req.GetAcceptReceiptEnvelopes() {
+	if s.receiptSnapshotRequired && !req.GetAcceptReceiptEnvelopes() {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("full Subscribe consumer must accept receipt envelopes"))
-	}
-	switch req.GetProjection() {
-	case pb.SubscribeProjection_SUBSCRIBE_PROJECTION_IDENTITY_ONLY:
-		return s.subscribeIdentity(ctx, req, stream)
-	case pb.SubscribeProjection_SUBSCRIBE_PROJECTION_UNSPECIFIED, pb.SubscribeProjection_SUBSCRIBE_PROJECTION_FULL_MUTATION:
-		if req.GetBootstrap() {
-			return connect.NewError(connect.CodeInvalidArgument, errors.New("bootstrap requires identity-only projection"))
-		}
-	default:
-		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unknown Subscribe projection %d", req.GetProjection()))
 	}
 	var cursor map[string]uint64
 	if token == "" {
@@ -450,7 +446,10 @@ func (s *Replication) Subscribe(ctx context.Context, req *pb.SubscribeRequest, s
 			s.metrics.OnSubscribeDropped("gapped")
 		}
 		if errors.Is(openErr, mutationlog.ErrGapped) {
-			return connect.NewError(connect.CodeFailedPrecondition,
+			if token != "" {
+				return replicationStreamClosedError()
+			}
+			return replicationstatus.RetainedHistoryMissing(
 				fmt.Errorf("gapped: log truncated below requested local seq %d; snapshot and resubscribe", fromLocalSeq))
 		}
 		if _, ok := openErr.(*connect.Error); ok {
@@ -668,6 +667,9 @@ func (s *Replication) Snapshot(ctx context.Context, req *pb.SnapshotRequest, str
 	if graphOrigins && (format != pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1 ||
 		s.namespaceFormat == "" || s.runtime.GraphStore() == nil || !reserveTail) {
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New("reserved native namespaced GraphOnly Snapshot required for an Origin section"))
+	}
+	if s.runtime != nil && s.runtime.managedGraph && !receiptOrigins && !graphOrigins {
+		return connect.NewError(connect.CodeFailedPrecondition, errors.New("managed Snapshot requires counted Origin and retired D4 sections"))
 	}
 	streamTarp := func() error {
 		var reserve func(uint64, <-chan struct{}) error

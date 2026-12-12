@@ -8,6 +8,7 @@ import (
 
 	"github.com/anaregdesign/lantern/core/graphcache"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"google.golang.org/protobuf/proto"
@@ -76,20 +77,7 @@ func validOptionalReceiptSnapshotTimestamp(stamp *timestamppb.Timestamp) bool {
 }
 
 func validReceiptSnapshotVertexValue(vertex *pb.Vertex) bool {
-	if vertex == nil || protoschema.IsNilPointer(vertex.GetValue()) {
-		return false
-	}
-	// An admitted unset oneof remains distinct from the explicit nil marker.
-	switch value := vertex.GetValue().(type) {
-	case *pb.Vertex_Timestamp:
-		return validReceiptSnapshotTimestamp(value.Timestamp)
-	case *pb.Vertex_Duration:
-		return value.Duration != nil && value.Duration.CheckValid() == nil
-	case *pb.Vertex_Nil:
-		return value.Nil
-	default:
-		return true
-	}
+	return vertex != nil && graphstorage.ValidateVertexValue(vertex) == nil
 }
 
 func validReceiptSnapshotFrameOneofs(frame *pb.SnapshotResponse) bool {
@@ -103,6 +91,8 @@ func validReceiptSnapshotFrameOneofs(frame *pb.SnapshotResponse) bool {
 		return entry.Receipt != nil
 	case *pb.SnapshotResponse_OriginChunk:
 		return entry.OriginChunk != nil
+	case *pb.SnapshotResponse_RetiredD4Chunk:
+		return entry.RetiredD4Chunk != nil
 	case *pb.SnapshotResponse_VertexCausalBarrier:
 		return entry.VertexCausalBarrier != nil
 	case *pb.SnapshotResponse_EdgeCausalBarrier:

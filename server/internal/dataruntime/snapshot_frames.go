@@ -573,6 +573,9 @@ func decodeReceiptSnapshotFrames(
 		if err != nil {
 			return err
 		}
+		if header.GetNamespaceFormat() != "" && receipt.Resource.Key == "" {
+			return errUnprovenReceiptResource
+		}
 		if havePreviousID && bytes.Compare(previousID[:], receipt.ID[:]) >= 0 {
 			return fmt.Errorf("receipt Snapshot rows are not in strict epoch and ID order")
 		}

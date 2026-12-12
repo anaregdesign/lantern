@@ -228,87 +228,63 @@ server-side edges, `O(E_total)`. `server_status` and
 `replication_status` fetch snapshots only when explicitly called;
 neither starts background polling.
 
-## True server-streaming CDC
+## Scoped change stream
 
-`bootstrap_identities(StreamOptions)` explicitly requests
-`IDENTITY_ONLY`, an empty origin vector, and a checkpoint **before** the
-registered live tail. Opening is deferred until `next_event()` is first
-polled. The checkpoint is the selected responder's publication cut, **not**
-a cluster-wide snapshot or proof that resident cache entries remain fresh.
-Revalidate resident identities against that cut while the stream remains
-open. Only after applying the invalidations and recording the cut can an
-application use `IdentityCheckpoint::cursor_after_revalidation()`.
-`resume_identities(CdcCursor, StreamOptions)` supplies a per-origin map of
-**next expected** sequence numbers (canonical nonzero origins are 32
-lowercase hex characters). Persist a completed invalidation and its cursor
-**atomically** in application-owned storage. This SDK does not implement an
-offline cache or persist a cursor.
+`watch_changes(WatchChangesOptions, StreamOptions)` opens the public
+`WatchChanges` stream on the configured endpoint. Choose a literal prefix
+and `ChangeProjection::Identity` for invalidations. The Edge scope includes
+both endpoints. `ChangeProjection::Value` can also include the authorized
+current live image. Apply the returned invalidations and use ordinary
+authorized reads and TTL checks where your cache needs a fresh value.
+
+A bootstrap frame carries an opaque `ChangeCursor` and registers the live
+tail. Keep the stream open while rebuilding your resident cache through
+authorized reads. Persist cache state and its checkpoint in one
+application-owned transaction. A multi-frame committed change includes its
+cursor on the final visible frame. Apply the whole visible frame before
+saving a cursor. Store `ChangeCursor::as_bytes()` verbatim and recreate it
+with `ChangeCursor::new(...)` for a resume. Keep the same responder,
+Principal, policy scope, prefix and projection.
 
 ```rust
 use std::time::Duration;
-use lantern_client::{IdentityEvent, LanternClient, StreamOptions};
+use lantern_client::{ChangeProjection, LanternClient, StreamOptions, WatchChangesOptions};
 
 # async fn example(client: &LanternClient) -> Result<(), Box<dyn std::error::Error>> {
-let mut stream = client.bootstrap_identities(
+let scope = WatchChangesOptions {
+    prefix: "orders:".into(),
+    projection: ChangeProjection::Identity,
+    bootstrap: true,
+    cursor: None,
+};
+let mut stream = client.watch_changes(
+    scope.clone(),
     StreamOptions::default().with_idle(Duration::from_secs(5)),
 ).await?;
-let IdentityEvent::Checkpoint(checkpoint) = stream.next_event().await? else {
-    return Err("missing bootstrap checkpoint".into());
-};
-// Revalidate your resident identities now; the stream has already registered
-// its tail. Commit that state and the checkpoint's next-expected cursor together.
-let cursor = checkpoint.cursor_after_revalidation()?;
-let mut resumed = client.resume_identities(cursor, StreamOptions::default()).await?;
-if let IdentityEvent::Chunk(chunk) = resumed.next_event().await? {
-    // Invalidate the named keys and atomically persist chunk.next_cursor
-    // only when it is Some (the final chunk, including zero-key final frames).
-    let _final_cursor = chunk.next_cursor;
-}
+let checkpoint = stream.next_frame().await?.cursor.ok_or("missing bootstrap cursor")?;
+// Keep the tail open while rebuilding your cache. Commit the rebuilt state and
+// checkpoint together before choosing to close this stream and resume later.
+drop(stream);
+let mut resumed = client.watch_changes(
+    WatchChangesOptions { bootstrap: false, cursor: Some(checkpoint), ..scope },
+    StreamOptions::default().with_idle(Duration::from_secs(5)),
+).await?;
+let frame = resumed.next_frame().await?;
+// Apply frame.invalidations before committing frame.cursor when it is present.
+let _ = frame;
 # Ok(())
 # }
 ```
 
-Identity chunks contain **only** keys, HLC coordinates, operation category,
-offsets and sequence: no Vertex value, Edge weight, contribution ID,
-expiration, receipt, or bearer metadata. A mutation may span multiple
-ordered chunks (at most 1,024 identities and 1 MiB per frame). A
-`next_cursor` exists **only** on its final chunk; never advance a cursor
-after a partial mutation. Category `DELETE_EDGE_CONTRIBUTION` (wire 7)
-invalidates the named `(tail, head)` for a **re-read**; it is not a
-whole-edge Delete. Category `RECEIPT_ONLY` (wire 6) has a zero-key final
-chunk when a receipt caused no graph effect. Natural TTL expiration
-produces **no synthetic CDC event**: use TTL checks and revalidation for
-freshness.
+The stream uses verified TLS/mTLS, per-open bearer authentication and the
+independent lifetime and idle budgets in `StreamOptions`. Dropping it
+cancels the RPC. After a transport interruption, explicitly resume with the
+last applied cursor. A typed `LanternError::CdcGap` requires an authorized
+rebootstrap before trusting cached state again. Cursor persistence and
+reconnect decisions belong to the caller.
 
-`subscribe_full_mutations(cursor, options)` is a separate **explicit**
-opt-in to `FULL_MUTATION` with `accept_receipt_envelopes=true`. Its owned
-`FullMutationOp` covers every currently defined graph-only and
-receipt-bearing mutation arm (including both contribution Delete forms,
-accepted-expired causal barriers, and the five Vertex/Edge receipt
-families). It retains origin, sequence, HLC, absolute deadlines,
-contribution targets, request-index-aligned original receipt results
-(including `false` Deletes and nonfinite *effective* Add weights), and
-unknown-arm/malformed-frame rejection. Never log a full mutation
-indiscriminately: it may expose values and receipt metadata. It is **not**
-a receipt write/replay API or an all-history archive.
-
-Both streams use the existing verified TLS/mTLS and per-open bearer provider
-on their single configured endpoint; a stream never switches endpoints,
-retries, or restarts in the background. `StreamOptions` has independent
-optional `lifetime` and `idle` budgets (including authentication/open and
-the first-frame wait). The stream sends its remaining lifetime as a gRPC
-deadline. The next receive checks its local idle deadline before returning a
-frame, and each received frame starts the next idle interval. Dropping a
-stream cancels its server subscriber. `FAILED_PRECONDITION` (including
-log eviction or publication-generation changes), premature EOF, missing or
-duplicate chunks, unknown categories/oneof arms, and malformed frames
-fail closed with `LanternError::CdcGap` instead of skipping entries.
-Transport/auth/idle failures are also terminal and retain their own errors.
-Across replicas, a next-expected cursor is portable **if the selected
-responder retains the origin history**; a lagging responder may remain
-silent, and a gapped responder requires a fresh identity bootstrap plus
-resident-identity revalidation. Full-mode gaps cannot be repaired by
-pretending the current graph is full mutation history.
+Watch authorization covers this logical change stream. `BackupSnapshot`
+authorizes a separate export and selects an independent pinned cut.
 
 ## Graph-only backup and bounded restore
 
@@ -390,10 +366,10 @@ server/replication status. It intentionally does **not** automatically
 retry a potentially applied Add or Delete after a lost response.
 
 `examples/cdc_backup.rs` uses the same verified HTTPS, optional private CA,
-mTLS and per-open bearer settings. It demonstrates checkpoint-first
-resident-key revalidation, explicit identity/full-mode selection, a
-prefix-induced graph-only archive with a separate manifest, and an
-**opt-in** two-pass restore. It never prints mutation values or credentials:
+mTLS and per-open bearer settings. It revalidates resident Vertex identities
+under a scoped `WatchChanges` bootstrap and resumes with an opaque cursor.
+It separately writes a prefix-induced graph archive and manifest and
+supports **opt-in** two-pass restore.
 
 ```sh
 LANTERN_ENDPOINT=https://localhost:6380 \
@@ -407,11 +383,12 @@ Both paths must be new; neither file is overwritten. To restore, additionally
 set `LANTERN_RESTORE_ENDPOINT` to a **different, empty, authorized** HTTPS
 destination and `LANTERN_CONFIRM_EMPTY_RESTORE=yes`; the example uses the
 same CA/mTLS/token settings for both endpoints. `LANTERN_RESIDENT_KEYS` is
-an optional comma-separated list of private resident keys for this
-demonstration, `LANTERN_SHOW_FULL_CDC=1` explicitly opts into one full
-mutation, and `LANTERN_BACKUP_FORMAT=rust-ndjson-v1` chooses the Rust NDJSON
-format instead of the default protobuf. This example does not persist a
-cache/cursor transaction or prove server-side whole-dump integrity.
+an optional comma-separated list of private resident Vertex keys.
+`LANTERN_CHANGE_PROJECTION=value` requests current-image projection for
+both bootstrap and resume. The default is `identity`. The example keeps the
+cache demonstration and cursors in memory. Set
+`LANTERN_BACKUP_FORMAT=rust-ndjson-v1` to choose Rust NDJSON. The default
+archive format is protobuf.
 
 From this directory, after installing Rust and Cargo:
 
@@ -468,8 +445,8 @@ and all four SDK executions; an absent/skipped case or another candidate's
 receipt fails acceptance. See the [SDK4 qualification contract](../../CONTRIBUTING.md#standalone-rust-sdk-gate).
 
 Tests exercise the explicit single-instance h2c exception, verified TLS,
-mTLS, bearer rotation, authenticated two-node HA streaming, retained-log
-gaps, receipt envelope negotiation, subscriber cancellation, graph
+mTLS, bearer rotation, scoped change bootstrap and resume, typed stream
+gaps, subscriber cancellation, graph
 backup/restore, structured search failures, a response above Tonic's
 4-MiB default, all exact values/expiration boundaries, bounded CRUD
 chunks, failure reporting, and retained-ID Add semantics over the
@@ -489,10 +466,10 @@ This crate is licensed under Apache-2.0; see [LICENSE](LICENSE).
 
 ### Conditional connections
 
-`create_edges` / `create_edge` and their `_with_options` variants require both
-endpoint Vertices already live/readable and a directed `edge.create` Role pair.
+`create_edges` / `create_edge` and their `_with_options` variants require
+existing live endpoint Vertices and the Server's current global Edge endpoint
+policy.
 `CreateEdgeOutcome` preserves created/collision/missing-endpoint/expired decisions
 in input order; existing Edge values and endpoint TTLs are unchanged. Normal
-Create is never automatically retried. The Rust SDK decodes typed Create accepted
-effects in full CDC but does not expose receipt-bearing mutation dispatch. HA
-rejects Create pending the cluster-wide conditional-creation guarantee.
+Create is never automatically retried. HA rejects Create pending the
+cluster-wide conditional-creation guarantee.

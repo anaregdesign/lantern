@@ -31,6 +31,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/peerauth"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
+	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/lantern/server/internal/snapshotorigin"
 	"google.golang.org/protobuf/proto"
 )
@@ -573,6 +574,42 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 		t.Fatalf("production counted Resume capability = %v, %v", status, err)
 	}
 
+	t.Run("idle mutation stream admission", func(t *testing.T) {
+		idleCtx, stopIdle := context.WithTimeout(ctx, 3*time.Second)
+		defer stopIdle()
+		cursor := map[string]uint64{
+			hex.EncodeToString(donor[:]): 3, hex.EncodeToString(third[:]): 2, hex.EncodeToString(self[:]): 2,
+		}
+		request := connect.NewRequest(&pb.SubscribeRequest{
+			NamespaceFormat: keyspace.Version, FromSeqPerOrigin: cursor, AcceptGraphMutations: true,
+		})
+		request.Header().Set(peerauth.DomainHeader, wire.domain)
+		ordinary, err := pc.Subscribe(idleCtx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ordinary.Close() }()
+		want := []string{rpcwire.ReplicationStreamAccepted}
+		if values := ordinary.ResponseHeader().Values(rpcwire.ReplicationStreamAdmissionHeader); !slices.Equal(values, want) {
+			t.Fatalf("idle managed Subscribe admission = %v, want %v", values, want)
+		}
+
+		frontier := snapshotorigin.AppendGraphRow(nil, donor, 2)
+		frontier = snapshotorigin.AppendGraphRow(frontier, third, 1)
+		frontier = snapshotorigin.AppendGraphRow(frontier, self, 1)
+		counted := wire.open(t, wire.connectClient(t), idleCtx, true)
+		defer func() { _ = counted.CloseResponse() }()
+		for _, frame := range nativeResumeTestFrames(frontier) {
+			sendNativeResumeFrame(t, counted, frame)
+		}
+		if err := counted.CloseRequest(); err != nil {
+			t.Fatal(err)
+		}
+		if values := counted.ResponseHeader().Values(rpcwire.ReplicationStreamAdmissionHeader); !slices.Equal(values, want) {
+			t.Fatalf("idle counted Resume admission = %v, want %v", values, want)
+		}
+	})
+
 	raw := snapshotorigin.AppendGraphRow(nil, donor, 1)
 	raw = snapshotorigin.AppendGraphRow(raw, self, 1)
 	raw = snapshotorigin.AppendGraphRow(raw, ahead, 5)
@@ -627,6 +664,9 @@ func TestNativeResumeTLSHTTP2ProductionRouteDeliversProvedHistoryAndLive(t *test
 	transient, classificationErr := replicationstatus.IsTransientGap(err)
 	if reply != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || transient || classificationErr != nil {
 		t.Fatalf("true retained history gap = %v, %v (transient %t/%v)", reply, err, transient, classificationErr)
+	}
+	if value := gapped.ResponseHeader().Get(rpcwire.ReplicationStreamAdmissionHeader); value != "" {
+		t.Fatalf("refused counted Resume advertised admission %q", value)
 	}
 }
 
@@ -726,6 +766,9 @@ func TestNativeResumeTLSHTTP2RetiresAfterSignedRejoin(t *testing.T) {
 	advance := func(members []peerauth.Member) {
 		t.Helper()
 		manifest.Version++
+		if !slices.Equal(manifest.Members, members) {
+			manifest.CohortRevision++
+		}
 		write(members)
 		if err := wire.peer.ReloadMembership(); err != nil {
 			t.Fatal(err)

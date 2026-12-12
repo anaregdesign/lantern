@@ -34,6 +34,9 @@ func TestStoredSourceChangesCanBePreparedTwice(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.BuildSourceOrder(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
 	v, err := db.Read()
 	if err != nil {
 		t.Fatal(err)

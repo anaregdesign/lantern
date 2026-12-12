@@ -60,11 +60,18 @@ func TestWorkloadTimeNativeObservationAndBorrowLifetime(t *testing.T) {
 	owner := &s3aOwner{timeOwner: clock}
 	authority := &CurrentAuthority{origin: &authorityOriginOwner{network: owner}}
 	borrowed := authority.WorkloadTime()
+	if !view.MatchesOwner(nil) || view.MatchesOwner(authority) || borrowed.MatchesOwner(nil) ||
+		!borrowed.MatchesOwner(authority) || borrowed.MatchesOwner(&CurrentAuthority{}) {
+		t.Fatal("workload time admitted a different control owner")
+	}
 	if _, err = borrowed.Observe(); err != nil {
 		t.Fatal(err)
 	}
 	if err = borrowed.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if borrowed.MatchesOwner(authority) {
+		t.Fatal("closed lease still matches the control owner")
 	}
 	if _, err = borrowed.Observe(); err == nil {
 		t.Fatal("retired view usable")

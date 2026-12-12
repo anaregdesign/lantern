@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Remove the legacy public `Subscribe` facades and per-Origin cursors. Use
+  scoped `watch_changes` with opaque checkpoints for identity invalidations
+  and optional current live images.
+- Update the CDC and graph backup example to use scoped bootstrap and resume.
+  Archive export and authorized two-pass restore keep their own API contracts.
+
 ## 0.5.0
 
 - Extend typed accepted-undisclosed mutation handling to Vertex Put, exact

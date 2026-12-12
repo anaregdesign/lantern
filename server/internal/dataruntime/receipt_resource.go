@@ -1,13 +1,17 @@
 package dataruntime
 
 import (
+	"errors"
+
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 )
 
+var errUnprovenReceiptResource = errors.New("receipt lacks original resource provenance")
+
 // Original canonical envelopes, not status callers, supply these identities.
-// Legacy unclassified receipts remain unproven; an empty identity never grants
-// scoped disclosure. Physical data keys are decoded exactly once.
+// Embedded calls without a namespace have no logical resource binding.
+// Physical data keys are decoded exactly once.
 func receiptResourceIdentity(format, key, head string) (mutationreceipt.ResourceIdentity, error) {
 	if format == "" {
 		return mutationreceipt.ResourceIdentity{}, nil

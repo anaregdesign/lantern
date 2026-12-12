@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"math"
 	"time"
 	"unicode/utf8"
@@ -254,26 +253,4 @@ func decodeEdgeCreateWAL(body []byte) (*edgeCreateEnvelope, error) {
 		return nil, err
 	}
 	return decodeEdgeCreateMutation(m)
-}
-func replayEdgeCreateEffect(graph *graphcache.GraphCache[string, *pb.Vertex], e *edgeCreateEnvelope) error {
-	items := []graphcache.EdgeItem[string]{}
-	for i, edge := range e.Original {
-		if e.outcome(i) != pb.CreateEdgeOutcome_CREATE_EDGE_OUTCOME_CREATED_AND_LIVE {
-			continue
-		}
-		items = append(items, graphcache.EdgeItem[string]{
-			Tail: edge.GetTail(), Head: edge.GetHead(), Weight: edge.GetWeight(),
-			Expiration: prototime.Expiration(edge.GetExpiration()),
-		})
-	}
-	if len(items) == 0 {
-		return nil
-	}
-	tx, err := graph.BeginEdgeCreateReplay(items, e.HLC)
-	if err != nil {
-		return fmt.Errorf("create accepted effect replay: %w", err)
-	}
-	defer tx.Abort()
-	tx.Commit()
-	return nil
 }

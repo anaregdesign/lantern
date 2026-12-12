@@ -82,6 +82,7 @@ class SessionTest(unittest.TestCase):
             "LANTERN_TIME_CHILD_STAGE": "before-send", "LANTERN_TIME_CHILD_ADDRESS": "fixture.invalid:123",
             "LANTERN_AUTH_FIXTURE_COMPOSE": "1", "LANTERN_MEMBERSHIP_PUBLISHER": "/fixture/publisher",
             "LANTERN_PROTECTED_QUERY_CURRENT": "1", "OFF_SOURCE_CHILD_NONCE": "fixture-nonce",
+            "OIDC_GRAPH_ONLY_SOURCE_CHILD_NONCE": "fixture-nonce", "OIDC_GRAPH_ONLY_SOURCE_CHILD_IDENTITY": "1",
             "LANTERN_TEST_LAUNCH_SERVER": "/untrusted/server", "LANTERN_RUST_TEST_SERVER": "/untrusted/rust-server",
             "LANTERN_RUST_TEST_AUTH_FIXTURE": "/untrusted/authfixture",
             "LANTERN_TEST_FIXTURE_DIAGNOSTIC_CHILD": "exit", "LANTERN_FIXTURE_STOP_CHILD": "failure",
@@ -157,20 +158,22 @@ class SessionTest(unittest.TestCase):
         )
         names = set()
         for path in hooks:
-            names.update(re.findall(r'\b(?:Getenv|getenv|var_os)\("((?:LANTERN_|OFF_SOURCE_|CONTROLLED_GOOGLE_|CONTROLLED_NATIVE_PROVIDER_)[A-Z0-9_]+)"',
+            names.update(re.findall(r'\b(?:Getenv|getenv|var_os)\("((?:LANTERN_|OFF_SOURCE_|OIDC_GRAPH_ONLY_SOURCE_CHILD_|CONTROLLED_GOOGLE_|CONTROLLED_NATIVE_PROVIDER_)[A-Z0-9_]+)"',
                                     (root / path).read_text()))
         self.assertTrue({"LANTERN_TEST_CURRENT_NATIVE", "LANTERN_CURRENT_PUBLIC_GATE",
                          "LANTERN_TEST_NATIVE_IDENTITY_UNAVAILABLE",
                          "LANTERN_CURRENT_MEMBERSHIP_GATE", "LANTERN_NATIVE_FIXTURE_SERVE",
-                         "OFF_SOURCE_CHILD_NONCE", "LANTERN_TEST_LAUNCH_SERVER",
+                         "OFF_SOURCE_CHILD_NONCE", "OIDC_GRAPH_ONLY_SOURCE_CHILD_NONCE",
+                         "OIDC_GRAPH_ONLY_SOURCE_CHILD_IDENTITY", "LANTERN_TEST_LAUNCH_SERVER",
                          "LANTERN_RUST_TEST_SERVER", "LANTERN_RUST_TEST_AUTH_FIXTURE",
                          "LANTERN_TEST_FIXTURE_DIAGNOSTIC_CHILD", "LANTERN_FIXTURE_STOP_CHILD",
                          "LANTERN_CONTAINER_DIR", "LANTERN_CONTAINER_PHASE", "LANTERN_CONTAINER_MODE",
                          "LANTERN_QUERY_CLI_TEST", "LANTERN_QUERY_CLI_ARGS"} <= names)
-        # AUTH_MODE/SECURITY_CONFIG_JSON are ordinary runtime configuration. The mixed request path
-        # is an optional mutation-refusal payload for an existing local TLS
-        # probe behind CURRENT_CUSTODY_GATE; it opens no authority/time owner.
-        retained = {"LANTERN_AUTH_MODE", "LANTERN_SECURITY_CONFIG_JSON", "LANTERN_MIXED_HA_ISOLATED_REQUEST"}
+        # Auth, security JSON and Receipt mode are ordinary runtime configuration.
+        # The mixed request path is an optional mutation-refusal payload for a
+        # local TLS probe gated by CURRENT_CUSTODY_GATE. It opens no authority/time owner.
+        retained = {"LANTERN_AUTH_MODE", "LANTERN_SECURITY_CONFIG_JSON", "LANTERN_RECEIPT_MODE",
+                    "LANTERN_MIXED_HA_ISOLATED_REQUEST"}
         names.difference_update(retained)
         self.assertEqual(gate.ordinary_environment(dict.fromkeys(retained, "retained")),
                          dict.fromkeys(retained, "retained"))

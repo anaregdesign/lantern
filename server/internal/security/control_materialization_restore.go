@@ -44,6 +44,13 @@ func resumeS2LocalWithHooks(path string, scope s2LocalScope, genesis *s2TrustedG
 			if h.configured != nil {
 				a := *h.configured
 				h.configured = &a
+			} else if h.machine != nil {
+				a := *h.machine
+				if a.witness.Change.Replacement != nil {
+					machine := *a.witness.Change.Replacement
+					a.witness.Change.Replacement = &machine
+				}
+				h.machine = &a
 			} else {
 				if h.authorization == nil {
 					return nil, errS2Restore

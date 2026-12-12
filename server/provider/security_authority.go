@@ -13,6 +13,9 @@ import (
 )
 
 func (r *SecurityRuntime) openAuthority(ctx context.Context) error {
+	if r.current != nil {
+		return nil
+	}
 	p, err := loadSecurityProvisioning(r.config)
 	if err != nil {
 		return err
@@ -20,11 +23,12 @@ func (r *SecurityRuntime) openAuthority(ctx context.Context) error {
 	// This starts the independent private listener before public readiness;
 	// absence of a quorum leaves the actual current owner unavailable, not OFF.
 	r.current, err = security.OpenCurrentAuthority(ctx, p, "resume", r.config.BrowserOrigin)
-	if err != nil {
-		return err
-	}
+	return err
+}
+
+func (r *SecurityRuntime) bindAuthority() error {
 	r.now = r.current.VerificationTime
-	if _, err = rand.Read(r.attemptProcess[:]); err != nil {
+	if _, err := rand.Read(r.attemptProcess[:]); err != nil {
 		return err
 	}
 	roots, err := loadSecurityRootsPEM(r.config.RootCAPEM)
@@ -88,6 +92,12 @@ func loadSecurityProvisioning(config SecurityConfig) (*security.CurrentProvision
 	p, err = p.WithLocalListen(node.ControlListen)
 	if err != nil {
 		return nil, err
+	}
+	if node.MachineOperatorSocket != "" {
+		p, err = p.WithMachineOperatorSocket(node.MachineOperatorSocket)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return p.WithConfiguredTrust(config.configuredTrust)
 }

@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 
 
 ROOT_TEST = "TestCurrentSecurityPublicNativeGate"
+APP_TEST = "TestNativeLoginFullAppEndUser"
 HOSTS = ("accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com", "appleid.apple.com")
 CASES = (
     "ambiguous_native_wire_rejected_before_provider_work",
@@ -121,8 +122,8 @@ def source_identity(root, *, timeout=None):
     return digest.hexdigest()
 
 
-def require_cases(log):
-    names = (ROOT_TEST,) + tuple(ROOT_TEST + "/" + case for case in CASES)
+def require_cases(log, root_test=ROOT_TEST, cases=CASES):
+    names = (root_test,) + tuple(root_test + "/" + case for case in cases)
     if "--- SKIP:" in log or "--- FAIL:" in log or any(
             not re.search(r"(?m)^\s*--- PASS: " + re.escape(name) + r" \(", log) for name in names):
         raise RuntimeError("native wire cases did not all execute successfully")
@@ -197,7 +198,10 @@ def require_serving(log, profile="native", time_source="configured-source"):
         raise RuntimeError("native serving evidence missing, mixed-source, destructive or failed")
 
 
-def run(root, evidence, serving=None):
+def run(root, evidence, serving=None, *, app_end_user=False):
+    if app_end_user and serving is not None:
+        raise ValueError("the controlled Native App test has no serving/export mode")
+    root_test, cases = (APP_TEST, ()) if app_end_user else (ROOT_TEST, CASES)
     if serving is not None:
         serving.validate()
         if os.getuid() == 0:
@@ -220,6 +224,8 @@ def run(root, evidence, serving=None):
     name = "lantern-native-login-" + uuid.uuid4().hex[:12]
     receipt = {"schema": 1, "status": "RUNNING", "proof": "controlled-source deterministic provider fixture; no real provider/device/UTC qualification", "started": time.time(), "commands": []}
     controlled = serving is None or serving.time_source == "controlled-source"
+    if app_end_user:
+        receipt.update(mode="app-end-user", build_tags=["lantern_test_time"], synthetic_utc=True)
     if serving is not None:
         receipt.update({"mode": "serving", "source_kind": serving.time_source,
                         "build_kind": "test-only" if controlled else "normal",
@@ -269,11 +275,12 @@ def run(root, evidence, serving=None):
             if not 0 < len(config) <= 4096:
                 raise ValueError("existing configured native source missing/oversize")
             receipt["source_config_sha256"] = hashlib.sha256(config).hexdigest()
-        for package, binary in (("./server/internal/security", "security.test"), ("./tests/integration", "integration.test")):
+        child = ("./server/cmd", "server.test") if app_end_user else ("./server/internal/security", "security.test")
+        for package, binary in (child, ("./tests/integration", "integration.test")):
             command(["go", "test", "-c", *(["-tags=lantern_test_time"] if controlled else []), "-o", str(build / binary), package], env=env)
         # Private host umask must not prevent the non-root container user from
         # executing these public-code programs. Runtime state stays private.
-        write_private(build / "Dockerfile", 'FROM scratch\nCOPY --chmod=0555 security.test /security.test\nCOPY --chmod=0555 integration.test /integration.test\nENTRYPOINT ["/integration.test"]\n')
+        write_private(build / "Dockerfile", f'FROM scratch\nCOPY --chmod=0555 {child[1]} /{child[1]}\nCOPY --chmod=0555 integration.test /integration.test\nENTRYPOINT ["/integration.test"]\n')
         label = ("lantern.task=2119-controlled-serving" if controlled else "lantern.task=1809-native-serving") if serving else "lantern.task=1750-native-login"
         command(["docker", "build", "--pull=false", "--network=none", "--label", label, "-t", name, str(build)])
         image_created = True
@@ -287,7 +294,8 @@ def run(root, evidence, serving=None):
                      "--publish", f"127.0.0.1:{serving.publish_port}:{serving.listen_port}/tcp"]
         for host in HOSTS:
             args += ["--add-host", host + ":127.0.0.1"]
-        environment = {"LANTERN_CURRENT_PUBLIC_GATE": "1", "LANTERN_NATIVE_LOGIN_GATE": "1", "LANTERN_CURRENT_FIXTURE_EXPORTER": "/security.test"}
+        environment = ({"LANTERN_NATIVE_APP_TEST_BINARY": "/server.test"} if app_end_user else
+                       {"LANTERN_CURRENT_PUBLIC_GATE": "1", "LANTERN_NATIVE_LOGIN_GATE": "1", "LANTERN_CURRENT_FIXTURE_EXPORTER": "/security.test"})
         if serving is not None:
             environment.update({"TMPDIR": "/work", "LANTERN_NATIVE_FIXTURE_SERVE": "1",
                                 "LANTERN_NATIVE_FIXTURE_ORIGIN": serving.origin,
@@ -302,7 +310,7 @@ def run(root, evidence, serving=None):
         for key, value in environment.items():
             args += ["--env", key + "=" + value]
         timeout = serving.lifetime_seconds + 300 if serving else 240
-        args += [receipt["image"], "-test.v", "-test.run=^" + ROOT_TEST + "$", f"-test.timeout={timeout}s" if serving else "-test.timeout=4m"]
+        args += [receipt["image"], "-test.v", "-test.run=^" + root_test + "$", f"-test.timeout={timeout}s" if serving else "-test.timeout=4m"]
         save()  # READY consumers need immutable image/binary/source bindings while serving.
         command(args, timeout=timeout + 20)
         last_log = evidence / receipt["commands"][-1]["log"]
@@ -316,10 +324,11 @@ def run(root, evidence, serving=None):
                 for node, mode, _ in re.findall(r"current_constructor node=(\d+) mode=(\w+) passed=(\w+)", log)
             ]
         else:
-            require_cases(last_log.read_text())
+            require_cases(last_log.read_text(), root_test, cases)
         if source_identity(root) != receipt["source_sha256"] or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != receipt["head"]:
             raise RuntimeError("source changed during native wire execution")
-        receipt["cases"] = [SERVING_CASE if serving.profile == "native" else ROOT_TEST + "/physical_fixture_serving_export"] if serving else list(CASES)
+        receipt["cases"] = ([SERVING_CASE if serving.profile == "native" else ROOT_TEST + "/physical_fixture_serving_export"] if serving
+                            else [APP_TEST] if app_end_user else list(CASES))
         receipt["status"] = "PASS"
     except BaseException as error:
         receipt["status"], receipt["error"] = "FAIL", repr(error).replace(serving.origin, "<private-service-origin>") if serving else repr(error)
@@ -353,6 +362,7 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--serve", action="store_true", help="normal-build synthetic native serving/export only")
     modes.add_argument("--serve-controlled", action="store_true", help="test-only controlled-source serving/export; no configured-source qualification")
+    modes.add_argument("--app-end-user", action="store_true", help="controlled Google Native session and ordinary management through the full App")
     parser.add_argument("--service-origin", help="exact HTTPS origin used by the consuming client")
     parser.add_argument("--listen-port", type=int, help="selected container TLS port")
     parser.add_argument("--publish-port", type=int, help="publish only on this host loopback port")
@@ -379,7 +389,7 @@ def main(argv=None):
     if args.fresh_child:
         args.evidence = args.evidence / str(uuid.uuid4())
     root = Path(__file__).resolve().parents[2]
-    result = run(root, args.evidence.resolve(), serving)
+    result = run(root, args.evidence.resolve(), serving, app_end_user=args.app_end_user)
     print(json.dumps({"status": result["status"], "receipt": str(args.evidence / "receipt.json"), "development_changes": result["development_changes"]}))
 
 

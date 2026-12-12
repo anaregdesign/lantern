@@ -34,7 +34,7 @@ func TestS2CTrustCurrentProfileEnrollment(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, _ := authorityTestFixture(t, 3)
-			b := s2cBootstrap{f.genesis, f.members, f.origins, f.trust.bounds}
+			b := s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: f.trust.bounds}
 			edit(&b)
 			if _, err := newS2CTrust(b); err == nil {
 				t.Fatal("invalid v2 enrollment accepted")
@@ -46,7 +46,7 @@ func TestS2CTrustCurrentProfileEnrollment(t *testing.T) {
 func TestS2CTrustIndependentImmutableBootstrap(t *testing.T) {
 	f := s2cTestCluster(t, 3)
 	t0 := f.trust
-	clone, err := newS2CTrust(s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()})
+	clone, err := newS2CTrust(s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()})
 	if err != nil || clone.scope != t0.scope || clone.memberSet != t0.memberSet || clone.majority() != 2 {
 		t.Fatal("deterministic trust", err)
 	}
@@ -93,7 +93,7 @@ func TestS2CTrustRejectsInvalidBootstrap(t *testing.T) {
 	for name, edit := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := s2cTestCluster(t, 3)
-			b := s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()}
+			b := s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()}
 			edit(&b)
 			if _, err := newS2CTrust(b); err == nil {
 				t.Fatal("invalid bootstrap accepted")
@@ -110,7 +110,7 @@ func TestS2CTrustRejectsInvalidBootstrap(t *testing.T) {
 
 func TestS2CTrustNoncyclicScopeBinding(t *testing.T) {
 	f := s2cTestCluster(t, 3)
-	b := s2cBootstrap{f.genesis, f.members, f.origins, s2cTestBounds()}
+	b := s2cBootstrap{Genesis: f.genesis, Members: f.members, Origins: f.origins, Bounds: s2cTestBounds()}
 	b.Bounds.HistoricalBytes--
 	other, err := newS2CTrust(b)
 	if err != nil || other.scope == f.trust.scope || other.originDigests[1] != f.trust.originDigests[1] {
@@ -137,7 +137,7 @@ func TestS2CTrustCannotSeedManagedLogPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = newS2CTrust(s2cBootstrap{&s2TrustedGenesis{state: state, roots: fixture.genesis.roots}, fixture.members, fixture.origins, fixture.trust.bounds})
+	_, err = newS2CTrust(s2cBootstrap{Genesis: &s2TrustedGenesis{state: state, roots: fixture.genesis.roots}, Members: fixture.members, Origins: fixture.origins, Bounds: fixture.trust.bounds})
 	if err == nil {
 		t.Fatal("native fresh genesis bypassed explicit adoption and all-participant floors")
 	}

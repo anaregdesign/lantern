@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func TestAdmissionChecksIntervalNotBeforeAndExpiry(t *testing.T) {
 				}
 			} else {
 				domain := Domain{Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "oidc", TrustDigest: [32]byte{2}, SecurityGeneration: [16]byte{1}, CurrentProfile: "current-v2:" + strings.Repeat("ab", 32)}
-				data := Manifest{Version: 1, Domain: domain, IssuedAt: m.IssuedAt, ExpiresAt: m.ExpiresAt, Members: []Member{opts.Self}}
+				data := Manifest{Version: 1, CohortRevision: 1, Domain: domain, IssuedAt: m.IssuedAt, ExpiresAt: m.ExpiresAt, Members: []Member{opts.Self}}
 				s, err = CreateStore(StoreOptions{Path: opts.Path, Key: opts.Key, Domain: domain, Self: opts.Self, Now: opts.Now, TimeBounds: opts.TimeBounds}, signFixture(t, data, key))
 			}
 			if err != nil {
@@ -150,6 +151,7 @@ func TestAdmissionRemovalInvalidatesCapturedMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Version++
+	m.CohortRevision++
 	m.Members[0] = Member{ID: [16]byte{5}, Identity: "spiffe://lantern.test/node-b", SPKI: [32]byte{6}, Origin: "https://localhost:6382"}
 	if s.Apply(signFixture(t, m, key)) != nil || a.Check(t.Context()) == nil {
 		t.Fatal("removed workload retained admission")
@@ -348,6 +350,7 @@ func TestAdmissionDiagnosticsPreserveErrorsAndOriginalBudget(t *testing.T) {
 				sample.low, sample.high = now.Add(6*time.Second), now.Add(6*time.Second)
 			case "member changed":
 				m.Version++
+				m.CohortRevision++
 				m.Members[0] = Member{ID: [16]byte{5}, Identity: "spiffe://lantern.test/replacement", SPKI: [32]byte{6}, Origin: "https://localhost:6382"}
 				if err := store.Apply(signFixture(t, m, key)); err != nil {
 					t.Fatal(err)
@@ -356,6 +359,7 @@ func TestAdmissionDiagnosticsPreserveErrorsAndOriginalBudget(t *testing.T) {
 				sample.elapsed = MaxRPCLifetime
 			case "accepted":
 				wantErr = nil
+				sample.high = now.Add(time.Millisecond)
 			}
 			var before Admission
 			if a != nil {
@@ -380,6 +384,15 @@ func TestAdmissionDiagnosticsPreserveErrorsAndOriginalBudget(t *testing.T) {
 			remaining, err := a.remaining(ctx)
 			if err != wantErr || samples != wantSamples || wantErr != nil && remaining != 0 {
 				t.Fatalf("remaining error/samples changed: %v %d remaining=%v", err, samples, remaining)
+			}
+			samples = 0
+			lower, upper, err := a.CheckTimeBounds(ctx)
+			if err != wantErr || samples != wantSamples {
+				t.Fatalf("time bounds error/samples changed: %v %d", err, samples)
+			}
+			if err == nil && (!lower.Equal(sample.low) || !upper.Equal(sample.high)) ||
+				err != nil && (!lower.IsZero() || !upper.IsZero()) {
+				t.Fatalf("checked interval differs from this admission observation: %v/%v (%v)", lower, upper, err)
 			}
 			if a != nil && !reflect.DeepEqual(*a, before) {
 				t.Fatal("diagnostic check changed the original admission")
@@ -422,16 +435,23 @@ func TestAdmissionRetiresAcrossSignedRemoveAndIdenticalRejoin(t *testing.T) {
 			apply := func(members ...Member) {
 				t.Helper()
 				manifest.Version++
+				if !slices.Equal(manifest.Members, members) {
+					manifest.CohortRevision++
+				}
 				manifest.Members = members
 				if err := store.Apply(signFixture(t, manifest, key)); err != nil {
 					t.Fatal(err)
 				}
 			}
 			*now = now.Add(time.Second)
-			apply(remote, self)
+			apply(remote, self, unrelated)
 			renewed, err := store.Admit(state, remote.Origin)
 			if err != nil || !renewed.SamePeer(inbound) || inbound.Check(t.Context()) != nil || inbound.ExpiresAt() != oldDeadline {
-				t.Fatal("unrelated retirement changed the original admission or lifetime", err)
+				t.Fatal("same cohort renewal changed the original admission or lifetime", err)
+			}
+			apply(remote, self)
+			if inbound.Check(t.Context()) == nil || renewed.Check(t.Context()) == nil {
+				t.Fatal("cohort transition retained an earlier admission")
 			}
 
 			// Neither a watcher nor a foreground Check samples the omitted

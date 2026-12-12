@@ -53,7 +53,6 @@ type scratchFile interface {
 type Spool struct {
 	file       io.ReaderAt
 	owned      *os.File
-	ownedPath  string
 	volume     *scratch.VolumeLease
 	syncOnSeal bool
 	writer     *bufio.Writer
@@ -64,33 +63,20 @@ type Spool struct {
 	sealed     bool
 }
 
-func NewSpool(dir string, count uint64, digest []byte, cutoff hlc.Timestamp) (*Spool, error) {
+// NewEphemeralReceiptSpool takes ownership of the unnamed file returned by
+// open. The canonical stream already reserves the combined payload; this spool
+// owns only a second file allowance on the same filesystem.
+func NewEphemeralReceiptSpool(ctx context.Context, open func() (*os.File, error), count uint64, digest []byte, cutoff hlc.Timestamp, budget *scratch.VolumeBudget, canonical *os.File) (*Spool, error) {
 	s, err := prepareSpool(count, digest, NewProof(cutoff))
 	if err != nil {
 		return nil, err
 	}
-	file, err := privatefile.CreateTemp(dir, "lantern-snapshot-origins-")
+	file, err := open()
 	if err != nil {
 		return nil, err
 	}
-	s.bindFile(file)
 	s.owned = file
-	s.ownedPath = file.Name()
-	s.syncOnSeal = true
-	return s, nil
-}
-
-// NewEphemeralReceiptSpool keeps the counted Origin file unlinked before any
-// rows are written. The canonical stream already reserves the combined payload;
-// this spool owns only a second file allowance on the same filesystem.
-func NewEphemeralReceiptSpool(ctx context.Context, dir string, count uint64, digest []byte, cutoff hlc.Timestamp, budget *scratch.VolumeBudget, canonical *os.File) (*Spool, error) {
-	s, err := prepareSpool(count, digest, NewProof(cutoff))
-	if err != nil {
-		return nil, err
-	}
-	if err := s.openEphemeral(dir, "lantern-snapshot-origins-", true); err != nil {
-		return nil, errors.Join(err, s.Close())
-	}
+	s.bindFile(file)
 	if budget != nil {
 		s.volume, err = budget.Reserve(ctx, canonical, 0, 1)
 		if err != nil {
@@ -123,7 +109,7 @@ func CaptureGraphOrigins(ctx context.Context, dir, prefix string, maxBytes uint6
 		if err != nil {
 			return err
 		}
-		if err := next.openEphemeral(dir, prefix, false); err != nil {
+		if err := next.openEphemeral(dir, prefix); err != nil {
 			return err
 		}
 		s = next
@@ -178,8 +164,8 @@ func NewEphemeralGraphSpool(ctx context.Context, dir, prefix string, count uint6
 	if err != nil {
 		return nil, err
 	}
-	if err := s.openEphemeral(dir, prefix, true); err != nil {
-		return nil, errors.Join(err, s.Close())
+	if err := s.openEphemeral(dir, prefix); err != nil {
+		return nil, err
 	}
 	if budget != nil {
 		size, _ := GraphStorageBytes(count)
@@ -191,30 +177,25 @@ func NewEphemeralGraphSpool(ctx context.Context, dir, prefix string, count uint6
 	return s, nil
 }
 
-func (s *Spool) openEphemeral(dir, prefix string, requireUnlink bool) error {
-	file, err := privatefile.CreateTemp(dir, prefix)
+func (s *Spool) openEphemeral(dir, prefix string) error {
+	file, err := privatefile.OpenUnlinkedOnVolume(dir, func(parent, _ string) (*os.File, error) {
+		return privatefile.CreateTemp(parent, prefix)
+	})
 	if err != nil {
 		return err
 	}
 	s.owned = file
-	// The complete image has no authority after process exit.
-	if err := os.Remove(file.Name()); err != nil {
-		s.ownedPath = file.Name()
-		if requireUnlink {
-			return fmt.Errorf("unlink ephemeral Origin scratch: %w", err)
-		}
-	}
 	s.bindFile(file)
 	return nil
 }
 
 // NewGraphSpoolOn borrows a staged GraphOnly scratch file. The caller owns
 // its byte budget, sync and lifetime. Seal checks the section and flushes it.
-func NewGraphSpoolOn(file scratchFile, count uint64, digest []byte) (*Spool, error) {
+func NewGraphSpoolOn(file scratchFile, count uint64, digest []byte, cutoff hlc.Timestamp) (*Spool, error) {
 	if file == nil {
 		return nil, ErrInvalid
 	}
-	s, err := prepareSpool(count, digest, NewGraphProof())
+	s, err := prepareSpool(count, digest, NewGraphSnapshotProof(cutoff))
 	if err != nil {
 		return nil, err
 	}
@@ -378,12 +359,6 @@ func (s *Spool) Close() error {
 	if s.owned != nil {
 		err = s.owned.Close()
 		s.owned = nil
-	}
-	if s.ownedPath != "" {
-		if removeErr := os.Remove(s.ownedPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return errors.Join(err, removeErr)
-		}
-		s.ownedPath = ""
 	}
 	s.volume.Release()
 	s.volume = nil

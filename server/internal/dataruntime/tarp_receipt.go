@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"os"
 	"time"
 
 	"github.com/anaregdesign/lantern/core/graphcache"
@@ -31,7 +30,8 @@ const (
 	tarpRetiredRow      byte = 7
 	tarpReceiptBaseline byte = 8
 
-	tarpReceiptManifestBytes = 229
+	tarpReceiptManifestBytes  = 229
+	maxTarpReceiptClockMillis = math.MaxInt64 / int64(time.Millisecond)
 	// ReceiptPolicy contains a 16-byte epoch, 32-byte fingerprint, and
 	// three single-field unsigned varints.
 	tarpReceiptPolicyBytes = 2 + 16 + 2 + 32 + 3*11
@@ -60,7 +60,7 @@ func (c tarpReceiptCut) matchesPublished(runtime *receiptServingRuntime) bool {
 }
 
 func (c tarpReceiptCut) encode() []byte {
-	out := append([]byte("LNRC3"), c.epoch[:]...)
+	out := append([]byte("LNRC4"), c.epoch[:]...)
 	out = append(out, c.policy[:]...)
 	out = append(out, c.endpoint[:]...)
 	out = binary.BigEndian.AppendUint64(out, uint64(c.highWater))
@@ -82,7 +82,7 @@ func readTarpReceiptCutContext(ctx context.Context, snap *tarp.Snapshot, gen uin
 	if err != nil {
 		return c, err
 	}
-	if len(raw) >= 5 && string(raw[:5]) != "LNRC3" {
+	if len(raw) >= 5 && string(raw[:5]) != "LNRC4" {
 		return c, fmt.Errorf("unsupported Tarp receipt manifest format %q", raw[:5])
 	}
 	if len(raw) != tarpReceiptManifestBytes {
@@ -99,7 +99,7 @@ func readTarpReceiptCutContext(ctx context.Context, snap *tarp.Snapshot, gen uin
 	copy(c.baselineDigest[:], raw[157:189])
 	c.bytes = binary.BigEndian.Uint64(raw[189:197])
 	copy(c.deadlineRoot[:], raw[197:229])
-	if c.epoch == (mutationreceipt.Epoch{}) || c.endpoint == ([16]byte{}) || c.highWater < 0 || c.highWater > math.MaxInt64/int64(time.Millisecond) {
+	if c.epoch == (mutationreceipt.Epoch{}) || c.endpoint == ([16]byte{}) || c.highWater < 0 || c.highWater > maxTarpReceiptClockMillis {
 		return c, errors.New("invalid Tarp receipt binding or high-water")
 	}
 	marker, err := readTarpReceiptValue(ctx, snap, tarpServiceKey(gen, tarpReceiptBaseline), receiptBaselineMarkerSize)
@@ -139,9 +139,13 @@ func (c *tarpReceiptCut) xorRowHash(hash [sha256.Size]byte) {
 	}
 }
 
-// Retired rows and policies are immutable for a generation. Their family
-// and identity bind each checksum to its physical catalog membership.
+// The family and identity bind each checksum to its physical catalog member.
 func (c *tarpReceiptCut) addRetired(family byte, key, data []byte) {
+	c.toggleRetired(family, key, data)
+	c.retiredCount++
+}
+
+func (c *tarpReceiptCut) toggleRetired(family byte, key, data []byte) {
 	h := sha256.New()
 	h.Write([]byte{family})
 	h.Write(key)
@@ -151,7 +155,6 @@ func (c *tarpReceiptCut) addRetired(family byte, key, data []byte) {
 	for i := range sum {
 		c.retiredDigest[i] ^= sum[i]
 	}
-	c.retiredCount++
 }
 
 func encodeTarpReceipt(receipt mutationreceipt.Receipt) ([]byte, error) {
@@ -232,6 +235,9 @@ func (r *tarpRelay) visitReceiptStatuses(
 		if err != nil {
 			return receipt, false, err
 		}
+		if r.namespace != "" && receipt.Resource.Key == "" {
+			return receipt, false, errUnprovenReceiptResource
+		}
 		if hashProvenance && receipt.DeadlineMillis > effective.UnixMilli() {
 			provenance = sha256.Sum256(raw)
 		}
@@ -288,16 +294,16 @@ func (c *tarpReceiptCut) addActiveReceipt(policy mutationreceipt.Config, row mut
 
 // stageReceipts persists original results independently of the bounded relay
 // window. Expired follower evidence is not resurrected on replay.
-func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.Writer, meta receiptWALEnvelopeMetadata) error {
+func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.Writer, meta receiptWALEnvelopeMetadata) (tarpReceiptCut, error) {
 	if r.receiptPolicy == nil {
-		return errors.New("receipt-bearing envelope in graph-only Tarp profile")
+		return tarpReceiptCut{}, errors.New("receipt-bearing envelope in graph-only Tarp profile")
 	}
 	cut, err := readTarpReceiptCut(snap, gen)
 	if err != nil {
-		return err
+		return tarpReceiptCut{}, err
 	}
 	if cut.epoch != meta.epoch || cut.policy != meta.policy {
-		return errors.New("Tarp receipt epoch or policy mismatch")
+		return tarpReceiptCut{}, errors.New("Tarp receipt epoch or policy mismatch")
 	}
 	indexes := tarpReceiptIndexChanges{
 		tarpReceiptAdmission: tarpReceiptAdmission{gen: gen, snap: snap, policy: *r.receiptPolicy, highWater: cut.highWater},
@@ -311,38 +317,38 @@ func (r *tarpRelay) stageReceipts(gen uint64, snap *tarp.Snapshot, b graphstore.
 		}
 		raw, e := encodeTarpReceipt(receipt)
 		if e != nil {
-			return e
+			return tarpReceiptCut{}, e
 		}
 		key := append(tarpServiceKey(gen, tarpReceiptRow), receipt.ID[:]...)
 		existing, e := snap.Get(key)
 		if e == nil {
 			if !bytes.Equal(existing, raw) {
-				return mutationreceipt.ErrIntentConflict
+				return tarpReceiptCut{}, mutationreceipt.ErrIntentConflict
 			}
 			if err := indexes.checkRowBindings(receipt); err != nil {
-				return err
+				return tarpReceiptCut{}, err
 			}
 			continue
 		}
 		if !errors.Is(e, tarp.ErrNotFound) {
-			return e
+			return tarpReceiptCut{}, e
 		}
 		digest := sha256.Sum256(raw)
 		if err := cut.addActiveReceipt(*r.receiptPolicy, receipt, digest); err != nil {
-			return err
+			return tarpReceiptCut{}, err
 		}
 		if err := indexes.add(receipt); err != nil {
-			return err
+			return tarpReceiptCut{}, err
 		}
 		b.Put(key, raw)
 		effects = append(effects, receiptdeadline.Effect{Entry: receiptDeadlineEntry(receipt, digest)})
 	}
 	indexes.flushGroups()
 	if err := stageTarpReceiptDeadlineEffects(context.Background(), gen, snap, b, prior, &cut, effects); err != nil {
-		return err
+		return tarpReceiptCut{}, err
 	}
 	b.Put(tarpServiceKey(gen, tarpReceiptManifest), cut.encode())
-	return nil
+	return cut, nil
 }
 
 // NewTarpReceiptServingRuntime binds a fresh or existing Tarp data cut to
@@ -375,7 +381,17 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err := reclaimRetiredBaselineSpool(retiredSpoolPath); err != nil {
 		return nil, fmt.Errorf("remove interrupted receipt baseline spool: %w", err)
 	}
-	rt, err := newTarpServingRuntime(ctx, graph, db, config.Log, stage, config.NamespaceFormat, &policy, validator.PolicyFingerprint())
+	startup := config.Receipt
+	var freshClockMillis int64
+	if fresh {
+		// The empty ledger and its first clock can share the genesis commit.
+		startup.ClockHighWater = tarpReceiptStartupClock(config, 0)
+		if !startup.ClockHighWater.Before(time.UnixMilli(maxTarpReceiptClockMillis + 1)) {
+			return nil, fmt.Errorf("initialize Tarp receipt clock: %w", mutationreceipt.ErrInvalidClock)
+		}
+		freshClockMillis = startup.ClockHighWater.UnixMilli()
+	}
+	rt, err := newTarpServingRuntime(ctx, graph, db, config.Log, stage, config.NamespaceFormat, &policy, validator.PolicyFingerprint(), freshClockMillis, config.AuthorCustody)
 	if err != nil {
 		return nil, err
 	}
@@ -389,21 +405,13 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy, retiredSpoolPath)
+	cut, err := readTarpReceiptStartupState(ctx, view.Snapshot, view.Generation, policy, config.NamespaceFormat != "")
 	_ = view.Close()
 	if err != nil {
 		return nil, errors.Join(err, rt.log.Close())
 	}
-	now := config.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	startup := config.Receipt
-	if startup.ClockHighWater.Before(now) {
-		startup.ClockHighWater = now
-	}
-	if recovered := time.UnixMilli(cut.highWater); startup.ClockHighWater.Before(recovered) {
-		startup.ClockHighWater = recovered
+	if !fresh {
+		startup.ClockHighWater = tarpReceiptStartupClock(config, cut.highWater)
 	}
 	// Certify the exact private Graph cut before attaching the Receipt clock.
 	// Its initial durable clock advance can change the application revision.
@@ -447,63 +455,27 @@ func NewTarpReceiptServingRuntime(ctx context.Context, graph *graphcache.GraphCa
 	return rt, nil
 }
 
-// readTarpReceiptStartupState certifies both ledger families before attaching
-// the Store's clock sink. Active groups are joined in index order; retired
-// relationships use fixed-width scratch runs. Result bytes stay in the scan.
-func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, scratchDir string) (_ tarpReceiptCut, err error) {
-	t, err := openTarpReceiptTable(ctx, gen, snap, policy)
+func tarpReceiptStartupClock(config ReceiptDatabaseConfig, recoveredMillis int64) time.Time {
+	now := config.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if configured := config.Receipt.ClockHighWater; now.Before(configured) {
+		now = configured
+	}
+	if recovered := time.UnixMilli(recoveredMillis); now.Before(recovered) {
+		now = recovered
+	}
+	return now
+}
+
+// readTarpReceiptStartupState certifies the pinned primary ledger, active
+// deadline and admission indexes, and retired relationship postings before
+// attaching the Store clock sink. Accepted-state verification uses no spill.
+func readTarpReceiptStartupState(ctx context.Context, snap *tarp.Snapshot, gen uint64, policy mutationreceipt.Config, requireResource bool) (tarpReceiptCut, error) {
+	t, err := openTarpReceiptTable(ctx, gen, snap, policy, requireResource)
 	if err != nil {
 		return tarpReceiptCut{}, err
 	}
-	if t.cut.count > uint64(policy.MaxEntries) || t.cut.bytes > policy.MaxBytes {
-		return tarpReceiptCut{}, mutationreceipt.ErrCapacity
-	}
-	if err := verifyTarpReceiptDeadlines(ctx, gen, snap, policy, t.cut, nil); err != nil {
-		return tarpReceiptCut{}, err
-	}
-	retiredConfig, _, err := retiredCatalogConfig(policy, t.cut.highWater)
-	if err != nil {
-		return tarpReceiptCut{}, err
-	}
-	policies := t.retiredPolicyCount
-	if t.cut.retiredCount < policies {
-		return tarpReceiptCut{}, errors.New("receipt ledger differs from committed witness")
-	}
-	maxRetiredRows := min(uint64(retiredConfig.MaxEntries), t.cut.retiredCount-policies)
-	// Small histories need no sorter. Larger histories prepare the private
-	// workspace only if their proof spills, without fresh volume admission.
-	const maxInMemoryRetiredRelationships = 256
-	if maxRetiredRows <= maxInMemoryRetiredRelationships {
-		retiredConfig.MaxEntries = int(max(1, maxRetiredRows))
-		retired, err := mutationreceipt.NewRetiredSnapshotValidator(retiredConfig)
-		if err != nil {
-			return tarpReceiptCut{}, err
-		}
-		return t.cut, t.validateStartupRows(ctx, retired)
-	}
-	var prepared bool
-	defer func() {
-		if prepared {
-			err = errors.Join(err, os.RemoveAll(scratchDir))
-		}
-	}()
-	prepare := func() error {
-		if err := prepareRetiredBaselineSpoolDirectory(scratchDir); err != nil {
-			return err
-		}
-		prepared = true
-		return nil
-	}
-	verify := func(ctx context.Context, width int, maxKeys uint64, build func(func([]byte) error) error, visit func(string) error) error {
-		return graphstore.VerifyOrderedScratchKeysWithSpillDirectory(ctx, scratchDir, prepare, width, maxKeys, build, visit)
-	}
-	err = verifyReceiptSnapshotRelationships(ctx, scratchDir, maxRetiredRows, policy.Epoch, verify,
-		func(record func(mutationreceipt.SnapshotRelationship) error) error {
-			retired, err := mutationreceipt.NewRetiredSnapshotValidatorRecordingRelationships(retiredConfig, record)
-			if err != nil {
-				return err
-			}
-			return t.validateStartupRows(ctx, retired)
-		})
-	return t.cut, err
+	return t.cut, t.certifyLedger(ctx)
 }

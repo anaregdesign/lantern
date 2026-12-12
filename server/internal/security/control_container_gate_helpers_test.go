@@ -214,7 +214,7 @@ func NewContainerAuthorityGate(t *testing.T, issuer Issuer, dir string, resume b
 		if s2LocalCapsuleDigest(capsule) != boot.GenesisCapsule {
 			t.Fatal("original independent genesis differs")
 		}
-		trust, err := newS2CTrust(s2cBootstrap{genesis, boot.Members, boot.Origins, boot.Bounds})
+		trust, err := newS2CTrust(s2cBootstrap{Genesis: genesis, Members: boot.Members, Origins: boot.Origins, Bounds: boot.Bounds})
 		containerMust(t, err)
 		if trust.scope != boot.Scope {
 			t.Fatal("original trust scope differs")

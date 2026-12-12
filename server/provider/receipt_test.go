@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,8 +13,12 @@ import (
 
 	"github.com/anaregdesign/lantern/core/hlc"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
+	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/backup"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func validReceiptProviderConfig(mode ReceiptMode) ReceiptConfig {
@@ -54,8 +60,8 @@ func TestOIDCPublicReceiptsCertificationRequiresExactManagedBackupper(t *testing
 	}
 	for name, owner := range map[string]*backup.Backupper{
 		"absent":                            nil,
-		"same executor, different producer": backup.NewGraphStore(primary, data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil),
-		"foreign executor":                  backup.NewGraphStore(dataruntime.NewExecutor(data.GraphCache()), data.GraphStore(), backup.Config{Interval: time.Hour}, nil, nil),
+		"same executor, different producer": backup.NewGraphStore(data, backup.Config{Interval: time.Hour}, nil, nil),
+		"foreign runtime":                   backup.NewGraphStore(securityDataFixture(t), backup.Config{Interval: time.Hour}, nil, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := NewOIDCPublicReceiptsCertified(config, runtime, data, primary, owner, certified, public); err == nil {
@@ -378,5 +384,123 @@ func TestRuntimeCertificationRejectsIncompleteServices(t *testing.T) {
 		if certified, err := NewRuntimeCertified(first, foreign.primary, foreign.replication, NetConfig{}); certified.valid || err == nil {
 			t.Fatalf("mismatched runtime certification = %+v, %v", certified, err)
 		}
+	}
+}
+
+type startupFrameWitness func(*pb.SubscribeResponse) error
+
+func (send startupFrameWitness) Send(frame *pb.SubscribeResponse) error { return send(frame) }
+
+func TestRuntimeCertificationChecksExactRetainedSuffixOnFullReopen(t *testing.T) {
+	const seedCapacity, capacity = 128, 96
+	const key = "startup:retained"
+	expiry := timestamppb.New(time.Now().Add(time.Hour))
+	for _, writes := range []int{4, 104} {
+		count := min(writes, capacity)
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			ctx := t.Context()
+			cache := CacheConfig{
+				CacheSettings:   CacheSettings{DataDir: filepath.Join(t.TempDir(), "graph"), TTL: time.Hour},
+				namespaceFormat: keyspace.Version,
+			}
+			node := ReplicationConfig{NodeID: hlc.NodeID{0x54}, nodeIDExplicit: true}
+			open := func(mode ReceiptMode, ringCapacity int) *dataruntime.ServingRuntime {
+				t.Helper()
+				runtime, closeRuntime, err := NewServingRuntime(validReceiptProviderConfig(mode), cache, SearchConfig{},
+					MutationLogConfig{Capacity: ringCapacity, SubscriberBuffer: 2}, node, backup.Config{}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(closeRuntime)
+				return runtime
+			}
+			seed := open(ReceiptModeFresh, seedCapacity)
+			primary, replication := seed.Executor().WithTombstoneTTL(time.Hour), seed.Replication()
+			if _, err := NewRuntimeCertified(seed, primary, replication, NetConfig{}); err != nil {
+				t.Fatal(err)
+			}
+			wantValue := func(seq int) []byte {
+				width := 16
+				if seq == writes-1 {
+					width = 2048
+				}
+				if seq == 1 && writes > capacity {
+					width = 8192 // Outside the logical suffix when startup tightens its floor.
+				}
+				return bytes.Repeat([]byte{0x5a}, width)
+			}
+			for seq := 1; seq <= writes; seq++ {
+				if _, err := primary.Public().PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
+					Key: key, Value: &pb.Vertex_Bytes{Bytes: wantValue(seq)}, Expiration: expiry,
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := writes - count + 1
+			fit, next := 0, first
+			finished := errors.New("witnessed retained frames")
+			err := replication.Subscribe(ctx, &pb.SubscribeRequest{
+				FromLocalSeq: uint64(first), NamespaceFormat: keyspace.Version, AcceptReceiptEnvelopes: true, AcceptGraphMutations: true,
+			}, startupFrameWitness(func(frame *pb.SubscribeResponse) error {
+				if seq := frame.GetMutation().GetSeq(); seq != uint64(next) {
+					return fmt.Errorf("seed frame seq %d, want %d", seq, next)
+				}
+				fit = max(fit, proto.Size(frame))
+				next++
+				if next > writes {
+					return finished
+				}
+				return nil
+			}))
+			if !errors.Is(err, finished) || fit <= 2048 || fit >= 8192 {
+				t.Fatalf("exact retained frame bound = %d, %v", fit, err)
+			}
+			if err := seed.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened := open(ReceiptModeRestart, capacity)
+			primary, replication = reopened.Executor().WithTombstoneTTL(time.Hour), reopened.Replication()
+			if debt, err := reopened.MutationLogRetiredRowsPending(ctx); err != nil || debt != uint64(first-1) {
+				t.Fatalf("physical obsolete prefix = %d, want %d: %v", debt, first-1, err)
+			}
+			checkCut := func() {
+				t.Helper()
+				if length, ringCapacity, _ := reopened.MutationLogStats(); length != count || ringCapacity != capacity {
+					t.Fatalf("reopened relay = %d/%d, want %d/%d", length, ringCapacity, count, capacity)
+				}
+				if seq := primary.LocalSeq(node.NodeID); seq != uint64(writes) {
+					t.Fatalf("reopened Origin tip = %d, want %d", seq, writes)
+				}
+				if views := reopened.GraphStore().StorageObservation().GraphReadViews; views != 0 {
+					t.Fatalf("certification retained %d Graph views", views)
+				}
+			}
+			checkCut()
+			t.Logf("certifying retained local range %d..%d with %d obsolete rows; frame bound %d", first, writes, first-1, fit)
+			failed, err := NewRuntimeCertified(reopened, primary, replication, NetConfig{MaxSendMsgBytes: fit - 1})
+			want := fmt.Sprintf("retained replication frame at local log seq %d is not streamable", writes-1)
+			if failed.valid || err == nil || !strings.Contains(err.Error(), want) ||
+				!strings.Contains(err.Error(), fmt.Sprintf("LANTERN_MAX_SEND_MSG_BYTES=%d", fit-1)) {
+				t.Fatalf("one-byte-low runtime certification = %+v, %v", failed, err)
+			}
+			if _, err := primary.ReceiptWholeStateSource(); err == nil {
+				t.Fatal("failed certification installed the receipt coordinator")
+			}
+			checkCut()
+			certified, err := NewRuntimeCertified(reopened, primary, replication, NetConfig{MaxSendMsgBytes: fit})
+			if err != nil || !certified.valid {
+				t.Fatalf("exact-fit runtime retry = %+v, %v", certified, err)
+			}
+			if _, _, err := reopened.ReceiptWholeStateBackupSource(primary, replication); err != nil {
+				t.Fatalf("exact-fit retry did not install the shared proof and Receipt source: %v", err)
+			}
+			res, err := primary.Public().GetVertex(ctx, &pb.GetVertexRequest{Key: key})
+			if err != nil || res.GetVertex().GetKey() != key || !bytes.Equal(res.GetVertex().GetBytes(), wantValue(writes)) ||
+				!proto.Equal(res.GetVertex().GetExpiration(), expiry) {
+				t.Fatalf("exact-fit certification changed the Full-reopened value or TTL: %v, %v", res, err)
+			}
+			checkCut()
+		})
 	}
 }

@@ -491,7 +491,7 @@ func TestTarpSealedResidentOriginsRejectInvalidProof(t *testing.T) {
 				t.Fatalf("invalid pinned frontier = %v; want no certified candidate", err)
 			}
 			if db.CommittedRevision() != revision || rt.tarp.acknowledgedOrigins.Load() != before ||
-				owner.snapshotActive || owner.snapshotCleanup.image != nil || rt.OriginRecoveryScratchBytes() != 0 {
+				owner.snapshotActive || owner.snapshotCleanup != nil || rt.OriginRecoveryScratchBytes() != 0 {
 				t.Fatal("proof failure advanced selection or retained candidate custody")
 			}
 		})

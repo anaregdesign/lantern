@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"syscall"
 	"time"
 
 	"connectrpc.com/connect"
@@ -15,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	"github.com/anaregdesign/lantern/core/mutationreceipt"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
+	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/lantern/server/internal/rpcwire"
 	"github.com/anaregdesign/tarp"
 )
@@ -328,6 +330,29 @@ func (p *stagedPublication) commitStagedMutationLocked(
 		_, err = s.log.CommitWithPostRingPublication(op, ts, release)
 	} else {
 		relay := s.runtime.tarp
+		admitted := s.replicationCutMu.admittedOrigin
+		if admitted != nil && admitted.historyD4 != nil {
+			wall := time.Now()
+			if admitted.historyWall.After(wall) {
+				wall = admitted.historyWall
+			}
+			if p.store != nil {
+				highWater, err := p.store.ClockHighWaterMillis()
+				if err != nil {
+					return publicationNotApplied, receiptStoreError(err)
+				}
+				if storeWall := time.UnixMilli(highWater); storeWall.After(wall) {
+					wall = storeWall
+				}
+			}
+			if err := checkLocalHistoryCoverage(context.Background(), admitted.prior.view, admitted.historyD4, wall); err != nil {
+				return publicationNotApplied, err
+			}
+		}
+		carried, proofErr := s.carryNativeRelayOriginal(op, ts)
+		if proofErr != nil {
+			return publicationNotApplied, proofErr
+		}
 		attempt, openErr := s.beginNativeOriginWALAttempt(context.Background(), op)
 		if openErr != nil {
 			return publicationNotApplied, openErr
@@ -346,7 +371,7 @@ func (p *stagedPublication) commitStagedMutationLocked(
 			return relay.writeWithApplyWindow(entry, rows, p.applyWindow, &attempt.prepared, scratchBytes, plan)
 		}
 		p.attempted = true
-		_, err = s.log.CommitPrepared(op, ts, write, attempt.release(release))
+		_, err = s.log.CommitPrepared(carried, ts, write, attempt.release(release))
 	}
 	disposition := classifyPublication(err)
 	if disposition.requiresRecovery() {
@@ -400,7 +425,8 @@ func canRetainStagedGraphWAL(disposition publicationDisposition, err error) bool
 }
 
 func stagedStorageCapacityRefusal(err error) bool {
-	return errors.Is(err, graphstore.ErrRowRunScratchBudget) || errors.Is(err, tarp.ErrNoSpace)
+	return errors.Is(err, graphstore.ErrRowRunScratchBudget) || errors.Is(err, graphstore.ErrRowUpdateCapacity) ||
+		errors.Is(err, tarp.ErrNoSpace) || errors.Is(err, syscall.ENOSPC)
 }
 
 var errMutationOriginGap = errors.New("mutation origin is not contiguous")
@@ -429,6 +455,41 @@ type stagedGraph interface {
 	graphcache.StorageRowWriter[string, *pb.Vertex]
 	Commit()
 	Abort()
+}
+
+func (s *Executor) requiresNativeGraphStage() bool {
+	return s.runtime != nil && s.runtime.tarp != nil && s.runtime.namespaceFormat == keyspace.Version &&
+		(s.runtime.managedGraph || s.runtime.graph.UsesSettledUnprojectedEdgeHeaders())
+}
+
+type emptyGraphRows struct{}
+
+func (emptyGraphRows) StoreRows(ctx context.Context, _ *graphstore.Rows[string, *pb.Vertex], _ *tarp.Snapshot,
+	_ graphstore.Writer, _ uint64, keys graphcache.StorageKeys[string],
+) error {
+	if len(keys.Vertices) != 0 || len(keys.Edges) != 0 || len(keys.Contributions) != 0 || keys.EdgeRemovals.HasWriteScope() {
+		return graphstore.ErrInvalidRow
+	}
+	return ctx.Err()
+}
+
+// A sequenced Put with no Graph effects still owns an exact Relay record.
+// The caller holds the serving cut and has decoded all request slots.
+func (s *Executor) publishEmptyPeerPut(ctx context.Context, m *pb.Mutation, name string) (string, error) {
+	if name == "" {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("empty replication Put arm"))
+	}
+	effect, err := newOwnedGraphPutEffectEnvelope(m, nil)
+	if err != nil {
+		return "", connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	s.receiptOriginCutMu.Lock()
+	publication := stagedPublication{service: s, originHeld: true}
+	defer publication.leave()
+	if err := publication.publishStagedGraph(ctx, effect, hlcFromProto(m.GetHlc()), emptyGraphRows{}, nil, nil); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 // Ordinary native WAL admission checks the certified durable preimage. The

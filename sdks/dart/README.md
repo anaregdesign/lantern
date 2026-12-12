@@ -304,9 +304,9 @@ Persist the exact target and context before send. A lost response requires
 read-only status reconciliation; `notYetObserved` and `noLongerProvable` never
 permit a blind retry on another endpoint.
 
-Identity CDC operation `deleteEdgeContribution` names only its affected edge
-pair. Invalidate and re-fetch that Edge; do not interpret it as whole-edge Delete.
-Natural TTL expiry does not synthesize a CDC event. Existing offline outboxes
+`watchChanges` invalidates the affected Edge after a committed contribution
+Delete. Re-fetch the Edge to observe its remaining weight. Natural TTL expiry
+does not synthesize a CDC event. Existing offline outboxes
 leave this family unsupported and fail closed; their codec/intent and release
 are separately scoped. The [release procedure](https://github.com/anaregdesign/lantern/blob/main/sdks/dart/example/contribution-delete-release.md)
 requires one frozen revision on signed physical Android and iPhone before the
@@ -541,30 +541,14 @@ endpoint and throws
 `LanternHealthStatusException` when the server is not serving. Generated
 request/response types and the raw Connect client remain under `lib/src/gen`.
 
-`subscribeIdentity(bootstrap: true)` exposes an identity-only CDC checkpoint
-followed by exact Vertex/Edge key chunks. Each chunk has an origin-local
-sequence, operation category, HLC, index, and final marker; no graph value,
-weight, or contribution ID is exposed. Persist invalidation before advancing
-the origin cursor on the final chunk. The checkpoint stores the **last**
-committed sequence, while `IdentityNextCursor.fromLastApplied` converts a
-durable last-applied vector into the **next** sequence expected by a resumed
-stream. `failedPrecondition` means the retained tail has a gap and requires a
-new checkpoint plus resident-key revalidation. The stream is scoped to one
-deployment-wide graph; it does not provide tenant filtering or automatic
-offline persistence. The default unary timeout is disabled for this long-lived
-stream, but an explicit `LanternCallOptions(timeout: ...)` still applies.
-
-```dart
-final tail = client.subscribeIdentity(bootstrap: true);
-await for (final frame in tail) {
-  switch (frame) {
-    case IdentityCheckpointFrame(:final lastSequences):
-      // Durably mark resident keys Unknown and save lastSequences.
-    case IdentityChunkFrame(:final vertexKeys, :final edgeKeys, :final isLast):
-      // Durably invalidate these exact identities; advance on isLast.
-  }
-}
-```
+`watchChanges(prefix: 'catalog/', bootstrap: true)` opens a scoped public
+CDC stream. The literal prefix applies to Vertex keys and to both endpoints of
+each Edge. Keep the bootstrap stream open while revalidating resident keys
+with authorized reads. Persist each opaque `frame.cursor` after applying all
+invalidations in its frame. Resume with that `ChangeCursor` on the same
+authorized scope and responder. A retained-history gap requires a new
+bootstrap and resident-key revalidation. The stream ignores the client's
+default unary timeout and honors explicit call deadlines.
 
 ```dart
 await client.ping();

@@ -99,7 +99,8 @@ func (r *ServingRuntime) exportWorkBytes() (backup, snapshot uint64) {
 	const originBytes = 512 // wire entries, keys, HLC objects and the causal lookup
 	const policyBytes = 256 // wire policy object, epoch, hash and pointer slots
 	backup = 8*rowBytes + 2*backupEndpointBudget
-	snapshot = 8*rowBytes + originBytes*uint64(snapshotOriginLimit(snapshotFrameLimit(r.frames, r.receipt != nil)))
+	snapshot = 8*rowBytes + snapshotRetiredD4Workspace +
+		originBytes*uint64(snapshotOriginLimit(snapshotFrameLimit(r.frames, r.receipt != nil)))
 	if r.receipt != nil {
 		snapshot += policyBytes * uint64(min(r.receipt.policy.MaxEntries, snapshotRetiredPolicyLimit))
 	}

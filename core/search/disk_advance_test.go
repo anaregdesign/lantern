@@ -748,7 +748,8 @@ func TestAdvanceDiskBaseStreamsForwardDeletes(t *testing.T) {
 		terms[i] = fmt.Sprintf("word%02d", i)
 	}
 	shared := strings.Join(terms, " ")
-	docs := make([]DiskDocument, 420)
+	// Exercise both streamed suffixes across many terms within one atomic window.
+	docs := make([]DiskDocument, 6)
 	changes := make([]DiskDocument, len(docs))
 	for i := range docs {
 		key := fmt.Sprintf("doc%03d", i)
@@ -841,4 +842,89 @@ func TestAdvanceNewForwardRowsOrderAndBudget(t *testing.T) {
 		return
 	}
 	t.Fatal("missing forward row budget refusal")
+}
+
+func TestAdvanceDiskBaseOperationAdmissionPreservesPinnedCut(t *testing.T) {
+	ctx := t.Context()
+	db, err := tarpstorage.OpenSearch(ctx, t.TempDir(), tarp.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := diskTestSource()
+	analyzer := NewAnalyzer(nil, WhitespaceTokenizer{}, nil)
+	docs := []DiskDocument{{Key: "prior", Document: Text("previous")}}
+	if err := BuildDiskBase(ctx, db, 1, source, diskTestDocuments(docs), analyzer); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pin.Close() })
+	priorCommits := db.Stats().WriteCommits
+	next := source
+	next.Sequence++
+	next.Digest[0]++
+	next.Watermark = source.Watermark.Add(time.Second)
+
+	checkRefusal := func(t *testing.T, got *DiskIndex, err error, kind WorkKind) {
+		t.Helper()
+		var exceeded *BudgetExceededError
+		if got != nil || !errors.As(err, &exceeded) || exceeded.Kind != kind ||
+			exceeded.Limit != diskAdvanceOperations || db.Stats().WriteCommits != priorCommits {
+			t.Fatalf("operation limit returned index=%t error=%v with %d writes", got != nil, err, db.Stats().WriteCommits-priorCommits)
+		}
+		current, err := OpenDiskIndex(ctx, db, 1, source, analyzer, nil)
+		if err != nil || !bytes.Equal(current.seal, idx.seal) {
+			t.Fatalf("operation refusal changed the selected footer: %v", err)
+		}
+	}
+
+	t.Run("plan reserves streamed forward operations and footer", func(t *testing.T) {
+		changes := make([]DiskDocument, diskAdvanceOperations)
+		for i := range changes {
+			changes[i] = DiskDocument{Key: fmt.Sprintf("new:%04d", i), Document: Text("forward")}
+		}
+		got, err := idx.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(diskTestDocuments(changes)), Budget{})
+		checkRefusal(t, got, err, WorkDiskAdvancePlanOperations)
+	})
+	t.Run("atomic batch reserves the final operation", func(t *testing.T) {
+		p := diskAdvancePlan{
+			footer: idx.footer,
+			query:  &diskQuery{index: idx, snap: pin, work: newWorkTracker(ctx, Budget{})},
+			rows:   make(map[string]diskAdvanceRow, diskAdvanceOperations),
+		}
+		p.footer.Source = next
+		for i := range diskAdvanceOperations {
+			key := diskKey(1, diskDocKeyRow, fmt.Sprintf("test:%04d", i))
+			p.rows[string(key)] = diskAdvanceRow{value: []byte{1}}
+		}
+		got, err := p.publish(ctx)
+		checkRefusal(t, got, err, WorkDiskAdvanceBatchOperations)
+	})
+
+	// The independent row-size and copy admissions still accept a legal
+	// large version when the operation count fits.
+	version := bytes.Repeat([]byte{0x76}, diskMaxKeyBytes)
+	changes := []DiskDocument{{Key: "prior", Version: version, Document: Text("selected")}}
+	got, err := idx.AdvanceDiskBaseWithWorkspace(ctx, next, StaticDiskDocuments(diskTestDocuments(changes)), Budget{})
+	if err != nil || !sameDiskSource(got.Source(), next) || db.Stats().WriteCommits != priorCommits+1 {
+		t.Fatalf("bounded retry did not publish exactly once: %v", err)
+	}
+	raw, err := db.Get(diskKey(1, diskDocIDRow, uint64(2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _, err := decodeDiskDoc(raw)
+	if err != nil || !bytes.Equal(doc.version, version) {
+		t.Fatalf("bounded retry lost the legal version: %v", err)
+	}
+	if old, err := pin.Get(diskKey(1, diskFooterRow)); err != nil || !bytes.Equal(old, idx.seal) {
+		t.Fatalf("bounded retry changed the previous reader's cut: %v", err)
+	}
 }

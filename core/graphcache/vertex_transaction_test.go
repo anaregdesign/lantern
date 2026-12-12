@@ -691,6 +691,9 @@ func TestStoredVertexPutUsesCertifiedConnectedOmission(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := rows.BuildSourceOrder(ctx, db); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
 		t.Fatal(err)
 	}

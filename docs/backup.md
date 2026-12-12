@@ -13,7 +13,7 @@ directory using the stored node identity. Keep an independent persistent
 volume for each node. A backup volume can hold recovery points from multiple
 nodes if each producer uses its own `LANTERN_BACKUP_INSTANCE_ID`.
 
-Use the same [Graph Tarp budgets](env.md) for serving,
+Use the same [Graph Tarp budgets](env.md) for serving, `init-graph-store`,
 `restore-graph-store`, and `compact-graph-store`. Restore checks value-cache
 admission for the destination and verifies the restored image with a Full open.
 The derived Search store has independent budgets and is rebuilt from the
@@ -32,13 +32,13 @@ fields. The codec verifies that the Vertex key and expiration agree with
 the header. An implicit endpoint has an empty application payload. Public
 backup and private Snapshot construct its wire Vertex from the header.
 
-Lantern graph format `LGS6` stores each Edge contribution and expiration in a
+Lantern graph format `LGS8` stores each Edge contribution and expiration in a
 Source row selected by the Edge header's Source incarnation. The header
 also retains the causal reset HLC and local Add ordinal. The native
-`lantern-graph-store-2` image includes the outstanding Source retirement ledger
+`lantern-graph-store-4` image includes the outstanding Source retirement ledger
 and verifies the exact rows of each of its scopes, including those in an inactive
 generation. A logical Snapshot transfers the selected Sources.
-Directories and native recovery points in `LGS5` or earlier require their
+Directories and native recovery points with earlier formats require their
 matching Lantern version. The GraphStore opener rejects their manifests
 before applying any graph writes. Physical restore verifies the copied image
 in staging and installs the destination only after validating the application
@@ -47,11 +47,12 @@ point and that binary. For graph-only transfers, export the public graph with
 the old binary and import it into a fresh directory. Receipt epochs, source identities and causal history
 require a private recovery point and a compatible binary.
 
-Receipt-enabled Tarp directories use the `LNRC3` ledger manifest. It binds the
-active Receipt deadline index alongside group and contribution bindings and
-the original logical byte count. Reverse postings retain the original Receipt
-ID so expiry and later reuse of a binding can be verified independently.
-Restart verifies the primary rows and indexes before serving. Status and
+Receipt-enabled Tarp directories use the `LNRC4` ledger manifest. It binds the
+active Receipt deadline index, the original logical byte count, and the
+retired policy and row witness. Group and contribution postings retain the
+exact Receipt ID. Restart verifies their complete correspondence to the
+primary rows in both catalogs. Retired relationship checks need no scratch
+workspace. Status and
 capability observations persist the Receipt clock independently of cleanup.
 Expired rows can remain in a physical recovery point. Receipt status, live
 usage and private Snapshot evidence use the certified clock and omit expired
@@ -62,12 +63,23 @@ The current binary rejects older Receipt manifests. Keep a verified physical
 recovery point and its matching binary for rollback. A private Receipt Snapshot requires the same current, verified transfer
 contract at both endpoints, including matching scope and history bindings.
 
-The Tarp relay manifest `LNRR2` binds the released Origin frontier to its
-durable proof root. Open `LNRR1` directories and physical backups with their
-original binary. Keep a verified pre-upgrade physical recovery point and the
-binary that produced it. A transfer to fresh storage that must preserve
-Origin history and Receipt outcomes needs a private Snapshot and its
-same-responder tail. Verify both against the source before retiring the donor.
+The Lantern relay manifest `LNRR4` binds the released Origin frontier to its
+durable proof root and certifies an ordered index of retained Originals by
+Origin and sequence. One fixed 40-byte witness co-commits the latest known
+local Origin sequence and Original digest. It survives retention and preserves
+the separate Relay position. The private recovery point verifies this witness
+with the local HLC and proof root. Earlier relay manifests require their matching binary.
+Keep a verified pre-upgrade physical recovery point and the binary that
+produced it. For an enrolled data author, keep `LANTERN_DATA_AUTHOR_CUSTODY_FILE`
+on a separately owned persistent path outside the data and backup trees.
+`data-author status` checks the stopped node against that checkpoint.
+The [empty D4 enrollment workflow](ha-runbook.md#24-enroll-an-empty-d4-history)
+selects the same signed genesis on every enrolled node.
+`restore-graph-store` can install an enrolled image only with the matching
+frozen checkpoint and exact cut. A native backup image carries the binding,
+while the independent checkpoint stays with its operator. A transfer to fresh storage that must preserve Origin history and
+Receipt outcomes needs a private Snapshot and its same-responder tail. Verify
+both against the source before retiring the donor.
 
 The first serving startup of a graph without a complete incoming Edge
 projection builds it from committed Edge keys in bounded batches. Allow disk
@@ -117,6 +129,12 @@ parent-directory sync failure after rename is different: inspect the
 returned backup point ID or restore target before retrying. The attempt
 does not remove the renamed data.
 
+The private producer captures the exact GraphStore and executor of its serving
+runtime. The independent Receipt baseline identity is computed from the sealed
+Snapshot stream. The installer validates the configured namespace on the
+first header and builds the candidate from a rewindable source. The digest
+uses bounded fragments of the Original's result and resource keys.
+
 One physical backup or retention operation runs at a time. Manual production,
 retention cleanup retries and retention previews can share one waiting slot.
 Canceling a waiting call frees its slot. Further calls can retry after the
@@ -124,14 +142,16 @@ active operation or waiter finishes. The Go backup API returns
 `ErrProductionBusy` when both slots are occupied, and the Settings retention
 preview reports `Unavailable`. The periodic and final shutdown attempts keep
 their own wait under the scheduler's existing context.
+Retention previews also bound the number of members inspected inside each
+point. If a complete census exceeds that bound, the preview refuses rather
+than authorizing retention reduction from a partial result.
 
-To preserve a receipt epoch across loss of its data volume, stop admitting
-mutations to that node, drain accepted operations and quiesce incoming
-replication. Keep writers fenced, take a final backup and record its
-`cut_sha256`, instance ID and node ID on independent storage. A scheduled
-backup taken before the last acknowledged mutation can omit an operation ID
-whose result a client already received. Starting that image under the same
-epoch could let a retry apply the operation twice.
+To preserve a replicated Origin or a Receipt epoch across loss of its data
+volume, stop admitting mutations to that node, drain accepted operations and
+quiesce incoming replication. Keep writers fenced, take a final backup and
+record its `cut_sha256`, instance ID and NodeID on independent storage. An
+older scheduled backup can omit acknowledged sequence numbers and Receipt
+results. Restarting from it can reissue a sequence or apply a mutation again.
 
 To recover the witnessed final point, run the server binary locally. The
 target must be a new directory under an existing parent.
@@ -142,23 +162,46 @@ lantern restore-graph-store --source "$RECOVERY_POINT" \
   --node-id "$NODE_ID" --cut-sha256 "$CUT_SHA256"
 ```
 
-The `--node-id` argument verifies the expected 32-hex-digit node ID. Restore
-validates the selected image, opens a private staging directory and compares
-the recovered application and graph state with the retained cut. It publishes
-the target directory atomically after verification. Point the same node's
-`LANTERN_DATA_DIR` at the restored directory. Restore native security material
-and state through their separate procedures. Start a recovered receipt node
-with `LANTERN_RECEIPT_MODE=restart` and its original configured epoch.
-If there is no independent evidence of the final cut, keep that epoch out
-of service.
+The required `--node-id` verifies the independently retained 32-hex-digit
+NodeID. Restore opens the selected image in a private staging directory,
+compares the recovered application and Graph state with the retained cut,
+and publishes the target directory atomically after verification. Point the
+same node's `LANTERN_DATA_DIR` at the restored directory. Restore native
+security material and state through their separate procedures. Start a
+recovered Receipt node with `LANTERN_RECEIPT_MODE=restart` and its original
+configured epoch.
 
-In graph-only mode, `LANTERN_BACKUP_RESTORE_ON_START=true` allows startup
-to select the newest private point for this instance when the target directory
-is missing. An existing initialized directory takes precedence. A damaged
-newest point fails startup. With `LANTERN_BACKUP_RESTORE_REQUIRED=true`,
-startup opens only a directory with a valid Lantern manifest, including one
-just restored from a recovery point. Receipt restart requires an
-existing data directory, including one explicitly restored as described above.
+Set `LANTERN_STORAGE_VOLUME_BUDGET_BYTES` to cap admitted Restore image
+workspace on the destination filesystem. The same setting applies to
+standalone GraphOnly restore on startup. The reservation covers native
+image member bytes and staging entries. Plan physical headroom for the
+engine's own verification and index workspace. If logical admission fails
+or the filesystem fills before selection, restore capacity and retry the
+same independently witnessed source.
+
+After an interrupted process, a remaining stage blocks a new restore to
+that same destination and the error identifies its path. Keep the node
+stopped, verify the source and the intended target, and clear the reported
+stage only after confirming that it belongs to the interrupted attempt.
+When the final rename occurred but syncing its parent failed, verify the
+existing target against the witnessed cut before using it.
+
+For a fresh standalone GraphOnly store, run `lantern init-graph-store --target
+/storage/graph` under the Server's storage owner. The target must be absent
+and its parent must already exist. The command prints the new Graph Origin.
+For a fresh peer or a replacement with an unknown final cut, keep the former
+Origin fenced and enroll a new peer Origin under the
+[stopped author workflow](ha-runbook.md#24-enroll-an-empty-d4-history) or
+[all-author successor workflow](ha-runbook.md#25-select-a-nonempty-d4-successor).
+A Receipt epoch with unknown continuity follows the explicit new-epoch
+procedure in the [HA contract](specification/ha.md#node-recovery-and-destructive-loss).
+
+Standalone GraphOnly startup can select the newest private point when the
+target is absent and `LANTERN_BACKUP_RESTORE_ON_START=true`. An existing
+initialized directory takes precedence. A damaged newest point fails startup.
+`LANTERN_BACKUP_RESTORE_REQUIRED=true` requires a valid Lantern manifest.
+Replicated GraphOnly startup and Receipt restart always require an initialized
+data directory, including one explicitly restored as described above.
 
 Public `BackupSnapshot` and `lantern-cli dump` export the authorized logical
 graph. Each Server process admits up to two concurrent logical exports on its
@@ -193,8 +236,8 @@ Keep private graph storage recovery points accessible only to operators.
 | `LANTERN_BACKUP_INTERVAL` | `5m` | Interval between scheduled backups. |
 | `LANTERN_BACKUP_RETAIN` | `3` | Keep this node's newest N valid points. Zero keeps all. |
 | `LANTERN_BACKUP_INSTANCE_ID` | hostname | Stable ownership scope for discovery and retention in a shared backup directory. |
-| `LANTERN_BACKUP_RESTORE_ON_START` | `true` | In graph-only mode, recover a missing directory from the configured backup destination. |
-| `LANTERN_BACKUP_RESTORE_REQUIRED` | `false` | Require a recovery point for a missing graph-only directory. Explicit receipt `fresh` initializes a new database and rejects required restore. |
+| `LANTERN_BACKUP_RESTORE_ON_START` | `true` | Standalone GraphOnly can recover a missing directory from the configured backup destination. |
+| `LANTERN_BACKUP_RESTORE_REQUIRED` | `false` | Standalone GraphOnly requires an initialized database, including one restored from a recovery point. Receipt `fresh` rejects required restore. |
 
 Native management can adopt the production settings for enabled, interval and
 retention together. Destination, instance identity and startup restoration
@@ -210,10 +253,12 @@ node must retain its assigned identity and join the configured native cluster
 through Lantern's authenticated replication path. See the
 [HA runbook](ha-runbook.md) and [replication contract](replication.md).
 
-File-backed independent Origin recovery uses unnamed storage inside the
-Graph volume on Linux when the filesystem supports it. Otherwise, including
-on macOS, the database needs a writable, protected parent directory on the
-same filesystem for an empty private sibling workspace. Mount the volume at
+File-backed independent Origin recovery, Receipt Snapshot receive spools,
+counted Resume scratch and database-bound ordered proofs use unnamed storage
+inside the Graph volume on Linux when the filesystem supports it. Otherwise,
+including on macOS, the database needs a writable, protected parent directory
+on the same filesystem for private sibling files. Receive and proof scratch
+unlink those names before writing data. Mount the volume at
 the parent and put the Graph database in a child directory if unnamed
 creation is unavailable. The Server never puts named recovery files in the
 Tarp inventory or falls back to another volume. It will not adopt an

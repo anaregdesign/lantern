@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/lantern/core/mutationlog"
 	pb "github.com/anaregdesign/lantern/pb/graph/v1"
 	"github.com/anaregdesign/lantern/server/internal/dataruntime/internal/walwire"
+	"github.com/anaregdesign/lantern/server/internal/graphstorage"
 	"github.com/anaregdesign/lantern/server/internal/protoschema"
 	"github.com/anaregdesign/lantern/server/internal/prototime"
 	"github.com/anaregdesign/lantern/server/internal/replicationstatus"
@@ -63,12 +64,16 @@ func (s *Executor) pendingPredecessorBytes() int {
 		maxMixedWire := min(frameBytes, graphMutationMaxBytes-walwire.RecordHeaderSize)
 		frameBytes = max(frameBytes, mixedPendingCharge(maxMixedWire, graphcache.GraphMutationMaxItems))
 	}
-	return frameBytes
+	if s.authorRelay() != nil {
+		frameBytes += pendingRelayProofBytes
+	}
+	return min(frameBytes, maxPendingBytes)
 }
 
 type pendingMutation struct {
 	mutation        *pb.Mutation // graph-only input owned through publication
 	receipt         receiptMutationEnvelope
+	original        *admittedRelayOriginal
 	receiptStamp    hlc.Timestamp           // admitted HLC of the owned receipt envelope
 	localReceipt    receiptMutationEnvelope // receiver-accepted WAL record retained across retries
 	walOp           mutationlog.MutationOp
@@ -206,6 +211,9 @@ func (s *Executor) commitReplicatedReceipt(
 		return "", err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
+	if err := s.verifyLocalHistoryCoverage(ctx, origin, seq, pending); err != nil {
+		return "", err
+	}
 	switch pending.receipt.(type) {
 	case *graphMutationEnvelope:
 		return "graph_mutation", s.commitReplicatedGraphMutation(ctx, origin, seq, ts, pending)
@@ -325,6 +333,11 @@ func (s *Executor) BeginSnapshotInstallChecked(ctx context.Context, check func()
 }
 
 func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func() error, initial *initialTarpGraphSnapshot) (func(verified bool) error, error) {
+	selection := s.stoppedAuthorSelection(ctx)
+	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil && selection == nil &&
+		(initial == nil || s.liveAuthorSnapshotSelection(ctx) == nil) {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errAuthorHistoryProof)
+	}
 	if check == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("Snapshot install requires an authority check"))
 	}
@@ -407,7 +420,13 @@ func (s *Executor) beginSnapshotInstallChecked(ctx context.Context, check func()
 			// admitted faults independently from the Source witness set.
 			initial.coveredAddRepairs = ownerFaults
 		}
-		if err := initial.begin(ctx, s.runtime.tarp.db, time.Now()); err != nil {
+		at := time.Now()
+		if selection != nil {
+			at = selection.applicationTime
+		} else if live := s.liveAuthorSnapshotSelection(ctx); live != nil {
+			at = live.at
+		}
+		if err := initial.begin(ctx, s.runtime.tarp.db, at); err != nil {
 			gate.Unlock()
 			s.snapshotReadCutMu.Unlock()
 			s.snapshotInstallMu.Unlock()
@@ -741,6 +760,11 @@ func (s *Executor) prepareLocalMutationLocked() error {
 	if err := s.checkPublicGraphWriteFaultLocked(); err != nil {
 		return err
 	}
+	if s.runtime != nil && s.runtime.tarp != nil && s.runtime.tarp.author != nil {
+		if _, err := s.runtime.tarp.author.epoch(context.Background()); err != nil {
+			return connect.NewError(connect.CodeUnavailable, err)
+		}
+	}
 	if pending := s.pendingLocalMutation; pending != nil {
 		if err := s.repairLocalOriginWrite(context.Background(), pending); err != nil {
 			return err
@@ -918,20 +942,15 @@ func checkedVertexExpiration(vertex *pb.Vertex) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	if value, ok := vertex.GetValue().(*pb.Vertex_Timestamp); ok {
-		if value == nil || value.Timestamp == nil {
-			return time.Time{}, errors.New("vertex timestamp value is nil")
-		}
-		if err := value.Timestamp.CheckValid(); err != nil {
-			return time.Time{}, fmt.Errorf("invalid vertex timestamp value: %w", err)
-		}
+	if err := graphstorage.ValidateVertexValue(vertex); err != nil {
+		return time.Time{}, err
 	}
 	return expiration, nil
 }
 
-// validateGraphMutationTimeFields runs before any graph, origin, or WAL
-// mutation. Receipt envelopes validate their own original items and effects.
-func validateGraphMutationTimeFields(m *pb.Mutation) error {
+// validateGraphMutationFields checks deadlines and Vertex values before any
+// graph, origin, or WAL mutation. Receipt envelopes validate their own items.
+func validateGraphMutationFields(m *pb.Mutation) error {
 	if m == nil || m.GetOp() == nil {
 		return nil
 	}
@@ -1340,14 +1359,26 @@ func (s *Executor) publishRemoteMutation(
 	ctx context.Context,
 	m *pb.Mutation,
 	receipt receiptMutationEnvelope,
+	original *admittedRelayOriginal,
 ) (remotePublicationResult, error) {
+	if relay := s.authorRelay(); relay != nil {
+		if err := original.check(ctx, relay.author.Coverage); err != nil {
+			return remotePublicationResult{}, err
+		}
+	}
 	cut, err := s.checkRemotePublicationAtCut(ctx, m, receipt)
 	if err != nil {
 		return remotePublicationResult{}, err
 	}
 	origin, committed := cut.origin, cut.committed
 	if m.GetSeq() <= committed {
+		if err := s.checkCommittedRemoteOriginal(ctx, origin, m, receipt, original); err != nil {
+			return remotePublicationResult{}, err
+		}
 		return remotePublicationResult{delivery: "committed_duplicate"}, nil
+	}
+	if original != nil && origin == s.clock.NodeID() {
+		return remotePublicationResult{}, connect.NewError(connect.CodeFailedPrecondition, errAuthorHistoryProof)
 	}
 	queue := s.pendingMutations[origin]
 	prev, queued := queue[m.GetSeq()]
@@ -1365,15 +1396,23 @@ func (s *Executor) publishRemoteMutation(
 	if queued {
 		var same bool
 		if prev.receipt == nil && receipt == nil {
-			same = proto.Equal(prev.mutation, m)
+			same, err = s.sameQueuedGraphOriginal(prev.mutation, m)
+			if err != nil {
+				return result, err
+			}
 		} else {
 			same = sameReceiptMutationIntent(prev.receipt, receipt)
 		}
-		if !same {
+		if !same || !sameAdmittedRelayProof(prev.original, original) {
 			return result, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("replication: conflicting mutation for origin %x seq %d", origin, m.GetSeq()))
 		}
+		// Exact retransmission can supply fresh authenticated hop authority.
+		prev.original = original
 	} else {
 		size := proto.Size(m)
+		if original != nil {
+			size += pendingRelayProofBytes
+		}
 		mixed, _ := receipt.(*graphMutationEnvelope)
 		if mixed != nil {
 			size = mixedPendingCharge(size, len(mixed.Receipts))
@@ -1382,7 +1421,7 @@ func (s *Executor) publishRemoteMutation(
 		if !s.canAdmitPendingMutation(size, future) {
 			return result, connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("replication: pending mutation buffer full"))
 		}
-		pending := &pendingMutation{receipt: receipt, size: size}
+		pending := &pendingMutation{receipt: receipt, original: original, size: size}
 		// Mixed receipts already own a conservative pending byte charge
 		// for their intent, receiver WAL, and ordinal postimages.
 		if mixed == nil {
@@ -1420,6 +1459,18 @@ func (s *Executor) publishRemoteMutation(
 	}
 	result.released, err = s.drainRemoteOriginFrom(ctx, origin, committed)
 	return result, err
+}
+
+func (s *Executor) sameQueuedGraphOriginal(queued, proposed *pb.Mutation) (bool, error) {
+	if s.runtime == nil || s.runtime.tarp == nil || !s.runtime.tarp.requiresOriginRecovery() {
+		return proto.Equal(queued, proposed), nil
+	}
+	budget := s.runtime.tarp.relayDeliveryBudget.raw
+	if !budget.TryAcquire(relayOriginalCompareBytes) {
+		return false, connect.NewError(connect.CodeResourceExhausted, errRelayDeliveryBudget)
+	}
+	defer budget.Release(relayOriginalCompareBytes)
+	return compareGraphOriginal(queued, proposed)
 }
 
 // proto.Clone normalizes nil elements in repeated message fields into empty
@@ -1553,6 +1604,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 		return err
 	}
 	defer s.replicationCutMu.closeAdmittedOrigin()
+	if err := s.verifyLocalHistoryCoverage(ctx, origin, seq, pending); err != nil {
+		return err
+	}
 	m := pending.mutation
 	storedOperation := ""
 	ts := hlcFromProto(m.GetHlc())
@@ -1606,6 +1660,9 @@ func (s *Executor) commitRemoteGraphOrigin(ctx context.Context, origin hlc.NodeI
 			return err
 		}
 		if storedOperation == "" {
+			if s.requiresNativeGraphStage() {
+				return publicationGapError()
+			}
 			if err := s.applyQueuedGraphMutation(ctx, origin, seq, pending); err != nil {
 				return err
 			}

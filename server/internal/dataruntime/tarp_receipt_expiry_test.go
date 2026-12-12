@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -260,7 +261,7 @@ func TestTarpReceiptStatusLeavesBoundedMaintenanceDebt(t *testing.T) {
 				t.Fatalf("logical usage across expiry debt: %+v", stats)
 			}
 			if checkSnapshot {
-				table, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy)
+				table, err := openTarpReceiptTable(t.Context(), view.Generation, view.Snapshot, policy, false)
 				if err != nil {
 					return err
 				}
@@ -330,6 +331,143 @@ func TestTarpReceiptStatusLeavesBoundedMaintenanceDebt(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkCurrent(reopened, 1, false)
+}
+
+func TestTarpRetiredReceiptMaintenanceReclaimsBoundedEvidence(t *testing.T) {
+	ctx := t.Context()
+	config := baselineRuntimeTestConfig(filepath.Join(t.TempDir(), "graph.db"))
+	config.Receipt.Retention = 3 * time.Hour
+	config.Receipt.MaxEntries = tarpReceiptPruneRows + 8
+	image := newReceiptBaselineTestImage(t, config)
+	issued := image.capture.Receipts.ClockHighWater()
+	live, liveID := mustRetiredCatalogSnapshot(t, config.Receipt, issued.UnixMilli(), 0x41)
+	older := issued.Add(-time.Minute)
+	retired, _ := mustRetiredCatalogSnapshot(t, config.Receipt, older.UnixMilli(), 0x42)
+	member := &retired.Epochs[0]
+	seed := member.State.Receipts[0]
+	member.State.ClockHighWaterMillis = issued.UnixMilli()
+	member.State.Receipts = make([]mutationreceipt.Receipt, tarpReceiptPruneRows+1)
+	for i := range member.State.Receipts {
+		var nonce [24]byte
+		binary.BigEndian.PutUint64(nonce[:], uint64(i+1))
+		row := seed
+		id, err := mutationreceipt.NewID(member.Policy.Epoch, older, nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.ID = id
+		copy(row.Group[:], nonce[:])
+		member.State.Receipts[i] = row
+	}
+	first := member.State.Receipts[0]
+	last := member.State.Receipts[len(member.State.Receipts)-1]
+	liveReceipt := live.Epochs[0].State.Receipts[0]
+	live.Epochs = append(live.Epochs, *member)
+	setReceiptBaselineTestRetired(&image, live)
+	config.BaselineCodec = image.codec
+	runtime, executor, _ := newActivatedReceiptServiceWithConfig(t, config)
+	if err := executor.InstallReceiptBaseline(ctx, image.capture); err != nil {
+		t.Fatal(err)
+	}
+	before, err := runtime.GraphStore().Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = before.Close() }()
+	want, err := runtime.TarpBackupWitness(before.Snapshot, before.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, found, err := lookupTestActiveReceipt(runtime, first.ID, issued)
+	if err != nil || status != mutationreceipt.Confirmed || !sameReceiptWALDecision(found, first) {
+		t.Fatalf("retired Original before expiry = %+v/%v, %v", found, status, err)
+	}
+	read := func(rt *ServingRuntime) TarpBackupWitness {
+		t.Helper()
+		var witness TarpBackupWitness
+		if err := rt.GraphStore().WithReadView(func(view *graphstore.ReadView) error {
+			var err error
+			witness, err = rt.TarpBackupWitness(view.Snapshot, view.Generation)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return witness
+	}
+	expires := time.UnixMilli(first.DeadlineMillis)
+	statuses := func(rt *ServingRuntime, expectedLive bool) {
+		t.Helper()
+		got, err := observeTestActiveReceipts(rt, []mutationreceipt.ID{first.ID, last.ID, liveID}, issued)
+		if err != nil || len(got) != 3 || got[0].Status != mutationreceipt.NoLongerProvable || got[1].Status != mutationreceipt.NoLongerProvable {
+			t.Fatalf("expired retired statuses after clock rollback = %+v, %v", got, err)
+		}
+		if expectedLive && (got[2].Status != mutationreceipt.Confirmed || !sameReceiptWALDecision(got[2].Receipt, liveReceipt)) ||
+			!expectedLive && got[2].Status != mutationreceipt.NoLongerProvable {
+			t.Fatalf("other retired status = %+v", got[2])
+		}
+	}
+	if _, _, err := runtime.receipt.store.ObserveMany(nil, expires); err != nil {
+		t.Fatal(err)
+	}
+	statuses(runtime, true)
+	for turn, count := range []uint64{uint64(len(member.State.Receipts)) + 3, 4, 4, 4, 2} {
+		if err := executor.pruneReceiptMaintenanceTurn(ctx); err != nil {
+			t.Fatalf("turn %d: %v", turn, err)
+		}
+		got := read(runtime)
+		if got.ReceiptRetiredCount != count || got.ReceiptHighWaterMillis != expires.UnixMilli() {
+			t.Fatalf("turn %d retired count/clock = %d/%d, want %d/%d", turn, got.ReceiptRetiredCount, got.ReceiptHighWaterMillis, count, expires.UnixMilli())
+		}
+		got.ReceiptRetiredCount, got.ReceiptRetiredDigest, got.ReceiptHighWaterMillis = want.ReceiptRetiredCount, want.ReceiptRetiredDigest, want.ReceiptHighWaterMillis
+		if got != want {
+			t.Fatal("retired maintenance changed the selected generation, Receipt policy/baseline or Origin/Original/Relay evidence")
+		}
+	}
+	statuses(runtime, true)
+	captured := mustReadDurableRetiredState(t, runtime)
+	if len(captured.Epochs) != 1 || captured.Epochs[0].Policy != live.Epochs[0].Policy {
+		t.Fatalf("retired capture after removing empty policy = %+v", captured)
+	}
+	old, err := openTarpReceiptTable(ctx, before.Generation, before.Snapshot, config.Receipt, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pinned, err := old.capture(ctx)
+	if err != nil || len(pinned.Epochs) != 2 || len(pinned.Epochs[1].State.Receipts) != len(member.State.Receipts) ||
+		!sameReceiptWALDecision(pinned.Epochs[1].State.Receipts[0], first) {
+		t.Fatalf("retired maintenance lost Original on an old pin: %v", err)
+	}
+	requestContext := publicReceiptContext(t, runtime, 0x80, 1)
+	requestContext.OperationIds[0] = first.ID.Bytes()
+	request := &pb.PutVerticesRequest{Vertices: []*pb.Vertex{{Key: "expired-retired-retry"}}, IfAbsent: true, ReceiptContext: requestContext}
+	prior := read(runtime)
+	if reply, err := executor.PutVertices(ctx, request); reply != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition || read(runtime) != prior {
+		t.Fatalf("retired ID became executable after reclamation: %v, %v", reply, err)
+	}
+	if _, _, err := runtime.receipt.store.ObserveMany(nil, time.UnixMilli(liveReceipt.DeadlineMillis)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := executor.pruneReceiptMaintenanceTurn(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settled := read(runtime)
+	if settled.ReceiptRetiredCount != 0 || settled.ReceiptRetiredDigest != ([sha256.Size]byte{}) {
+		t.Fatalf("empty retired catalog = %d/%x", settled.ReceiptRetiredCount, settled.ReceiptRetiredDigest)
+	}
+	if err := errors.Join(before.Close(), runtime.Close()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenReceiptDatabase(ctx, config, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if got := read(reopened); got != settled {
+		t.Fatal("cold reopen changed the settled Receipt or Graph witness")
+	}
+	statuses(reopened, false)
 }
 
 func TestTarpReceiptWriterDrainsDebtBeforeCapacity(t *testing.T) {

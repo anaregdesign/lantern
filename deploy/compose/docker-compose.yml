@@ -15,6 +15,7 @@ x-node: &node
   environment: &node-environment
     LANTERN_AUTH_MODE: "off"
     LANTERN_DATA_DIR: /state/graph
+    LANTERN_DATA_AUTHOR_CUSTODY_FILE: /var/lib/lantern-author/custody.json
     LANTERN_PORT: "6380"
     LANTERN_METRICS_ADDR: "127.0.0.1:9090"
     LANTERN_DRAIN_DELAY_SECONDS: "5"
@@ -26,7 +27,7 @@ x-node: &node
     LANTERN_GRAPH_SNAPSHOT_SPOOL_MAX_FRAME_BYTES: "33554432"
     LANTERN_BACKUP_ENABLED: "true"
     LANTERN_BACKUP_DIR: /data
-    LANTERN_BACKUP_RESTORE_ON_START: "true"
+    LANTERN_BACKUP_RESTORE_ON_START: "false"
   healthcheck:
     test: [CMD, wget, -qO-, "http://127.0.0.1:9090/readyz"]
     interval: 5s
@@ -54,6 +55,7 @@ services:
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/lantern-0", target: /run/lantern-config, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/lantern-0/ntp.conf", target: /etc/ntp.conf, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/state/lantern-0", target: /state, bind: {create_host_path: false}}
+      - {type: bind, source: "${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-0", target: /var/lib/lantern-author, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/backup/lantern-0", target: /data, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/spool/lantern-0", target: /var/lib/lantern-snapshot-spool, bind: {create_host_path: false}}
   lantern-1:
@@ -65,6 +67,7 @@ services:
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/lantern-1", target: /run/lantern-config, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/lantern-1/ntp.conf", target: /etc/ntp.conf, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/state/lantern-1", target: /state, bind: {create_host_path: false}}
+      - {type: bind, source: "${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-1", target: /var/lib/lantern-author, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/backup/lantern-1", target: /data, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/spool/lantern-1", target: /var/lib/lantern-snapshot-spool, bind: {create_host_path: false}}
   lantern-2:
@@ -76,6 +79,7 @@ services:
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/lantern-2", target: /run/lantern-config, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/lantern-2/ntp.conf", target: /etc/ntp.conf, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/state/lantern-2", target: /state, bind: {create_host_path: false}}
+      - {type: bind, source: "${LANTERN_AUTHOR_CUSTODY_ROOT:?dedicated author custody storage required}/lantern-2", target: /var/lib/lantern-author, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/backup/lantern-2", target: /data, bind: {create_host_path: false}}
       - {type: bind, source: "${LANTERN_HA_CONFIG_DIR:?}/spool/lantern-2", target: /var/lib/lantern-snapshot-spool, bind: {create_host_path: false}}
   metrics-0:

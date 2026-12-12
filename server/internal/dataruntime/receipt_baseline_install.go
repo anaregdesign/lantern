@@ -64,6 +64,10 @@ func (s *Executor) installReceiptBaseline(
 		s.ledger != s.runtime.receipt.receiptLedger {
 		return errors.New("service: durable baseline install requires the exact certified runtime")
 	}
+	ctx, err := s.admitAuthorSnapshot(ctx)
+	if err != nil {
+		return err
+	}
 	receiptRuntime := s.runtime.receipt
 	releaseAdmission, err := receiptRuntime.operationAdmission.acquireExclusive(ctx)
 	if err != nil {
@@ -73,14 +77,22 @@ func (s *Executor) installReceiptBaseline(
 	if err := s.withExclusiveCommittedView(func() error { return nil }); err != nil {
 		return err
 	}
-	if capture.Policy.Epoch != receiptRuntime.epoch {
+	installPolicy := receiptRuntime.policy
+	stopped := s.stoppedAuthorSelection(ctx)
+	if stopped != nil && stopped.receiptHandoff() {
+		if stopped.successorReceipt == nil || ownership != OwnedGraphFrames || capture.GraphSource == nil {
+			return errAuthorHistoryProof
+		}
+		installPolicy = *stopped.successorReceipt
+	}
+	if capture.Policy.Epoch != installPolicy.Epoch {
 		return fmt.Errorf("%w: baseline epoch mismatch", errReceiptBaselineMarker)
 	}
-	policyStore, err := mutationreceipt.New(receiptRuntime.policy)
+	policyStore, err := mutationreceipt.New(installPolicy)
 	if err != nil {
 		return fmt.Errorf("service: baseline runtime policy: %w", err)
 	}
-	if capture.Receipts.Epoch != receiptRuntime.epoch ||
+	if capture.Receipts.Epoch != installPolicy.Epoch ||
 		capture.Receipts.PolicyFingerprint != policyStore.PolicyFingerprint() {
 		return fmt.Errorf("%w: baseline policy mismatch", errReceiptBaselineMarker)
 	}
@@ -89,14 +101,14 @@ func (s *Executor) installReceiptBaseline(
 		ctx,
 		capture,
 		ownership,
-		receiptRuntime.policy,
+		installPolicy,
 		receiptRuntime.defaultTTL,
 		s.runtime.configureGraphCandidate,
 	)
 	if err != nil {
 		return fmt.Errorf("service: validate receipt baseline: %w", err)
 	}
-	if incoming == nil || (incoming.Graph == nil) == (incoming.PrepareGraph == nil) || incoming.Policy.Epoch != receiptRuntime.epoch {
+	if incoming == nil || (incoming.Graph == nil) == (incoming.PrepareGraph == nil) || incoming.Policy.Epoch != installPolicy.Epoch {
 		return fmt.Errorf("%w: incomplete or mismatched baseline candidate", errReceiptBaselineMarker)
 	}
 	if incoming.RetiredSource != capture.RetiredSource || (incoming.RetiredSource != nil && incoming.PrepareGraph == nil) {
@@ -155,7 +167,7 @@ func (s *Executor) installReceiptBaseline(
 		spool := prepared.capture.RetiredSpool
 		var cleanupErr error
 		err = func() error {
-			defer func() { cleanupErr = spool.close() }()
+			defer func() { cleanupErr = spool.Close() }()
 			digest, size, err := receiptRuntime.baselineCodec.DigestCombinedReceiptBaseline(ctx, prepared.capture)
 			if err != nil {
 				return fmt.Errorf("service: identify combined receipt baseline: %w", err)
@@ -167,13 +179,13 @@ func (s *Executor) installReceiptBaseline(
 			defer stage.projection.target.Abort()
 			defer stage.origins.closeRecovery()
 			// Only the retired witness is needed for the final cut.
-			if err := spool.close(); err != nil {
+			if err := spool.Close(); err != nil {
 				return fmt.Errorf("service: close retired Receipt spool: %w", err)
 			}
 			if err := receiptRuntime.injectInstallFault(receiptBaselineAfterStageBeforeFinalCut); err != nil {
 				return err
 			}
-			return s.commitReceiptBaselineAttempt(ctx, receiptRuntime, policyStore.PolicyFingerprint(), observed, prepared, size, digest, stage)
+			return s.commitReceiptBaselineAttempt(ctx, receiptRuntime, observed, prepared, size, digest, stage)
 		}()
 		if cleanupErr != nil {
 			return errors.Join(err, fmt.Errorf("service: close retired Receipt spool: %w", cleanupErr))
@@ -233,20 +245,17 @@ func emptyReceiptGraph(ctx context.Context, graph *graphcache.GraphCache[string,
 		terms != 0 || documents != 0 || causal.VertexEntries != 0 || causal.EdgeEntries != 0 {
 		return false, nil
 	}
-	empty, err := view.Rows().EmptyGraph(ctx)
-	if err != nil || empty {
+	cut := view.Rows()
+	empty, err := cut.EmptyGraph(ctx)
+	if err != nil || !empty {
 		return empty, err
 	}
-	// A compatibility cut may keep physical expiry metadata outside its live
-	// graph. Preserve that profile's logical check only when it has all floors.
-	snapshot, err := graph.SnapshotReplicationContext(ctx)
-	if err != nil {
+	// Retired D4 witnesses live outside the Graph row domain.
+	for _, err := range cut.RetiredD4Cells(ctx) {
 		return false, err
 	}
-	return len(snapshot.Barriers.Vertices) == 0 && len(snapshot.Barriers.Edges) == 0 &&
-		len(snapshot.Tombstones.Vertices) == 0 && len(snapshot.Tombstones.Edges) == 0 &&
-		len(snapshot.Tombstones.EdgeContributions) == 0 &&
-		len(snapshot.Graph.Vertices) == 0 && len(snapshot.Graph.Edges) == 0, nil
+	err = ctx.Err()
+	return err == nil, err
 }
 
 func (s *Executor) prepareReceiptBaselineAttempt(
@@ -258,6 +267,8 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	graphSource ReceiptBaselineGraphSource,
 ) (receiptBaselineInstallObservation, preparedReceiptBaselineAttempt, error) {
 	var observed receiptBaselineInstallObservation
+	stopped := s.stoppedAuthorSelection(ctx)
+	rotateReceipt := stopped != nil && stopped.receiptHandoff()
 	var view *graphstore.ReadView
 	defer func() {
 		if view != nil {
@@ -284,7 +295,7 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 		if err != nil {
 			return err
 		}
-		if incomingReceipts.ClockHighWaterMillis < observed.receiptIdentity.cut.highWater {
+		if !rotateReceipt && incomingReceipts.ClockHighWaterMillis < observed.receiptIdentity.cut.highWater {
 			observed.pristineClockRebase, err = s.pristineReceiptBaselineReceiver(ctx, receiptRuntime, observed, view)
 			if err != nil {
 				return err
@@ -294,6 +305,30 @@ func (s *Executor) prepareReceiptBaselineAttempt(
 	})
 	if err != nil {
 		return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{}, err
+	}
+	if rotateReceipt {
+		if view.Generation != stopped.before.Generation || view.Revision != stopped.before.Revision ||
+			stopped.successorReceipt == nil || incoming.PrepareGraph == nil || graphSource == nil {
+			return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{}, errAuthorHistoryProof
+		}
+		donor := ReceiptWholeStateCapture{
+			Policy: incoming.Policy, Graph: graphFrames, GraphSource: graphSource,
+			Receipts: incomingReceipts, ActiveSource: incoming.ActiveSource,
+			Retired: incoming.Retired, RetiredSource: incoming.RetiredSource,
+			Origins: incoming.Origins, OriginSource: incoming.OriginSource,
+		}
+		candidate, err := prepareStoppedReceiptHandoff(ctx, s.runtime.tarp.db, table, *stopped.successorReceipt,
+			stopped.receiptWitness.Candidate.HighWaterMillis, &donor)
+		if err != nil {
+			return receiptBaselineInstallObservation{}, preparedReceiptBaselineAttempt{}, err
+		}
+		return observed, preparedReceiptBaselineAttempt{
+			capture: candidate, candidate: incoming,
+			activeWitness: tarpActiveReceiptWitness{
+				epoch: candidate.Receipts.Epoch, policy: candidate.Receipts.PolicyFingerprint,
+				highWater: candidate.Receipts.ClockHighWaterMillis,
+			},
+		}, nil
 	}
 	dominance, stop := newReceiptBaselineDominance(incomingReceipts.ClockHighWaterMillis,
 		receiptBaselineActiveRows(ctx, incomingReceipts, incoming.ActiveSource))
@@ -476,7 +511,6 @@ func witnessActiveReceiptBaseline(policy mutationreceipt.Config, candidate mutat
 func (s *Executor) commitReceiptBaselineAttempt(
 	ctx context.Context,
 	receiptRuntime *receiptServingRuntime,
-	policyFingerprint [32]byte,
 	observed receiptBaselineInstallObservation,
 	prepared preparedReceiptBaselineAttempt,
 	size uint64,
@@ -547,11 +581,16 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			return fmt.Errorf("%w: staged retired evidence changed after union", errReceiptBaselineMarker)
 		}
 		candidateClock := prepared.activeWitness.highWater
-		storeStage, err := s.ledger.store.BeginExternalClockInstall(candidateClock)
-		if err != nil {
-			return fmt.Errorf("service: stage receipt Store baseline: %w", err)
+		// A stopped handoff leaves this runtime on the predecessor pair.
+		// Only a newly opened runtime may serve the selected successor.
+		var storeStage *mutationreceipt.SnapshotInstall
+		if prepared.activeWitness.epoch == receiptRuntime.epoch {
+			storeStage, err = s.ledger.store.BeginExternalClockInstall(candidateClock)
+			if err != nil {
+				return fmt.Errorf("service: stage receipt Store baseline: %w", err)
+			}
+			defer storeStage.Abort()
 		}
-		defer storeStage.Abort()
 
 		graphStage, err := tarpInstall.projection.begin(ctx, s.runtime)
 		if errors.Is(err, graphstore.ErrGenerationChanged) {
@@ -591,8 +630,8 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			Format:                 ReceiptBaselineFormatCombined,
 			Digest:                 digest,
 			Size:                   size,
-			Epoch:                  receiptRuntime.epoch,
-			PolicyFingerprint:      policyFingerprint,
+			Epoch:                  prepared.activeWitness.epoch,
+			PolicyFingerprint:      prepared.activeWitness.policy,
 			PreviousGeneration:     receiptRuntime.generation,
 			RotatedGeneration:      rotatedGeneration,
 			SourceLocalCutoff:      prepared.candidate.CutoffLocalSeq,
@@ -616,8 +655,10 @@ func (s *Executor) commitReceiptBaselineAttempt(
 			if fault := receiptRuntime.injectInstallFault(receiptBaselineAfterMarkerBeforePublish); fault != nil {
 				panic(fault)
 			}
-			receiptRuntime.generation = rotatedGeneration
-			receiptRuntime.committedBaseline = digest
+			if storeStage != nil {
+				receiptRuntime.generation = rotatedGeneration
+				receiptRuntime.committedBaseline = digest
+			}
 			clockStage.Commit()
 			if originStage != nil {
 				originStage.Commit()

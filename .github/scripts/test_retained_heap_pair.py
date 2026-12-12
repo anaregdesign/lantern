@@ -64,6 +64,18 @@ def mount_fixture(root, index, phase, context, session):
             value["inode"] = str(100 + index)
         elif isinstance(value, dict) and "host_identity" in value:
             value["host_identity"]["inode"] = str(100 + index)
+        elif isinstance(value, dict) and value.get("kind") == "heap-mount-observation":
+            volume = f'{context["run_id"]}_author-{index}'
+            target = "/var/lib/lantern-author"
+            value["host_config"]["mounts"].insert(-1, {
+                "Type": "volume", "Source": volume, "Target": target, "VolumeOptions": {"NoCopy": True},
+            })
+            value["mounts"].insert(-1, {
+                "Type": "volume", "Source": f"/var/lib/docker/volumes/{volume}/_data", "Destination": target,
+                "Name": volume, "RW": True, "Mode": "z", "Propagation": "", "Driver": "local",
+            })
+            if name in ("clone-before.json", "clone-after.json"):
+                value["cmd"] = ["init-security", "--data-author"]
     files["binding.json"]["context"] = {k: v for k, v in context.items() if k != "workload"}
     files["binding.json"]["session"] = session
     encoded = {}

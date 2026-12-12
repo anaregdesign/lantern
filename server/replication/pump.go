@@ -21,8 +21,9 @@
 // Self-echo suppression: a graph-only receiver with proven committed local
 // history asks the peer to omit its origin. A cold stream reopens once after
 // its first committed self-echo so subsequent frames are filtered at source.
-// Any self-origin frame beyond the local committed prefix requires Snapshot
-// repair. Receipt-WAL streams retain the full origin history.
+// A self-origin frame beyond the local committed prefix signals divergent
+// history. Enrolled authors preserve their independent local authority.
+// Receipt-WAL streams retain the full origin history.
 //
 // LANTERN_PEERS="" (the default) yields a no-op pump: Run returns
 // immediately and no goroutines are spawned. This is single-instance
@@ -270,7 +271,7 @@ type graphOnlySnapshotInstaller struct {
 	marks         snapshotWatermarkApplier
 	originMarks   graphSnapshotOriginWatermarkApplier
 	initialTarget InitialGraphSnapshotTarget
-	liveTarget    GraphSnapshotTarget
+	hiddenOnly    bool
 
 	stageMu            sync.Mutex
 	spool              GraphSnapshotSpoolConfig
@@ -278,8 +279,8 @@ type graphOnlySnapshotInstaller struct {
 	newScratch         func(context.Context, GraphSnapshotSpoolConfig) (*snapshotScratch, error)
 }
 
-// NewGraphOnlySnapshotInstaller returns one disk-staged receiver strategy shared
-// by a runtime's Pump and anti-entropy workers. The explicit configuration owns
+// NewGraphOnlySnapshotInstaller supplies direct replay for embedded runtimes.
+// The explicit configuration owns
 // a dedicated private directory and finite total disk/frame budgets. Missing or
 // invalid configuration rejects recovery before consuming any source frame;
 // there is no implicit memory, temporary-directory or receipt-WAL fallback.
@@ -302,14 +303,14 @@ func NewStoredGraphOnlySnapshotInstallerWithVolumeBudget(apply MutationApplier, 
 	return newGraphOnlySnapshotInstaller(apply, snap, target, config).withVolumeBudget(budget)
 }
 
-// NewCertifiedGraphOnlySnapshotInstaller receives and seals the peer image.
-// The certified runtime, not replication, owns both publication paths.
-func NewCertifiedGraphOnlySnapshotInstaller(target GraphSnapshotTarget, config GraphSnapshotSpoolConfig, budget *scratch.VolumeBudget) SnapshotInstaller {
+// NewCertifiedGraphOnlySnapshotInstaller receives and seals the peer image
+// for publication by the runtime from a checked hidden generation.
+func NewCertifiedGraphOnlySnapshotInstaller(target InitialGraphSnapshotTarget, config GraphSnapshotSpoolConfig, budget *scratch.VolumeBudget) SnapshotInstaller {
 	installer := newGraphOnlySnapshotInstaller(nil, nil, target, config).withVolumeBudget(budget)
 	if target == nil {
 		installer.configurationError = errors.New("certified GraphOnly Snapshot requires a publication owner")
 	}
-	installer.liveTarget = target
+	installer.hiddenOnly = true
 	return installer
 }
 
@@ -335,7 +336,7 @@ func newGraphOnlySnapshotInstaller(apply MutationApplier, snap SnapshotApplier, 
 
 func (i *graphOnlySnapshotInstaller) supportsCountedGraphOrigins() bool {
 	_, guarded := i.apply.(snapshotInstallGuard)
-	return i.liveTarget != nil || i.initialTarget != nil && i.originMarks != nil && guarded
+	return i.hiddenOnly || i.initialTarget != nil && i.originMarks != nil && guarded
 }
 
 func (*graphOnlySnapshotInstaller) RequiredFormat() pb.SnapshotFormat {
@@ -1012,7 +1013,7 @@ func (i *graphOnlySnapshotInstaller) replaySnapshot(ctx context.Context, stream 
 					return SnapshotInstallResult{}, err
 				}
 			}
-			if se.GetNoEndpointCreation() && i.liveTarget == nil {
+			if se.GetNoEndpointCreation() && !i.hiddenOnly {
 				if _, ok := i.snap.(snapshotEdgeEffectApplier); !ok {
 					return SnapshotInstallResult{}, snapshotProtocolError("snapshot installer does not support Edge-only effects")
 				}
@@ -1337,9 +1338,13 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 	backoff := p.cfg.BackoffMin
 
 	for ctx.Err() == nil {
-		p.tracker.setState(addr, PeerStateConnecting)
-		_, lastEvent := p.tracker.activity(addr)
-		err := p.session(ctx, addr)
+		peer := p.beginPeerAttempt(addr)
+		var lastEvent time.Time
+		peer.observe.record(func() {
+			p.tracker.setState(addr, PeerStateConnecting)
+			_, lastEvent = p.tracker.activity(addr)
+		})
+		err := p.sessionAttempt(ctx, peer)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1347,13 +1352,17 @@ func (p *Pump) runPeer(ctx context.Context, addr string) {
 			backoff = p.cfg.BackoffMin
 			continue
 		}
-		if _, latest := p.tracker.activity(addr); latest.After(lastEvent) {
-			backoff = p.cfg.BackoffMin
-		}
-		if err == nil {
-			p.tracker.setState(addr, PeerStateBackoff)
-		} else {
-			p.tracker.recordError(addr, err)
+		peer.observe.record(func() {
+			if _, latest := p.tracker.activity(addr); latest.After(lastEvent) {
+				backoff = p.cfg.BackoffMin
+			}
+			if err == nil {
+				p.tracker.setState(addr, PeerStateBackoff)
+			} else {
+				p.tracker.recordError(addr, err)
+			}
+		})
+		if err != nil {
 			log.Warn("replication pump: peer session error",
 				slog.Any("err", err), slog.Duration("backoff", backoff))
 		}
@@ -1385,7 +1394,11 @@ func (p *Pump) beginPeerAttempt(addr string) pumpPeerAttempt {
 // a missing-history gap. Transient peer gaps return to the bounded reconnect
 // loop so it can retry from the newly captured committed origin cursor.
 func (p *Pump) session(ctx context.Context, addr string) error {
-	peer := p.beginPeerAttempt(addr)
+	return p.sessionAttempt(ctx, p.beginPeerAttempt(addr))
+}
+
+func (p *Pump) sessionAttempt(ctx context.Context, peer pumpPeerAttempt) error {
+	addr := peer.addr
 	observe := peer.observe
 	log := p.cfg.Logger.With(slog.String("peer", addr))
 	baseURL, status, err := p.cfg.PeerTransport.peerStatus(ctx, addr, p.cfg.HTTPClient, p.cfg.NamespaceFormat,
@@ -1419,10 +1432,14 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		}
 	}
 
+	var currentPeer bool
 	observe.record(func() {
+		currentPeer = true
 		p.cfg.Metrics.OnPumpConnect(addr)
-		p.cfg.Lifecycle.MarkBootstrapped()
 	})
+	if !currentPeer {
+		return errUnapprovedWorkloadPeerOrigin
+	}
 	disconnectPeer := func(reason string) {
 		observe.record(func() { p.cfg.Metrics.OnPumpDisconnect(addr, reason) })
 	}
@@ -1455,17 +1472,11 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			slog.Any("err", failure))
 		return failure
 	}
-	if connect.CodeOf(err) == connect.CodeFailedPrecondition {
-		var peerErr *peerSubscribeError
-		if errors.As(err, &peerErr) {
-			transient, classifyErr := replicationstatus.IsTransientGap(peerErr.err)
-			if classifyErr != nil {
-				return disconnect(classifyErr)
-			}
-			if transient {
-				return disconnect(err)
-			}
-		}
+	needsSnapshot, classifyErr := p.snapshotNeeded(err)
+	if classifyErr != nil {
+		return disconnect(classifyErr)
+	}
+	if needsSnapshot {
 		if local, ok := p.apply.(interface{ SnapshotInstallActive() bool }); ok && local.SnapshotInstallActive() {
 			return disconnect(err)
 		}
@@ -1476,7 +1487,7 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			slog.String("transition", "snapshot_start"),
 			slog.String("reason", "gapped"),
 			slog.Any("err", err))
-		header, tailToken, sErr := p.snapshotCapture(ctx, peer, p.cfg.PeerTransport != nil)
+		snapshot, snapshotCtx, sErr := p.snapshotCapture(ctx, peer, p.cfg.PeerTransport != nil)
 		if sErr != nil {
 			disconnectPeer("snapshot_failed")
 			log.Warn("replication pump: peer transition", append([]any{
@@ -1491,7 +1502,8 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 		if err := ctx.Err(); err != nil {
 			return disconnect(err)
 		}
-		if tailToken != "" {
+		header := snapshot.Header
+		if snapshot.tail != "" {
 			from := header.GetCutoffLocalSeq() + 1
 			if from == 0 {
 				return disconnect(connect.NewError(connect.CodeFailedPrecondition, errors.New("Snapshot tail local cursor exhausted")))
@@ -1499,7 +1511,11 @@ func (p *Pump) session(ctx context.Context, addr string) error {
 			if err := p.checkOwnOriginAfterSnapshot(ctx, status); err != nil {
 				return disconnect(err)
 			}
-			err = p.subscribeWithTail(ctx, baseURL, peer, nil, from, false, tailToken)
+			claimCtx, claimErr := snapshotTailClaimContext(snapshotCtx)
+			if claimErr != nil {
+				return disconnect(claimErr)
+			}
+			err = p.subscribeWithTail(claimCtx, snapshot.baseURL, peer, nil, from, false, snapshot.tail)
 		} else {
 			resume := resumeAfterSnapshot(header)
 			skipSelf := false
@@ -1577,10 +1593,10 @@ func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pump
 	}
 	if local, ok := p.apply.(interface{ SnapshotRepairRequired() bool }); ok && local.SnapshotRepairRequired() {
 		// A failed local replay may have no missing peer mutation to deliver.
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: local Snapshot install requires verified repair")), nil
+		return &localSnapshotRepair{connect.NewError(connect.CodeFailedPrecondition, errors.New("local Snapshot install requires verified repair"))}, nil
 	}
 	if own.needsSnapshot {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped: peer has committed local-origin history beyond this replica's cursor")), nil
+		return p.peerAheadOfLocalOrigin(errors.New("peer has committed local-origin history beyond this replica's cursor")), nil
 	}
 	if resume == nil {
 		return p.subscribe(ctx, baseURL, peer, cursor, 0, own.skip), nil
@@ -1596,8 +1612,37 @@ func (p *Pump) subscribeCommitted(ctx context.Context, baseURL string, peer pump
 	return p.applySubscribedMutations(ctx, peer, stream, own.skip, false), nil
 }
 
-// A failed local ApplyMutation may also return FailedPrecondition, but unlike
-// a peer-side stream fault it must still trigger local Snapshot repair.
+// Recovery decisions distinguish an explicit local Snapshot repair from
+// transport statuses and ordinary mutation-application errors.
+type localSnapshotRepair struct{ error }
+
+func (e *localSnapshotRepair) Unwrap() error { return e.error }
+
+func (p *Pump) peerAheadOfLocalOrigin(cause error) error {
+	err := connect.NewError(connect.CodeFailedPrecondition, cause)
+	if peerLiveSnapshotCoverage(p.installer) != nil {
+		return err
+	}
+	return &localSnapshotRepair{err}
+}
+
+func (p *Pump) snapshotNeeded(err error) (bool, error) {
+	var peer *peerSubscribeError
+	if errors.As(err, &peer) {
+		return replicationstatus.IsRetainedHistoryMissing(peer.err)
+	}
+	var repair *localSnapshotRepair
+	if errors.As(err, &repair) {
+		return true, nil
+	}
+	if peerLiveSnapshotCoverage(p.installer) != nil {
+		// Enrolled recovery uses the active installed cut and its independent
+		// author checkpoint. A generic publication fault cannot authorize it.
+		return false, nil
+	}
+	return replicationstatus.IsPublicationFault(err)
+}
+
 type peerSubscribeError struct{ err error }
 
 func (e *peerSubscribeError) Error() string { return e.err.Error() }
@@ -1708,9 +1753,31 @@ func (p *Pump) subscribeWithTail(ctx context.Context, baseURL string, peer pumpP
 
 func (p *Pump) applySubscribedMutations(ctx context.Context, peer pumpPeerAttempt, stream mutationReceiveStream, skipSelf, reserved bool) error {
 	defer func() { _ = stream.close() }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Both callers have prepared their committed resume preimage and checked
+	// local-Origin coverage. A Snapshot caller has also installed its image.
+	// The private responder must confirm registration even for an idle stream.
+	if p.cfg.PeerTransport != nil {
+		if err := verifyManagedSubscription(ctx, stream); err != nil {
+			return &peerSubscribeError{err}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var currentPeer bool
+	peer.observe.record(func() {
+		currentPeer = true
+		p.cfg.Lifecycle.MarkBootstrapped()
+	})
+	if !currentPeer {
+		return errUnapprovedWorkloadPeerOrigin
+	}
 	for {
-		recvErr, applyErr := stream.receiveMutation(func(m *pb.Mutation) error {
-			return p.applySubscribedMutation(ctx, peer, m, skipSelf, reserved)
+		recvErr, applyErr := stream.receiveMutation(ctx, func(applyCtx context.Context, m *pb.Mutation) error {
+			return p.applySubscribedMutation(applyCtx, peer, m, skipSelf, reserved)
 		})
 		if errors.Is(recvErr, io.EOF) {
 			return nil
@@ -1722,6 +1789,22 @@ func (p *Pump) applySubscribedMutations(ctx context.Context, peer pumpPeerAttemp
 			return applyErr
 		}
 	}
+}
+
+func verifyManagedSubscription(ctx context.Context, stream mutationReceiveStream) error {
+	values := stream.ResponseHeader().Values(rpcwire.ReplicationStreamAdmissionHeader)
+	if len(values) == 1 && values[0] == rpcwire.ReplicationStreamAccepted {
+		return nil
+	}
+	if len(values) == 0 {
+		// A preflight refusal carries its typed status in the Connect stream
+		// body. Read at most one result, without applying an unadmitted frame.
+		recvErr, _ := stream.receiveMutation(ctx, func(context.Context, *pb.Mutation) error { return nil })
+		if recvErr != nil && !errors.Is(recvErr, io.EOF) {
+			return recvErr
+		}
+	}
+	return connect.NewError(connect.CodeDataLoss, errors.New("peer did not confirm mutation stream admission"))
 }
 
 func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt, mu *pb.Mutation, skipSelf, reserved bool) error {
@@ -1737,8 +1820,7 @@ func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt
 			return err
 		}
 		if hasLocalSeq && mu.GetSeq() > localSeq {
-			return connect.NewError(connect.CodeFailedPrecondition,
-				fmt.Errorf("gapped: peer sent uncommitted local-origin seq %d; Snapshot repair required", mu.GetSeq()))
+			return p.peerAheadOfLocalOrigin(fmt.Errorf("peer sent uncommitted local-origin seq %d", mu.GetSeq()))
 		}
 		peer.observe.record(func() { p.cfg.Metrics.OnPumpDropSelfEcho(peer.addr) })
 		if !reserved && !skipSelf && hasLocalSeq &&
@@ -1752,8 +1834,10 @@ func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt
 	if err := p.apply.ApplyMutation(ctx, mu); err != nil {
 		return err
 	}
-	peer.observe.record(func() { p.cfg.Metrics.OnPumpApply(peer.addr) })
-	p.tracker.recordEvent(peer.addr, mu.GetSeq(), time.Now())
+	peer.observe.record(func() {
+		p.cfg.Metrics.OnPumpApply(peer.addr)
+		p.tracker.recordEvent(peer.addr, mu.GetSeq(), time.Now())
+	})
 	return nil
 }
 
@@ -1764,31 +1848,31 @@ func (p *Pump) applySubscribedMutation(ctx context.Context, peer pumpPeerAttempt
 // watermark cut for the live tail. Replaying those cutoffs before Subscribe
 // prevents both duplicate application and an infinite gapped-snapshot loop.
 func (p *Pump) snapshot(ctx context.Context, addr string) (*pb.SnapshotHeader, error) {
-	header, _, err := p.snapshotCapture(ctx, p.beginPeerAttempt(addr), false)
-	return header, err
+	snapshot, _, err := p.snapshotCapture(ctx, p.beginPeerAttempt(addr), false)
+	return snapshot.Header, err
 }
 
-func (p *Pump) snapshotCapture(ctx context.Context, peer pumpPeerAttempt, reserveTail bool) (*pb.SnapshotHeader, string, error) {
+func (p *Pump) snapshotCapture(ctx context.Context, peer pumpPeerAttempt, reserveTail bool) (installedPeerSnapshot, context.Context, error) {
 	addr := peer.addr
-	var header *pb.SnapshotHeader
-	var token, reservation string
+	var result installedPeerSnapshot
+	var snapshotCtx context.Context
+	var reservation string
 	if reserveTail {
 		reservation = rpcwire.SnapshotTailReserveLive
 	}
 	err := receivePeerSnapshot(ctx, addr, p.cfg.HTTPClient, p.cfg.PeerTransport, p.cfg.NamespaceFormat, p.installer, reservation,
-		func(_ context.Context, snapshot installedPeerSnapshot) error {
+		func(admittedCtx context.Context, snapshot installedPeerSnapshot) error {
 			if snapshot.searchIndexErr != nil {
 				p.cfg.Logger.Warn("replication pump: snapshot rebuilt graph but search index remains incomplete",
 					slog.String("peer", addr), slog.Any("err", snapshot.searchIndexErr))
 			}
 			peer.observe.record(func() {
 				p.cfg.Metrics.OnPumpSnapshotReplayed(addr, snapshot.Graph.Vertices, snapshot.Graph.Edges, time.Since(snapshot.started))
-				p.cfg.Lifecycle.MarkBootstrapped()
 			})
-			header, token = snapshot.Header, snapshot.tail
+			result, snapshotCtx = snapshot, admittedCtx
 			return nil
 		})
-	return header, token, err
+	return result, snapshotCtx, err
 }
 
 type snapshotResumeCursor struct {

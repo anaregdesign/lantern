@@ -16,6 +16,31 @@ func TestSecurityRuntimeOffHasNoOIDCPrerequisites(t *testing.T) {
 	}
 }
 
+func TestPreparedSecurityRuntimeBindsDataOnce(t *testing.T) {
+	r, cleanup, err := PrepareSecurityRuntime(t.Context(), SecurityConfig{Mode: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if r.ControlHandler() != nil || r.current != nil {
+		t.Fatal("preparation opened a control handler or its authority")
+	}
+	if err := BindSecurityData(t.Context(), r, nil); err != nil || r.ControlHandler() == nil {
+		t.Fatal("binding did not construct the OFF control handler", err)
+	}
+	if err := BindSecurityData(t.Context(), r, nil); err == nil {
+		t.Fatal("binding accepted an already bound security runtime")
+	}
+	aborted, closeAborted, err := PrepareSecurityRuntime(t.Context(), SecurityConfig{Mode: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeAborted()
+	if err := BindSecurityData(t.Context(), aborted, nil); err == nil {
+		t.Fatal("binding accepted an aborted preparation")
+	}
+}
+
 func TestSecurityRuntimeOrderlyAndAbortAreTerminal(t *testing.T) {
 	r, cleanup, err := NewSecurityRuntime(t.Context(), SecurityConfig{Mode: "off"}, nil)
 	if err != nil {

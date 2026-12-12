@@ -4,6 +4,8 @@
 
 - Raise the minimum supported `lantern_client` version to `0.5.2` to match
   the parent SDK used for paired-source validation.
+- Remove `LanternClientIdentitySource`. Use `LanternScopedChangeSource` with
+  the parent's `LanternChangeSource` for public CDC.
 
 ## 0.6.0
 

@@ -284,6 +284,7 @@ func (h *peerResumeUploadHandler) SubscribeWithResume(ctx context.Context, strea
 	}()
 	return h.consume(ctx, upload, func(mutation *pb.Mutation) error {
 		if mutation == nil {
+			stream.ResponseHeader().Set(rpcwire.ReplicationStreamAdmissionHeader, rpcwire.ReplicationStreamAccepted)
 			return stream.Send(nil)
 		}
 		return stream.Send(&pb.SubscribeWithResumeResponse{Mutation: mutation})

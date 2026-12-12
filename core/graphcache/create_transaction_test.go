@@ -1,6 +1,7 @@
 package graphcache
 
 import (
+	"context"
 	"errors"
 	"math"
 	"reflect"
@@ -31,7 +32,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 	t.Run("aligned duplicates and existing endpoints only", func(t *testing.T) {
 		c := fixture()
 		before := c.SnapshotGraph()
-		tx, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "a", Head: "b", Weight: 9}, {Tail: "a", Head: "missing", Weight: 2}, {Tail: "missing", Head: "missing2", Weight: 2, Expiration: now}}, ts)
+		tx, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "a", Head: "b", Weight: 9}, {Tail: "a", Head: "missing", Weight: 2}, {Tail: "missing", Head: "missing2", Weight: 2, Expiration: now}}, ts, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,7 +66,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		c.AddEdgeWithExpirationContrib("a", "b", 3, now.Add(time.Hour), ContribID{1})
 		c.AddEdgeWithExpirationContrib("a", "b", -3, now.Add(time.Hour), ContribID{2})
 		before := captureStagedDeleteState(c)
-		tx, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 9, Expiration: now.Add(2 * time.Hour)}}, ts)
+		tx, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 9, Expiration: now.Add(2 * time.Hour)}}, ts, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +83,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		c.AddEdgeWithExpirationContrib("a", "b", 7, now.Add(time.Minute), ContribID{1})
 		now = now.Add(2 * time.Minute)
 		before := captureStagedDeleteState(c)
-		tx, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "c", Head: "d", Weight: 3}}, ts)
+		tx, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "c", Head: "d", Weight: 3}}, ts, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,7 +103,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		c.PutVertexWithExpiration("b", "existing", cut)
 		samples := 0
 		c.applicationClock = func() time.Time { samples++; return cut }
-		tx, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "a", Head: "c", Weight: 2, Expiration: cut}}, ts)
+		tx, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "a", Head: "c", Weight: 2, Expiration: cut}}, ts, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,7 +119,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		c := fixture()
 		c.DeleteEdgeHLC("c", "d", hlc.Timestamp{WallNs: ts.WallNs + 1, NodeID: ts.NodeID}, now.Add(time.Hour))
 		before := captureStagedDeleteState(c)
-		if _, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}, {Tail: "c", Head: "d", Weight: 1}}, ts); err == nil {
+		if _, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}, {Tail: "c", Head: "d", Weight: 1}}, ts, 0); err == nil {
 			t.Fatal("stale conditional creation admitted")
 		}
 		if !reflect.DeepEqual(captureStagedDeleteState(c), before) {
@@ -131,7 +132,7 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		for _, key := range []string{"a", "b"} {
 			c.PutVertex(key, key)
 		}
-		tx, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}}, ts)
+		tx, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}}, ts, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,14 +145,14 @@ func TestEdgeCreateTransaction(t *testing.T) {
 		c := fixture()
 		for _, item := range []EdgeItem[string]{{Weight: 0}, {Weight: float32(math.NaN())}, {Weight: float32(math.Inf(1))}, {Weight: 1, ContribID: ContribID{1}}} {
 			item.Tail, item.Head = "a", "b"
-			if _, err := c.BeginEdgeCreate([]EdgeItem[string]{item}, ts); err == nil {
+			if _, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{item}, ts, 0); err == nil {
 				t.Fatal("invalid Create input accepted", item)
 			}
 		}
 		if c.edges.edgeCount != 0 {
 			t.Fatal("invalid creation changed Edge stats")
 		}
-		if _, err := NewGraphCache[string, string](time.Hour).BeginEdgeCreate(nil, ts); err == nil {
+		if _, err := NewGraphCache[string, string](time.Hour).BeginEdgeCreate(t.Context(), nil, ts, 0); err == nil {
 			t.Fatal("unstaged graph admitted conditional publication")
 		}
 	})
@@ -172,7 +173,7 @@ func TestEdgeCreateTransactionSerializesDeleteAndConcurrentCreate(t *testing.T) 
 	created := 0
 	for range 16 {
 		wg.Go(func() {
-			tx, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}}, hlc.Timestamp{})
+			tx, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}}, hlc.Timestamp{}, 0)
 			if err != nil {
 				t.Error(err)
 				return
@@ -193,7 +194,7 @@ func TestEdgeCreateTransactionSerializesDeleteAndConcurrentCreate(t *testing.T) 
 	if !c.DeleteVertex("b") {
 		t.Fatal("endpoint Delete failed")
 	}
-	tx, err := c.BeginEdgeCreate([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}}, hlc.Timestamp{})
+	tx, err := c.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}}, hlc.Timestamp{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +215,7 @@ func BenchmarkEdgeCreateTransaction(b *testing.B) {
 	item := []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 1}}
 	b.ReportAllocs()
 	for b.Loop() {
-		tx, err := c.BeginEdgeCreate(item, hlc.Timestamp{})
+		tx, err := c.BeginEdgeCreate(b.Context(), item, hlc.Timestamp{}, 0)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -231,7 +232,7 @@ func TestEdgeCreateReplayPreservesAbsenceAndFloors(t *testing.T) {
 	c.PutVertex("a", "a")
 	c.PutVertex("b", "b")
 	c.DeleteEdgeHLC("a", "b", hlc.Timestamp{WallNs: ts.WallNs + 1, NodeID: ts.NodeID}, now.Add(time.Hour))
-	tx, err := c.BeginEdgeCreateReplay([]EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "a", Head: "missing", Weight: 2}, {Tail: "a", Head: "b", Weight: 2, Expiration: now}}, ts)
+	tx, err := c.BeginEdgeCreateReplay(t.Context(), []EdgeItem[string]{{Tail: "a", Head: "b", Weight: 2}, {Tail: "a", Head: "missing", Weight: 2}, {Tail: "a", Head: "b", Weight: 2, Expiration: now}}, ts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +244,7 @@ func TestEdgeCreateReplayPreservesAbsenceAndFloors(t *testing.T) {
 		t.Fatal("replay fabricated endpoint")
 	}
 	c.AddEdge("b", "a", 3)
-	if _, err := c.BeginEdgeCreateReplay([]EdgeItem[string]{{Tail: "b", Head: "a", Weight: 9}}, ts); err == nil {
+	if _, err := c.BeginEdgeCreateReplay(t.Context(), []EdgeItem[string]{{Tail: "b", Head: "a", Weight: 9}}, ts); err == nil {
 		t.Fatal("accepted replay overwrote live collision")
 	}
 	if weight, _ := c.GetWeight("b", "a"); weight != 3 {
@@ -341,11 +342,13 @@ func TestEdgeCreateWithSparseStoredEndpoints(t *testing.T) {
 			}
 			begin := func() *EdgeCreateTransaction[string, string] {
 				t.Helper()
-				makeTx := graph.BeginEdgeCreate
+				makeTx := func(ctx context.Context, items []EdgeItem[string], stamp hlc.Timestamp) (*EdgeCreateTransaction[string, string], error) {
+					return graph.BeginEdgeCreate(ctx, items, stamp, 0)
+				}
 				if mode == "replay" {
 					makeTx = graph.BeginEdgeCreateReplay
 				}
-				tx, err := makeTx(items, ts)
+				tx, err := makeTx(ctx, items, ts)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -511,11 +514,11 @@ func TestEdgeCreateUsesCertifiedAbsenceAndCausalFloors(t *testing.T) {
 	graph.edgeTombstoneDeadlines = indexedCausalDeadlineHeap[EdgeKey[string], hlc.Timestamp]{}
 	for _, head := range []string{retained.Head, d4.Head} {
 		items := []EdgeItem[string]{{Tail: "tail", Head: head, Weight: 3}}
-		if tx, err := graph.BeginEdgeCreate(items, stamp(5)); err == nil {
+		if tx, err := graph.BeginEdgeCreate(t.Context(), items, stamp(5), 0); err == nil {
 			tx.Abort()
 			t.Fatalf("stale Create ignored a durable floor for %q", head)
 		}
-		tx, err := graph.BeginEdgeCreateReplay(items, stamp(5))
+		tx, err := graph.BeginEdgeCreateReplay(t.Context(), items, stamp(5))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,7 +538,7 @@ func TestEdgeCreateUsesCertifiedAbsenceAndCausalFloors(t *testing.T) {
 	scope := StorageKeys[string]{Edges: []EdgeKey[string]{retained, occupied, d4Only}, SkipImplicitVertices: true}
 	begin := func() *EdgeCreateTransaction[string, string] {
 		t.Helper()
-		tx, err := graph.BeginEdgeCreate(edges, stamp(9))
+		tx, err := graph.BeginEdgeCreate(t.Context(), edges, stamp(9), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -698,7 +701,7 @@ func checkStoredEdgeCreateAgainstDetachedSourceReclaim(t *testing.T, refuse bool
 	stamp := hlc.Timestamp{WallNs: 3}
 	begin := func() *EdgeCreateTransaction[string, string] {
 		t.Helper()
-		tx, err := graph.BeginEdgeCreate([]EdgeItem[string]{{Tail: creating.Tail, Head: creating.Head, Weight: 3}}, stamp)
+		tx, err := graph.BeginEdgeCreate(t.Context(), []EdgeItem[string]{{Tail: creating.Tail, Head: creating.Head, Weight: 3}}, stamp, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -797,6 +800,7 @@ func TestEdgeCreateOnCertifiedDurableOnlyHeaders(t *testing.T) {
 	elapsed := EdgeKey[string]{Tail: "tail", Head: "elapsed"}
 	empty := EdgeKey[string]{Tail: "tail", Head: "empty"}
 	absent := EdgeKey[string]{Tail: "tail", Head: "new"}
+	const elapsedAdds = 130
 	original := graphstore.Source{Weight: 5, HLC: stamp(2), Expiration: deadline}
 	resetID := graphstore.SourceID{}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
@@ -808,7 +812,19 @@ func TestEdgeCreateOnCertifiedDurableOnlyHeaders(t *testing.T) {
 		return errors.Join(
 			putTestResetEdge(rows, w, gen, occupied, graphstore.Edge{HLC: stamp(2)}, graphstore.Source{HLC: stamp(2), Weight: 1}),
 			rows.ReplaceSource(w, gen, occupied, graphstore.SourceID{ContribID: ContribID{1}}, nil, &graphstore.Source{HLC: stamp(3), Weight: -1}),
-			putTestResetEdge(rows, w, gen, elapsed, graphstore.Edge{HLC: stamp(2), LastOrdinal: 9}, original),
+			rows.StageEdgeSources(ctx, w, elapsed, nil, &graphstore.Edge{HLC: stamp(2), LastOrdinal: elapsedAdds}, func(edits *graphstore.EdgeSourceEdits) error {
+				if err := edits.Replace(resetID, nil, &original); err != nil {
+					return err
+				}
+				add := original
+				add.HLC = stamp(3)
+				for ordinal := uint64(1); ordinal <= elapsedAdds; ordinal++ {
+					if err := edits.Replace(graphstore.SourceID{Ordinal: ordinal}, nil, &add); err != nil {
+						return err
+					}
+				}
+				return nil
+			}),
 			putTestResetEdge(rows, w, gen, empty, graphstore.Edge{HLC: stamp(2)}, original),
 			rows.MarkIncomingEdgeIndex(w, gen), rows.MarkSourceOrder(w, gen),
 		)
@@ -864,18 +880,36 @@ func TestEdgeCreateOnCertifiedDurableOnlyHeaders(t *testing.T) {
 		CreateOutcomeEdgeExists, CreateOutcomeCreatedAndLive, CreateOutcomeCreatedAndLive, CreateOutcomeCreatedAndLive,
 		CreateOutcomeEdgeExists, CreateOutcomeEndpointNotLive, CreateOutcomeExpired,
 	}
-	if replay, err := graph.BeginEdgeCreateReplay(items[:1], stamp(9)); err == nil || replay != nil || graph.StorageError() != nil {
+	collision, err := graph.BeginEdgeCreate(ctx, items[:1], stamp(9), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collision.Result()
+	collision.Abort()
+	if !slices.Equal(got, want[:1]) {
+		t.Fatalf("single verified Source did not establish a live collision: %v", got)
+	}
+	if tx, err := graph.BeginEdgeCreate(ctx, items[:2], stamp(9), elapsedAdds+1); tx != nil || !errors.Is(err, ErrEdgeCreateSourceWork) {
+		t.Fatalf("Create admitted Source work beyond the shared limit: %v/%v", tx, err)
+	}
+	if db.CommittedRevision() != old.Revision || graph.StorageError() != nil || graph.ResidentEdgeCount() != 0 {
+		t.Fatal("Source work refusal changed or fenced the predecessor")
+	}
+	if replay, err := graph.BeginEdgeCreateReplay(t.Context(), items[:1], stamp(9)); err == nil || replay != nil || graph.StorageError() != nil {
 		t.Fatalf("accepted-effect replay failed to reject a live durable collision: %v/%v/%v", replay, err, graph.StorageError())
 	}
 	begin := func() *EdgeCreateTransaction[string, string] {
 		t.Helper()
-		tx, err := graph.BeginEdgeCreate(items, stamp(9))
+		tx, err := graph.BeginEdgeCreate(t.Context(), items, stamp(9), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(tx.Abort)
 		if !slices.Equal(tx.Result(), want) {
 			t.Fatalf("durable Create outcomes = %v, want %v", tx.Result(), want)
+		}
+		if len(tx.retirements) != 1 || tx.retirements[elapsed] == nil {
+			t.Fatal("Create did not plan retirement of the entire elapsed Source incarnation")
 		}
 		if graph.edges.count() != 3 || graph.storage.unprojectedEdgeCount != durableBefore-2 || graph.edgeCountLocked() != durableBefore+1 {
 			t.Fatal("Create did not transfer exactly the two replaced header credits")
@@ -897,6 +931,9 @@ func TestEdgeCreateOnCertifiedDurableOnlyHeaders(t *testing.T) {
 	if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != durableBefore || graph.dict.len() != 0 {
 		t.Fatal("refused Create changed original occupancy or dictionary")
 	}
+	if got := db.StorageObservation().GraphSourceRetirementPendingPairs; got != 0 {
+		t.Fatalf("refused Create retained %d Source pairs", got)
+	}
 
 	tx = begin()
 	expected := graph.AppliedTombstoneWitnesses()
@@ -912,6 +949,9 @@ func TestEdgeCreateOnCertifiedDurableOnlyHeaders(t *testing.T) {
 	}
 	if err := tx.StorageCreateEdgesSettled(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if got := db.StorageObservation().GraphSourceRetirementPendingPairs; got != elapsedAdds+1 {
+		t.Fatalf("selected Create retained %d Source pairs, want %d", got, elapsedAdds+1)
 	}
 	tx.Commit()
 	if graph.edges.count() != 0 || graph.storage.unprojectedEdgeCount != durableBefore+1 ||

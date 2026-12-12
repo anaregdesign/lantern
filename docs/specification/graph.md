@@ -20,7 +20,13 @@ and empty bytes also belong to present Vertices. Explicit `nil` carries
 `true`. The Server and SDKs preserve the requested type, including the exact
 integer width and raw floating-point or opaque bytes where the operation
 requires exact representation. Value timestamp and duration validity are
-independent of the record deadline.
+independent of the record deadline. Timestamp values use the protobuf calendar
+range with nonnegative nanos below one second. Duration values use the
+protobuf seconds and nanos bounds and matching component signs when both
+components are nonzero. Lantern applies the same value checks to ordinary and
+Receipt-backed writes, replicated effects, private Snapshot transfer and
+recovery. Restore verifies stored Vertex values before publishing the
+destination. Durable mutation frames reject unknown protobuf schema fields.
 
 On the graph wire, an omitted expiration means permanent. A supplied
 expiration is an absolute timestamp, with liveness defined by `observation
@@ -205,6 +211,8 @@ restart qualification require their corresponding production tests.
 - `Lantern.Graph.deadline_exclusive` checks expiration exactly at the deadline.
 - `Lantern.Graph.expired_stays_expired` checks liveness as the admitted time advances.
 - `Lantern.Graph.explicit_nil_and_unset_are_distinct` checks the two value representations.
+- `Lantern.Graph.explicit_nil_marker_admission` verifies the wire marker.
+- `Lantern.Graph.admitted_value_is_exact` and `Lantern.Graph.invalid_temporal_value_is_refused` verify exact accepted values and refusal of invalid timestamp and duration payloads.
 - `Lantern.Graph.conditional_put_keeps_live_vertex` checks that `if_absent` preserves the selected Vertex.
 - `Lantern.Graph.born_expired_put_installs_floor` checks payload removal with a retained causal floor.
 - `Lantern.Graph.stale_vertex_put_keeps_selected_state` checks stale-write refusal.

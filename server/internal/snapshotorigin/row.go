@@ -50,7 +50,7 @@ func decodeRow(raw []byte) (Row, error) {
 			Logical: binary.BigEndian.Uint32(raw[32:36]),
 			NodeID:  hlc.NodeID(raw[36:]),
 		}
-		if row.LastHLC.NodeID != row.Origin || row.LastHLC.WallNs <= 0 {
+		if row.LastHLC != (hlc.Timestamp{}) && (row.LastHLC.NodeID != row.Origin || row.LastHLC.WallNs <= 0) {
 			return Row{}, ErrInvalid
 		}
 	}
@@ -59,11 +59,12 @@ func decodeRow(raw []byte) (Row, error) {
 
 // Proof verifies the complete canonical row stream on either side of transfer.
 type Proof struct {
-	cutoff   hlc.Timestamp
-	rowBytes int
-	last     hlc.NodeID
-	count    uint64
-	hash     hash.Hash
+	cutoff           hlc.Timestamp
+	rowBytes         int
+	last             hlc.NodeID
+	count            uint64
+	hash             hash.Hash
+	allowUnprovedHLC bool
 }
 
 func NewProof(cutoff hlc.Timestamp) *Proof {
@@ -74,13 +75,23 @@ func NewGraphProof() *Proof {
 	return &Proof{rowBytes: GraphRowBytes, hash: sha256.New()}
 }
 
+// NewGraphSnapshotProof preserves exact author HLCs when present and admits
+// an explicit unknown HLC for sequence-only recovery points.
+func NewGraphSnapshotProof(cutoff hlc.Timestamp) *Proof {
+	proof := NewProof(cutoff)
+	proof.allowUnprovedHLC = true
+	return proof
+}
+
 func (p *Proof) Add(raw []byte) error {
 	if len(raw) != p.rowBytes {
 		return ErrInvalid
 	}
 	row, err := decodeRow(raw)
-	if err != nil || bytes.Compare(p.last[:], row.Origin[:]) >= 0 ||
-		(p.rowBytes == RowBytes && p.cutoff.Less(row.LastHLC)) {
+	if err != nil || bytes.Compare(p.last[:], row.Origin[:]) >= 0 {
+		return ErrInvalid
+	}
+	if p.rowBytes == RowBytes && (!p.allowUnprovedHLC && row.LastHLC == (hlc.Timestamp{}) || p.cutoff.Less(row.LastHLC)) {
 		return ErrInvalid
 	}
 	p.last = row.Origin

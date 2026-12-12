@@ -242,14 +242,20 @@ def mount_binding(root, replica, phase, context, index):
     def mounts(obj, allowed=None):
         requested = obj.get("HostConfig", {}).get("Mounts")
         effective = obj.get("Mounts")
-        need(isinstance(requested, list) and len(requested) == 3 and isinstance(effective, list) and len(effective) == 5,
+        need(isinstance(requested, list) and len(requested) == 4 and isinstance(effective, list) and len(effective) == 6,
              "mount membership differs")
         volumes = [r for r in requested if r.get("Type") == "volume"]
-        need(len(volumes) == 2 and {r.get("Target") for r in volumes} == {"/data", "/state"}
+        need(len(volumes) == 3 and {r.get("Target") for r in volumes} == {"/data", "/state", "/var/lib/lantern-author"}
              and all(set(r) == {"Source", "Target", "Type", "VolumeOptions"}
                      and isinstance(r["Source"], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]+", r["Source"])
                      and isinstance(r["VolumeOptions"], dict) and set(r["VolumeOptions"]) == {"NoCopy"}
-                     and r["VolumeOptions"]["NoCopy"] is True for r in volumes), "mount volume/NoCopy differs")
+                     and r["VolumeOptions"]["NoCopy"] is True for r in volumes)
+             and len({r["Source"] for r in volumes}) == 3
+             and sorted((r.get("Target"), r.get("Source")) for r in volumes) == sorted(
+                 (r.get("Destination"), r.get("Name")) for r in effective
+                 if r.get("Type") == "volume" and r.get("RW") is True
+                 and isinstance(r.get("Destination"), str) and isinstance(r.get("Name"), str)
+             ), "mount volume/NoCopy differs")
         binds = obj.get("HostConfig", {}).get("Binds")
         need(isinstance(binds, list) and len(binds) == 2
              and all(isinstance(v, str) and len(v.split(":")) == 3 and v.startswith("/") for v in binds)
@@ -382,7 +388,7 @@ def mount_binding(root, replica, phase, context, index):
     need(fingerprint(clone_before) == fingerprint(clone_after), "mount clone profile changed")
     for key in ("User", "WorkingDir"):
         need(clone_before["Config"].get(key) == original["Config"].get(key), "mount initializer config differs")
-    need(clone_before["Config"].get("Entrypoint") == ["/app/lantern"] and clone_before["Config"].get("Cmd") == ["init-security"]
+    need(clone_before["Config"].get("Entrypoint") == ["/app/lantern"] and clone_before["Config"].get("Cmd") == ["init-security", "--data-author"]
          and clone_before["HostConfig"].get("NetworkMode") == original["HostConfig"].get("NetworkMode"), "mount initializer command/network differs")
     original_hc, clone_hc = original["HostConfig"], clone_before["HostConfig"]
     need(set(original_hc) == set(clone_hc) and all(original_hc[k] == clone_hc[k] for k in original_hc if k not in ("Binds", "Mounts")), "mount clone hardening changed")

@@ -123,6 +123,45 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/part-of: {{ include "lantern.name" . }}
 {{- end -}}
 
+{{- define "lantern.validateAuthorCustody" -}}
+{{- $nativePeers := or .Values.peerPlane.enabled (eq .Values.auth.mode "oidc") -}}
+{{- $custody := .Values.authorCustody.persistence -}}
+{{- if or (omit .Values.authorCustody "persistence") (omit $custody "storageClass" "size") -}}
+{{- fail "authorCustody accepts only persistence.storageClass and persistence.size" -}}
+{{- end -}}
+{{- range $env := .Values.extraEnv -}}
+{{- if eq $env.name "LANTERN_DATA_AUTHOR_CUSTODY_FILE" -}}
+{{- fail "the chart owns LANTERN_DATA_AUTHOR_CUSTODY_FILE" -}}
+{{- end -}}
+{{- if and $nativePeers (has $env.name (list "LANTERN_DATA_DIR" "LANTERN_BACKUP_DIR")) -}}
+{{- fail "the chart owns Graph and Backup paths when author custody is mounted" -}}
+{{- end -}}
+{{- end -}}
+{{- if $nativePeers -}}
+{{- if not (and $custody.storageClass $custody.size) -}}
+{{- fail "native data peers require authorCustody.persistence.storageClass and persistence.size" -}}
+{{- end -}}
+{{- if and (hasKey .Values.podSecurityContext "fsGroupChangePolicy") (ne .Values.podSecurityContext.fsGroupChangePolicy "OnRootMismatch") -}}
+{{- fail "native data peers require fsGroupChangePolicy=OnRootMismatch to preserve owner-private custody files" -}}
+{{- end -}}
+{{- $dir := "/var/lib/lantern-author" -}}
+{{- range $path := compact (list .Values.runtimeState.dir (ternary .Values.backup.dir "" .Values.backup.enabled)) -}}
+{{- $clean := clean $path -}}
+{{- if or (eq $clean "/") (eq $clean $dir) (hasPrefix (printf "%s/" $clean) $dir) (hasPrefix (printf "%s/" $dir) $clean) -}}
+{{- fail "author custody mount must be separate from the runtime and Backup mounts" -}}
+{{- end -}}
+{{- end -}}
+{{- $claimPrefix := printf "author-custody-%s-" (include "lantern.fullname" .) -}}
+{{- range $claim := list .Values.runtimeState.persistence.existingClaim (ternary .Values.backup.persistence.existingClaim "" .Values.backup.enabled) -}}
+{{- if hasPrefix $claimPrefix $claim -}}
+{{- fail "the runtime and Backup volumes cannot reuse an author custody claim" -}}
+{{- end -}}
+{{- end -}}
+{{- else if $custody.storageClass -}}
+{{- fail "standalone OFF must not ignore author custody storage" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "lantern.validateSecurity" -}}
 {{- $oidc := eq .Values.auth.mode "oidc" -}}
 {{- if not (has .Values.auth.mode (list "off" "oidc")) -}}{{ fail "auth.mode must be off or oidc" }}{{- end -}}

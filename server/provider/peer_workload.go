@@ -39,8 +39,7 @@ func (s workloadPeerSource) ResolvePumpPeers(ctx context.Context) ([]string, err
 // discovery result. Serving authority and continuing membership validity remain
 // independently enforced by the security runtime and workers.
 func (s workloadPeerSource) fixedSingleton() bool {
-	return s.peer != nil && len(s.peer.config.FixedMembers) == 1 &&
-		s.peer.config.FixedMembers[0].Identity == s.peer.config.SelfIdentity &&
+	return s.peer != nil && s.peer.config.fixedSingleton() &&
 		s.peer.CheckWorkload(context.Background()) == nil
 }
 

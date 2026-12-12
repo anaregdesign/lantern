@@ -48,6 +48,9 @@ func scanGraphWire(
 				return Invalidf("duplicate outer Mutation.op field")
 			}
 		}
+		if descriptor.FullName() == "graph.v1.Mutation" && number == 7 {
+			return Invalidf("Original proof belongs in the relay record tail")
+		}
 		if descriptor.FullName() == "graph.v1.MutationOp" && number == 23 {
 			endpointEffectCount++
 			if endpointEffectCount != 1 {

@@ -42,7 +42,7 @@ func newSnapshotTailAdmissionFixture(t *testing.T, members int) *snapshotTailAdm
 		t.Fatal(err)
 	}
 	f := &snapshotTailAdmissionFixture{now: time.Date(2026, 10, 20, 1, 0, 0, 0, time.UTC), key: key}
-	f.manifest = peerauth.Manifest{Version: 1, Domain: peerauth.Domain{
+	f.manifest = peerauth.Manifest{Version: 1, CohortRevision: 1, Domain: peerauth.Domain{
 		Deployment: [16]byte{1}, NamespaceFormat: "namespaced-v1", AuthMode: "off", TrustDigest: [32]byte{2},
 	}, IssuedAt: f.now.Add(-time.Second), ExpiresAt: f.now.Add(5 * time.Minute)}
 	for i := range members {

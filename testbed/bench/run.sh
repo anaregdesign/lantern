@@ -78,7 +78,7 @@ source "$HERE/local_time.sh"
 LOCAL_TIME_ACTIVE=0
 LOCAL_TIME_FIXTURE_ID=""
 local_time_mechanism="${LANTERN_BENCH_LOCAL_TIME_MECHANISM:-0}"
-[[ "$local_time_mechanism" == 0 || "$local_time_mechanism" == 1 ]] || { echo "invalid local time mechanism mode" >&2; exit 2; }
+[[ "$local_time_mechanism" == 0 || "$local_time_mechanism" == 1 || "$local_time_mechanism" == 2 ]] || { echo "invalid local time mechanism mode" >&2; exit 2; }
 
 REPLICA_METRICS_PORTS=("${LANTERN_BENCH_METRICS_PORT_0:-9390}" "${LANTERN_BENCH_METRICS_PORT_1:-9391}" "${LANTERN_BENCH_METRICS_PORT_2:-9392}")
 REPLICA_GRPC_PORTS=("${LANTERN_BENCH_PUBLIC_PORT_0:-6380}" "${LANTERN_BENCH_PUBLIC_PORT_1:-6381}" "${LANTERN_BENCH_PUBLIC_PORT_2:-6382}")
@@ -321,7 +321,26 @@ OUTDIR="$HERE/out/${SCENARIO_NAME}/${TS}"
 if [[ "$retained_heap" == "1" ]]; then OUTDIR="$HERE/out/retained/${SCENARIO_NAME}/${TS}"; fi
 mkdir -p "$OUTDIR/prom" "$OUTDIR/pprof"
 if [[ "$local_time_mechanism" == 1 ]]; then
-  [[ "$SCENARIO_NAME" == receipt_admission_lookup && "$retained_heap" == 0 && "${KEEP_UP:-0}" != 1 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 ]] || die "invalid local time mechanism profile"
+  [[ ( "$SCENARIO_NAME" == receipt_admission_lookup || "$SCENARIO_NAME" == search_qualification ) &&
+     "$retained_heap" == 0 && "${KEEP_UP:-0}" != 1 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 ]] || die "invalid local time mechanism profile"
+  if [[ "$SCENARIO_NAME" == search_qualification ]]; then
+    off_restart_result="${LANTERN_BENCH_LOCAL_TIME_RESULT:-}"
+    [[ "${KEEP_UP:-0}" == 0 && "${SKIP_UP:-0}" == 0 && "$off_restart_result" == /* &&
+       "$off_restart_result" != */ && ! -e "$off_restart_result" && ! -L "$off_restart_result" &&
+       "$(cd -- "$(dirname -- "$off_restart_result")" && pwd -P)" == "$(dirname -- "$off_restart_result")" &&
+       "${EXPECTED_LANTERN_COMMIT:-}" =~ ^[0-9a-f]{40}$ && "${EXPECTED_LANTERN_TREE:-}" =~ ^[0-9a-f]{40}$ &&
+       "${EXPECTED_LANTERN_IMAGE_ID:-}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+      die "OFF restart requires an owned fresh project, exact image/source pins, and a new physical result path"
+  fi
+fi
+if [[ "$local_time_mechanism" == 2 ]]; then
+  oidc_restart_result="${LANTERN_BENCH_LOCAL_TIME_RESULT:-}"
+  [[ "$SCENARIO_NAME" == receipt_admission_lookup && "$retained_heap" == 0 &&
+     "${KEEP_UP:-0}" == 0 && "${SKIP_UP:-0}" == 0 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 &&
+     "$oidc_restart_result" == /* && "$oidc_restart_result" != */ && ! -e "$oidc_restart_result" && ! -L "$oidc_restart_result" &&
+     "$(cd -- "$(dirname -- "$oidc_restart_result")" && pwd -P)" == "$(dirname -- "$oidc_restart_result")" &&
+     "${EXPECTED_LANTERN_IMAGE_ID:-}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+    die "OIDC Receipt restart requires a fresh pinned normal cohort and a new physical result path"
 fi
 
 render_report() {
@@ -399,7 +418,7 @@ if [[ "$retained_heap" == "1" ]]; then
   COMPOSE_FILES+=(-f "$HERE/compose.retained-heap.yml")
 fi
 validate_natural_gc_observation
-if [[ "$target_driver" == "ghz" ]]; then
+if [[ "$target_driver" == "ghz" && "$local_time_mechanism" == 0 ]]; then
   need ghz
 fi
 # ghz drives load over gRPC wire, which the server's Connect-Go handlers
@@ -531,8 +550,6 @@ if [[ "$receipt_driver" == "1" ]]; then
   export LANTERN_BENCH_AUTH_TOKEN="$(jq -er '.[0]' "$PEER_TLS_DIR/tokens.json")"
   [[ "$LANTERN_BENCH_AUTH_TOKEN" =~ ^lnt_m1_[A-Za-z0-9_-]{43}$ ]] || die "invalid native machine Role credential"
 fi
-"$AUTHFIXTURE" -compose -renew -renew-every 2m -directory "$PEER_TLS_DIR" > "$NATIVE_WORK_DIR/renewal.log" 2>&1 &
-MEMBERSHIP_PID=$!
 
 # A receipt run pins one content-addressed image before Compose starts, then
 # proves all three running project services used exactly that image and source
@@ -649,13 +666,15 @@ verify_receipt_peer_tls() {
 # Native provenance applies to OFF cohorts as well; public mode never disables
 # private peer authentication. Compare generated material without publishing it.
 verify_native_workload_settings() {
-  local service container mounts env actual_user configuration layout expected_count spool volume label metadata index=0 seen="|"
+  local service container mounts env actual_user configuration layout expected_count spool volume label metadata custody genesis index=0 seen="|"
   kill -0 "$MEMBERSHIP_PID" 2>/dev/null || die "owned membership renewal exited"
   configuration="$(docker compose "${COMPOSE_FILES[@]}" config --format json)" || die "cannot inspect native volume configuration"
   layout="$(owned_compose_volume_layout "$COMPOSE_PROJECT_NAME" "$runtime_owner" <<<"$configuration")" ||
     die "native workload has an incomplete or unknown owned volume set"
-  if [[ "$receipt_driver" == "0" ]]; then expected_count=9; else expected_count=6; fi
+  if [[ "$receipt_driver" == "0" ]]; then expected_count=12; else expected_count=9; fi
   [[ "$(jq -er '.count' <<<"$layout")" == "$expected_count" ]] || die "native workload has the wrong graph/receipt volume set"
+  genesis="$(owned_compose_author_genesis "$PEER_TLS_DIR")" || die "cannot verify the pinned author genesis artifacts"
+  [[ "$genesis" == "$(cat "$OUTDIR/native_author_genesis.json")" ]] || die "pinned author genesis artifacts changed"
   native_spool_provenance=()
   for service in lantern-0 lantern-1 lantern-2; do
     container="$(docker compose "${COMPOSE_FILES[@]}" ps -q "$service")" || die "missing native workload"
@@ -670,6 +689,20 @@ verify_native_workload_settings() {
         [.[] | select(.Type == "bind" and .Destination == "/etc/ntp.conf" and
           (.RW == false) and (.Source | endswith($source)))] | length == 1
       ' <<<"$mounts" >/dev/null || die "$service has no pinned, read-only declared time source"
+    custody="$(jq -er --arg service "$service" '
+      .services[] | select(.service==$service).mounts[] | select(.target=="/var/lib/lantern-author").volume
+    ' <<<"$layout")" || die "$service has no declared author custody volume"
+    jq -e --arg volume "$custody" '
+      [.[] | select(.Destination=="/var/lib/lantern-author")] |
+      length==1 and all(.[]; .Type=="volume" and .Name==$volume and .RW==true)
+    ' <<<"$mounts" >/dev/null || die "$service has a mismatched author custody mount"
+    label="$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$custody")" || die "cannot inspect author custody ownership"
+    [[ "$label" == "$COMPOSE_PROJECT_NAME" ]] || die "$service has foreign author custody"
+    metadata="$(docker exec "$container" /bin/sh -c '
+      test ! -L "$1" && test -d "$1" && test ! -L "$1/custody.json" && test -f "$1/custody.json" &&
+      stat -c "%u:%g:%a" "$1" "$1/custody.json"
+    ' fixture /var/lib/lantern-author)" || die "cannot inspect author custody UID/GID/mode for $service"
+    [[ "$metadata" == "$runtime_owner:700"$'\n'"$runtime_owner:600" ]] || die "$service has author custody with the wrong UID/GID/mode"
     if [[ "$receipt_driver" == "0" ]]; then
       spool=/var/lib/lantern-snapshot-spool
       volume="$(jq -er --arg service "$service" --arg target "$spool" '
@@ -702,9 +735,7 @@ verify_native_workload_settings() {
     jq -e --arg service "$service" --argjson actual "$env" --arg driver "$receipt_driver" '
       (.nodes[] | select(.name == ("node-" + ($service | split("-")[1]))) | .environment |
         if $driver == "0" then .LANTERN_METRICS_ADDR = ":9090" else . end) as $expected |
-      all($expected | to_entries[] |
-        select(.key != "LANTERN_RECEIPT_MAX_BYTES" and .key != "LANTERN_RECEIPT_MAX_ENTRIES" and
-          .key != "LANTERN_RECEIPT_RETENTION" and .key != "LANTERN_LOG_LEVEL");
+      all($expected | to_entries[] | select(.key != "LANTERN_LOG_LEVEL");
         . as $entry | [$actual[] | select(. == ($entry.key + "=" + $entry.value))] | length == 1) and
       all($actual[]; startswith("LANTERN_AUTH_TOKENS=") or startswith("LANTERN_PEER_DISCOVERY=") or
         startswith("LANTERN_PEERS=") | not)
@@ -724,7 +755,7 @@ if [[ "${SKIP_UP:-0}" != "1" ]]; then
   owned_configuration="$(docker compose "${COMPOSE_FILES[@]}" config --format json)" || die "cannot inspect fresh native volume configuration"
   owned_layout="$(owned_compose_volume_layout "$COMPOSE_PROJECT_NAME" "$runtime_owner" <<<"$owned_configuration")" ||
     die "fresh native volume layout is incomplete or unknown"
-  if [[ "$receipt_driver" == "0" ]]; then owned_count=9; else owned_count=6; fi
+  if [[ "$receipt_driver" == "0" ]]; then owned_count=12; else owned_count=9; fi
   [[ "$(jq -er '.count' <<<"$owned_layout")" == "$owned_count" ]] || die "fresh native graph/receipt volume layout does not match the selected mode"
   COMPOSE_STARTED=1
   receipt_keep_up="${KEEP_UP:-0}"
@@ -732,10 +763,23 @@ if [[ "${SKIP_UP:-0}" != "1" ]]; then
   if ! initialize_owned_compose_volumes "$COMPOSE_PROJECT_NAME" "$receipt_image_id" "$runtime_owner" "${COMPOSE_FILES[@]}"; then
     die "fresh volume initialization refused; named project and private inputs retained for review"
   fi
+  if [[ "$receipt_driver" == "1" ]] &&
+    ! initialize_owned_compose_security "$COMPOSE_PROJECT_NAME" "$receipt_image_id" "$runtime_owner" "${COMPOSE_FILES[@]}"; then
+    die "explicit security and Receipt author initialization failed; no serving started; named project and private inputs retained for review"
+  fi
+  author_runner="$(write_owned_compose_author_launcher "$NATIVE_WORK_DIR" "$PEER_TLS_DIR" "$COMPOSE_PROJECT_NAME" \
+    "$receipt_image_id" "$runtime_owner" "$HERE/owned_compose.sh" "${COMPOSE_FILES[@]}")" ||
+    die "cannot prepare the owned author command runner"
+  if ! "$AUTHFIXTURE" -compose -directory "$PEER_TLS_DIR" -prepare-data-author-startup "$author_runner" -ready-timeout 5m \
+    > "$NATIVE_WORK_DIR/author-preparation.log" 2>&1; then
+    die "author genesis preparation failed; no serving started; named project and private inputs retained for review"
+  fi
+  author_genesis="$(owned_compose_author_genesis "$PEER_TLS_DIR")" || die "cannot verify the prepared author genesis artifacts"
+  (umask 077; set -o noclobber; printf '%s\n' "$author_genesis" > "$OUTDIR/native_author_genesis.json") ||
+    die "cannot retain the prepared author genesis digests"
+  "$AUTHFIXTURE" -compose -renew -renew-every 2m -directory "$PEER_TLS_DIR" > "$NATIVE_WORK_DIR/renewal.log" 2>&1 &
+  MEMBERSHIP_PID=$!
   if [[ "$receipt_driver" == "1" ]]; then
-    if ! initialize_owned_compose_security "$COMPOSE_PROJECT_NAME" "$receipt_image_id" "$runtime_owner" "${COMPOSE_FILES[@]}"; then
-      die "explicit security initialization failed; no serving started; named project and private inputs retained for review"
-    fi
     KEEP_UP="$receipt_keep_up"
     # Start only the protected replicas; metrics stay on their loopback plane.
     if [[ "$retained_heap" == "1" ]]; then
@@ -867,7 +911,18 @@ wait_ready() {
   done
 }
 wait_ready
+if [[ "$local_time_mechanism" == 2 ]]; then
+  source "$HERE/local_time_mechanism.sh"
+  source "$HERE/local_time_oidc_restart.sh"
+  run_local_time_oidc_restart || die "local time OIDC Receipt restart mechanism failed"
+  exit 0
+fi
 if [[ "$local_time_mechanism" == 1 ]]; then
+  if [[ "$SCENARIO_NAME" == search_qualification ]]; then
+    source "$HERE/local_time_off_restart.sh"
+    run_local_time_off_restart || die "local time OFF restart mechanism failed"
+    exit 0
+  fi
   [[ "$SCENARIO_NAME" == receipt_admission_lookup && "$receipt_driver" == 1 && "$retained_heap" == 0 &&
      "${KEEP_UP:-0}" != 1 && "${LANTERN_BENCH_NATURAL_GC_OBSERVE:-0}" == 0 ]] || die "local time mechanism requires the one normal receipt admission cohort"
   source "$HERE/local_time_mechanism.sh"

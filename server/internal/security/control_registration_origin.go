@@ -119,7 +119,7 @@ func registrationCommandMatches(r *authorityRegistrationAuthorization, actor Ide
 	s := command.Session
 	if r.ProfileKind != NativeRegistrationProfile || command.Kind != S1IssueSession || r.Original == nil || !r.State.Present || lineage == 0 || !authz.ValidPersonalUID(r.State.UserUID) ||
 		!r.Original.ID.valid() || r.Original.Intent == [32]byte{} || r.Original.UserUID != r.State.UserUID || r.Original.Commit.Slot == 0 ||
-		s == nil || !s.valid() || s.Revoked || s.Identity != actor || s.IssuerConfigRevision != revision || s.CredentialProfile() != NativeEndUserProfile ||
+		s == nil || !s.valid() || s.Revoked || s.Identity != actor || s.IssuerConfigRevision != revision || s.Profile != NativeEndUserProfile ||
 		s.ClientProfileID != e.Native.ClientProfileID || s.ServiceOrigin != e.Native.ServiceOrigin || s.CreatedAt.Before(e.Native.ConsumedAt) || low.Before(s.CreatedAt) ||
 		!s.AuthTime.Equal(e.AuthTime.Time()) || command.SessionLineage != lineage || command.ReplacesDigest != "" {
 		return false
@@ -149,5 +149,5 @@ func registrationAuthorizationMatches(p *S1Projection, h *S1Handoff, c S1Command
 			(r.State.UserUID == "" || r.State.UserUID == c.Registration.UserUID)
 	}
 	return r.ProfileKind == NativeRegistrationProfile && c.Kind == S1IssueSession && r.Original != nil && present && r.State.UserUID != "" && c.Session != nil &&
-		c.Session.Identity == actor && c.Session.CredentialProfile() == NativeEndUserProfile && c.Session.ClientProfileID == r.ClientProfileID && c.SessionLineage == h.authorization.lineage
+		c.Session.Identity == actor && c.Session.Profile == NativeEndUserProfile && c.Session.ClientProfileID == r.ClientProfileID && c.SessionLineage == h.authorization.lineage
 }

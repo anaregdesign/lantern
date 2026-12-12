@@ -35,7 +35,7 @@ func TestAuthorityCredentialOriginalSourceFacts(t *testing.T) {
 					c.Enrollment, c.HumanNamespace = [32]byte{}, [32]byte{}
 				case "session":
 					c.Token = nil
-					c.Session = &Session{CSRFDigest: strings.Repeat("b", 64), IssuerConfigRevision: 1, Digest: strings.Repeat("a", 64), Identity: op.actor, CreatedAt: low.Add(-time.Hour), ExpiresAt: low.Add(time.Hour)}
+					c.Session = &Session{Profile: BrowserCookieProfile, CSRFDigest: strings.Repeat("b", 64), IssuerConfigRevision: 1, Digest: strings.Repeat("a", 64), Identity: op.actor, CreatedAt: low.Add(-time.Hour), ExpiresAt: low.Add(time.Hour)}
 					h.Authentication.Provenance, h.Authentication.SessionDigest = BrowserCode, c.Session.Digest
 					c.Enrollment, c.HumanNamespace = [32]byte{}, [32]byte{}
 					c.Origin, c.CSRF = [32]byte{2}, [32]byte{3}

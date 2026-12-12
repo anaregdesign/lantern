@@ -3,6 +3,8 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/anaregdesign/lantern/core/graphstore"
@@ -10,6 +12,7 @@ import (
 	"github.com/anaregdesign/lantern/server/internal/keyspace"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -408,6 +411,15 @@ func TestReceiptSnapshotStreamedRowsRejectSelectionDriftAndReopen(t *testing.T) 
 func TestReceiptSnapshotStreamedRowsVerifySealAfterLastReceipt(t *testing.T) {
 	frames, _ := receiptSnapshotCollectorFixtureWithRetired(t)
 	installer, _ := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
+	var spool *os.File
+	open := installer.collector.openNativeSpool
+	installer.collector.openNativeSpool = func(dir string, role receiptSnapshotSpoolRole) (*os.File, error) {
+		file, err := open(dir, role)
+		if role == receiptSnapshotCanonical {
+			spool = file
+		}
+		return file, err
+	}
 	installer.target = receiptInstallTargetFunc(func(context.Context, dataruntime.ReceiptWholeStateCapture) error {
 		t.Fatal("receipt rows escaped before the spool was verified")
 		return nil
@@ -416,29 +428,16 @@ func TestReceiptSnapshotStreamedRowsVerifySealAfterLastReceipt(t *testing.T) {
 		if index != len(frames) {
 			return
 		}
-		paths, err := filepath.Glob(filepath.Join(installer.collector.config.TempDir, ".lantern-receipt-snapshot-*.stream"))
-		if err != nil || len(paths) != 1 {
-			t.Fatalf("private spool = %v/%v", paths, err)
-		}
-		file, err := os.OpenFile(paths[0], os.O_RDWR, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if err := file.Close(); err != nil {
-				t.Error(err)
-			}
-		}()
-		info, err := file.Stat()
+		info, err := spool.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
 		var last [1]byte
-		if _, err := file.ReadAt(last[:], info.Size()-1); err != nil {
+		if _, err := spool.ReadAt(last[:], info.Size()-1); err != nil {
 			t.Fatal(err)
 		}
 		last[0] ^= 1
-		if _, err := file.WriteAt(last[:], info.Size()-1); err != nil {
+		if _, err := spool.WriteAt(last[:], info.Size()-1); err != nil {
 			t.Fatal(err)
 		}
 	}}
@@ -446,8 +445,8 @@ func TestReceiptSnapshotStreamedRowsVerifySealAfterLastReceipt(t *testing.T) {
 		result.Header != nil {
 		t.Fatalf("modified suffix after receipt rows = %+v/%v", result, err)
 	}
-	if paths, err := filepath.Glob(filepath.Join(installer.collector.config.TempDir, ".lantern-receipt-snapshot-*.stream")); err != nil || len(paths) != 0 {
-		t.Fatalf("rejected stream left spools: %v/%v", paths, err)
+	if _, err := spool.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("rejected stream retained the spool descriptor: %v", err)
 	}
 }
 
@@ -463,7 +462,7 @@ func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *
 	}
 	installer, runtime := newReceiptSnapshotInstallerFixture(t, frames, receiptSnapshotCollectorLimits())
 	collector := installer.collector
-	var spoolPath string
+	var spool *os.File
 	collector.config.ConfigureGraph = func(*graphcache.GraphCache[string, *pb.Vertex]) error {
 		return errors.New("logical native install unexpectedly constructed a validation GraphCache")
 	}
@@ -472,12 +471,18 @@ func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *
 	defer cancel()
 	var interrupt sync.Once
 	installer.target = receiptInstallTargetFunc(func(ctx context.Context, capture dataruntime.ReceiptWholeStateCapture) error {
-		paths, err := filepath.Glob(filepath.Join(collector.config.TempDir, ".lantern-receipt-snapshot-*.stream"))
-		if err != nil || len(paths) != 1 {
-			t.Fatalf("sealed input has %d spools, %v", len(paths), err)
+		sealed, ok := capture.GraphSource.(*sealedReceiptGraph)
+		if !ok {
+			t.Fatal("native handoff did not keep the sealed Graph cursor")
 		}
-		spoolPath = paths[0]
-		info, err := os.Stat(spoolPath)
+		spool, ok = sealed.spool.(*os.File)
+		if !ok {
+			t.Fatal("sealed input did not borrow the owned descriptor")
+		}
+		if paths, err := filepath.Glob(filepath.Join(collector.config.TempDir, ".lantern-receipt-snapshot-*.stream")); err != nil || len(paths) != 0 {
+			t.Fatalf("sealed input has a canonical spool pathname: %v/%v", paths, err)
+		}
+		info, err := spool.Stat()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -505,16 +510,16 @@ func TestReceiptSnapshotInstallerKeepsOneRewindableSpoolThroughTargetStaging(t *
 	if _, present := runtime.GraphCache().GetVertex("head"); present {
 		t.Fatal("interrupted target published a Vertex")
 	}
-	if _, err := os.Stat(spoolPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("aborted target retained the spool: %v", err)
+	if _, err := spool.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("aborted target retained the spool descriptor: %v", err)
 	}
 	// A new call collects a fresh spool and the consumed input can be installed.
 	result, err := install(t.Context())
 	if err != nil || result.Graph.Vertices != 2 || result.Header.GetCutoffLocalSeq() != 11 {
 		t.Fatalf("retried install = %+v, %v", result, err)
 	}
-	if _, err := os.Stat(spoolPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("committed target retained the spool: %v", err)
+	if _, err := spool.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("committed target retained the spool descriptor: %v", err)
 	}
 	for _, key := range []string{"head", "tail"} {
 		vertex, present := runtime.GraphCache().GetVertex(key)
@@ -1295,6 +1300,99 @@ func TestReceiptSnapshotInstallerWaitHonorsCancellation(t *testing.T) {
 	}
 }
 
+type receiptSpoolTestReaderAt func([]byte, int64) (int, error)
+
+func (r receiptSpoolTestReaderAt) ReadAt(p []byte, offset int64) (int, error) {
+	return r(p, offset)
+}
+
+func TestSealedReceiptGraphBodyKeepsOnlySelectedFrameBacking(t *testing.T) {
+	const maxSkippedRead = 4 << 10
+	header, footer := []byte("header"), []byte("footer")
+	skipped := bytes.Repeat([]byte{1}, 64<<10+17)
+	body := [][]byte{bytes.Repeat([]byte{2}, 48), bytes.Repeat([]byte{3}, 32)}
+	var spool []byte
+	for _, frame := range [][]byte{header, skipped, body[0], body[1], footer} {
+		spool = binary.BigEndian.AppendUint32(spool, uint32(len(frame)))
+		spool = append(spool, frame...)
+	}
+	skipStart := int64(len(header) + 8)
+	skipEnd := skipStart + int64(len(skipped))
+	section := receiptSpoolSection{size: uint64(len(spool)), frames: 5, digest: sha256.Sum256(spool)}
+
+	readBody := func(t *testing.T, ctx context.Context, reader io.ReaderAt) (int, int, error) {
+		t.Helper()
+		g := sealedReceiptGraph{spool: reader, bodyStart: 2, full: section, limits: ReceiptSnapshotCollectorLimits{
+			MaxFrames: section.frames, MaxCanonicalSpoolBytes: section.size, MaxFrameBytes: uint64(len(skipped)),
+		}}
+		var seen, peakCap int
+		for raw, err := range g.BodyRecords(ctx) {
+			if err != nil {
+				return seen, peakCap, err
+			}
+			if seen >= len(body) || !bytes.Equal(raw, body[seen]) {
+				t.Fatalf("unexpected Graph record at index %d: %d bytes", seen, len(raw))
+			}
+			seen++
+			peakCap = max(peakCap, cap(raw))
+		}
+		return seen, peakCap, nil
+	}
+
+	t.Run("bounded backing", func(t *testing.T) {
+		reader := bytes.NewReader(spool)
+		var peakRead, totalRead int
+		seen, peakCap, err := readBody(t, t.Context(), receiptSpoolTestReaderAt(func(p []byte, offset int64) (int, error) {
+			n, err := reader.ReadAt(p, offset)
+			peakRead = max(peakRead, len(p))
+			totalRead += n
+			return n, err
+		}))
+		if err != nil || seen != len(body) || totalRead != len(spool) {
+			t.Fatalf("read %d Graph records and %d/%d spool bytes: %v", seen, totalRead, len(spool), err)
+		}
+		if peakRead > maxSkippedRead || peakCap != len(body[0]) {
+			t.Fatalf("peak read request = %d bytes, borrowed Graph capacity = %d bytes; want at most %d and exactly %d",
+				peakRead, peakCap, maxSkippedRead, len(body[0]))
+		}
+	})
+
+	t.Run("hashes the end of the skipped payload", func(t *testing.T) {
+		changed := bytes.Clone(spool)
+		changed[skipEnd-1] ^= 1
+		seen, _, err := readBody(t, t.Context(), bytes.NewReader(changed))
+		if seen != len(body) || !errors.Is(err, errReceiptSnapshotCollect) ||
+			!strings.Contains(err.Error(), "canonical spool changed after validation") {
+			t.Fatalf("read %d Graph records, want terminal digest refusal: %v", seen, err)
+		}
+	})
+
+	t.Run("rejects truncation within the skipped payload", func(t *testing.T) {
+		seen, _, err := readBody(t, t.Context(), bytes.NewReader(spool[:skipEnd-1]))
+		if seen != 0 || !errors.Is(err, errReceiptSnapshotCollect) || !strings.Contains(err.Error(), "truncated frame:") {
+			t.Fatalf("read %d Graph records, want skipped payload framing refusal: %v", seen, err)
+		}
+	})
+
+	t.Run("observes cancellation during a skipped payload", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		reader := bytes.NewReader(spool)
+		var skippedRead int
+		seen, _, err := readBody(t, ctx, receiptSpoolTestReaderAt(func(p []byte, offset int64) (int, error) {
+			n, err := reader.ReadAt(p, offset)
+			if offset >= skipStart && offset < skipEnd {
+				skippedRead += n
+				cancel()
+			}
+			return n, err
+		}))
+		if seen != 0 || !errors.Is(err, context.Canceled) || skippedRead == 0 || skippedRead > maxSkippedRead {
+			t.Fatalf("canceled after %d skipped bytes and %d Graph records: %v", skippedRead, seen, err)
+		}
+	})
+}
+
 // This fixture exercises the physical row mapping for a namespaced native cut.
 // The collector's ordinary graph replay remains the reference for admission.
 func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
@@ -1371,6 +1469,24 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 	}
 	_, reference := newReceiptSnapshotTestGeneration(t)
 	if err := replayed.WriteStorageGeneration(ctx, rows, reference); err != nil {
+		t.Fatal(err)
+	}
+	// The detached fixture's Graph replay checks visible row mapping. The
+	// native storage contract also retains the exact expired D4 it omits.
+	elapsedStamp, ok := archiveHLC(stamp)
+	if !ok {
+		t.Fatal("invalid elapsed D4 stamp")
+	}
+	elapsedCell, err := rows.D4RetirementCell(
+		graphstore.FloorKey[string]{Kind: graphstore.VertexTombstone, Key: "data:elapsed"},
+		elapsedStamp,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reference.MergeRetiredD4(ctx, func(yield func(graphstore.RetiredD4Cell, error) bool) {
+		yield(elapsedCell, nil)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	want := receiptSnapshotTestPhysicalRows(t, reference)
@@ -1496,19 +1612,53 @@ func TestSealedReceiptGraphPhysicalRows(t *testing.T) {
 		!strings.Contains(err.Error(), "live edge Add and contribution tombstone overlap") {
 		t.Fatalf("sealed cursor accepted overlapping Source removal: %+v, %v", result, err)
 	}
-	expired := cloneReceiptSnapshotCollectorFrames(frames)
-	for _, frame := range expired {
-		if edge := frame.GetEdge(); edge != nil {
-			edge.Contributions[0].Expiration = past
+	t.Run("normalizes an elapsed Edge reset", func(t *testing.T) {
+		expired := cloneReceiptSnapshotCollectorFrames(frames)
+		for _, frame := range expired {
+			if edge := frame.GetEdge(); edge != nil {
+				edge.Contributions[0].Expiration = past
+			}
 		}
-	}
-	if result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: expired, current: -1}); result.Header != nil || err == nil ||
-		!strings.Contains(err.Error(), "staged edge Put was causally rejected") {
-		t.Fatalf("direct target accepted an expired Edge reset: %+v, %v", result, err)
-	}
-	if _, found := runtime.GraphCache().GetVertex(head.Key); found {
-		t.Fatal("expired Edge reset published a partial graph")
-	}
+		installer, runtime := newReceiptSnapshotInstallerFixture(t, expired, limits)
+		installer.collector.config.ConfigureGraph = func(*graphcache.GraphCache[string, *pb.Vertex]) error {
+			return errors.New("protected native install unexpectedly constructed a validation GraphCache")
+		}
+		result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: expired, current: -1})
+		if err != nil || result.Graph.Vertices != footer.GetVertexCount() || result.Graph.Edges != footer.GetEdgeCount() {
+			t.Fatalf("native install with an elapsed reset = %+v, %v", result, err)
+		}
+		view, err := runtime.GraphStore().Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = view.Close() }()
+		recovery := rows.Recovery(view.Rows())
+		key := graphstore.EdgeKey[string]{Tail: tail.Key, Head: head.Key}
+		floorKey := graphstore.FloorKey[string]{Kind: graphstore.EdgeBarrier, Tail: key.Tail, Head: key.Head}
+		floor, found, err := recovery.GetFloor(floorKey)
+		wantFloor, _ := archiveHLC(resetStamp)
+		if err != nil || !found || floor.HLC != wantFloor || !floor.Expiration.IsZero() {
+			t.Fatalf("selected Edge D3 = %+v/%t/%v, want permanent %v", floor, found, err, wantFloor)
+		}
+		if source, found, err := recovery.GetSource(key, graphstore.SourceID{}); err != nil || found {
+			t.Fatalf("selected elapsed reset Source = %+v/%t/%v", source, found, err)
+		}
+		for _, add := range edge.GetContributions()[1:] {
+			id := graphstore.SourceID{ContribID: [24]byte(add.GetContribId())}
+			wantHLC, _ := archiveHLC(add.GetHlc())
+			wantExpiration := time.Time{}
+			if add.GetExpiration() != nil {
+				wantExpiration = add.GetExpiration().AsTime()
+			}
+			source, found, err := recovery.GetSource(key, id)
+			if err != nil || !found || source.HLC != wantHLC || source.Weight != add.GetWeight() || !source.Expiration.Equal(wantExpiration) {
+				t.Fatalf("selected newer Add %x = %+v/%t/%v", id.ContribID, source, found, err)
+			}
+		}
+		if _, _, found := runtime.GraphCache().GetEdgeDetail(tail.Key, head.Key); found {
+			t.Fatal("retained Edge exposed its expired endpoint")
+		}
+	})
 	result, err := installer.Install(ctx, &receiptSnapshotTestStream{frames: frames, current: -1})
 	if err != nil || result.Graph.Vertices != footer.GetVertexCount() || !checkedFrontier {
 		t.Fatalf("certified native direct install = %+v, %v", result, err)
