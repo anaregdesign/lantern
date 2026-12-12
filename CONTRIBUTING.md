@@ -169,9 +169,9 @@ PR and main CI select builds, lint, module coverage, vulnerability checks, code
 generation, real-wire, security and platform jobs using changed inputs. Mixed
 changes select their combined consumers. A workflow change that consists only of
 a setup Action pin selects jobs that use that Action. Dependency changes affecting
-shared code, toolchains or unresolved consumers get broader coverage. Refer to
-the [CI inventory](docs/ci-inventory.md) for release checks. For a reproduction
-use the corresponding test directly; for complete local qualification pass `--full`.
+shared code, toolchains or unresolved consumers get broader coverage. Follow the
+[release procedure](#cutting-a-release-vxyz) for exact-tag checks. For a reproduction
+use the corresponding test directly. For complete local qualification pass `--full`.
 
 Before either local mode starts its selected commands, a bounded passive preflight
 checks selected executable paths and existing authoritative tool pins, including
@@ -266,10 +266,9 @@ parent has been published and the hosted lockfile regenerated. Do not publish a
 parent early merely to unblock source development.
 
 Fix mandatory CI failures in the same PR and repeat the checks affected by the fix.
-During the specification-first transition, record any advisory failures with their
-actual status. When using a formal gate or a release qualification, retain its head/tree verdict,
-manifest and raw logs. For ordinary development, a command and its result
-suffice. CI qualifies the synthetic merge.
+For formal and release qualification, retain the exact checkout, tree, results,
+manifest and raw logs. For ordinary development, record the command and its
+result. PR CI qualifies the synthetic merge.
 
 All selected per-module test runs are mandatory: the root `go test ./...` does **not** span
 submodules. `make lint` runs the same linter as the `Lint` job. The `Proto (buf)` check
@@ -421,24 +420,29 @@ The historical Connect/gRPC transport comparison is manual-only. Production
 Dart SDK, offline/SQLite and native Android/iOS conformance remain in
 `dart-sdk.yml`; dispatch the comparison when evaluating a fallback or changing
 the probe itself. Dart, Rust, Node and Admin cancel only superseded PR runs. Main
-qualification and release runs remain independent. See the
-[CI inventory and reduction rationale](docs/ci-inventory.md).
+qualification and release runs remain independent.
 
-## Specification-first merge gate
+## Required checks for main
 
-During the #2415/#2416 specification-first transition, `main` requires the
-`Lean specification` GitHub Actions check. It builds the models, audits their
-axioms, and checks proof references in the [GraphStore specification](docs/specification.md).
-Use the [local verification guide](formal/README.md) when changing either prose
-or model. Both PR and integrated `main` run the check.
+The `protect-main` ruleset requires a pull request and five checks from GitHub
+Actions. It protects branch history and deletion.
 
-The Go `Build & Test`, `Lint`, `Proto (buf)` and `govulncheck` contexts are
-advisory for PR merges during this transition. Existing workflows keep their
-actual outcomes for diagnosing failures. Release/tag and selected-environment
-qualification retain their own requirements. Restore the four Go contexts in
-the `protect-main` ruleset when this transition ends and keep the Lean context
-required. Consult the [CI inventory](docs/ci-inventory.md#support-and-required-checks)
-for scope and the restoration Issue.
+- `Lean specification` builds the models, audits axioms and checks references
+  in the [GraphStore specification](docs/specification.md). Use the
+  [local verification guide](formal/README.md) for model and specification edits.
+- `Build & Test` aggregates selected module, coverage, wire, deployment and
+  native qualification results. Selected functional and configured-source
+  qualification require the matching same-run receipts.
+- `Lint`, `Proto (buf)` and `govulncheck` report the results of the work
+  selected by the change classifier.
+
+The required workflows report their checks for every PR, including recognized
+documentation-only changes. The classifier selects applicable work within the
+jobs, and classification failures fail the required checks. Code, generated
+inputs, fixtures and workflow changes follow their owning checks. PR results
+bind the tested checkout. The integrated `main` push validates its own source.
+Release/tag and selected-environment qualification follow their workflow
+contracts.
 
 ## Local prose eligibility
 
