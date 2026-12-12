@@ -662,9 +662,11 @@ func (s *storageResidency[S, T]) hasContributionEdgeDependencyLocked(key EdgeKey
 	return retired || s.pendingContributionDeletes[key] != 0
 }
 
-type contributionEdgeRetirement struct {
+type contributionEdgeRetirement[S comparable] struct {
 	edgeCausalOverlay
-	appliedAt time.Time
+	key             EdgeKey[S]
+	appliedAt       time.Time
+	endpointRelease terminalEndpointMask
 }
 
 // matchesSettledContributionRetirementIncidenceLocked explains a selected
@@ -722,11 +724,19 @@ func (s *storageResidency[S, T]) installContributionEdgeRetirementLocked(
 		return
 	}
 	if s.contributionEdgeRetirements == nil {
-		s.contributionEdgeRetirements = make(map[EdgeKey[S]]contributionEdgeRetirement)
+		s.contributionEdgeRetirements = make(map[EdgeKey[S]]contributionEdgeRetirement[S])
 	}
-	s.contributionEdgeRetirements[key] = contributionEdgeRetirement{
-		edgeCausalOverlay: edgeCausalOverlay{before: physical, after: applied}, appliedAt: at,
+	next := contributionEdgeRetirement[S]{
+		edgeCausalOverlay: edgeCausalOverlay{before: physical, after: applied}, key: key, appliedAt: at,
 	}
+	if prior, found := s.contributionEdgeRetirements[key]; found &&
+		prior.before.present && physical.present && prior.before.header == physical.header &&
+		!prior.after.present && !applied.present && prior.appliedAt.Equal(at) {
+		// A floor-only rewrite keeps the exact physical retirement owner.
+		next.key = prior.key
+		next.endpointRelease = prior.endpointRelease
+	}
+	s.contributionEdgeRetirements[key] = next
 }
 
 func (s *storageResidency[S, T]) clearContributionEdgeRetirementLocked(key EdgeKey[S]) {

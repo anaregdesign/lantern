@@ -164,13 +164,16 @@ jobs:
             exit 1
           fi
 
-      - name: Prebuild the controlled OFF test binary for root integration
+      - name: Warm same-source root integration fixture builds
         if: ${{ !cancelled() && needs.scope.result == 'success' && steps.toolchain.outcome == 'success' && needs.scope.outputs.evidence_only != 'true' && needs.scope.outputs.docs_only != 'true' && contains(format(' {0} ', needs.scope.outputs.go_modules), ' . ') }}
-        # Populate the tagged race build cache before the module workers compete for it.
+        # Keep cold compilation outside the integration and provisioning deadlines.
         run: |
-          binary="$RUNNER_TEMP/lantern-off-controlled-prebuild.test"
-          go test -c -race -tags lantern_test_time -o "$binary" ./server/cmd
-          rm -f -- "$binary"
+          build_dir="$(mktemp -d "$RUNNER_TEMP/lantern-fixture-builds.XXXXXX")"
+          trap 'rm -rf -- "$build_dir"' EXIT
+          go test -c -race -tags lantern_test_time -o "$build_dir/controlled-race.test" ./server/cmd
+          go test -c -tags lantern_test_time -o "$build_dir/controlled.test" ./server/cmd
+          go test -c -tags lantern_test_time,lantern_bench_heap -o "$build_dir/controlled-heap.test" ./server/cmd
+          go test -c -o "$build_dir/authority.test" ./server/internal/security
 
       # Independent of functional-validation/configured-source-integration: collect every phase/module even after a failure.
       # The final required Build & Test aggregates this blocking result.

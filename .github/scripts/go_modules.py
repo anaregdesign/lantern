@@ -97,10 +97,10 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
     for slug in ("root", "core", "mcp", "pb", "sdks-go", "server", "merged"):
         (coverage / f"{slug}.out").unlink(missing_ok=True)
     (root / "coverage.out").unlink(missing_ok=True)
-    def module_phases(module):
+    def module_phases(module, phases):
         slug = "root" if module == "." else module.replace("/", "-")
         outcomes = []
-        for phase in PHASES:
+        for phase in phases:
             command = ["go", phase]
             if phase == "list":
                 template = {"server": SERVER_PACKAGE_LIST, "core": CORE_PACKAGE_LIST}.get(module, MODULE_LIST)
@@ -135,8 +135,15 @@ def collect(root: Path, modules=MODULES) -> list[dict]:
 
     # Install/generate shared inputs before this collector. Each module owns its
     # log/profile; collect all phases even if another worker or phase fails.
+    # Root integration runs deadline-bound App and native Snapshot fixtures.
+    # Let the other module processes finish before starting that test command.
     with ThreadPoolExecutor(max_workers=2) as workers:
-        collected = list(workers.map(module_phases, modules))
+        collected = list(workers.map(
+            lambda module: module_phases(module, PHASES[:-1] if module == "." else PHASES),
+            modules,
+        ))
+    if "." in modules:
+        collected.append(module_phases(".", ("test",)))
     by_key = {(item["phase"], item["module"]): item for group in collected for item in group}
     results = [by_key[phase, module] for phase in PHASES for module in modules]
     for item in results:

@@ -98,7 +98,7 @@ type onlineExpiryProjection[S comparable] struct {
 	sources         storedSourceExpiryPlan[S]
 	edgeRetirements []storedEdgeRetirement[S]
 	topology        terminalEdgeTopology[S]
-	endpointRelease []S // Non-nil when the serving writer owns endpoint isolation.
+	endpointRelease maintenanceEndpointRelease[S]
 	edgeDeadlines   []storedEdgeDeadlineExpiry[S]
 }
 
@@ -855,11 +855,11 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 	var reason structuralEdgeExpiry
 	var retirement storedEdgeRetirement[S]
 	var topology terminalEdgeTopology[S]
-	var endpointRelease []S
+	var endpointRelease maintenanceEndpointRelease[S]
 	rows := c.storage.rows
 	sampleWriterTime := sourceProof != nil
 	prepare := func(gen uint64, snap *tarp.Snapshot, b graphstore.Writer) error {
-		reason, topology, endpointRelease = structuralEdgeLive, nil, nil
+		reason, topology, endpointRelease = structuralEdgeLive, nil, maintenanceEndpointRelease[S]{}
 		if gen != generation {
 			return nil
 		}
@@ -901,7 +901,7 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		}
 		lookup := c.settledWriterEdgeHeaderLookupLocked(ctx, snap, gen)
 		retirement, err = c.planEdgeRetirementLocked(effect, false, lookup)
-		if err != nil || !retirement.causal.before.present {
+		if err != nil || !retirement.causal.before.present && c.storage.contributionEdgeRetirements[retirement.key].endpointRelease == 0 {
 			return err
 		}
 		terminal := slices.Values([]graphstore.EdgeKey[S]{key})
@@ -909,7 +909,7 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		if err != nil {
 			return err
 		}
-		endpointRelease, err = c.planMaintenanceEndpointReleaseLocked(ctx, snap, gen, topology, terminal, ownsSettledGraph)
+		endpointRelease, err = c.planMaintenanceEndpointReleaseLocked(ctx, snap, gen, topology, []storedEdgeRetirement[S]{retirement}, ownsSettledGraph)
 		return err
 	}
 	expected := c.appliedEdgeTombstoneWitness()
@@ -927,8 +927,11 @@ func (c *GraphCache[S, T]) pruneStoredStructuralEdge(ctx context.Context, genera
 		if err := c.installEdgeExpiryLocked(retirement); err != nil {
 			return structuralEdgeLive, c.storage.fence(err)
 		}
-		if endpointRelease != nil {
-			c.releaseMaintenanceEndpointsLocked(endpointRelease)
+		if endpointRelease.endpoints != nil {
+			c.releaseMaintenanceEndpointsLocked(endpointRelease.endpoints)
+			if err := c.installMaintenanceEndpointHandoffsLocked(endpointRelease.handoffs); err != nil {
+				return structuralEdgeLive, c.storage.fence(err)
+			}
 		} else if retirement.causal.before.present {
 			for _, endpoint := range [...]S{key.Tail, key.Head} {
 				if topology.permitsRetiringEndpoint(endpoint) {
@@ -982,7 +985,10 @@ func (c *GraphCache[S, T]) installExpiryEffectsLocked(effects graphstore.ExpiryE
 	if err := c.installStoredSourceExpiryLocked(projection.sources); err != nil {
 		return 0, err
 	}
-	if err := c.installEdgeExpiryEffectsLocked(projection.edgeRetirements, projection.topology, projection.endpointRelease); err != nil {
+	if err := c.installEdgeExpiryEffectsLocked(projection.edgeRetirements, projection.topology, projection.endpointRelease.endpoints); err != nil {
+		return 0, err
+	}
+	if err := c.installMaintenanceEndpointHandoffsLocked(projection.endpointRelease.handoffs); err != nil {
 		return 0, err
 	}
 	if err := c.installOnlineExpiryFloorsLocked(effects.Floors, projection.edgeDeadlines); err != nil {
@@ -1200,16 +1206,7 @@ func (c *GraphCache[S, T]) checkOnlineExpiryEffectsLocked(
 		return projection, err
 	}
 	projection.topology = topology
-	appliedTerminal := func(yield func(graphstore.EdgeKey[S]) bool) {
-		for _, retirement := range projection.edgeRetirements {
-			// An acknowledged C2 retirement still owns the physical degree
-			// delta. Its earlier logical deletion already released its bucket.
-			if retirement.causal.before.present && !yield(graphstore.EdgeKey[S](retirement.key)) {
-				return
-			}
-		}
-	}
-	projection.endpointRelease, err = c.planMaintenanceEndpointReleaseLocked(ctx, snap, gen, topology, appliedTerminal, ownsSettledGraph)
+	projection.endpointRelease, err = c.planMaintenanceEndpointReleaseLocked(ctx, snap, gen, topology, projection.edgeRetirements, ownsSettledGraph)
 	return projection, err
 }
 
@@ -1271,8 +1268,8 @@ func (c *GraphCache[S, T]) installEdgeExpiryEffectsLocked(retirements []storedEd
 			}
 		}
 	}
-	// A C2 retirement that already removed its applied bucket participated
-	// in the physical degree delta, but cannot demote an endpoint alone.
+	// A C2 retirement that already removed its applied bucket still
+	// participates in the physical degree delta.
 	for _, endpoint := range isolated {
 		c.retireIsolatedStoredEndpointLocked(endpoint)
 	}
