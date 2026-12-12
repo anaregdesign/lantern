@@ -34,7 +34,7 @@ type storageResidency[S comparable, T any] struct {
 	pendingExistingEdgeAppends  map[EdgeKey[S]]pendingExistingEdgeAppend // graph mu
 	pendingContributionDeletes  map[EdgeKey[S]]int                       // graph mu
 	pendingContributionWriters  map[*AppliedContributionDeletes[S, T]]struct{}
-	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement // graph mu
+	contributionEdgeRetirements map[EdgeKey[S]]contributionEdgeRetirement[S] // graph mu
 	pendingProtectedIncidence   pendingProtectedEdgeIncidence[S]
 	recoveryAt                  time.Time
 	recoveryExpired             bool

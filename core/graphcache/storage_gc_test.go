@@ -3761,12 +3761,24 @@ func TestOnlineExpiryBatchChecksAggregateWriterTopology(t *testing.T) {
 }
 
 func TestOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T) {
-	t.Run("compatibility heap", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, false, false) })
-	t.Run("durable Edge deadlines", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, true, false) })
-	t.Run("retired Source header drift", func(t *testing.T) { testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, true, true) })
+	for _, tc := range []struct {
+		name                                     string
+		omitDeadlines, headerDrift, split, guard bool
+	}{
+		{name: "compatibility heap"},
+		{name: "durable Edge deadlines", omitDeadlines: true},
+		{name: "retired Source header drift", omitDeadlines: true, headerDrift: true},
+		{name: "split with compatibility heap", split: true},
+		{name: "split with durable Edge deadlines", omitDeadlines: true, split: true},
+		{name: "split with guarded endpoint", omitDeadlines: true, split: true, guard: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testOnlineExpiryBatchCompletesMaskedContributionRetirement(t, tc.omitDeadlines, tc.headerDrift, tc.split, tc.guard)
+		})
+	}
 }
 
-func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, omitDeadlines, headerDrift bool) {
+func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, omitDeadlines, headerDrift, split, guard bool) {
 	ctx := t.Context()
 	db, err := graphstore.Open(ctx, t.TempDir(), hlc.NodeID{1})
 	if err != nil {
@@ -3782,13 +3794,44 @@ func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, om
 	deadline := at.Add(-time.Second)
 	masked := graphstore.EdgeKey[string]{Tail: "shared", Head: "owned"}
 	clean := graphstore.EdgeKey[string]{Tail: "clean", Head: "shared"}
+	guarded := graphstore.EdgeKey[string]{Tail: "guard", Head: "shared"}
 	stamp := hlc.Timestamp{WallNs: 2}
 	id := ContribID{1}
 	target := EdgeContributionKey[string]{Tail: masked.Tail, Head: masked.Head, ContribID: id}
 	expiring := graphstore.Source{HLC: stamp, Weight: 1, Expiration: at}
+	var separatingEdges int
+	if split {
+		// More primary rows than one expiry page, ordered strictly between
+		// clean and masked. They stay live and force two distinct writes.
+		separatingEdges = 129
+	}
 	if err := db.UpdateRows(ctx, func(gen uint64, _ *tarp.Snapshot, w graphstore.Writer) error {
 		for _, key := range []string{"shared", "owned", "clean"} {
 			if err := rows.PutVertex(w, gen, key, graphstore.Vertex[string]{Value: key}); err != nil {
+				return err
+			}
+		}
+		if separatingEdges != 0 {
+			const separatingTail = "filler"
+			if err := rows.PutVertex(w, gen, separatingTail, graphstore.Vertex[string]{Value: separatingTail}); err != nil {
+				return err
+			}
+			for i := range separatingEdges {
+				head := fmt.Sprintf("filler-%03d", i)
+				if err := rows.PutVertex(w, gen, head, graphstore.Vertex[string]{Value: head}); err != nil {
+					return err
+				}
+				key := graphstore.EdgeKey[string]{Tail: separatingTail, Head: head}
+				if err := putTestResetEdge(rows, w, gen, key, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1}); err != nil {
+					return err
+				}
+			}
+		}
+		if guard {
+			if err := rows.PutVertex(w, gen, guarded.Tail, graphstore.Vertex[string]{Value: guarded.Tail}); err != nil {
+				return err
+			}
+			if err := putTestResetEdge(rows, w, gen, guarded, graphstore.Edge{HLC: stamp}, graphstore.Source{HLC: stamp, Weight: 1}); err != nil {
 				return err
 			}
 		}
@@ -3844,7 +3887,27 @@ func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, om
 		graph.edges.bucket(masked.Tail, masked.Head) != nil {
 		t.Fatal("the durable expired Source did not retain its physical predecessor")
 	}
-	maintenance := func(commit func() error) error { return commit() }
+	var observedSplit bool
+	maintenance := func(commit func() error) error {
+		if err := commit(); err != nil || !split {
+			return err
+		}
+		return db.WithReadView(func(view *graphstore.ReadView) error {
+			_, cleanFound, err := rows.GetEdge(view.Snapshot, view.Generation, clean)
+			if err != nil {
+				return err
+			}
+			_, maskedFound, err := rows.GetEdge(view.Snapshot, view.Generation, masked)
+			if err == nil && !cleanFound && maskedFound && !observedSplit {
+				observedSplit = true
+				retirement := graph.storage.contributionEdgeRetirements[masked]
+				if _, _, resident, _ := graph.vertices.PeekResident("shared"); !resident || retirement.endpointRelease != terminalTail {
+					t.Fatal("the clean retirement did not hand off its shared descriptor to the pending physical owner")
+				}
+			}
+			return err
+		})
+	}
 	// A sweep at the earlier D4 deadline can retire the floor while the
 	// acknowledged C2 still owns a physically present Source and Edge.
 	if _, removed, _, err := graph.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, deadline); err != nil || removed != 0 {
@@ -3895,11 +3958,18 @@ func testOnlineExpiryBatchCompletesMaskedContributionRetirement(t *testing.T, om
 	if _, removed, _, err := graph.reclaimOnlineStorageWithOwner(ctx, storageMaintenance{run: maintenance, ownsSettledGraph: true}, now); err != nil || removed != 2 {
 		t.Fatalf("combined clean and C2-masked Edge retirement = %d/%v", removed, err)
 	}
-	if len(graph.storage.contributionEdgeRetirements) != 0 || graph.EdgeCount() != 0 {
+	if split && !observedSplit {
+		t.Fatal("expected a selected page that removes only the clean Edge header")
+	}
+	wantEdges := separatingEdges
+	if guard {
+		wantEdges++
+	}
+	if len(graph.storage.contributionEdgeRetirements) != 0 || graph.EdgeCount() != wantEdges {
 		t.Fatal("expiry left a settled Edge or prior C2 retirement behind")
 	}
-	if _, _, resident, _ := graph.vertices.PeekResident("shared"); resident {
-		t.Fatal("shared endpoint retained the incidence of the already-applied C2 retirement")
+	if _, _, resident, _ := graph.vertices.PeekResident("shared"); resident != guard {
+		t.Fatalf("shared endpoint residency = %t with a surviving Edge = %t", resident, guard)
 	}
 	if _, _, resident, _ := graph.vertices.PeekResident("owned"); !resident {
 		t.Fatal("expiry changed endpoint ownership for the already-applied C2 retirement")
