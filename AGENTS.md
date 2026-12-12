@@ -293,7 +293,7 @@ The load-bearing always-on essentials:
   never `--clean`), and regenerate `docs/env.md` with `make envdoc`.
 - **Link findings where they change an open Issue's scope, acceptance or next
   action.** Keep the evidence in one place and link back to it.
-- Wait for the required [Lean check](CONTRIBUTING.md#specification-first-merge-gate)
+- Wait for all [required main checks](CONTRIBUTING.md#required-checks-for-main)
   before merging. Follow the live branch rules; never use `--admin`/`--no-verify`;
   merge `--squash --delete-branch`; never push to `main` directly.
 
