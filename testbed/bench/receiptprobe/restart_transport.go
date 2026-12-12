@@ -25,13 +25,12 @@ func dialRestartContainer(ctx context.Context, container string) (net.Conn, erro
 	if err != nil {
 		return nil, err
 	}
-	defer stdin.Close()
+	defer func() { _ = stdin.Close() }()
 	receive, stdout, err := os.Pipe()
 	if err != nil {
-		send.Close()
-		return nil, err
+		return nil, errors.Join(err, send.Close())
 	}
-	defer stdout.Close()
+	defer func() { _ = stdout.Close() }()
 	// HTTP transports can cancel a dial immediately after accepting its Conn.
 	// The returned Conn owns the process, with an independent finite fallback.
 	lifetime, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
@@ -43,9 +42,7 @@ func dialRestartContainer(ctx context.Context, container string) (net.Conn, erro
 	command.Stdin, command.Stdout = stdin, stdout
 	if err := command.Start(); err != nil {
 		cancel()
-		send.Close()
-		receive.Close()
-		return nil, err
+		return nil, errors.Join(err, send.Close(), receive.Close())
 	}
 	return &restartContainerConn{receive: receive, send: send, command: command, cancel: cancel}, nil
 }

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -59,7 +58,8 @@ func TestInitializeSecurityWithDataAuthorPreflightsBeforeOpeningOwners(t *testin
 	} {
 		name, _, _ := strings.Cut(override, "=")
 		t.Run(name, func(t *testing.T) {
-			changed, err := LoadSecurityConfig(append(slices.Clone(env), override))
+			// The captured environment keeps the first occurrence of each setting.
+			changed, err := LoadSecurityConfig(append([]string{override}, env...))
 			if err != nil {
 				t.Fatal(err)
 			}

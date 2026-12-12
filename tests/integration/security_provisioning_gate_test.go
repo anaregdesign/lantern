@@ -663,7 +663,11 @@ func prepareSecurityProvisioningCohort(t *testing.T, binary string, withMetrics 
 	if err != nil {
 		t.Fatal("reserve original control and data listeners", err)
 	}
-	defer releasePeers()
+	defer func() {
+		if err := releasePeers(); err != nil {
+			t.Error("release original control and data listeners", err)
+		}
+	}()
 	count := 3
 	if withMetrics {
 		count += 3
@@ -672,7 +676,11 @@ func prepareSecurityProvisioningCohort(t *testing.T, binary string, withMetrics 
 	if err != nil {
 		t.Fatal("reserve public and metrics listeners", err)
 	}
-	defer releasePublic()
+	defer func() {
+		if err := releasePublic(); err != nil {
+			t.Error("release public and metrics listeners", err)
+		}
+	}()
 	input["root_ca_pem"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.provider.Certificate().Raw}))
 	input["private_origins"] = map[string][]string{issuer.provider.URL: {"127.0.0.1/32"}}
 	raw, err := json.Marshal(input)
@@ -1166,13 +1174,13 @@ func securityProvisioningDataAuthors(t *testing.T, binary, operator string, grap
 		Key    string `json:"public_key"`
 	}
 	var plan struct {
-		Domain        string    `json:"domain_sha256"`
-		Donor         string    `json:"donor_member_id"`
-		Format        string    `json:"format"`
-		ReceiptPolicy string    `json:"receipt_policy_sha256,omitempty"`
-		Starts        time.Time `json:"starts"`
-		Ends          time.Time `json:"ends"`
-		Authors       []author  `json:"authors"`
+		Domain  string                          `json:"domain_sha256"`
+		Donor   string                          `json:"donor_member_id"`
+		Format  string                          `json:"format"`
+		Receipt *provider.DataAuthorReceiptPlan `json:"receipt,omitempty"`
+		Starts  time.Time                       `json:"starts"`
+		Ends    time.Time                       `json:"ends"`
+		Authors []author                        `json:"authors"`
 	}
 	var genesis securityProvisioningAuthorGenesis
 	var roster []byte
@@ -1222,9 +1230,13 @@ func securityProvisioningDataAuthors(t *testing.T, binary, operator string, grap
 			if err != nil || stopped.ReceiptPolicy != fmt.Sprintf("%x", policy.PolicyFingerprint()) || stopped.ReceiptEpoch != fmt.Sprintf("%x", receipt.Epoch) {
 				t.Fatal("stopped Receipt policy and epoch differ from the provisioned workload", err)
 			}
+			receiptPlan := provider.DataAuthorReceiptPlan{
+				Epoch: stopped.ReceiptEpoch, Retention: receipt.Retention.String(),
+				MaxEntries: receipt.MaxEntries, MaxBytes: receipt.MaxBytes,
+			}
 			if i == 0 {
-				plan.ReceiptPolicy = stopped.ReceiptPolicy
-			} else if stopped.ReceiptPolicy != plan.ReceiptPolicy {
+				plan.Receipt = &receiptPlan
+			} else if receiptPlan != *plan.Receipt {
 				t.Fatal("stopped authors have different Receipt policies")
 			}
 			origin = stopped.Origin
@@ -1263,8 +1275,16 @@ func securityProvisioningDataAuthors(t *testing.T, binary, operator string, grap
 	genesis.roster = write("data-author-roster.json", roster)
 	proposal := securityProvisioningAuthorCommand(t, binary, environments[0], "propose-genesis", "--target", graphs[0], "--plan", planFile, "--roster", genesis.roster)
 	proposalFile := write("data-author-proposal.bin", proposal)
-	certificate := securityProvisioningAuthorCommand(t, binary, securityProvisioningEnvironment(""), "sign-genesis", "--plan", planFile, "--roster", genesis.roster,
-		"--proposal", proposalFile, "--operator-key-file", filepath.Join(operator, "data-signing-key.pem"))
+	sign := []string{"--plan", planFile, "--roster", genesis.roster,
+		"--proposal", proposalFile, "--operator-key-file", filepath.Join(operator, "data-signing-key.pem")}
+	if plan.Receipt != nil {
+		issuance := filepath.Join(operator, "receipt-issuance")
+		if err := os.Mkdir(issuance, 0700); err != nil {
+			t.Fatal("create independent Receipt issuance directory", err)
+		}
+		sign = append(sign, "--issuance-directory", issuance)
+	}
+	certificate := securityProvisioningAuthorCommand(t, binary, securityProvisioningEnvironment(""), "sign-genesis", sign...)
 	genesis.certificate = write("data-author-certificate.bin", certificate)
 	if format == "graph-only" {
 		for i, env := range environments {

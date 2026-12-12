@@ -94,6 +94,11 @@ func TestLocalFixtureCreatesOwnedHomogeneousWorkloadConfig(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					if _, err := provider.NewConfig(commandenv.Capture()); err == nil ||
+						!strings.Contains(err.Error(), "LANTERN_DATA_AUTHOR_CUSTODY_FILE") {
+						t.Fatal("native peer configuration accepted missing author custody", err)
+					}
+					t.Setenv("LANTERN_DATA_AUTHOR_CUSTODY_FILE", filepath.Join(dir, node.Name+"-author.json"))
 					config, err := provider.NewConfig(commandenv.Capture())
 					if err != nil {
 						t.Fatal(err)

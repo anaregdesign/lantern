@@ -1,10 +1,9 @@
 {
-  "docs/follow-up-acceptance.md": "6b23b09f7438adcc500db50eaf501ba920f901fa",
-  "docs/specification.md": "ab98b031044c12755385191ad31ad1f404739cd5",
+  "docs/specification.md": "237963f93b086a899a132992a5dbef93d1a62772",
   "docs/specification/durability.md": "9c6e5adc529fdd86cf2b06b83af37ce332edd7eb",
   "docs/specification/graph.md": "70a66c120e53de5657c59ecd4416ddf37166f71a",
   "docs/specification/ha.md": "6b15a8441c45792a03b8d9bea6c6baf6ee83e968",
   "docs/specification/queries.md": "ec362a0d5468c52c80c38d0ccff31f16a3d9c38d",
   "docs/specification/security.md": "e554e17a40cf50f6d80a3c5140b03dd888ae073c",
-  "docs/specification/service.md": "a08779a321e848e052a2ee58b69e82bc8f11c2e1"
+  "docs/specification/service.md": "d542931379883174c56bbb741084a231b929d2c9"
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/anaregdesign/tarp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -2468,7 +2469,7 @@ func TestPeerPump_SnapshotResumesFromLatestCommittedOriginOverH2C(t *testing.T) 
 		}
 	}
 	upstream := newReplicationRawClient(t, source.url)
-	assertGap := func(cursor map[string]uint64) {
+	assertGap := func(cursor map[string]uint64) error {
 		t.Helper()
 		tail, err := upstream.Subscribe(ctx, connect.NewRequest(&pb.SubscribeRequest{
 			FromSeqPerOrigin: cursor,
@@ -2480,12 +2481,10 @@ func TestPeerPump_SnapshotResumesFromLatestCommittedOriginOverH2C(t *testing.T) 
 			err = tail.Err()
 			_ = tail.Close()
 		}
-		if err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition ||
-			!strings.Contains(err.Error(), "gapped: origin") {
-			t.Fatalf("Subscribe(%v) = %v, want a real retained-origin gap", cursor, err)
-		}
+		requireReplicationGapReason(t, err, "RETAINED_HISTORY_MISSING")
+		return err
 	}
-	assertGap(map[string]uint64{hex.EncodeToString(other.nodeID[:]): 9})
+	initialGap := assertGap(map[string]uint64{hex.EncodeToString(other.nodeID[:]): 9})
 	snapshot, err := upstream.Snapshot(ctx, connect.NewRequest(&pb.SnapshotRequest{
 		RequiredFormat: pb.SnapshotFormat_SNAPSHOT_FORMAT_GRAPH_ONLY_V1,
 	}))
@@ -2510,7 +2509,7 @@ func TestPeerPump_SnapshotResumesFromLatestCommittedOriginOverH2C(t *testing.T) 
 	headerSent := make(chan struct{}, 1)
 	releaseBody := make(chan struct{})
 	resumed := make(chan *pb.SubscribeRequest, 1)
-	peer := &scriptedGraphSnapshotPeer{frames: frames}
+	peer := &scriptedGraphSnapshotPeer{frames: frames, initialGap: initialGap}
 	peer.afterSend = func(ctx context.Context, frame *pb.SnapshotResponse) error {
 		if frame.GetHeader() == nil {
 			return nil
@@ -2560,7 +2559,7 @@ func TestPeerPump_SnapshotResumesFromLatestCommittedOriginOverH2C(t *testing.T) 
 	}
 	source.startPump(ctx, t, []string{other.url})
 	waitForOrigin(source, 8)
-	assertGap(map[string]uint64{hex.EncodeToString(source.nodeID[:]): 17})
+	_ = assertGap(map[string]uint64{hex.EncodeToString(source.nodeID[:]): 17})
 	close(releaseBody)
 
 	select {
@@ -2617,9 +2616,8 @@ func TestPeerPump_ActiveLocalSnapshotDefersCompetingRepairOnRealWire(t *testing.
 			for {
 				rows := receiver.pump.Snapshot()
 				if len(rows) == 1 && rows[0].State == replication.PeerStateBackoff &&
-					strings.Contains(rows[0].LastError, "gapped") {
-					if strings.Contains(rows[0].LastError, "Snapshot install already in progress") ||
-						metrics.snapshots.Load() != 0 {
+					strings.Contains(rows[0].LastError, "local Snapshot install requires verified repair") {
+					if !receiver.svc.SnapshotInstallActive() || metrics.snapshots.Load() != 0 {
 						t.Fatalf("competing Snapshot during active install: %+v", rows[0])
 					}
 					break
@@ -3706,6 +3704,7 @@ func TestPeerPump_SnapshotCarriesDeleteTombstones(t *testing.T) {
 type scriptedGraphSnapshotPeer struct {
 	graphv1connect.UnimplementedLanternReplicationServiceHandler
 	frames              []*pb.SnapshotResponse
+	initialGap          error
 	afterSend           func(context.Context, *pb.SnapshotResponse) error
 	afterFirstSubscribe func(context.Context, *connect.Request[pb.SubscribeRequest], *connect.ServerStream[pb.SubscribeResponse]) error
 	subscribeCalls      atomic.Int32
@@ -3720,13 +3719,27 @@ func (*scriptedGraphSnapshotPeer) PeerStatus(context.Context, *connect.Request[p
 
 func (p *scriptedGraphSnapshotPeer) Subscribe(ctx context.Context, req *connect.Request[pb.SubscribeRequest], stream *connect.ServerStream[pb.SubscribeResponse]) error {
 	if p.subscribeCalls.Add(1) == 1 {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("gapped"))
+		return p.initialGap
 	}
 	if p.afterFirstSubscribe != nil {
 		return p.afterFirstSubscribe(ctx, req, stream)
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+func scriptedRetainedHistoryGap(t *testing.T) error {
+	t.Helper()
+	detail, err := connect.NewErrorDetail(&errdetails.ErrorInfo{
+		Domain: "github.com/anaregdesign/lantern",
+		Reason: "RETAINED_HISTORY_MISSING",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap := connect.NewError(connect.CodeFailedPrecondition, errors.New("scripted peer retained history is missing"))
+	gap.AddDetail(detail)
+	return gap
 }
 
 func (p *scriptedGraphSnapshotPeer) Snapshot(ctx context.Context, _ *connect.Request[pb.SnapshotRequest], stream *connect.ServerStream[pb.SnapshotResponse]) error {
@@ -3800,7 +3813,7 @@ func TestPeerPump_SnapshotTombstoneFraming_E2E(t *testing.T) {
 			if tc.footer != nil {
 				frames = append(frames, &pb.SnapshotResponse{Entry: &pb.SnapshotResponse_Footer{Footer: tc.footer}})
 			}
-			peer := &scriptedGraphSnapshotPeer{frames: frames}
+			peer := &scriptedGraphSnapshotPeer{frames: frames, initialGap: scriptedRetainedHistoryGap(t)}
 			mux := http.NewServeMux()
 			mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
 			srv := httptest.NewUnstartedServer(mux)
@@ -3893,7 +3906,7 @@ func TestPeerPump_LateNonFiniteSnapshotEdgeRejectedBeforePublication(t *testing.
 	)
 	runAttempt := func(frames []*pb.SnapshotResponse, afterSend func(context.Context, *pb.SnapshotResponse) error) (*tombstoneSnapshotMetrics, func()) {
 		t.Helper()
-		peer := &scriptedGraphSnapshotPeer{frames: frames, afterSend: afterSend}
+		peer := &scriptedGraphSnapshotPeer{frames: frames, initialGap: scriptedRetainedHistoryGap(t), afterSend: afterSend}
 		mux := http.NewServeMux()
 		mux.Handle(graphv1connect.NewLanternReplicationServiceHandler(peer))
 		srv := httptest.NewUnstartedServer(mux)

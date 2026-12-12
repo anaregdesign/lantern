@@ -899,22 +899,15 @@ func checkEdgePrefixWholeBucket(t *testing.T, unprojected, floorFree bool) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.EnsureTombstoneDeadlines(ctx); err != nil {
-		t.Fatal(err)
-	}
 	graph := NewGraphCacheWithStaging[string, string](time.Hour)
 	graph.applicationClock = func() time.Time { return at }
+	prepareTestGraphOnlyTopology(t, graph, db, rows)
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
+		return restoreTestGraphOnlyConnectedStorage(graph, ctx, rows, view, unprojected)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.CompleteStorageRecovery(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
-		t.Fatal(err)
-	}
+	completeTestGraphOnlyTopology(t, graph)
 	if !graph.storage.omitsSettledEdgeTombstoneDeadlines || graph.edgeTombstoneDeadlines.Len() != 0 {
 		t.Fatal("expected a certified cut without a resident Edge tombstone")
 	}
@@ -936,7 +929,6 @@ func checkEdgePrefixWholeBucket(t *testing.T, unprojected, floorFree bool) {
 	var staged *EdgeDeleteTransaction[string, string]
 	var reset *EdgeResetTransaction[string, string]
 	if unprojected {
-		prepareTestUnprojectedEdges(t, graph, old, key)
 		if !graph.UsesUnprojectedEdgePrefixCandidates(candidates) {
 			t.Fatal("the bounded candidate must use its stored header")
 		}

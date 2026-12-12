@@ -228,14 +228,19 @@ evidence. A numeric recovery promise applies only to its qualified scenario.
 | Measured bounds | Run the exact assembled candidate with complete windows, terminal counts, configured limits and phase-specific resource measurements. Historical or single-profile runs only qualify their recorded scope. |
 | Recovery objectives | Verify normal public operations after signed failover, fresh-process reopen and witnessed restore. Record timing and acknowledged loss against the scoped independent ledger, including cases where no qualified recovery was observed. |
 
-The production cutover Issues record the exact-source qualification and its
-scope for each profile. Use those records when assessing a changed production
-path. The existing [benchmark harness](../../testbed/bench) has scenario-specific
-thresholds. Its throughput and p99 summaries need the goodput and outcome
-accounting above for a production SLO claim. Record expanded measurement scope
-and evidence under the [capacity follow-up acceptance](../follow-up-acceptance.md#2412-capacity-and-performance).
-See [#2415](https://github.com/anaregdesign/lantern/issues/2415) and
-[#2416](https://github.com/anaregdesign/lantern/issues/2416) for the cutover.
+For an expanded operating envelope, fix the workload, durable storage baseline,
+source and artifact identities, resource budgets, lifecycle phases and
+acceptance limits before measurement. Run at least three fresh matched pairs
+in both orders for each newly scored point. Verify exact outcomes and Full
+reopen. Preflight peak concurrent use on each shared physical volume, including
+live and retained generations, staging, Backup, engine workspace and accepted
+repair. Maintain the headroom declared for the workload.
+
+Reuse measured evidence only at its original scope. Review applicability to
+the candidate and exercise affected paths. Qualify joint workloads with their
+concurrent operations and recovery phases present. Physical cold-media claims
+require observed physical I/O on a recorded host and device. Apply the same
+total memory budget when comparing cache placement.
 
 ## Verification
 
@@ -244,4 +249,6 @@ See [#2415](https://github.com/anaregdesign/lantern/issues/2415) and
 - `Lantern.HA.draining_withdraws_routing` verifies readiness withdrawal during drain.
 - `Lantern.Service.changed_receipt_continuity_is_status_only`, `Lantern.Service.pending_status_cannot_replace_receipt_continuity`, and `Lantern.Service.cursor_replay_requires_its_binding` verify the client replay boundaries.
 - `Lantern.Service.refusals_do_not_increase_goodput`, `Lantern.Service.incomplete_window_cannot_qualify`, `Lantern.Service.latency_and_goodput_do_not_waive_deadline_limit`, and `Lantern.Service.scale_evidence_requires_same_offered_load` verify independent performance evidence rules.
+- `Lantern.CapacityFollowup.qualification_requires_fresh_matched_pairs`, `Lantern.CapacityFollowup.reuse_review_cannot_extend_measured_scope` and `Lantern.CapacityFollowup.simultaneous_preflight_preserves_disk_headroom` check measured-envelope evidence, reuse scope and shared-volume headroom.
+- `Lantern.CapacityFollowup.added_lantern_cache_at_unchanged_tarp_budget_is_not_equal_total` checks the combined budget when increasing GraphStore cache capacity with the other allowances fixed.
 - `Lantern.Service.readiness_alone_cannot_certify_recovery_time`, `Lantern.Service.wrong_scope_cannot_certify_recovery_time` and `Lantern.Service.zero_acknowledged_loss_requires_matching_ledger` verify the conditions for measured recovery.

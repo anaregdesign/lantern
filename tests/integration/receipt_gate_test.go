@@ -1496,7 +1496,7 @@ func installManagedReceiptSelection(t *testing.T, dir string, shape managedScale
 		if err != nil {
 			return err
 		}
-		defer wire.Close()
+		defer func() { _ = wire.Close() }()
 		var stream replication.SnapshotStream = wire
 		if cancelAtFooter {
 			stream = managedReceiptCancelStream{SnapshotStream: wire, cancel: cancel}

@@ -790,6 +790,10 @@ func TestVertexGraphSnapshotMergesContributionTombstoneGroups(t *testing.T) {
 	if err := replay.WriteStorageGeneration(ctx, rows, want); err != nil {
 		t.Fatal(err)
 	}
+	stageExpectedSnapshotRetirements(t, rows, want,
+		snapshotRetirement{key: graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone, Tail: "elapsed-prior", Head: "head", ContribID: id(0)}, stamp: stamp(55)},
+		snapshotRetirement{key: graphstore.FloorKey[string]{Kind: graphstore.ContributionTombstone, Tail: "elapsed-incoming", Head: "head", ContribID: id(0)}, stamp: stamp(80)},
+	)
 	assertVertexSnapshotRowsMatch(t, target, want)
 }
 

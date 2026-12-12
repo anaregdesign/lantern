@@ -447,7 +447,7 @@ class ScopeTest(unittest.TestCase):
         kinds = {ci_scope.DART_WORKFLOW: "ci-routing"}
         for extra, expected in (
             ({}, set()),
-            ({"docs/ci-inventory.md": "M"}, set()),
+            ({"docs/specification.md": "M"}, set()),
             ({"sdks/dart/example/integration_test/mobile_smoke_test.dart": "M",
               "sdks/dart/example/test/direct_launch_test.dart": "M"}, ci_scope.MOBILE),
             ({"sdks/dart/example/lib/main.dart": "M"}, {"sqlite", "full"} | ci_scope.MOBILE),

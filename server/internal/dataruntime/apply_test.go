@@ -354,7 +354,7 @@ func TestApplyMutationInvalidUTF8CannotAdvanceDurableState(t *testing.T) {
 		}}},
 	}
 	if err := applyReadOnlyDuplicate(t, svc, m); connect.CodeOf(err) != connect.CodeInvalidArgument ||
-		!strings.Contains(err.Error(), "invalid UTF-8") {
+		!strings.Contains(err.Error(), "vertex string value must be UTF-8") {
 		t.Fatalf("invalid durable peer payload = %v, want UTF-8 InvalidArgument", err)
 	}
 	if runtime.ReceiptStats() != beforeReceipts || runtime.GraphStore().CommittedRevision() != beforeRevision ||

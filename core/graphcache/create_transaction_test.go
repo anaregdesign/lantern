@@ -831,27 +831,17 @@ func TestEdgeCreateOnCertifiedDurableOnlyHeaders(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(db.EnsureTopologyStats(ctx), db.EnsureTombstoneDeadlines(ctx)); err != nil {
-		t.Fatal(err)
-	}
 	graph := NewGraphCacheWithStaging[string, string](0)
 	graph.applicationClock = func() time.Time { return at }
+	prepareTestGraphOnlyTopology(t, graph, db, rows)
 	if err := db.WithReadView(func(view *graphstore.ReadView) error {
 		return graph.RestoreGraphOnlyStorageWithConnectedOmission(ctx, rows, view)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := graph.CompleteStorageRecovery(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := errors.Join(graph.CertifyStorageVertexTombstones(ctx), graph.CertifyStorageEdgeTombstones(ctx)); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.WithReadView(func(view *graphstore.ReadView) error {
-		prepareTestUnprojectedEdges(t, graph, view, occupied, elapsed, empty)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	completeTestGraphOnlyTopology(t, graph)
+	if !graph.UsesSettledUnprojectedEdgeHeaders() || graph.ResidentEdgeCount() != 0 || graph.EdgeCount() != 3 {
+		t.Fatal("managed startup did not retain three durable-only Edge headers")
 	}
 	// A selected header can remain after its last Source is removed, or
 	// while its elapsed physical Source waits for reclamation.

@@ -56,11 +56,9 @@ func TestStoredEdgePrefixResetPublishesOrRetainsWholeBucket(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := errors.Join(db.EnsureTombstoneDeadlines(ctx), rows.EnsureIncomingEdgeIndex(ctx, db), db.EnsureTopologyStats(ctx)); err != nil {
-				t.Fatal(err)
-			}
 			graph := NewGraphCacheWithStaging[string, string](time.Hour)
 			graph.applicationClock = func() time.Time { return now }
+			prepareTestGraphOnlyTopology(t, graph, db, rows)
 			restore := graph.RestoreGraphOnlyStorageForServing
 			if tc.unprojected {
 				restore = graph.RestoreGraphOnlyStorageWithConnectedOmission
@@ -70,20 +68,12 @@ func TestStoredEdgePrefixResetPublishesOrRetainsWholeBucket(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := graph.CompleteStorageRecovery(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := graph.CertifyStorageEdgeTombstones(ctx); err != nil {
-				t.Fatal(err)
-			}
+			completeTestGraphOnlyTopology(t, graph)
 			old, err := db.Read()
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = old.Close() })
-			if tc.unprojected && !graph.UsesSettledUnprojectedEdgeHeaders() {
-				prepareTestUnprojectedEdges(t, graph, old, key, later)
-			}
 			priorBucket := graph.edges.bucket(key.Tail, key.Head)
 			priorOccupancy := graph.storage.unprojectedEdgeCount
 			if (priorBucket == nil) != tc.unprojected {

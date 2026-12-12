@@ -161,8 +161,9 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 		}
 		put(terms.String())
 		const wideKey = "docs:wide"
+		const wideTextBytes = 512 << 10
 		if _, err := executor.PutVertex(ctx, &pb.PutVertexRequest{Vertex: &pb.Vertex{
-			Key: wideKey, Value: &pb.Vertex_String_{String_: "alpha beta" + strings.Repeat(".", 96<<10)},
+			Key: wideKey, Value: &pb.Vertex_String_{String_: "alpha beta" + strings.Repeat(".", wideTextBytes)},
 		}}); err != nil {
 			t.Fatal(err)
 		}
@@ -171,8 +172,7 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 			projected = append(projected, key)
 			return textProjection(key, vertex)
 		})
-		const limit = 320 << 10
-		var own, refusedOwn, refusedTotal, held uint64
+		var own, limit, refusedOwn, refusedTotal, held, peak uint64
 		source := input.buildDocuments(ctx)
 		read := source.Read
 		source.Read = func(reserve func(uint64) error) iter.Seq2[search.DiskDocument, error] {
@@ -183,11 +183,20 @@ func TestTarpDiskSearchBuildReleasesOnlyItsDocumentView(t *testing.T) {
 			})
 		}
 		err := search.BuildDiskBaseWithWorkspace(ctx, derived, 3, input.source, source, analyzer, func(total uint64) error {
-			if total > limit {
+			// Admit the wide source row in isolation. Choose the limit at its
+			// raw reservation to test the overlap independent of posting sizes.
+			if limit == 0 && own > wideTextBytes {
+				limit = own
+				if peak > limit {
+					t.Fatalf("fixture filled %d bytes before the wide row's %d-byte reservation", peak, limit)
+				}
+			}
+			if limit != 0 && total > limit {
 				refusedOwn, refusedTotal = own, total
 				return search.ErrPreparationScratch
 			}
 			held = total
+			peak = max(peak, held)
 			return nil
 		}, search.WithPositions())
 		if !errors.Is(err, search.ErrPreparationScratch) || refusedOwn == 0 || refusedOwn > limit ||
