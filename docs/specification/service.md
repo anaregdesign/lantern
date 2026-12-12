@@ -231,7 +231,7 @@ evidence. A numeric recovery promise applies only to its qualified scenario.
 For an expanded operating envelope, fix the workload, durable storage baseline,
 source and artifact identities, resource budgets, lifecycle phases and
 acceptance limits before measurement. Run at least three fresh matched pairs
-in both orders for each newly scored point. Verify exact outcomes and Full
+for each newly scored point, including both run orders. Verify exact outcomes and Full
 reopen. Preflight peak concurrent use on each shared physical volume, including
 live and retained generations, staging, Backup, engine workspace and accepted
 repair. Maintain the headroom declared for the workload.
